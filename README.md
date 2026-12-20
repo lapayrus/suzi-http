@@ -92,7 +92,27 @@ suzi mcp
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials ...`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+
+## GraphQL
+
+Mark a request body as a raw GraphQL query document with `# @graphql` before the request line; optional `# @graphql-variables <json>` and `# @graphql-operation <name>` directives attach variables and an operation name:
+
+```http
+# @graphql
+# @graphql-variables {"id": "{{user_id}}", "token": "{{secret:api_token}}"}
+# @graphql-operation GetUser
+POST {{base}}/graphql
+
+query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
+```
+
+- `# @graphql` takes no arguments and marks the request body as raw GraphQL. `# @graphql-variables` takes a JSON object (after variable substitution; internal spacing is preserved in the directive) and `# @graphql-operation` takes an operation name; both accept `{{name}}` and `{{secret:NAME}}` placeholders and may appear before or after `# @graphql` in the preamble.
+- At execution, suzi resolves the body as usual, trims it, and sends compact JSON with top-level keys in order: `{"query": <trimmed body>, "variables": <object>, "operationName": <string>}`. `variables` and `operationName` are omitted when their directives are absent.
+- If the request has no explicit `Content-Type` header (case-insensitive), suzi adds `Content-Type: application/json`; an explicit header is preserved as written.
+- Parse errors (`file:line`, exit `2`): duplicate `@graphql`/`@graphql-variables`/`@graphql-operation` directives, arguments after `# @graphql`, missing arguments to the other two, `@graphql-variables`/`@graphql-operation` without `# @graphql`, and an empty raw query body. Request errors (exit `1`, before any HTTP call): empty query after substitution, invalid resolved `@graphql-variables` JSON, or variables that are not a JSON object. Error messages never include the resolved variables or secret values.
+- Existing assertions and captures operate on the response normally. Resolved secrets used in the query, variables, or operation name stay known values and are redacted (`***`) from output, including JSON-escaped forms in response bodies; explicit `Content-Type` does not affect the JSON body transformation.
+- `--dry-run` shows the transformed JSON body and headers, with secrets redacted, and sends no HTTP.
 
 ## OAuth client credentials
 
@@ -136,7 +156,6 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 ## Ideas (not in v1)
 
 - OAuth flows beyond client_credentials (authorization code, refresh tokens, PKCE)
-- GraphQL support
 - Mocking / saved response fixtures
 - GUI
 - Entropy- or base64-based credential scanning beyond the listed response heuristics

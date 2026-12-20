@@ -202,6 +202,20 @@ fn route(req: &Recorded) -> Response {
                     .into_bytes(),
             }
         }
+        "/graphql" => {
+            let content_type = req.headers.get("content-type").cloned().unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&req.body).unwrap_or(Value::Null);
+            json_response(
+                200,
+                serde_json::json!({
+                    "content_type": content_type,
+                    "body": req.body,
+                    "parsed": parsed,
+                    "captured": "gql-capture-1",
+                })
+                .to_string(),
+            )
+        }
         "/notjson" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "text/plain".into())],
@@ -3302,4 +3316,276 @@ Authorization: Bearer manual-dry-token\n",
     );
     assert!(!text.contains("oauth-bearer-token-7c3d"), "{text}");
     assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn graphql_transforms_request_and_redacts_secret_and_capture() {
+    let dir = TestDir::new("graphql");
+    let server = TestServer::start();
+    let secret = "gql-secret-9f3a";
+    let base = server.base();
+    let src = "\
+@base = __BASE__
+@user = u-123
+# @name gql-query
+# @graphql
+# @graphql-variables {\"id\": \"{{user}}\", \"token\": \"{{secret:gql_secret}}\", \"n\": 2}
+# @graphql-operation Run_{{op_suffix}}
+# @assert status == 200
+# @assert jsonpath $.parsed.query contains GetUser
+# @capture answer = jsonpath $.captured
+POST {{base}}/graphql
+
+  query GetUser($id: ID!) { user(id: $id) { name } }  \n\
+###
+# @name use-capture
+# @assert status == 200
+GET {{base}}/graphql?captured={{answer}}
+"
+    .replace("__BASE__", &base)
+    .replace("@user = u-123\n", "@user = u-123\n@op_suffix = fast\n");
+    dir.write("api.http", &src);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json"],
+        &[("SUZI_SECRET_GQL_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains("gql-capture-1"), "{text}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(!err.contains("gql-capture-1"), "{err}");
+    assert!(text.contains("***"), "{text}");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let first = &requests[0];
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.target, "/graphql");
+    assert_eq!(
+        first.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    let expected_query = "query GetUser($id: ID!) { user(id: $id) { name } }";
+    let expected_variables = serde_json::json!({"id": "u-123", "token": secret, "n": 2});
+    let expected_body = format!(
+        "{{\"query\":{},\"variables\":{},\"operationName\":{}}}",
+        serde_json::to_string(expected_query).unwrap(),
+        expected_variables.to_string(),
+        serde_json::to_string("Run_fast").unwrap()
+    );
+    assert_eq!(first.body, expected_body);
+
+    let second = &requests[1];
+    assert_eq!(second.method, "GET");
+    assert_eq!(second.target, "/graphql?captured=gql-capture-1");
+
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["status"], 200);
+    assert_eq!(results[0]["assertions"][0]["passed"], true);
+    assert_eq!(results[0]["assertions"][1]["passed"], true);
+    assert_eq!(results[1]["url"], format!("{base}/graphql?captured=***"));
+    let response_body = results[0]["response"]["body"].as_str().unwrap();
+    assert!(response_body.contains("***"), "{response_body}");
+    assert!(!response_body.contains(secret), "{response_body}");
+    assert!(!response_body.contains("gql-capture-1"), "{response_body}");
+}
+
+#[test]
+fn graphql_preserves_explicit_content_type_header() {
+    let dir = TestDir::new("graphql-explicit");
+    let server = TestServer::start();
+    dir.write(
+        "api.http",
+        &format!(
+            "# @graphql\nPOST {}/graphql\ncontent-type: text/plain\n\nquery {{ ping }}\n",
+            server.base()
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("content-type").map(String::as_str),
+        Some("text/plain")
+    );
+    assert_eq!(requests[0].body, r#"{"query":"query { ping }"}"#);
+}
+
+#[test]
+fn graphql_validation_failures_happen_before_http() {
+    let dir = TestDir::new("graphql-invalid");
+    let server = TestServer::start();
+    let secret = "gql-bad-secret-5c1d";
+    let base = server.base();
+    let cases = [
+        (
+            "badjson",
+            format!(
+                "# @graphql\n# @graphql-variables not-json\nPOST {base}/graphql\n\nquery {{ ping }}\n"
+            ),
+            "invalid @graphql-variables JSON",
+        ),
+        (
+            "badsecretjson",
+            format!(
+                "# @graphql\n# @graphql-variables {{\"token\": {{{{secret:gql_bad_secret}}}},}}\nPOST {base}/graphql\n\nquery {{ ping }}\n"
+            ),
+            "invalid @graphql-variables JSON",
+        ),
+        (
+            "array",
+            format!(
+                "# @graphql\n# @graphql-variables [1, 2]\nPOST {base}/graphql\n\nquery {{ ping }}\n"
+            ),
+            "@graphql-variables must be a JSON object",
+        ),
+        (
+            "string",
+            format!(
+                "# @graphql\n# @graphql-variables \"x\"\nPOST {base}/graphql\n\nquery {{ ping }}\n"
+            ),
+            "@graphql-variables must be a JSON object",
+        ),
+        (
+            "number",
+            format!(
+                "# @graphql\n# @graphql-variables 123\nPOST {base}/graphql\n\nquery {{ ping }}\n"
+            ),
+            "@graphql-variables must be a JSON object",
+        ),
+        (
+            "empty-query",
+            format!(
+                "@empty_q = \n# @graphql\nPOST {base}/graphql\n\n{{{{empty_q}}}}\n"
+            ),
+            "empty @graphql query body",
+        ),
+        (
+            "missing-var",
+            format!(
+                "# @graphql\n# @graphql-operation Missing_{{{{nope}}}}\nPOST {base}/graphql\n\nquery {{ ping }}\n"
+            ),
+            "missing variable `nope`",
+        ),
+    ];
+    for (name, src, expected) in cases {
+        let filename = format!("{name}.http");
+        dir.write(&filename, &src);
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", &filename, "--json"],
+            &[("SUZI_SECRET_GQL_BAD_SECRET", secret)],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{name}: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(server.request_count(), 0, "{name}: sent HTTP");
+        let text = stdout(&out);
+        let err = stderr(&out);
+        assert!(!text.contains(secret), "{name}: {text}");
+        assert!(!err.contains(secret), "{name}: {err}");
+        let value = json(&out);
+        let result = &value["results"][0];
+        assert_eq!(result["status"], Value::Null, "{name}");
+        assert!(result.get("response").is_none(), "{name}");
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+}
+
+#[test]
+fn graphql_parse_errors_exit_two_without_sending() {
+    let dir = TestDir::new("graphql-parse");
+    let server = TestServer::start();
+    let cases = [
+        (
+            "no-graphql.http",
+            "# @graphql-variables {\"a\": 1}\nGET {}/graphql\n\nquery { ping }\n",
+            "@graphql-variables requires @graphql",
+        ),
+        (
+            "empty.http",
+            "# @graphql\nPOST {}/graphql\n",
+            "empty @graphql query body",
+        ),
+        (
+            "dup.http",
+            "# @graphql\n# @graphql\nPOST {}/graphql\n\nquery { ping }\n",
+            "duplicate @graphql directive",
+        ),
+    ];
+    for (filename, template, expected) in cases {
+        let src = template.replace("{}", &server.base());
+        dir.write(filename, &src);
+        let out = suzi(dir.path(), &["run", filename, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{filename}: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(server.request_count(), 0, "{filename}: sent HTTP");
+        let err = stderr(&out);
+        assert!(err.contains(expected), "{filename}: {err}");
+        assert!(stdout(&out).is_empty(), "{filename}: {}", stdout(&out));
+    }
+}
+
+#[test]
+fn graphql_dry_run_shows_transformed_body_and_redacts_secret() {
+    let dir = TestDir::new("graphql-dry");
+    let server = TestServer::start();
+    let secret = "gql-dry-secret-7e2b";
+    dir.write(
+        "dry.http",
+        &format!(
+            "# @name gql-dry\n\
+# @graphql\n\
+# @graphql-variables {{\"token\": \"{{{{secret:gql_dry_secret}}}}\"}}\n\
+# @graphql-operation Ping\n\
+POST {}/graphql\n\nquery Ping {{ ping }}\n",
+            server.base()
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "dry.http", "--dry-run"],
+        &[("SUZI_SECRET_GQL_DRY_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(text.contains("DRY-RUN  gql-dry\n"), "{text}");
+    assert!(text.contains("  POST "), "{text}");
+    assert!(text.contains("  Content-Type: application/json\n"), "{text}");
+    let expected_body =
+        r#"  {"query":"query Ping { ping }","variables":{"token":"***"},"operationName":"Ping"}"#;
+    assert!(text.contains(expected_body), "{text}");
 }

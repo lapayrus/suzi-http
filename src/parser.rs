@@ -24,6 +24,9 @@ pub struct Directives {
     pub assertions: Vec<Assertion>,
     pub captures: Vec<Capture>,
     pub oauth: Option<OAuthDirective>,
+    pub graphql: bool,
+    pub graphql_variables: Option<String>,
+    pub graphql_operation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +183,7 @@ fn parse_segment(
 ) -> Result<(), (usize, String)> {
     let mut name_directive: Option<String> = None;
     let mut directives = Directives::default();
+    let mut directive_lines = DirectiveLines::default();
     let mut idx = 0;
 
     // Preamble: directives and comments until the request line.
@@ -194,7 +198,13 @@ fn parse_segment(
         }
         if let Some(rest) = trimmed.strip_prefix("# @") {
             last_directive_line = Some(line_no);
-            parse_directive(rest.trim(), line_no, &mut name_directive, &mut directives)?;
+            parse_directive(
+                rest.trim(),
+                line_no,
+                &mut name_directive,
+                &mut directives,
+                &mut directive_lines,
+            )?;
             idx += 1;
             continue;
         }
@@ -227,6 +237,19 @@ fn parse_segment(
         }
         return Ok(());
     };
+
+    if !directives.graphql {
+        let missing = match (directive_lines.graphql_variables, directive_lines.graphql_operation) {
+            (Some(v), Some(o)) if v <= o => Some((v, "@graphql-variables")),
+            (Some(_), Some(o)) => Some((o, "@graphql-operation")),
+            (Some(v), None) => Some((v, "@graphql-variables")),
+            (None, Some(o)) => Some((o, "@graphql-operation")),
+            (None, None) => None,
+        };
+        if let Some((line_no, directive)) = missing {
+            return Err((line_no, format!("{directive} requires @graphql")));
+        }
+    }
 
     let (method, url) = parse_request_line(req_line)
         .ok_or_else(|| (req_line_no, "malformed request line: expected uppercase METHOD and URL".to_string()))?;
@@ -293,6 +316,10 @@ fn parse_segment(
         Some(body_lines.join("\n"))
     };
 
+    if directives.graphql && body.as_deref().is_none_or(|b| b.trim().is_empty()) {
+        return Err((req_line_no, "empty @graphql query body".to_string()));
+    }
+
     requests.push(Request {
         name,
         method: method.to_string(),
@@ -332,17 +359,23 @@ fn parse_request_line(line: &str) -> Option<(&str, &str)> {
     Some((method, url))
 }
 
+#[derive(Default)]
+struct DirectiveLines {
+    graphql_variables: Option<usize>,
+    graphql_operation: Option<usize>,
+}
+
 fn parse_directive(
     body: &str,
     line_no: usize,
     name_directive: &mut Option<String>,
     directives: &mut Directives,
+    directive_lines: &mut DirectiveLines,
 ) -> Result<(), (usize, String)> {
-    let Some((keyword, rest)) = body.split_once(char::is_whitespace) else {
-        // Directives all require arguments.
-        return Err((line_no, format!("malformed directive: `# @{}`", body)));
+    let (keyword, rest) = match body.split_once(char::is_whitespace) {
+        Some((keyword, rest)) => (keyword, rest.trim()),
+        None => (body, ""),
     };
-    let rest = rest.trim();
     match keyword {
         "name" => {
             if rest.is_empty() {
@@ -367,6 +400,44 @@ fn parse_directive(
             let oauth = parse_oauth(rest)
                 .ok_or_else(|| (line_no, format!("malformed @oauth directive: `{}`", rest)))?;
             directives.oauth = Some(oauth);
+        }
+        "graphql" => {
+            if directives.graphql {
+                return Err((line_no, "duplicate @graphql directive".to_string()));
+            }
+            if !rest.is_empty() {
+                return Err((
+                    line_no,
+                    "malformed @graphql directive: expected no arguments".to_string(),
+                ));
+            }
+            directives.graphql = true;
+        }
+        "graphql-variables" => {
+            if directives.graphql_variables.is_some() {
+                return Err((line_no, "duplicate @graphql-variables directive".to_string()));
+            }
+            if rest.is_empty() {
+                return Err((
+                    line_no,
+                    "malformed @graphql-variables directive: expected JSON object".to_string(),
+                ));
+            }
+            directives.graphql_variables = Some(rest.to_string());
+            directive_lines.graphql_variables = Some(line_no);
+        }
+        "graphql-operation" => {
+            if directives.graphql_operation.is_some() {
+                return Err((line_no, "duplicate @graphql-operation directive".to_string()));
+            }
+            if rest.is_empty() {
+                return Err((
+                    line_no,
+                    "malformed @graphql-operation directive: expected an operation name".to_string(),
+                ));
+            }
+            directives.graphql_operation = Some(rest.to_string());
+            directive_lines.graphql_operation = Some(line_no);
         }
         _ => {
             return Err((line_no, format!("unknown directive: `# @{}`", keyword)));
@@ -823,6 +894,156 @@ GET https://x
         let err = parse_str("bad.http", src).unwrap_err();
         assert_eq!(err.line, 2);
         assert_eq!(err.message, "duplicate @oauth directive");
+    }
+
+    #[test]
+    fn graphql_directives_parse_and_preserve_raw_values() {
+        let src = "\
+# @graphql
+# @graphql-variables { \"id\": {{id}}, \"filter\": { \"a\": 1, \"b\": [2, 3] } }
+# @graphql-operation GetUser_{{suffix}}
+# @name get-user
+POST https://a.example/graphql
+Content-Type: application/json
+
+  query GetUser($id: ID!) { user(id: $id) { name } }  \n";
+        let file = parse_str("gql.http", src).unwrap();
+        let request = &file.requests[0];
+        assert_eq!(request.name, "get-user");
+        assert!(request.directives.graphql);
+        assert_eq!(
+            request.directives.graphql_variables.as_deref(),
+            Some(r#"{ "id": {{id}}, "filter": { "a": 1, "b": [2, 3] } }"#)
+        );
+        assert_eq!(
+            request.directives.graphql_operation.as_deref(),
+            Some("GetUser_{{suffix}}")
+        );
+        assert_eq!(
+            request.body.as_deref(),
+            Some("  query GetUser($id: ID!) { user(id: $id) { name } }  ")
+        );
+
+        let src = "# @graphql\nPOST https://a.example/graphql\n\nquery { ping }\n";
+        let file = parse_str("minimal.http", src).unwrap();
+        let directives = &file.requests[0].directives;
+        assert!(directives.graphql);
+        assert_eq!(directives.graphql_variables, None);
+        assert_eq!(directives.graphql_operation, None);
+    }
+
+    #[test]
+    fn graphql_supporting_directives_are_order_independent() {
+        let src = "\
+# @graphql-variables {\"id\": 1}
+# @graphql
+POST https://a.example/graphql
+
+query { ping }
+";
+        let file = parse_str("vars-first.http", src).unwrap();
+        assert!(file.requests[0].directives.graphql);
+        assert_eq!(
+            file.requests[0].directives.graphql_variables.as_deref(),
+            Some("{\"id\": 1}")
+        );
+
+        let src = "\
+# @graphql-operation Ping
+# @graphql
+POST https://a.example/graphql
+
+query Ping { ping }
+";
+        let file = parse_str("op-first.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.graphql_operation.as_deref(),
+            Some("Ping")
+        );
+    }
+
+    #[test]
+    fn graphql_without_graphql_marker_is_a_parse_error() {
+        for (src, line, message) in [
+            (
+                "# @graphql-variables {\"a\": 1}\nPOST https://x\n\nquery { a }\n",
+                1,
+                "@graphql-variables requires @graphql",
+            ),
+            (
+                "# @graphql-operation Ping\nPOST https://x\n\nquery { a }\n",
+                1,
+                "@graphql-operation requires @graphql",
+            ),
+            (
+                "# @graphql-operation Ping\n# @graphql-variables {\"a\": 1}\nGET https://x\n",
+                1,
+                "@graphql-operation requires @graphql",
+            ),
+            (
+                "# @graphql-variables {\"a\": 1}\n# @graphql-operation Ping\nGET https://x\n",
+                1,
+                "@graphql-variables requires @graphql",
+            ),
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, line, "{src}");
+            assert_eq!(err.message, message, "{src}");
+        }
+    }
+
+    #[test]
+    fn graphql_directives_reject_duplicates_and_bad_arguments() {
+        for (src, line, message) in [
+            (
+                "# @graphql\n# @graphql\nPOST https://x\n\nquery { a }\n",
+                2,
+                "duplicate @graphql directive",
+            ),
+            (
+                "# @graphql\n# @graphql-variables {\"a\": 1}\n# @graphql-variables {}\nPOST https://x\n\nquery { a }\n",
+                3,
+                "duplicate @graphql-variables directive",
+            ),
+            (
+                "# @graphql\n# @graphql-operation One\n# @graphql-operation Two\nPOST https://x\n\nquery { a }\n",
+                3,
+                "duplicate @graphql-operation directive",
+            ),
+            (
+                "# @graphql extra\nPOST https://x\n\nquery { a }\n",
+                1,
+                "malformed @graphql directive: expected no arguments",
+            ),
+            (
+                "# @graphql\n# @graphql-variables\nPOST https://x\n\nquery { a }\n",
+                2,
+                "malformed @graphql-variables directive: expected JSON object",
+            ),
+            (
+                "# @graphql\n# @graphql-operation\nPOST https://x\n\nquery { a }\n",
+                2,
+                "malformed @graphql-operation directive: expected an operation name",
+            ),
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, line, "{src}");
+            assert_eq!(err.message, message, "{src}");
+        }
+    }
+
+    #[test]
+    fn graphql_requires_non_empty_body() {
+        for src in [
+            "# @graphql\nPOST https://x\n",
+            "# @graphql\nPOST https://x\n\n",
+            "# @graphql\nPOST https://x\n\n   \n\t\n",
+            "# @graphql\nPOST https://x\nContent-Type: application/json\n\n  \n",
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, src.lines().position(|l| l.starts_with("POST")).unwrap() + 1, "{src}");
+            assert_eq!(err.message, "empty @graphql query body", "{src}");
+        }
     }
 
     #[test]

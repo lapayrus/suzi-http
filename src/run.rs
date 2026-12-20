@@ -368,13 +368,52 @@ fn resolve_request(
             Err(err) => return Err((err, url)),
         }
     }
-    let body = match &request.body {
+    let mut body = match &request.body {
         Some(body) => match vars.resolve(body, known) {
             Ok(resolved) => Some(resolved),
             Err(err) => return Err((err, url)),
         },
         None => None,
     };
+    if request.directives.graphql {
+        let query = body.as_deref().unwrap_or("").trim();
+        if query.is_empty() {
+            return Err(("empty @graphql query body".to_string(), url));
+        }
+        let variables = match &request.directives.graphql_variables {
+            Some(raw) => {
+                let resolved = vars.resolve(raw, known).map_err(|err| (err, url.clone()))?;
+                let value: Value = serde_json::from_str(&resolved)
+                    .map_err(|err| (format!("invalid @graphql-variables JSON: {err}"), url.clone()))?;
+                if !value.is_object() {
+                    return Err(("@graphql-variables must be a JSON object".to_string(), url));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        let operation = match &request.directives.graphql_operation {
+            Some(raw) => Some(vars.resolve(raw, known).map_err(|err| (err, url.clone()))?),
+            None => None,
+        };
+        let mut json = format!("{{\"query\":{}", Value::String(query.to_string()));
+        if let Some(variables) = variables {
+            json.push_str(",\"variables\":");
+            json.push_str(&variables.to_string());
+        }
+        if let Some(operation) = operation {
+            json.push_str(",\"operationName\":");
+            json.push_str(&Value::String(operation).to_string());
+        }
+        json.push('}');
+        body = Some(json);
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+    }
     Ok(ResolvedRequest { url, headers, body })
 }
 
