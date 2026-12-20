@@ -383,7 +383,7 @@ const BROTLI_BODY: &[u8] = &[
 
 fn http_get(addr: &str, path: &str) -> (u16, BTreeMap<String, String>, String) {
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
     );
     http_call(addr, &request)
 }
@@ -422,7 +422,7 @@ fn http_call(addr: &str, request: &str) -> (u16, BTreeMap<String, String>, Strin
 
 fn http_post(addr: &str, path: &str, body: &str) -> (u16, BTreeMap<String, String>, String) {
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     http_call(addr, &request)
@@ -682,6 +682,132 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
     assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
     assert!(!stderr_text.contains(secret));
     assert!(!ui.url.contains(secret));
+}
+
+#[test]
+fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
+    let dir = TestDir::new("uisec");
+    let server = TestServer::start();
+    dir.write("a.http", &format!("GET {}/ping\n", server.base()));
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &[]);
+    let addr = ui.addr.clone();
+    let port = addr.rsplit_once(':').unwrap().1;
+    let hits_before = server.request_count();
+
+    let bad_requests = [
+        (
+            "missing host",
+            format!("GET /api/requests HTTP/1.1\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "wrong port host",
+            format!("GET /api/requests HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "trailing dot host",
+            format!("GET /api/requests HTTP/1.1\r\nHost: localhost.:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "external host",
+            format!("GET /api/requests HTTP/1.1\r\nHost: example.com:{port}\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "null origin",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "cross-origin",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://example.com\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "wrong port origin",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:1\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "https origin",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "path origin",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}/x\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "duplicate host",
+            format!("GET /api/requests HTTP/1.1\r\nHost: example.com:{port}\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "duplicate origin",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            403,
+        ),
+        (
+            "missing content-type",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            415,
+        ),
+        (
+            "wrong content-type",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            415,
+        ),
+        (
+            "duplicate content-type",
+            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            415,
+        ),
+    ];
+    for (label, request, expected) in bad_requests {
+        let (status, headers, body) = http_call(&addr, &request);
+        assert_eq!(status, expected, "{label}: {body}");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json"),
+            "{label}"
+        );
+        assert_eq!(
+            headers.get("x-content-type-options").map(String::as_str),
+            Some("nosniff"),
+            "{label}"
+        );
+        assert_eq!(
+            headers.get("connection").map(String::as_str),
+            Some("close"),
+            "{label}"
+        );
+        assert_no_cors(&headers);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string(), "{label}: {body}");
+    }
+    assert_eq!(server.request_count(), hits_before, "rejected requests must not run");
+
+    let (status, _, body) = http_call(
+        &addr,
+        &format!("GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http_call(
+        &addr,
+        &format!("GET /api/requests HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(status, 200, "absent Origin should be allowed: {body}");
+    let (status, _, body) = http_call(
+        &addr,
+        &format!("GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: HTTP://LOCALHOST:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(status, 200, "origin scheme/host compare case-insensitively: {body}");
+    let (status, _, body) = http_post(&addr, "/api/run", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.request_count(), hits_before + 1);
+    ui.stop();
 }
 
 #[test]
