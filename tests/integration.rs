@@ -1,0 +1,853 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::Value;
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "suzi-it-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let target = self.path.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&target, content).unwrap();
+        target
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Recorded {
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    recorded: Arc<Mutex<Vec<Recorded>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let connections_thread = Arc::clone(&connections);
+        let recorded_thread = Arc::clone(&recorded);
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        connections_thread.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Some(req) = read_request(&mut stream) else {
+                            continue;
+                        };
+                        let response = route(&req);
+                        recorded_thread.lock().unwrap().push(req);
+                        write_response(&mut stream, response);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            connections,
+            recorded,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn request_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn json_response(status: u16, body: impl Into<String>) -> Response {
+    Response {
+        status,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.into().into_bytes(),
+    }
+}
+
+fn route(req: &Recorded) -> Response {
+    let path = req.target.split('?').next().unwrap_or("/");
+    match path {
+        "/login" => json_response(
+            200,
+            r#"{"access_token":"tok-secret-9f3a","other":"unknown-cred-777"}"#,
+        ),
+        "/me" => {
+            let auth = req.headers.get("authorization").cloned().unwrap_or_default();
+            json_response(
+                200,
+                format!(r#"{{"seen":"{auth}","data":{{"id":"u1"}}}}"#),
+            )
+        }
+        "/notjson" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: b"not json".to_vec(),
+        },
+        "/capturefail" => json_response(200, r#"{"a":"one"}"#),
+        "/big" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "text/plain".into()),
+                ("Set-Cookie".into(), "a=1".into()),
+                ("Set-Cookie".into(), "b=2".into()),
+            ],
+            body: "x".repeat(5000).into_bytes(),
+        },
+        "/unknown" => json_response(200, r#"{"cred":"raw-unknown-secret-999"}"#),
+        _ if path.starts_with("/status/") => {
+            let code: u16 = path.trim_start_matches("/status/").parse().unwrap_or(200);
+            json_response(code, format!(r#"{{"code":{code}}}"#))
+        }
+        _ => json_response(200, r#"{"data":[{"id":"u1"}]}"#),
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        if let Some(he) = header_end {
+            let head = String::from_utf8_lossy(&buf[..he - 4]).to_string();
+            let content_length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= he + content_length {
+                break;
+            }
+        }
+    }
+    let he = header_end?;
+    let head = String::from_utf8_lossy(&buf[..he - 4]).to_string();
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let body_start = he;
+    let body_end = (body_start + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
+    Some(Recorded {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn write_response(stream: &mut TcpStream, response: Response) {
+    let mut head = format!(
+        "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        response.body.len()
+    );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&response.body);
+    let _ = stream.flush();
+}
+
+fn suzi(dir: &Path, args: &[&str]) -> Output {
+    suzi_with_env(dir, args, &[])
+}
+
+fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    cmd.current_dir(dir)
+        .args(args)
+        .env_remove("SUZI_SECRET_API_TOKEN")
+        .env_remove("SUZI_SECRET_DRY_TOK")
+        .env_remove("BASE_URL");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().unwrap()
+}
+
+fn suzi_piped(dir: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("SUZI_SECRET_API_TOKEN")
+        .env_remove("SUZI_SECRET_DRY_TOK")
+        .env_remove("BASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    child.wait_with_output().unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn json(out: &Output) -> Value {
+    serde_json::from_str(&stdout(out)).unwrap_or_else(|e| {
+        panic!("stdout was not JSON ({e}): {:?}, stderr: {:?}", stdout(out), stderr(out))
+    })
+}
+
+#[test]
+fn status_assert_pass_fail_exit_codes() {
+    let dir = TestDir::new("status");
+    let server = TestServer::start();
+    dir.write(
+        "ok.http",
+        &format!(
+            "# @name ping\n# @assert status == 200\n# @assert status != 404\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "ok.http"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.starts_with("PASS  ping  200  "), "{}", text);
+    assert!(text.contains("Summary: 1 passed, 0 failed, 1 total\n"), "{}", text);
+
+    dir.write(
+        "fail.http",
+        &format!("# @name bad\n# @assert status == 201\nGET {}/status/200\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "fail.http"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(text.contains("FAIL  bad  200  "), "{}", text);
+    assert!(text.contains("  status == 201 (actual: 200)\n"), "{}", text);
+    assert!(text.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{}", text);
+}
+
+#[test]
+fn jsonpath_eq_ne_contains_pass_and_fail() {
+    let dir = TestDir::new("jsonpath");
+    let server = TestServer::start();
+    dir.write(
+        "pass.http",
+        &format!(
+            "\
+# @assert jsonpath $.data[0].id == u1
+# @assert jsonpath $.data[0].id != u2
+# @assert jsonpath $.data[0].id contains u
+GET {}/assert-json
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "pass.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert!(value["results"][0]["assertions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["passed"] == true));
+
+    dir.write(
+        "fail.http",
+        &format!(
+            "\
+# @assert jsonpath $.data[0].id == u1
+# @assert jsonpath $.data[0].id != u1
+# @assert jsonpath $.data[0].id contains z
+GET {}/assert-json
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "fail.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert!(assertions[0]["passed"] == true);
+    assert!(assertions[1]["passed"] == false);
+    assert_eq!(assertions[1]["actual"], "u1");
+    assert!(assertions[2]["passed"] == false);
+    assert_eq!(assertions[2]["actual"], "u1");
+    assert!(value["results"][0]["error"].is_null());
+}
+
+#[test]
+fn jsonpath_missing_and_not_json_fail_without_error() {
+    let dir = TestDir::new("notjson");
+    let server = TestServer::start();
+    dir.write(
+        "notjson.http",
+        &format!(
+            "# @assert status == 200\n# @assert jsonpath $.x != y\nGET {}/notjson\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "notjson.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert!(assertions[0]["passed"] == true);
+    assert!(assertions[1]["passed"] == false);
+    assert_eq!(assertions[1]["actual"], "not JSON");
+    assert!(value["results"][0]["error"].is_null());
+    assert_eq!(value["results"][0]["status"], 200);
+
+    dir.write(
+        "missing.http",
+        &format!("# @assert jsonpath $.nope == x\nGET {}/assert-json\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "missing.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["assertions"][0]["passed"], false);
+    assert_eq!(value["results"][0]["assertions"][0]["actual"], "<missing>");
+    assert!(value["results"][0]["error"].is_null());
+}
+
+#[test]
+fn capture_chain_and_redaction_everywhere() {
+    let dir = TestDir::new("capture");
+    let server = TestServer::start();
+    dir.write(
+        "chain.http",
+        &format!(
+            "\
+# @name login
+# @capture token = jsonpath $.access_token
+POST {}/login
+Content-Type: application/json
+
+{{\"user\":\"me\"}}
+
+###
+# @name get-me
+# @assert status == 200
+# @assert jsonpath $.data.id == u1
+GET {}/me?token={{{{token}}}}
+Authorization: Bearer {{{{token}}}}
+",
+            server.base(),
+            server.base()
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "chain.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let stdout_json = stdout(&out);
+    let stderr_text = stderr(&out);
+    assert!(!stdout_json.contains("tok-secret-9f3a"), "token leaked: {stdout_json}");
+    assert!(!stderr_text.contains("tok-secret-9f3a"));
+    // Documented limit: unknown credentials in responses stay untouched.
+    assert!(stdout_json.contains("unknown-cred-777"));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    assert!(value["results"][0]["response"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("\"access_token\":\"***\""));
+    assert!(value["results"][1]["url"]
+        .as_str()
+        .unwrap()
+        .contains("token=***"));
+    assert!(value["results"][1]["response"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("Bearer ***"));
+    assert!(value["results"][1]["url"].as_str().unwrap().contains("token=***"));
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].body, "{\"user\":\"me\"}");
+    assert_eq!(recorded[1].method, "GET");
+    assert_eq!(
+        recorded[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-secret-9f3a")
+    );
+
+    // Human output also redacts the captured token.
+    let out = suzi(dir.path(), &["run", "chain.http"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!stdout(&out).contains("tok-secret-9f3a"));
+    assert!(!stderr(&out).contains("tok-secret-9f3a"));
+}
+
+#[test]
+fn missing_secret_and_missing_var_zero_http_calls() {
+    let dir = TestDir::new("missing");
+    let server = TestServer::start();
+    dir.write(
+        "missing-secret.http",
+        &format!("GET {}/x?t={{{{secret:nope_xyz}}}}\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "missing-secret.http"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(text.contains("FAIL  missing-secret#1  "), "{}", text);
+    assert!(text.contains("missing secret `nope_xyz`"));
+    assert!(text.contains("SUZI_SECRET_NOPE_XYZ"));
+    assert!(text.contains("available captures: none"));
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "missing-var.http",
+        &format!("GET {}/x?t={{{{missing_var_xyz}}}}\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "missing-var.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    assert_eq!(value["summary"]["failed"], 1);
+    let err = value["results"][0]["error"].as_str().unwrap();
+    assert!(err.contains("missing variable `missing_var_xyz`"));
+    assert!(err.contains("environment variable `missing_var_xyz`"));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn dry_run_masks_secret_and_resolves_plain_values() {
+    let dir = TestDir::new("dryrun");
+    let server = TestServer::start();
+    dir.write(
+        "dry.http",
+        "\
+# @name dry
+GET {{BASE_URL}}/x?token={{secret:dry_tok}}
+Authorization: Bearer {{secret:dry_tok}}
+
+{\"body_secret\":\"{{secret:dry_tok}}\"}
+",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "dry.http", "--dry-run"],
+        &[
+            ("BASE_URL", &server.base()),
+            ("SUZI_SECRET_DRY_TOK", "dry-secret-abc"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    let expected_url = format!("GET {}/x?token=***", server.base());
+    assert!(text.contains("DRY-RUN  dry\n"), "{}", text);
+    assert!(text.contains(&expected_url), "{}", text);
+    assert!(text.contains("  Authorization: Bearer ***\n"), "{}", text);
+    assert!(text.contains("  {\"body_secret\":\"***\"}\n"), "{}", text);
+    assert!(text.contains("Summary: 1 passed, 0 failed, 1 total\n"), "{}", text);
+    assert!(!text.contains("dry-secret-abc"));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn directory_summary_counts_and_default_path() {
+    let dir = TestDir::new("dirrun");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        &format!("# @assert status == 200\nGET {}/status/200\n", server.base()),
+    );
+    dir.write(
+        "sub/b.http",
+        &format!("# @assert status == 200\nGET {}/status/201\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    let files: Vec<&str> = value["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, vec!["a.http", "sub/b.http"]);
+}
+
+#[test]
+fn empty_directory_exit_2() {
+    let dir = TestDir::new("emptydir");
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    let out = suzi(dir.path(), &["run", "empty", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("no .http files found in directory `empty`"));
+}
+
+#[test]
+fn parse_error_anywhere_exit_2_zero_requests() {
+    let dir = TestDir::new("parse");
+    let server = TestServer::start();
+    dir.write(
+        "a-good.http",
+        &format!("GET {}/status/200\n", server.base()),
+    );
+    dir.write("z-bad.http", "GET\n");
+    let out = suzi(dir.path(), &["run", ".", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("z-bad.http:1:"), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn fail_fast_stops_after_first_failure() {
+    let dir = TestDir::new("failfast");
+    let server = TestServer::start();
+    dir.write(
+        "ff.http",
+        &format!(
+            "\
+# @name first
+# @assert status == 500
+GET {}/status/200
+
+###
+# @name second
+GET {}/status/200
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "ff.http", "--fail-fast", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(server.request_count(), 1);
+
+    let out = suzi(dir.path(), &["run", "ff.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    assert_eq!(server.request_count(), 3);
+}
+
+#[test]
+fn json_shape_optional_fields_and_truncation() {
+    let dir = TestDir::new("jsonshape");
+    let server = TestServer::start();
+    dir.write("big.http", &format!("GET {}/big\n", server.base()));
+    let out = suzi(dir.path(), &["run", "big.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let value = json(&out);
+    let result = value["results"][0].as_object().unwrap();
+    for key in [
+        "file", "name", "method", "url", "status", "duration_ms", "assertions", "error",
+        "response",
+    ] {
+        assert!(result.contains_key(key), "missing key {key}");
+    }
+    assert_eq!(result["status"], 200);
+    assert!(result["error"].is_null());
+    assert_eq!(result["assertions"], serde_json::json!([]));
+    let response = result["response"].as_object().unwrap();
+    assert_eq!(response["status"], 200);
+    assert_eq!(response["truncated"], true);
+    let body = response["body"].as_str().unwrap();
+    assert_eq!(body.len(), 4096);
+    assert_eq!(response["headers"]["content-type"], "text/plain");
+    assert_eq!(response["headers"]["set-cookie"], "a=1, b=2");
+    assert_eq!(response["headers"]["set-cookie"].as_str().unwrap(), "a=1, b=2");
+}
+
+#[test]
+fn env_precedence_store_gitignore_and_secret_commands() {
+    let dir = TestDir::new("secrets");
+    let server = TestServer::start();
+    let out = suzi_piped(dir.path(), &["secret", "set", "api_token"], "store-secret-111\n");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "api_token\n");
+    assert!(!stdout(&out).contains("store-secret-111"));
+
+    let out = suzi_piped(dir.path(), &["secret", "set", "zeta"], "z-value\n");
+    assert_eq!(out.status.code(), Some(0));
+    let out = suzi(dir.path(), &["secret", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "api_token\nzeta\n");
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".suzi/.gitignore")).unwrap(),
+        "secrets.local.toml\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.path().join(".suzi/secrets.local.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    dir.write(
+        "token.http",
+        &format!("GET {}/echo?token={{{{secret:api_token}}}}\n", server.base()),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "token.http", "--json"],
+        &[("SUZI_SECRET_API_TOKEN", "env-secret-222")],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!stdout(&out).contains("env-secret-222"));
+    assert!(!stdout(&out).contains("store-secret-111"));
+    let value = json(&out);
+    assert!(value["results"][0]["url"].as_str().unwrap().contains("token=***"));
+    let last = server.requests().last().cloned().unwrap();
+    assert!(last.target.contains("token=env-secret-222"));
+
+    let out = suzi(dir.path(), &["run", "token.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!stdout(&out).contains("store-secret-111"));
+    let last = server.requests().last().cloned().unwrap();
+    assert!(last.target.contains("token=store-secret-111"));
+}
+
+#[test]
+fn secret_list_missing_store_and_invalid_name() {
+    let dir = TestDir::new("secretmisc");
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    let out = suzi(dir.path().join("empty").as_path(), &["secret", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("empty/.suzi/.gitignore")).unwrap(),
+        "secrets.local.toml\n"
+    );
+
+    let out = suzi_piped(dir.path(), &["secret", "set", "bad-name"], "x\n");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("invalid secret name"));
+}
+
+#[test]
+fn skill_write_overwrite_and_stdout() {
+    let dir = TestDir::new("skill");
+    let out = suzi(dir.path(), &["skill"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out).trim(), ".claude/skills/suzi/SKILL.md");
+    let skill_path = dir.path().join(".claude/skills/suzi/SKILL.md");
+    let content = fs::read_to_string(&skill_path).unwrap();
+    assert!(content.contains("--dry-run"));
+    assert!(content.contains(".suzi/secrets.local.toml"));
+    assert!(content.contains("not scanned"));
+
+    fs::write(&skill_path, "stale").unwrap();
+    let out = suzi(dir.path(), &["skill"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&skill_path).unwrap(), content);
+
+    let fresh = TestDir::new("skillstdout");
+    let out = suzi(fresh.path(), &["skill", "--stdout"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), content);
+    assert!(!fresh.path().join(".claude").exists());
+}
+
+#[test]
+fn combined_dry_run_json() {
+    let dir = TestDir::new("dryjson");
+    let server = TestServer::start();
+    dir.write(
+        "dry.http",
+        &format!("# @name dry\nGET {}/x?t={{{{secret:dry_tok}}}}\n", server.base()),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "dry.http", "--dry-run", "--json"],
+        &[("SUZI_SECRET_DRY_TOK", "dry-secret-abc")],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let value = json(&out);
+    let result = value["results"][0].as_object().unwrap();
+    assert_eq!(result["status"], Value::Null);
+    assert_eq!(result["error"], Value::Null);
+    assert_eq!(result["duration_ms"], 0);
+    assert_eq!(result["assertions"], serde_json::json!([]));
+    assert!(!result.contains_key("response"));
+    assert!(result["url"].as_str().unwrap().contains("t=***"));
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert!(!stdout(&out).contains("dry-secret-abc"));
+    assert!(!stdout(&out).contains("DRY-RUN"));
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "missing.http",
+        &format!("GET {}/x?t={{{{missing_x}}}}\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "missing.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    assert!(value["results"][0]["error"].as_str().unwrap().contains("missing variable `missing_x`"));
+    assert_eq!(value["results"][0]["status"], Value::Null);
+    assert!(!value["results"][0].as_object().unwrap().contains_key("response"));
+}
+
+#[test]
+fn non_2xx_without_assert_passes() {
+    let dir = TestDir::new("non2xx");
+    let server = TestServer::start();
+    dir.write("status.http", &format!("GET {}/status/503\n", server.base()));
+    let out = suzi(dir.path(), &["run", "status.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["status"], 503);
+    assert!(value["results"][0]["error"].is_null());
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+}
+
+#[test]
+fn capture_failure_fails_request() {
+    let dir = TestDir::new("capfail");
+    let server = TestServer::start();
+    dir.write(
+        "capfail.http",
+        &format!(
+            "# @name cap\n# @assert status == 200\n# @capture token = jsonpath $.missing\nGET {}/capturefail\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "capfail.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value = json(&out);
+    let result = &value["results"][0];
+    assert_eq!(result["status"], 200);
+    assert_eq!(result["assertions"][0]["passed"], true);
+    let err = result["error"].as_str().unwrap();
+    assert!(err.contains("capture `token` failed"), "{err}");
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+}
+
+#[test]
+fn clap_usage_errors_exit_2() {
+    let dir = TestDir::new("clap");
+    let out = suzi(dir.path(), &["run", "--timeout", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stderr(&out).is_empty());
+    let out = suzi(dir.path(), &["bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = suzi(dir.path(), &["secret", "set"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = suzi(dir.path(), &["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("Usage:"));
+}

@@ -1,0 +1,95 @@
+# suzi-http
+
+Single-binary Rust CLI for API requests stored as plain `.http` files in your repo. Requests are authored and edited like code (by humans or coding agents), reviewed in git diffs, and run locally. Secrets are referenced by name only, resolved at run time, and redacted from everything suzi prints.
+
+## Install / build
+
+```bash
+cargo build --release
+# binary at target/release/suzi
+```
+
+## Quick start
+
+```bash
+# Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)
+suzi secret set api_token
+
+# Write the embedded agent skill to .claude/skills/suzi/SKILL.md
+suzi skill
+
+# Run all .http files in the current directory
+suzi run .
+
+# Dry-run one file: resolves variables, prints requests, sends nothing
+suzi run api.http --dry-run
+
+# Machine-readable output for agents and scripts
+suzi run api.http --json
+```
+
+Example `api.http`:
+
+```http
+# @name login
+# @capture token = jsonpath $.access_token
+POST {{base_url}}/auth/login
+Content-Type: application/json
+
+{"user": "me"}
+
+###
+# @name get-users
+# @assert status == 200
+# @assert jsonpath $.data[0].id != ""
+GET {{base_url}}/api/users
+Authorization: Bearer {{token}}
+```
+
+Run with `BASE_URL=http://localhost:3000 suzi run api.http` (plain variables resolve from the process environment or earlier captures).
+
+## CLI
+
+```
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>]
+suzi secret set NAME
+suzi secret list
+suzi skill [--stdout]
+suzi mcp
+```
+
+- `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
+- Exit codes: `0` all passed, `1` any request/assert failed or variable missing, `2` usage/parse/config error.
+- `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
+- `--fail-fast`: stop after the first failed request.
+- `--timeout <secs>`: request timeout, default 30 seconds.
+- `--json`: one JSON document on stdout:
+  `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
+  `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`.
+
+## File format
+
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: `###` request separators, `# @name`, `# @assert status`/`jsonpath`, `# @capture`, `{{name}}`, and `{{secret:NAME}}`.
+
+## Secrets and redaction
+
+- Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it.
+- Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > local store > missing.
+- Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages.
+- **Limit:** response bodies are not scanned for unknown credentials or sensitive content that was never resolved as a secret or captured during the run.
+
+## MCP server
+
+`suzi mcp` runs a stdio MCP server with two tools:
+
+- `list_requests(pattern?)` — returns `[{file,name,method,url}]` for matching `.http` files (default pattern `**/*.http`). Secret placeholders become `***`; other placeholders stay literal.
+- `run_requests(pattern?, dry_run?)` — returns the same JSON document as `suzi run --json`.
+
+## Ideas (not in v1)
+
+- Environment files (`.env`/environment sets)
+- OAuth flows
+- GraphQL support
+- Mocking / saved response fixtures
+- GUI
+- Response-body secret scanning for unknown credentials

@@ -1,0 +1,600 @@
+use std::fmt;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestFile {
+    pub path: String,
+    pub requests: Vec<Request>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub name: String,
+    pub method: String,
+    pub url_template: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub directives: Directives,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Directives {
+    pub assertions: Vec<Assertion>,
+    pub captures: Vec<Capture>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assertion {
+    /// Directive text after `@assert `, trimmed, as written.
+    pub expr: String,
+    pub target: AssertTarget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssertTarget {
+    Status { op: EqOp, code: u16 },
+    Jsonpath { expr: String, op: JsonOp, literal: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqOp {
+    Eq,
+    Ne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonOp {
+    Eq,
+    Ne,
+    Contains,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Capture {
+    pub name: String,
+    pub jsonpath: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub file: String,
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: {}", self.file, self.line, self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+pub fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parse an `.http` file. `path` is used for display, file stem defaults, and errors.
+pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
+    let stem = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("request")
+        .to_string();
+    let lines: Vec<&str> = content
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    // Split into segments at lines starting with `###`.
+    struct Segment<'a> {
+        separator_name: Option<String>,
+        lines: Vec<(usize, &'a str)>,
+    }
+
+    let mut segments: Vec<Segment<'_>> = Vec::new();
+    let mut current = Segment {
+        separator_name: None,
+        lines: Vec::new(),
+    };
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("###") {
+            segments.push(current);
+            let name = trimmed_start[3..].trim();
+            current = Segment {
+                separator_name: if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                },
+                lines: Vec::new(),
+            };
+        } else {
+            current.lines.push((line_no, *line));
+        }
+    }
+    segments.push(current);
+
+    let mut requests = Vec::new();
+    for segment in segments {
+        parse_segment(path, &stem, &segment.lines, segment.separator_name.as_deref(), &mut requests)
+            .map_err(|(line, message)| ParseError {
+                file: path.to_string(),
+                line,
+                message,
+            })?;
+    }
+
+    Ok(RequestFile {
+        path: path.to_string(),
+        requests,
+    })
+}
+
+fn parse_segment(
+    path: &str,
+    stem: &str,
+    lines: &[(usize, &str)],
+    separator_name: Option<&str>,
+    requests: &mut Vec<Request>,
+) -> Result<(), (usize, String)> {
+    let mut name_directive: Option<String> = None;
+    let mut directives = Directives::default();
+    let mut idx = 0;
+
+    // Preamble: directives and comments until the request line.
+    let mut request_line: Option<(usize, &str)> = None;
+    let mut last_directive_line: Option<usize> = None;
+    while idx < lines.len() {
+        let (line_no, line) = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# @") {
+            last_directive_line = Some(line_no);
+            parse_directive(rest.trim(), line_no, &mut name_directive, &mut directives)?;
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Comment before request line.
+            idx += 1;
+            continue;
+        }
+        request_line = Some((line_no, line));
+        idx += 1;
+        break;
+    }
+
+    let Some((req_line_no, req_line)) = request_line else {
+        if let Some(line_no) = last_directive_line {
+            return Err((line_no, "directive without a request line".to_string()));
+        }
+        return Ok(());
+    };
+
+    let (method, url) = parse_request_line(req_line)
+        .ok_or_else(|| (req_line_no, "malformed request line: expected uppercase METHOD and URL".to_string()))?;
+
+    let name = if let Some(n) = name_directive {
+        n
+    } else if let Some(n) = separator_name {
+        n.to_string()
+    } else {
+        format!("{}#{}", stem, requests.len() + 1)
+    };
+
+    // Headers until a blank line, then body until next separator/EOF.
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_body = false;
+    while idx < lines.len() {
+        let (line_no, line) = lines[idx];
+        idx += 1;
+        if in_body {
+            body_lines.push(line);
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_body = true;
+            continue;
+        }
+        if trimmed.starts_with("# @") {
+            return Err((line_no, "directive after request line".to_string()));
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((header_name, header_value)) = line.split_once(':') else {
+            return Err((line_no, "malformed header: expected `Name: value`".to_string()));
+        };
+        let header_name = header_name.trim();
+        if header_name.is_empty() {
+            return Err((line_no, "malformed header: empty header name".to_string()));
+        }
+        headers.push((header_name.to_string(), header_value.trim().to_string()));
+    }
+
+    // Trim leading/trailing blank body lines.
+    while body_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        body_lines.remove(0);
+    }
+    while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        body_lines.pop();
+    }
+    let body = if body_lines.is_empty() {
+        None
+    } else {
+        Some(body_lines.join("\n"))
+    };
+
+    requests.push(Request {
+        name,
+        method: method.to_string(),
+        url_template: url.to_string(),
+        headers,
+        body,
+        directives,
+    });
+    let _ = path;
+    Ok(())
+}
+
+fn parse_request_line(line: &str) -> Option<(&str, &str)> {
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    let url = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if method.is_empty() || !method.chars().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    Some((method, url))
+}
+
+fn parse_directive(
+    body: &str,
+    line_no: usize,
+    name_directive: &mut Option<String>,
+    directives: &mut Directives,
+) -> Result<(), (usize, String)> {
+    let Some((keyword, rest)) = body.split_once(char::is_whitespace) else {
+        // Directives all require arguments.
+        return Err((line_no, format!("malformed directive: `# @{}`", body)));
+    };
+    let rest = rest.trim();
+    match keyword {
+        "name" => {
+            if rest.is_empty() {
+                return Err((line_no, "malformed @name directive: expected a name".to_string()));
+            }
+            *name_directive = Some(rest.to_string());
+        }
+        "assert" => {
+            let assertion = parse_assert(rest)
+                .ok_or_else(|| (line_no, format!("malformed @assert directive: `{}`", rest)))?;
+            directives.assertions.push(assertion);
+        }
+        "capture" => {
+            let capture = parse_capture(rest)
+                .ok_or_else(|| (line_no, format!("malformed @capture directive: `{}`", rest)))?;
+            directives.captures.push(capture);
+        }
+        _ => {
+            return Err((line_no, format!("unknown directive: `# @{}`", keyword)));
+        }
+    }
+    Ok(())
+}
+
+fn parse_assert(rest: &str) -> Option<Assertion> {
+    let expr = rest.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    let target = if let Some(status_rest) = expr.strip_prefix("status") {
+        if !status_rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let tokens: Vec<&str> = status_rest.split_whitespace().collect();
+        if tokens.len() != 2 {
+            return None;
+        }
+        let op = match tokens[0] {
+            "==" => EqOp::Eq,
+            "!=" => EqOp::Ne,
+            _ => return None,
+        };
+        let code: u16 = tokens[1].parse().ok()?;
+        AssertTarget::Status { op, code }
+    } else if let Some(json_rest) = expr.strip_prefix("jsonpath") {
+        if !json_rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let json_rest = json_rest.trim_start();
+        let (path_expr, after_expr) = split_first_token(json_rest)?;
+        if path_expr.is_empty() {
+            return None;
+        }
+        let after_expr = after_expr.trim_start();
+        let (op_token, literal_rest) = split_first_token(after_expr)?;
+        let op = match op_token {
+            "==" => JsonOp::Eq,
+            "!=" => JsonOp::Ne,
+            "contains" => JsonOp::Contains,
+            _ => return None,
+        };
+        let literal_raw = literal_rest.trim();
+        if literal_raw.is_empty() {
+            return None;
+        }
+        let literal = strip_one_pair_of_quotes(literal_raw).to_string();
+        AssertTarget::Jsonpath {
+            expr: path_expr.to_string(),
+            op,
+            literal,
+        }
+    } else {
+        return None;
+    };
+    Some(Assertion {
+        expr: expr.to_string(),
+        target,
+    })
+}
+
+fn parse_capture(rest: &str) -> Option<Capture> {
+    let (name, after_name) = split_first_token(rest.trim())?;
+    if !is_valid_ident(name) {
+        return None;
+    }
+    let after_name = after_name.trim_start();
+    let after_eq = after_name.strip_prefix('=')?;
+    let after_eq = after_eq.trim_start();
+    let after_jsonpath = after_eq.strip_prefix("jsonpath")?;
+    if !after_jsonpath.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let expr = after_jsonpath.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    Some(Capture {
+        name: name.to_string(),
+        jsonpath: expr.to_string(),
+    })
+}
+
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(pos) => Some((&s[..pos], &s[pos..])),
+        None => Some((s, "")),
+    }
+}
+
+fn strip_one_pair_of_quotes(s: &str) -> &str {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_request_file() {
+        let src = "\
+# @name login
+POST {{base_url}}/auth/login
+Content-Type: application/json
+
+{\"user\": \"me\"}
+
+###
+# @name get-users
+# @assert status == 200
+GET {{base_url}}/api/users
+Authorization: Bearer {{token}}
+";
+        let file = parse_str("dir/api.http", src).unwrap();
+        assert_eq!(file.path, "dir/api.http");
+        assert_eq!(file.requests.len(), 2);
+        let r1 = &file.requests[0];
+        assert_eq!(r1.name, "login");
+        assert_eq!(r1.method, "POST");
+        assert_eq!(r1.url_template, "{{base_url}}/auth/login");
+        assert_eq!(r1.headers, vec![("Content-Type".to_string(), "application/json".to_string())]);
+        assert_eq!(r1.body.as_deref(), Some("{\"user\": \"me\"}"));
+        let r2 = &file.requests[1];
+        assert_eq!(r2.name, "get-users");
+        assert_eq!(r2.method, "GET");
+        assert_eq!(r2.headers, vec![("Authorization".to_string(), "Bearer {{token}}".to_string())]);
+        assert_eq!(r2.body, None);
+        assert_eq!(r2.directives.assertions.len(), 1);
+        assert_eq!(r2.directives.assertions[0].expr, "status == 200");
+        assert!(matches!(
+            r2.directives.assertions[0].target,
+            AssertTarget::Status { op: EqOp::Eq, code: 200 }
+        ));
+    }
+
+    #[test]
+    fn name_precedence_and_defaults() {
+        let src = "\
+GET https://a.example/one
+###
+### from-separator
+GET https://a.example/two
+###
+### ignored
+# @name from-directive
+GET https://a.example/three
+###
+GET https://a.example/four
+";
+        let file = parse_str("folder/requests.http", src).unwrap();
+        let names: Vec<&str> = file.requests.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["requests#1", "from-separator", "from-directive", "requests#4"]
+        );
+    }
+
+    #[test]
+    fn body_trim_and_method_looking_body_line() {
+        let src = "\
+POST https://a.example/x
+Content-Type: text/plain
+
+   
+GET /not-a-request HTTP/1.1
+second line
+   
+###
+GET https://a.example/y
+";
+        let file = parse_str("body.http", src).unwrap();
+        assert_eq!(file.requests.len(), 2);
+        assert_eq!(
+            file.requests[0].body.as_deref(),
+            Some("GET /not-a-request HTTP/1.1\nsecond line")
+        );
+        assert_eq!(file.requests[1].body, None);
+        assert_eq!(file.requests[1].method, "GET");
+    }
+
+    #[test]
+    fn body_to_eof_without_trailing_newline() {
+        let src = "PUT https://a.example/put\n\nline1\nline2\n";
+        let file = parse_str("eof.http", src).unwrap();
+        assert_eq!(file.requests[0].body.as_deref(), Some("line1\nline2"));
+    }
+
+    #[test]
+    fn comments_ignored() {
+        let src = "\
+# top comment
+# @name ping
+# another comment
+GET https://a.example/ping
+# comment in headers
+X-Test: yes
+
+# body hash is body
+";
+        let file = parse_str("comments.http", src).unwrap();
+        let r = &file.requests[0];
+        assert_eq!(r.name, "ping");
+        assert_eq!(r.headers, vec![("X-Test".to_string(), "yes".to_string())]);
+        assert_eq!(r.body.as_deref(), Some("# body hash is body"));
+    }
+
+    #[test]
+    fn directives_asserts_and_captures() {
+        let src = "\
+# @capture token = jsonpath $.access_token
+# @assert status != 404
+# @assert jsonpath $.data[0].id == \"u1\"
+# @assert jsonpath $.data[0].id contains \"u\"
+# @assert jsonpath $.x == \"\"
+GET https://a.example/x
+";
+        let file = parse_str("dirs.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        assert_eq!(d.captures, vec![Capture { name: "token".into(), jsonpath: "$.access_token".into() }]);
+        assert_eq!(d.assertions.len(), 4);
+        assert_eq!(d.assertions[0].expr, "status != 404");
+        assert!(matches!(d.assertions[0].target, AssertTarget::Status { op: EqOp::Ne, code: 404 }));
+        assert_eq!(d.assertions[1].expr, "jsonpath $.data[0].id == \"u1\"");
+        assert!(matches!(
+            &d.assertions[1].target,
+            AssertTarget::Jsonpath { expr, op: JsonOp::Eq, literal } if expr == "$.data[0].id" && literal == "u1"
+        ));
+        assert!(matches!(
+            &d.assertions[2].target,
+            AssertTarget::Jsonpath { op: JsonOp::Contains, literal, .. } if literal == "u"
+        ));
+        assert!(matches!(
+            &d.assertions[3].target,
+            AssertTarget::Jsonpath { op: JsonOp::Eq, literal, .. } if literal.is_empty()
+        ));
+    }
+
+    #[test]
+    fn malformed_errors_include_file_and_line() {
+        let err = parse_str("bad.http", "GET\n").unwrap_err();
+        assert_eq!(err.to_string(), "bad.http:1: malformed request line: expected uppercase METHOD and URL");
+
+        let err = parse_str("bad.http", "get https://x\n").unwrap_err();
+        assert_eq!(err.line, 1);
+
+        let err = parse_str("bad.http", "# @assert status == nope\nGET https://x\n").unwrap_err();
+        assert!(err.to_string().starts_with("bad.http:1: malformed @assert directive"));
+
+        let err = parse_str("bad.http", "GET https://x\nNot-A-Header\n").unwrap_err();
+        assert!(err.to_string().starts_with("bad.http:2: malformed header"));
+    }
+
+    #[test]
+    fn directive_in_body_is_body_text() {
+        let file = parse_str("ok.http", "GET https://x\n\nbody\n# @assert status == 200\n").unwrap();
+        assert_eq!(file.requests[0].body.as_deref(), Some("body\n# @assert status == 200"));
+        assert!(file.requests[0].directives.assertions.is_empty());
+    }
+
+    #[test]
+    fn directive_after_request_line_errors() {
+        let err = parse_str("bad.http", "GET https://x\n# @assert status == 200\n").unwrap_err();
+        assert_eq!(err.line, 2);
+        assert!(err.message.contains("directive after request line"));
+    }
+
+    #[test]
+    fn capture_ident_validation() {
+        let err = parse_str("bad.http", "# @capture 9token = jsonpath $.x\nGET https://x\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        let ok = parse_str("ok.http", "# @capture _tok1 = jsonpath $.x\nGET https://x\n").unwrap();
+        assert_eq!(ok.requests[0].directives.captures[0].name, "_tok1");
+    }
+
+    #[test]
+    fn directive_without_request_errors() {
+        let err = parse_str("bad.http", "# @name nothing\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("directive without a request line"));
+    }
+
+    #[test]
+    fn crlf_and_empty_file() {
+        let file = parse_str("crlf.http", "GET https://x/a\r\nX-A: b\r\n\r\nbody\r\n").unwrap();
+        assert_eq!(file.requests[0].headers, vec![("X-A".into(), "b".into())]);
+        assert_eq!(file.requests[0].body.as_deref(), Some("body"));
+        let empty = parse_str("empty.http", "\n\n# only comment\n").unwrap();
+        assert!(empty.requests.is_empty());
+    }
+
+    #[test]
+    fn separator_alone_leaves_default_name() {
+        let file = parse_str("sep.http", "GET https://x/1\n###\nGET https://x/2\n").unwrap();
+        assert_eq!(file.requests[0].name, "sep#1");
+        assert_eq!(file.requests[1].name, "sep#2");
+    }
+}

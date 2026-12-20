@@ -1,0 +1,248 @@
+use std::fs;
+use std::path::PathBuf;
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::parser;
+use crate::run::{self, RunOptions};
+use crate::vars;
+
+const DEFAULT_PATTERN: &str = "**/*.http";
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct ListRequestsArgs {
+    /// Glob pattern for .http files (default `**/*.http` over the current directory)
+    #[serde(default)]
+    pattern: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct RunRequestsArgs {
+    /// Glob pattern for .http files (default `**/*.http` over the current directory)
+    #[serde(default)]
+    pattern: Option<String>,
+    /// Resolve variables and print requests without sending HTTP (default false)
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuziServer {
+    tool_router: ToolRouter<Self>,
+}
+
+impl SuziServer {
+    pub fn new() -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+#[tool_router]
+impl SuziServer {
+    #[tool(
+        name = "list_requests",
+        description = "List requests from .http files matching a glob pattern. Secret placeholders are shown as *** and other placeholders stay literal."
+    )]
+    async fn list_requests(
+        &self,
+        Parameters(args): Parameters<ListRequestsArgs>,
+    ) -> Result<String, String> {
+        list_requests_impl(&args)
+    }
+
+    #[tool(
+        name = "run_requests",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`."
+    )]
+    async fn run_requests(
+        &self,
+        Parameters(args): Parameters<RunRequestsArgs>,
+    ) -> Result<String, String> {
+        // reqwest::blocking builds its own Tokio runtime; keep it off the MCP runtime threads.
+        tokio::task::spawn_blocking(move || {
+            let root = std::env::current_dir()
+                .map_err(|e| format!("failed to determine current directory: {e}"))?;
+            run_requests_impl(&args, root)
+        })
+        .await
+        .map_err(|e| format!("run_requests task failed: {e}"))?
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for SuziServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            "suzi-http: list and run requests from .http files. Secrets are resolved locally and redacted from all output.",
+        )
+    }
+}
+
+fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    let entries = glob::glob(pattern)
+        .map_err(|e| format!("invalid glob pattern `{pattern}`: {e}"))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| format!("failed to scan paths matching `{pattern}`: {e}"))?;
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("http") {
+            continue;
+        }
+        let display = run::normalize_display_path(&path);
+        files.push((display, path));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn list_requests_impl(args: &ListRequestsArgs) -> Result<String, String> {
+    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
+    let files = matching_files(pattern)?;
+    let mut out = Vec::new();
+    for (display, path) in files {
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read `{display}`: {e}"))?;
+        let parsed = parser::parse_str(&display, &content).map_err(|e| e.to_string())?;
+        for request in parsed.requests {
+            out.push(json!({
+                "file": display,
+                "name": request.name,
+                "method": request.method,
+                "url": vars::mask_secret_refs(&request.url_template),
+            }));
+        }
+    }
+    serde_json::to_string(&out).map_err(|e| format!("failed to serialize request list: {e}"))
+}
+
+fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<String, String> {
+    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
+    let files = matching_files(pattern)?;
+    if files.is_empty() {
+        return Err(format!("no .http files match `{pattern}`"));
+    }
+    let mut options = RunOptions::new(root);
+    options.dry_run = args.dry_run.unwrap_or(false);
+    match run::run_file_groups(files, &options) {
+        Ok(output) => Ok(crate::output::render_json(&output)),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+pub fn serve() -> i32 {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: failed to start MCP runtime: {err}");
+            return 2;
+        }
+    };
+    runtime.block_on(async {
+        let server = SuziServer::new();
+        match server.serve(rmcp::transport::stdio()).await {
+            Ok(running) => match running.waiting().await {
+                Ok(_) => 0,
+                Err(err) => {
+                    eprintln!("error: MCP server stopped unexpectedly: {err}");
+                    2
+                }
+            },
+            Err(err) => {
+                eprintln!("error: failed to start MCP server: {err}");
+                2
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "suzi-mcp-test-{}-{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn list_requests_sorts_masks_secrets_and_keeps_plain_placeholders() {
+        let dir = temp_dir("list");
+        fs::write(
+            dir.join("b.http"),
+            "# @name b\nGET https://x/b?t={{secret:tok}}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sub/a.http"),
+            "GET {{base_url}}/a\nAuthorization: Bearer {{ secret:api_key }}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("ignored.txt"), "GET https://x/ignore\n").unwrap();
+        let pattern = format!("{}/**/*.http", dir.display());
+        let args = ListRequestsArgs { pattern: Some(pattern.clone()) };
+        let text = list_requests_impl(&args).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let items = value.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0]["file"].as_str().unwrap().ends_with("b.http"));
+        assert_eq!(items[0]["name"], "b");
+        assert_eq!(items[0]["url"], "https://x/b?t=***");
+        assert!(items[1]["file"].as_str().unwrap().ends_with("sub/a.http"));
+        assert_eq!(items[1]["url"], "{{base_url}}/a");
+
+        let empty = ListRequestsArgs { pattern: Some(format!("{}/**/*.nothing", dir.display())) };
+        assert_eq!(list_requests_impl(&empty).unwrap(), "[]");
+
+        let invalid = ListRequestsArgs { pattern: Some("[".into()) };
+        assert!(list_requests_impl(&invalid).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_requests_dry_run_returns_json_doc_and_errors_when_no_files() {
+        let dir = temp_dir("run");
+        fs::write(
+            dir.join("a.http"),
+            "# @name ping\nGET https://x/ping?t={{secret:mcp_test_tok}}\n",
+        )
+        .unwrap();
+        // SAFETY: unique env var name for this test.
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_TEST_TOK", "secret-val-xyz") };
+        let args = RunRequestsArgs {
+            pattern: Some(format!("{}/**/*.http", dir.display())),
+            dry_run: Some(true),
+        };
+        let text = run_requests_impl(&args, dir.clone()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
+        assert!(value["results"][0]["error"].is_null());
+        assert!(value["results"][0]["url"].as_str().unwrap().contains("t=***"));
+        assert!(value.to_string().contains("***"));
+        assert!(!value.to_string().contains("secret-val-xyz"));
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_TEST_TOK") };
+
+        let none = RunRequestsArgs {
+            pattern: Some(format!("{}/**/*.none", dir.display())),
+            dry_run: None,
+        };
+        assert!(run_requests_impl(&none, dir.clone()).unwrap_err().contains("no .http files match"));
+        let bad = RunRequestsArgs { pattern: Some("[".into()), dry_run: None };
+        assert!(run_requests_impl(&bad, dir.clone()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

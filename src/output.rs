@@ -1,0 +1,441 @@
+use serde_json::{Value, json};
+
+use crate::redact::Redactor;
+use crate::run::{RequestResult, RunOutput};
+
+pub const BODY_LIMIT_BYTES: usize = 4096;
+
+/// Render human-readable output. Ends with a newline.
+pub fn render_human(output: &RunOutput) -> String {
+    let redactor = Redactor::new(output.known_values.iter().cloned());
+    let mut lines: Vec<String> = Vec::new();
+    for result in &output.results {
+        if output.dry_run && result.error.is_none() {
+            lines.push(format!("DRY-RUN  {}", redactor.redact(&result.name)));
+            lines.push(format!(
+                "  {} {}",
+                redactor.redact(&result.method),
+                redactor.redact(&result.url)
+            ));
+            if let Some(request) = &result.dry_run_request {
+                for (name, value) in &request.headers {
+                    lines.push(format!("  {}: {}", name, redactor.redact(value)));
+                }
+                if let Some(body) = &request.body {
+                    lines.push(String::new());
+                    let redacted_body = redactor.redact(body);
+                    for body_line in redacted_body.split('\n') {
+                        lines.push(format!("  {body_line}"));
+                    }
+                }
+            }
+        } else {
+            push_result_lines(&mut lines, result, &redactor);
+        }
+    }
+    lines.push(format!(
+        "Summary: {} passed, {} failed, {} total",
+        output.summary.passed, output.summary.failed, output.summary.total
+    ));
+    let mut rendered = lines.join("\n");
+    rendered.push('\n');
+    rendered
+}
+
+fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: &Redactor) {
+    let label = if result.passed() { "PASS" } else { "FAIL" };
+    let status_or_error = match (&result.status, &result.error) {
+        (Some(status), _) => status.to_string(),
+        (None, Some(error)) => redactor.redact(error),
+        (None, None) => String::new(),
+    };
+    lines.push(format!(
+        "{label}  {}  {}  {}ms",
+        redactor.redact(&result.name),
+        status_or_error,
+        result.duration_ms
+    ));
+    for assertion in &result.assertions {
+        if !assertion.passed {
+            lines.push(format!(
+                "  {} (actual: {})",
+                redactor.redact(&assertion.expr),
+                redactor.redact(&assertion.actual)
+            ));
+        }
+    }
+}
+
+/// Build the JSON document value with all known values redacted and bodies truncated.
+pub fn to_json_value(output: &RunOutput) -> Value {
+    let redactor = Redactor::new(output.known_values.iter().cloned());
+    let results: Vec<Value> = output
+        .results
+        .iter()
+        .map(|result| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("file".into(), json!(redactor.redact(&result.file)));
+            obj.insert("name".into(), json!(redactor.redact(&result.name)));
+            obj.insert("method".into(), json!(redactor.redact(&result.method)));
+            obj.insert("url".into(), json!(redactor.redact(&result.url)));
+            obj.insert(
+                "status".into(),
+                match result.status {
+                    Some(status) => json!(status),
+                    None => Value::Null,
+                },
+            );
+            obj.insert("duration_ms".into(), json!(result.duration_ms));
+            let assertions: Vec<Value> = result
+                .assertions
+                .iter()
+                .map(|assertion| {
+                    json!({
+                        "expr": redactor.redact(&assertion.expr),
+                        "passed": assertion.passed,
+                        "actual": redactor.redact(&assertion.actual),
+                    })
+                })
+                .collect();
+            obj.insert("assertions".into(), json!(assertions));
+            obj.insert(
+                "error".into(),
+                match &result.error {
+                    Some(error) => json!(redactor.redact(error)),
+                    None => Value::Null,
+                },
+            );
+            if let Some(response) = &result.response {
+                let headers: serde_json::Map<String, Value> = response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.clone(), json!(redactor.redact(value)))
+                    })
+                    .collect();
+                let redacted_body = redactor.redact(&response.body);
+                let (body, truncated) = truncate_body(&redacted_body);
+                obj.insert(
+                    "response".into(),
+                    json!({
+                        "status": response.status,
+                        "headers": headers,
+                        "body": body,
+                        "truncated": truncated,
+                    }),
+                );
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({
+        "results": results,
+        "summary": {
+            "total": output.summary.total,
+            "passed": output.summary.passed,
+            "failed": output.summary.failed,
+        }
+    })
+}
+
+pub fn render_json(output: &RunOutput) -> String {
+    to_json_value(output).to_string()
+}
+
+/// Truncate to at most `BODY_LIMIT_BYTES` at a UTF-8 char boundary.
+pub fn truncate_body(body: &str) -> (String, bool) {
+    if body.len() <= BODY_LIMIT_BYTES {
+        return (body.to_string(), false);
+    }
+    let mut end = BODY_LIMIT_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    (body[..end].to_string(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::{AssertionResult, DryRunRequest, ResponseResult, Summary};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn base_result() -> RequestResult {
+        RequestResult {
+            file: "demo.http".into(),
+            name: "ping".into(),
+            method: "GET".into(),
+            url: "http://127.0.0.1/x".into(),
+            status: Some(200),
+            duration_ms: 5,
+            assertions: Vec::new(),
+            error: None,
+            response: None,
+            dry_run_request: None,
+        }
+    }
+
+    fn response(body: &str) -> ResponseResult {
+        ResponseResult {
+            status: 200,
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            body: body.into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn human_format_with_failed_assert_details_and_summary() {
+        let mut ok = base_result();
+        ok.assertions.push(AssertionResult {
+            expr: "status == 200".into(),
+            passed: true,
+            actual: "200".into(),
+        });
+        ok.response = Some(response("{}"));
+        let mut bad = base_result();
+        bad.name = "bad".into();
+        bad.method = "POST".into();
+        bad.status = Some(500);
+        bad.duration_ms = 7;
+        bad.assertions.push(AssertionResult {
+            expr: "status == 200".into(),
+            passed: false,
+            actual: "500".into(),
+        });
+        bad.response = Some(ResponseResult {
+            status: 500,
+            headers: BTreeMap::new(),
+            body: "boom".into(),
+            truncated: false,
+        });
+        let output = RunOutput {
+            results: vec![ok, bad],
+            summary: Summary { total: 2, passed: 1, failed: 1 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+        };
+        let human = render_human(&output);
+        assert_eq!(
+            human,
+            "PASS  ping  200  5ms\n\
+             FAIL  bad  500  7ms\n  \
+             status == 200 (actual: 500)\n\
+             Summary: 1 passed, 1 failed, 2 total\n"
+        );
+    }
+
+    #[test]
+    fn human_format_error_status_priority() {
+        let mut failed = base_result();
+        failed.status = None;
+        failed.error = Some("request failed: connection refused".into());
+        let mut capture_failed = base_result();
+        capture_failed.error = Some("capture `x` failed: response body is not JSON".into());
+        let output = RunOutput {
+            results: vec![failed, capture_failed],
+            summary: Summary { total: 2, passed: 0, failed: 2 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+        };
+        let human = render_human(&output);
+        assert!(human.starts_with("FAIL  ping  request failed: connection refused  5ms\n"));
+        assert!(human.contains("FAIL  ping  200  5ms\n"));
+        assert!(human.ends_with("Summary: 0 passed, 2 failed, 2 total\n"));
+    }
+
+    #[test]
+    fn human_dry_run_format_and_redaction() {
+        let mut dry = base_result();
+        dry.url = "http://127.0.0.1/ping?token=s3cr3t".into();
+        dry.status = None;
+        dry.duration_ms = 0;
+        dry.dry_run_request = Some(DryRunRequest {
+            headers: vec![("Authorization".into(), "Bearer s3cr3t".into())],
+            body: Some("{\"secret\":\"s3cr3t\",\"line2\":\"cap123\"}".into()),
+        });
+        let mut missing = base_result();
+        missing.name = "missing".into();
+        missing.status = None;
+        missing.error = Some("missing variable `x` (set environment variable `x`; available captures: none)".into());
+        missing.duration_ms = 0;
+        let output = RunOutput {
+            results: vec![dry, missing],
+            summary: Summary { total: 2, passed: 1, failed: 1 },
+            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            dry_run: true,
+        };
+        let human = render_human(&output);
+        let expected = "\
+DRY-RUN  ping
+  GET http://127.0.0.1/ping?token=***
+  Authorization: Bearer ***
+
+  {\"secret\":\"***\",\"line2\":\"***\"}
+FAIL  missing  missing variable `x` (set environment variable `x`; available captures: none)  0ms
+Summary: 1 passed, 1 failed, 2 total
+";
+        assert_eq!(human, expected);
+        assert!(!human.contains("s3cr3t"));
+        assert!(!human.contains("cap123"));
+    }
+
+    #[test]
+    fn json_golden_shape_nulls_and_omitted_response() {
+        let mut no_response = base_result();
+        no_response.status = None;
+        no_response.duration_ms = 0;
+        no_response.error = Some("missing variable `x`".into());
+        let output = RunOutput {
+            results: vec![no_response],
+            summary: Summary { total: 1, passed: 0, failed: 1 },
+            known_values: BTreeSet::new(),
+            dry_run: true,
+        };
+        let value = to_json_value(&output);
+        assert_eq!(
+            value,
+            json!({
+                "results": [{
+                    "file": "demo.http",
+                    "name": "ping",
+                    "method": "GET",
+                    "url": "http://127.0.0.1/x",
+                    "status": null,
+                    "duration_ms": 0,
+                    "assertions": [],
+                    "error": "missing variable `x`"
+                }],
+                "summary": {"total": 1, "passed": 0, "failed": 1}
+            })
+        );
+        let result_obj = value["results"][0].as_object().unwrap();
+        assert!(result_obj.contains_key("status"));
+        assert!(result_obj.contains_key("error"));
+        assert!(!result_obj.contains_key("response"));
+    }
+
+    #[test]
+    fn json_response_shape_nulls_and_assertions() {
+        let mut result = base_result();
+        result.assertions.push(AssertionResult {
+            expr: "jsonpath $.x == y".into(),
+            passed: false,
+            actual: "z".into(),
+        });
+        result.error = None;
+        result.response = Some(ResponseResult {
+            status: 200,
+            headers: BTreeMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("x-multi".into(), "a, b".into()),
+            ]),
+            body: "{\"x\":\"z\"}".into(),
+            truncated: false,
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 0, failed: 1 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+        };
+        let value = to_json_value(&output);
+        assert_eq!(
+            value["results"][0],
+            json!({
+                "file": "demo.http",
+                "name": "ping",
+                "method": "GET",
+                "url": "http://127.0.0.1/x",
+                "status": 200,
+                "duration_ms": 5,
+                "assertions": [{"expr": "jsonpath $.x == y", "passed": false, "actual": "z"}],
+                "error": null,
+                "response": {
+                    "status": 200,
+                    "headers": {"content-type": "application/json", "x-multi": "a, b"},
+                    "body": "{\"x\":\"z\"}",
+                    "truncated": false
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn redaction_every_rendered_field() {
+        let mut result = base_result();
+        result.url = "http://x/?k=s3cr3t&c=cap123".into();
+        result.error = Some("request failed: s3cr3t and cap123".into());
+        result.assertions.push(AssertionResult {
+            expr: "jsonpath $.x == y".into(),
+            passed: false,
+            actual: "cap123".into(),
+        });
+        result.response = Some(ResponseResult {
+            status: 200,
+            headers: BTreeMap::from([("x-auth".into(), "s3cr3t cap123".into())]),
+            body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
+            truncated: false,
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 0, failed: 1 },
+            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            dry_run: false,
+        };
+        let json_text = render_json(&output);
+        assert!(!json_text.contains("s3cr3t"));
+        assert!(!json_text.contains("cap123"));
+        assert!(json_text.contains("***"));
+        let human = render_human(&output);
+        assert!(!human.contains("s3cr3t"));
+        assert!(!human.contains("cap123"));
+    }
+
+    #[test]
+    fn truncation_4096_bytes_char_boundary_and_after_redaction() {
+        assert_eq!(truncate_body(&"a".repeat(4096)), ("a".repeat(4096), false));
+        let (body, truncated) = truncate_body(&"a".repeat(4097));
+        assert!(truncated);
+        assert_eq!(body.len(), 4096);
+
+        let unicode = format!("a{}", "é".repeat(3000));
+        let (body, truncated) = truncate_body(&unicode);
+        assert!(truncated);
+        assert!(body.len() <= 4096);
+        assert!(std::str::from_utf8(body.as_bytes()).is_ok());
+
+        // Redaction happens before truncation: raw body > 4096 but redacted <= 4096.
+        let raw_body = "s3cr3t".repeat(700); // 4200 bytes raw
+        let mut result = base_result();
+        result.response = Some(ResponseResult {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: raw_body,
+            truncated: false,
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 1, failed: 0 },
+            known_values: BTreeSet::from(["s3cr3t".to_string()]),
+            dry_run: false,
+        };
+        let value = to_json_value(&output);
+        let body = value["results"][0]["response"]["body"].as_str().unwrap();
+        assert_eq!(body, "***".repeat(700));
+        assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+        // Oversized body in JSON is truncated and reports truncated=true.
+        let mut result = base_result();
+        result.response = Some(response(&"x".repeat(5000)));
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 1, failed: 0 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+        };
+        let value = to_json_value(&output);
+        assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 4096);
+        assert_eq!(value["results"][0]["response"]["truncated"], true);
+    }
+}

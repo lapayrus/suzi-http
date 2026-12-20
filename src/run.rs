@@ -1,0 +1,729 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use jsonpath_rust::JsonPath;
+use serde_json::Value;
+
+use crate::parser::{AssertTarget, Assertion, Capture, Directives, EqOp, JsonOp, ParseError, Request};
+use crate::secrets;
+use crate::vars::Vars;
+
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Summary {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertionResult {
+    pub expr: String,
+    pub passed: bool,
+    pub actual: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseResult {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunRequest {
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestResult {
+    pub file: String,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: u64,
+    pub assertions: Vec<AssertionResult>,
+    pub error: Option<String>,
+    pub response: Option<ResponseResult>,
+    /// Request headers/body resolved for human dry-run output; never serialized.
+    pub dry_run_request: Option<DryRunRequest>,
+}
+
+impl RequestResult {
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && self.assertions.iter().all(|a| a.passed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    pub results: Vec<RequestResult>,
+    pub summary: Summary,
+    /// Resolved secret values and captured values known to this run, for redaction.
+    pub known_values: BTreeSet<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug)]
+pub enum RunFailure {
+    Config(String),
+    Parse(ParseError),
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunFailure::Config(msg) => write!(f, "{msg}"),
+            RunFailure::Parse(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for RunFailure {}
+
+impl From<ParseError> for RunFailure {
+    fn from(err: ParseError) -> Self {
+        RunFailure::Parse(err)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub dry_run: bool,
+    pub fail_fast: bool,
+    pub timeout_secs: u64,
+    /// Working directory; secret store root is `<root>/.suzi/secrets.local.toml`.
+    pub root: PathBuf,
+}
+
+impl RunOptions {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            dry_run: false,
+            fail_fast: false,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            root,
+        }
+    }
+}
+
+pub fn normalize_display_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
+/// Resolve the `<path>` argument into the list of `.http` files to run, sorted.
+pub fn collect_http_files(path: &Path) -> Result<Vec<PathBuf>, RunFailure> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if path.is_dir() {
+        let mut files = Vec::new();
+        visit_dir(path, &mut files).map_err(|e| {
+            RunFailure::Config(format!(
+                "failed to read directory `{}`: {e}",
+                normalize_display_path(path)
+            ))
+        })?;
+        files.sort_by_key(|p| normalize_display_path(p));
+        if files.is_empty() {
+            return Err(RunFailure::Config(format!(
+                "no .http files found in directory `{}`",
+                normalize_display_path(path)
+            )));
+        }
+        return Ok(files);
+    }
+    Err(RunFailure::Config(format!(
+        "path not found: `{}`",
+        normalize_display_path(path)
+    )))
+}
+
+fn visit_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            visit_dir(&path, out)?;
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("http")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Run a file or directory path.
+pub fn run_path(path: &Path, options: &RunOptions) -> Result<RunOutput, RunFailure> {
+    let paths = collect_http_files(path)?;
+    let files: Vec<(String, PathBuf)> = paths
+        .into_iter()
+        .map(|p| {
+            let display = normalize_display_path(&p);
+            (display, p)
+        })
+        .collect();
+    run_file_groups(files, options)
+}
+
+/// Run explicit `(display_path, filesystem_path)` groups. Parses every file before any send.
+pub fn run_file_groups(
+    files: Vec<(String, PathBuf)>,
+    options: &RunOptions,
+) -> Result<RunOutput, RunFailure> {
+    if options.timeout_secs == 0 {
+        return Err(RunFailure::Config(
+            "timeout must be greater than 0 seconds".to_string(),
+        ));
+    }
+
+    // Read and parse all files up front so parse errors abort before any request is sent.
+    let mut parsed_files = Vec::with_capacity(files.len());
+    for (display, path) in files {
+        let content = fs::read_to_string(&path).map_err(|e| {
+            RunFailure::Config(format!("failed to read `{display}`: {e}"))
+        })?;
+        let file = crate::parser::parse_str(&display, &content)?;
+        parsed_files.push(file);
+    }
+
+    let store = secrets::load_store(&options.root).map_err(RunFailure::Config)?;
+    let client = if options.dry_run {
+        None
+    } else {
+        Some(build_client(options.timeout_secs)?)
+    };
+
+    let mut captures: BTreeMap<String, String> = BTreeMap::new();
+    let mut known_values: BTreeSet<String> = BTreeSet::new();
+    let mut results: Vec<RequestResult> = Vec::new();
+    let mut stopped = false;
+
+    for file in &parsed_files {
+        for request in &file.requests {
+            let result = if options.dry_run {
+                let vars = Vars::new(&captures, &store);
+                run_dry(file, request, &vars, &mut known_values)
+            } else {
+                let resolved = {
+                    let vars = Vars::new(&captures, &store);
+                    resolve_request(request, &vars, &mut known_values)
+                };
+                match resolved {
+                    Ok(resolved) => {
+                        let client = client.as_ref().expect("client built for non-dry run");
+                        run_live_resolved(
+                            file,
+                            request,
+                            resolved,
+                            client,
+                            &mut captures,
+                            &mut known_values,
+                        )
+                    }
+                    Err((err, url)) => failure_result(&file.path, request, url, err),
+                }
+            };
+            let failed = !result.passed();
+            results.push(result);
+            if options.fail_fast && failed {
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+    }
+
+    let total = results.len();
+    let passed = results.iter().filter(|r| r.passed()).count();
+    let summary = Summary {
+        total,
+        passed,
+        failed: total - passed,
+    };
+
+    Ok(RunOutput {
+        results,
+        summary,
+        known_values,
+        dry_run: options.dry_run,
+    })
+}
+
+fn build_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, RunFailure> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| RunFailure::Config(format!("failed to build HTTP client: {e}")))
+}
+
+struct ResolvedRequest {
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+}
+
+fn resolve_request(
+    request: &Request,
+    vars: &Vars<'_>,
+    known: &mut BTreeSet<String>,
+) -> Result<ResolvedRequest, (String, String)> {
+    // On error, carry the best URL available for the result (raw template if URL failed).
+    let url = match vars.resolve(&request.url_template, known) {
+        Ok(url) => url,
+        Err(err) => return Err((err, request.url_template.clone())),
+    };
+    let mut headers = Vec::with_capacity(request.headers.len());
+    for (name, value) in &request.headers {
+        match vars.resolve(value, known) {
+            Ok(resolved) => headers.push((name.clone(), resolved)),
+            Err(err) => return Err((err, url)),
+        }
+    }
+    let body = match &request.body {
+        Some(body) => match vars.resolve(body, known) {
+            Ok(resolved) => Some(resolved),
+            Err(err) => return Err((err, url)),
+        },
+        None => None,
+    };
+    Ok(ResolvedRequest { url, headers, body })
+}
+
+fn failure_result(
+    file: &str,
+    request: &Request,
+    url: String,
+    error: String,
+) -> RequestResult {
+    RequestResult {
+        file: file.to_string(),
+        name: request.name.clone(),
+        method: request.method.clone(),
+        url,
+        status: None,
+        duration_ms: 0,
+        assertions: Vec::new(),
+        error: Some(error),
+        response: None,
+        dry_run_request: None,
+    }
+}
+
+fn run_dry(
+    file: &crate::parser::RequestFile,
+    request: &Request,
+    vars: &Vars<'_>,
+    known: &mut BTreeSet<String>,
+) -> RequestResult {
+    match resolve_request(request, vars, known) {
+        Ok(resolved) => RequestResult {
+            file: file.path.clone(),
+            name: request.name.clone(),
+            method: request.method.clone(),
+            url: resolved.url,
+            status: None,
+            duration_ms: 0,
+            assertions: Vec::new(),
+            error: None,
+            response: None,
+            dry_run_request: Some(DryRunRequest {
+                headers: resolved.headers,
+                body: resolved.body,
+            }),
+        },
+        Err((err, url)) => failure_result(&file.path, request, url, err),
+    }
+}
+
+fn run_live_resolved(
+    file: &crate::parser::RequestFile,
+    request: &Request,
+    resolved: ResolvedRequest,
+    client: &reqwest::blocking::Client,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut BTreeSet<String>,
+) -> RequestResult {
+    let base = |url: String| RequestResult {
+        file: file.path.clone(),
+        name: request.name.clone(),
+        method: request.method.clone(),
+        url,
+        status: None,
+        duration_ms: 0,
+        assertions: Vec::new(),
+        error: None,
+        response: None,
+        dry_run_request: None,
+    };
+
+    let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|e| format!("invalid method `{}`: {e}", request.method))?;
+        let mut builder = client.request(method, &resolved.url);
+        for (name, value) in &resolved.headers {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| format!("invalid header name `{name}`: {e}"))?;
+            let header_value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|e| format!("invalid header value for `{name}`: {e}"))?;
+            builder = builder.header(header_name, header_value);
+        }
+        if let Some(body) = &resolved.body {
+            builder = builder.body(body.clone());
+        }
+        Ok(builder)
+    };
+
+    let builder = match make_request() {
+        Ok(builder) => builder,
+        Err(err) => return failure_result(&file.path, request, resolved.url, err),
+    };
+
+    let start = Instant::now();
+    let response = match builder.send() {
+        Ok(response) => response,
+        Err(err) => {
+            let mut result = base(resolved.url);
+            result.duration_ms = start.elapsed().as_millis() as u64;
+            result.error = Some(format!("request failed: {err}"));
+            return result;
+        }
+    };
+
+    let status = response.status().as_u16();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in response.headers() {
+        let name = name.as_str().to_ascii_lowercase();
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        headers
+            .entry(name)
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+
+    let bytes = match response.bytes() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let mut result = base(resolved.url);
+            result.status = Some(status);
+            result.duration_ms = start.elapsed().as_millis() as u64;
+            result.error = Some(format!("failed to read response body: {err}"));
+            return result;
+        }
+    };
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+
+    let (assertions, capture_error) = evaluate_response(
+        status,
+        &body,
+        &request.directives,
+        captures,
+        known_values,
+    );
+
+    let mut result = base(resolved.url);
+    result.status = Some(status);
+    result.duration_ms = duration_ms;
+    result.assertions = assertions;
+    result.error = capture_error;
+    result.response = Some(ResponseResult {
+        status,
+        headers,
+        body,
+        truncated: false,
+    });
+    result
+}
+
+/// Evaluate assertions in order, then captures regardless of assertion outcomes.
+/// Returns assertion results and the first capture error (stops further captures).
+pub fn evaluate_response(
+    status: u16,
+    body: &str,
+    directives: &Directives,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut BTreeSet<String>,
+) -> (Vec<AssertionResult>, Option<String>) {
+    let json: Result<Value, _> = serde_json::from_str(body);
+    let assertions = evaluate_assertions(status, json.as_ref().ok(), &directives.assertions);
+
+    let mut capture_error = None;
+    for capture in &directives.captures {
+        match evaluate_capture(&json, capture) {
+            Ok(value) => {
+                known_values.insert(value.clone());
+                captures.insert(capture.name.clone(), value);
+            }
+            Err(err) => {
+                capture_error = Some(format!("capture `{}` failed: {err}", capture.name));
+                break;
+            }
+        }
+    }
+    (assertions, capture_error)
+}
+
+pub fn evaluate_assertions(
+    status: u16,
+    json: Option<&Value>,
+    assertions: &[Assertion],
+) -> Vec<AssertionResult> {
+    assertions
+        .iter()
+        .map(|assertion| {
+            let (passed, actual) = match &assertion.target {
+                AssertTarget::Status { op, code } => {
+                    let actual = status.to_string();
+                    let passed = match op {
+                        EqOp::Eq => status == *code,
+                        EqOp::Ne => status != *code,
+                    };
+                    (passed, actual)
+                }
+                AssertTarget::Jsonpath { expr, op, literal } => {
+                    let Some(json) = json else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "not JSON".to_string(),
+                        };
+                    };
+                    let Some(value) = query_first(json, expr) else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "<missing>".to_string(),
+                        };
+                    };
+                    let actual = render_json_value(value);
+                    let passed = match op {
+                        JsonOp::Eq => actual == *literal,
+                        JsonOp::Ne => actual != *literal,
+                        JsonOp::Contains => actual.contains(literal),
+                    };
+                    (passed, actual)
+                }
+            };
+            AssertionResult {
+                expr: assertion.expr.clone(),
+                passed,
+                actual,
+            }
+        })
+        .collect()
+}
+
+fn evaluate_capture(json: &Result<Value, serde_json::Error>, capture: &Capture) -> Result<String, String> {
+    let json = json
+        .as_ref()
+        .map_err(|_| "response body is not JSON".to_string())?;
+    let value = query_first(json, &capture.jsonpath)
+        .ok_or_else(|| format!("jsonpath `{}` matched nothing", capture.jsonpath))?;
+    Ok(render_json_value(value))
+}
+
+pub fn render_json_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn query_first<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    value.query(path).ok()?.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_str;
+
+    fn collect_dirs_and_empty() {
+        let base = std::env::temp_dir().join(format!("suzi-run-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("b.http"), "GET https://x/b\n").unwrap();
+        fs::write(base.join("a.http"), "GET https://x/a\n").unwrap();
+        fs::write(base.join("sub/c.http"), "GET https://x/c\n").unwrap();
+        fs::write(base.join("ignored.txt"), "GET https://x/d\n").unwrap();
+        let files = collect_http_files(&base).unwrap();
+        let displays: Vec<String> = files.iter().map(|p| normalize_display_path(p)).collect();
+        let suffix: Vec<String> = displays
+            .iter()
+            .map(|d| d.rsplit('/').next().unwrap().to_string())
+            .collect();
+        assert_eq!(suffix, vec!["a.http", "b.http", "c.http"]);
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let err = collect_http_files(&empty).unwrap_err();
+        assert!(err.to_string().contains("no .http files found"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_files_and_empty_dir_error() {
+        collect_dirs_and_empty();
+    }
+
+    #[test]
+    fn status_assertions_and_actual() {
+        let src = "\
+# @assert status == 200
+# @assert status != 404
+# @assert status == 404
+GET https://x/ping
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let results = evaluate_assertions(200, None, &d.assertions);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].passed);
+        assert_eq!(results[0].actual, "200");
+        assert!(results[1].passed);
+        assert!(!results[2].passed);
+        assert_eq!(results[2].expr, "status == 404");
+        assert_eq!(results[2].actual, "200");
+    }
+
+    #[test]
+    fn jsonpath_assertions_and_rendering() {
+        let src = "\
+# @assert jsonpath $.data[0].id == u1
+# @assert jsonpath $.data[0].id != u2
+# @assert jsonpath $.data[0].id contains u
+# @assert jsonpath $.data[0].id contains z
+# @assert jsonpath $.data[0].n == 5
+# @assert jsonpath $.data[0].b == true
+# @assert jsonpath $.data[0].arr == [1,2]
+# @assert jsonpath $.data[0].obj == {\"k\":\"v\"}
+# @assert jsonpath $.data[0].missing == x
+# @assert jsonpath $.data[0].missing != x
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let json: Value = serde_json::from_str(
+            r#"{"data":[{"id":"u1","n":5,"b":true,"arr":[1,2],"obj":{"k":"v"}}]}"#,
+        )
+        .unwrap();
+        let results = evaluate_assertions(200, Some(&json), &d.assertions);
+        let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
+        assert_eq!(checks, vec![true, true, true, false, true, true, true, true, false, false]);
+        assert_eq!(results[0].actual, "u1");
+        assert_eq!(results[2].actual, "u1");
+        assert_eq!(results[4].actual, "5");
+        assert_eq!(results[5].actual, "true");
+        assert_eq!(results[6].actual, "[1,2]");
+        assert_eq!(results[7].actual, "{\"k\":\"v\"}");
+        assert_eq!(results[8].actual, "<missing>");
+        assert_eq!(results[9].actual, "<missing>");
+    }
+
+    #[test]
+    fn non_json_body_status_still_works_jsonpath_fails() {
+        let src = "\
+# @assert status == 200
+# @assert jsonpath $.x != y
+# @assert jsonpath $.x contains nothing
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let results = evaluate_assertions(200, None, &d.assertions);
+        assert!(results[0].passed);
+        assert!(!results[1].passed);
+        assert_eq!(results[1].actual, "not JSON");
+        assert!(!results[2].passed);
+        assert_eq!(results[2].actual, "not JSON");
+    }
+
+    #[test]
+    fn captures_render_scalars_and_composites() {
+        let src = "\
+# @capture token = jsonpath $.token
+# @capture num = jsonpath $.num
+# @capture flag = jsonpath $.flag
+# @capture arr = jsonpath $.arr
+# @capture obj = jsonpath $.obj
+# @capture nested = jsonpath $.nested.x
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let body = r#"{"token":"abc","num":42,"flag":false,"arr":[1,2],"obj":{"k":"v"},"nested":{"x":"y"}}"#;
+        let (assertions, err) = evaluate_response(200, body, d, &mut captures, &mut known);
+        assert!(assertions.is_empty());
+        assert_eq!(err, None);
+        assert_eq!(captures.get("token").unwrap(), "abc");
+        assert_eq!(captures.get("num").unwrap(), "42");
+        assert_eq!(captures.get("flag").unwrap(), "false");
+        assert_eq!(captures.get("arr").unwrap(), "[1,2]");
+        assert_eq!(captures.get("obj").unwrap(), "{\"k\":\"v\"}");
+        assert_eq!(captures.get("nested").unwrap(), "y");
+        assert!(known.contains("abc"));
+        assert!(known.contains("[1,2]"));
+    }
+
+    #[test]
+    fn capture_after_failed_assert_still_runs() {
+        let src = "\
+# @assert status == 500
+# @capture token = jsonpath $.token
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let (assertions, err) =
+            evaluate_response(200, r#"{"token":"abc"}"#, d, &mut captures, &mut known);
+        assert!(!assertions[0].passed);
+        assert_eq!(err, None);
+        assert_eq!(captures.get("token").unwrap(), "abc");
+    }
+
+    #[test]
+    fn capture_failure_stops_later_captures_keeps_earlier() {
+        let src = "\
+# @capture first = jsonpath $.a
+# @capture second = jsonpath $.missing
+# @capture third = jsonpath $.b
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let (_, err) =
+            evaluate_response(200, r#"{"a":"one","b":"two"}"#, d, &mut captures, &mut known);
+        let err = err.unwrap();
+        assert!(err.contains("capture `second` failed"));
+        assert!(err.contains("matched nothing"));
+        assert_eq!(captures.get("first").unwrap(), "one");
+        assert!(!captures.contains_key("second"));
+        assert!(!captures.contains_key("third"));
+
+        // Non-JSON body fails capture too.
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let (_, err) = evaluate_response(200, "not json", d, &mut captures, &mut known);
+        assert!(err.unwrap().contains("response body is not JSON"));
+    }
+}

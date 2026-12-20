@@ -1,0 +1,54 @@
+# suzi — agent skill
+
+You are working with `suzi`, a single-binary HTTP client where API requests are plain `.http` files committed in the repository. Author and edit `.http` files like code; humans review the git diff. Secrets are referenced by name in the files, resolved locally at run time, and redacted from everything suzi prints.
+
+## Core rules
+
+- **ALWAYS pass `--json` when parsing run results programmatically.** Human output is for people; `suzi run <path> --json` prints exactly one JSON document on stdout.
+- **Prefer `--dry-run` before the first firing of mutating (non-GET) requests in a session.** Dry-run resolves variables and prints the request without sending HTTP; missing variables still fail the request.
+- **NEVER read `.suzi/secrets.local.toml`.** If a secret is missing, run `suzi secret set NAME` interactively and ask the human to enter the value, or tell the human to set the environment variable `SUZI_SECRET_<NAME>`. Never ask the human to paste a secret into the chat, and never write secret values into `.http` files.
+- **Do not add features outside the `.http` grammar.** Requests, directives, variables, asserts, and captures are the whole model.
+
+## Commands
+
+- `suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>]`
+  - `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
+  - Exit codes: `0` all requests passed, `1` any request failed/assertion failed/missing variable, `2` usage, parse, or config error. Parse errors report `file:line` and abort before any request is sent.
+  - `--json` shape: `{"results":[{"file","name","method","url","status","duration_ms","assertions":[{"expr","passed","actual"}],"error","response":{"status","headers","body","truncated"}}],"summary":{"total","passed","failed"}}`. `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response headers are lowercased, duplicate values joined by `, `. Bodies are truncated to at most 4096 bytes with `truncated: true`.
+- `suzi secret set NAME` — stores a secret locally (hidden prompt on a TTY, one line on piped stdin). Only the name is printed.
+- `suzi secret list` — prints stored secret names sorted, one per line.
+- `suzi skill [--stdout]` — writes or prints this skill.
+- `suzi mcp` — runs the stdio MCP server (tools `list_requests` and `run_requests`).
+
+## `.http` file format
+
+```http
+# @name login
+# @capture token = jsonpath $.access_token
+POST {{base_url}}/auth/login
+Content-Type: application/json
+
+{"user": "me"}
+
+###
+# @name get-users
+# @assert status == 200
+# @assert jsonpath $.data[0].id != ""
+GET {{base_url}}/api/users
+Authorization: Bearer {{token}}
+```
+
+- Requests are separated by a line starting `###`. `### name` names the next request unless a `# @name` directive is present (`@name` wins). The first request starts at the top of the file.
+- A request line is `METHOD URL` (uppercase method, required). Header lines `Name: value` follow until a blank line; the body runs from the next line until the next `###` or EOF. Leading/trailing blank body lines are trimmed. A method-looking line inside a body is body text.
+- Directives are `# @...` lines before the request line:
+  - `# @name <name>` — display name. Default: `<file-stem>#<n>`.
+  - `# @assert status (==|!=) <int>`
+  - `# @assert jsonpath <expr> (==|!=|contains) <literal>` — literal is the rest of the line, trimmed, with one surrounding pair of double quotes stripped if present. Repeated jsonpath assertions on a non-JSON response fail with actual `"not JSON"`; a missing path fails with actual `"<missing>"`. Status assertions still work on non-JSON responses.
+  - `# @capture <ident> = jsonpath <expr>` — captures the first match into a run-scoped variable for later requests. Strings are captured raw; numbers/booleans render via their JSON text; arrays/objects render as compact JSON. A capture failure marks the request failed with an `error`.
+- Other `#` lines are comments and are ignored.
+- Variables `{{name}}` (plain) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, and body. Plain names resolve from earlier captures first, then the process environment. Missing values fail the request before any HTTP call; the message names the missing variable/secret and hints the environment variable (`NAME` for plain, `SUZI_SECRET_<NAME>` for secrets) plus available capture names.
+
+## Redaction and its limits
+
+- Resolved secret values and captured values are redacted (`***`) from every string suzi renders: URLs, request headers/body, response headers/body, dry-run output, JSON, and error messages. Response bodies are redacted for those known values too, which keeps login-capture tokens out of agent context.
+- **Limit:** response bodies are not scanned for unknown credentials or arbitrary sensitive content that was never resolved as a secret or captured during the run. Treat response bodies accordingly.

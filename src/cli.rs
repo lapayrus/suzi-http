@@ -1,0 +1,296 @@
+use std::io::{BufRead, IsTerminal, Write};
+
+use clap::{Parser, Subcommand};
+
+use crate::run::{self, RunOptions};
+use crate::secrets;
+use crate::skill;
+
+#[derive(Debug, Parser)]
+#[command(name = "suzi", version, about = "Single-binary HTTP client for .http files with secret redaction")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run requests from an .http file or directory
+    Run {
+        /// File or directory to run (default: current directory)
+        #[arg(default_value = ".")]
+        path: String,
+        /// Resolve variables and print requests without sending HTTP calls
+        #[arg(long)]
+        dry_run: bool,
+        /// Print results as a single JSON document
+        #[arg(long)]
+        json: bool,
+        /// Stop after the first failed request
+        #[arg(long)]
+        fail_fast: bool,
+        /// HTTP timeout in seconds (default: 30)
+        #[arg(long, value_parser = parse_timeout)]
+        timeout: Option<u64>,
+    },
+    /// Manage locally stored secrets
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    /// Write the embedded agent skill
+    Skill {
+        /// Print the skill to stdout instead of writing a file
+        #[arg(long)]
+        stdout: bool,
+    },
+    /// Run the stdio MCP server
+    Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretCommand {
+    /// Store a secret value (hidden prompt on TTY, one line on stdin otherwise)
+    Set { name: String },
+    /// List stored secret names
+    List,
+}
+
+fn parse_timeout(value: &str) -> Result<u64, String> {
+    let secs: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid timeout: `{value}` (expected a positive integer)"))?;
+    if secs == 0 {
+        return Err("timeout must be greater than 0 seconds".to_string());
+    }
+    Ok(secs)
+}
+
+pub fn run() -> i32 {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return err.exit_code();
+        }
+    };
+    execute(cli)
+}
+
+pub fn execute(cli: Cli) -> i32 {
+    match cli.command {
+        Command::Run {
+            path,
+            dry_run,
+            json,
+            fail_fast,
+            timeout,
+        } => run_command(&path, dry_run, json, fail_fast, timeout),
+        Command::Secret { command } => match command {
+            SecretCommand::Set { name } => secret_set_command(&name),
+            SecretCommand::List => secret_list_command(),
+        },
+        Command::Skill { stdout } => skill_command(stdout),
+        Command::Mcp => crate::mcp::serve(),
+    }
+}
+
+fn current_root() -> Result<std::path::PathBuf, i32> {
+    std::env::current_dir().map_err(|e| {
+        eprintln!("error: failed to determine current directory: {e}");
+        2
+    })
+}
+
+fn run_command(
+    path: &str,
+    dry_run: bool,
+    json: bool,
+    fail_fast: bool,
+    timeout: Option<u64>,
+) -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let mut options = RunOptions::new(root);
+    options.dry_run = dry_run;
+    options.fail_fast = fail_fast;
+    if let Some(timeout) = timeout {
+        options.timeout_secs = timeout;
+    }
+    match run::run_path(std::path::Path::new(path), &options) {
+        Ok(output) => {
+            if json {
+                println!("{}", crate::output::render_json(&output));
+            } else {
+                print!("{}", crate::output::render_human(&output));
+            }
+            if output.summary.failed > 0 { 1 } else { 0 }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+fn secret_set_command(name: &str) -> i32 {
+    if !secrets::is_valid_name(name) {
+        eprintln!("error: invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)");
+        return 2;
+    }
+    let value = if std::io::stdin().is_terminal() {
+        match rpassword::prompt_password(format!("Value for {name}: ")) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("error: failed to read secret value: {err}");
+                return 2;
+            }
+        }
+    } else {
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock();
+        match read_piped_secret(&mut locked) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 2;
+            }
+        }
+    };
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match secrets::set_secret(&root, name, &value) {
+        Ok(()) => {
+            println!("{name}");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+/// Read one secret value line from non-TTY stdin, trimming the trailing newline.
+pub fn read_piped_secret<R: BufRead>(reader: &mut R) -> Result<String, String> {
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read secret value from stdin: {e}"))?;
+    if read == 0 {
+        return Ok(String::new());
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+fn secret_list_command() -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match secrets::list_secret_names(&root) {
+        Ok(names) => {
+            let mut stdout = std::io::stdout();
+            for name in names {
+                if writeln!(stdout, "{name}").is_err() {
+                    return 2;
+                }
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+fn skill_command(stdout: bool) -> i32 {
+    if stdout {
+        print!("{}", skill::content());
+        return 0;
+    }
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match skill::write_skill(&root) {
+        Ok(_) => {
+            println!(".claude/skills/suzi/SKILL.md");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn clap_usage_errors_exit_2_and_defaults() {
+        let err = Cli::try_parse_from(["suzi"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--timeout", "0"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--timeout", "abc"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "bogus"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "--help"]).unwrap_err();
+        assert_eq!(err.exit_code(), 0);
+
+        let cli = Cli::try_parse_from(["suzi", "run"]).unwrap();
+        match cli.command {
+            Command::Run { path, dry_run, json, fail_fast, timeout } => {
+                assert_eq!(path, ".");
+                assert!(!dry_run);
+                assert!(!json);
+                assert!(!fail_fast);
+                assert_eq!(timeout, None);
+            }
+            _ => panic!("expected run"),
+        }
+        let cli = Cli::try_parse_from([
+            "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run { path, dry_run, json, fail_fast, timeout } => {
+                assert_eq!(path, "dir");
+                assert!(dry_run);
+                assert!(json);
+                assert!(fail_fast);
+                assert_eq!(timeout, Some(5));
+            }
+            _ => panic!("expected run"),
+        }
+        let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();
+        assert!(matches!(cli.command, Command::Skill { stdout: true }));
+        let cli = Cli::try_parse_from(["suzi", "secret", "set", "NAME"]).unwrap();
+        assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Set { name } } if name == "NAME"));
+    }
+
+    #[test]
+    fn piped_secret_reading_trims_trailing_newline_only() {
+        assert_eq!(read_piped_secret(&mut Cursor::new(b"tok123\n".to_vec())).unwrap(), "tok123");
+        assert_eq!(read_piped_secret(&mut Cursor::new(b"tok123".to_vec())).unwrap(), "tok123");
+        assert_eq!(read_piped_secret(&mut Cursor::new(b"tok123\r\n".to_vec())).unwrap(), "tok123");
+        assert_eq!(read_piped_secret(&mut Cursor::new(b" tok \n".to_vec())).unwrap(), " tok ");
+        assert_eq!(read_piped_secret(&mut Cursor::new(b"".to_vec())).unwrap(), "");
+    }
+}

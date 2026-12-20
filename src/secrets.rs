@@ -1,0 +1,217 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+pub const STORE_DIR: &str = ".suzi";
+pub const STORE_FILE: &str = "secrets.local.toml";
+pub const GITIGNORE_FILE: &str = ".gitignore";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StoreDoc {
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+}
+
+pub fn is_valid_name(name: &str) -> bool {
+    crate::parser::is_valid_ident(name)
+}
+
+pub fn env_var_name(name: &str) -> String {
+    format!("SUZI_SECRET_{}", name.to_ascii_uppercase())
+}
+
+pub fn env_secret(name: &str) -> Option<String> {
+    env::var(env_var_name(name)).ok()
+}
+
+fn ensure_gitignore(root: &Path) -> Result<(), String> {
+    let dir = root.join(STORE_DIR);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let gitignore = dir.join(GITIGNORE_FILE);
+    if !gitignore.exists() {
+        fs::write(&gitignore, format!("{STORE_FILE}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", gitignore.display()))?;
+    }
+    Ok(())
+}
+
+/// Load the local secret store under `root`. Missing store = empty map.
+pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    ensure_gitignore(root)?;
+    let path = root.join(STORE_DIR).join(STORE_FILE);
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let doc: StoreDoc =
+        toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    Ok(doc.secrets)
+}
+
+pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
+    ensure_gitignore(root)?;
+    let dir = root.join(STORE_DIR);
+    let path = dir.join(STORE_FILE);
+    let tmp = dir.join(format!("{STORE_FILE}.tmp"));
+    let content = toml::to_string(&StoreDoc {
+        secrets: secrets.clone(),
+    })
+    .map_err(|e| format!("failed to serialize secret store: {e}"))?;
+    if tmp.exists() {
+        let _ = fs::remove_file(&tmp);
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    file.write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| format!("failed to replace {}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn set_secret(root: &Path, name: &str, value: &str) -> Result<(), String> {
+    if !is_valid_name(name) {
+        return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
+    }
+    let mut secrets = load_store(root)?;
+    secrets.insert(name.to_string(), value.to_string());
+    save_store(root, &secrets)
+}
+
+pub fn list_secret_names(root: &Path) -> Result<Vec<String>, String> {
+    let secrets = load_store(root)?;
+    Ok(secrets.into_keys().collect())
+}
+
+/// Resolve a named secret with precedence env `SUZI_SECRET_<NAME>` > store > missing.
+/// Records resolved values in `known` for redaction.
+pub fn resolve_secret(
+    name: &str,
+    store: &BTreeMap<String, String>,
+    known: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    if !is_valid_name(name) {
+        return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
+    }
+    let env_key = env_var_name(name);
+    if let Ok(value) = env::var(&env_key) {
+        known.insert(value.clone());
+        return Ok(value);
+    }
+    if let Some(value) = store.get(name) {
+        known.insert(value.clone());
+        return Ok(value.clone());
+    }
+    Err(format!(
+        "missing secret `{name}` (set environment variable `{env_key}` or run `suzi secret set {name}`)"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "suzi-secrets-test-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_store_is_empty_and_creates_gitignore() {
+        let root = temp_root("missing");
+        let store = load_store(&root).unwrap();
+        assert!(store.is_empty());
+        let gitignore = root.join(".suzi/.gitignore");
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), "secrets.local.toml\n");
+        assert!(list_secret_names(&root).unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn store_roundtrip_sorted_and_permissions() {
+        let root = temp_root("roundtrip");
+        load_store(&root).unwrap();
+        assert_eq!(fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(), "secrets.local.toml\n");
+        set_secret(&root, "zeta", "value with \"quotes\"\nand newline").unwrap();
+        set_secret(&root, "alpha", "one").unwrap();
+        assert_eq!(
+            list_secret_names(&root).unwrap(),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
+        let store = load_store(&root).unwrap();
+        assert_eq!(store.get("alpha").unwrap(), "one");
+        assert_eq!(store.get("zeta").unwrap(), "value with \"quotes\"\nand newline");
+        let mode = fs::metadata(root.join(".suzi/secrets.local.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!root.join(".suzi/secrets.local.toml.tmp").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn invalid_name_rejected() {
+        let root = temp_root("invalid");
+        assert!(set_secret(&root, "1bad", "x").is_err());
+        assert!(set_secret(&root, "bad-name", "x").is_err());
+        assert!(set_secret(&root, "", "x").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn env_precedence_over_store() {
+        let root = temp_root("envprec");
+        set_secret(&root, "env_prec_token", "store-value").unwrap();
+        let store = load_store(&root).unwrap();
+        let env_key = env_var_name("env_prec_token");
+        // SAFETY: unique test env var name, no concurrent access from other tests.
+        unsafe { env::set_var(&env_key, "env-value") };
+        let mut known = BTreeSet::new();
+        let value = resolve_secret("env_prec_token", &store, &mut known).unwrap();
+        assert_eq!(value, "env-value");
+        assert!(known.contains("env-value"));
+        assert!(!known.contains("store-value"));
+        unsafe { env::remove_var(&env_key) };
+        let mut known = BTreeSet::new();
+        assert_eq!(resolve_secret("env_prec_token", &store, &mut known).unwrap(), "store-value");
+        assert!(known.contains("store-value"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_secret_error_names_env_and_set() {
+        let root = temp_root("missingsec");
+        let store = load_store(&root).unwrap();
+        let mut known = BTreeSet::new();
+        let err = resolve_secret("nosuch_secret_xyz", &store, &mut known).unwrap_err();
+        assert!(err.contains("nosuch_secret_xyz"));
+        assert!(err.contains("SUZI_SECRET_NOSUCH_SECRET_XYZ"));
+        assert!(err.contains("suzi secret set"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
