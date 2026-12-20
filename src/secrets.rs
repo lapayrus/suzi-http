@@ -50,9 +50,39 @@ pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
-    let doc: StoreDoc =
-        toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let doc: StoreDoc = toml::from_str(&content).map_err(|e| {
+        let location = e
+            .span()
+            .map(|span| {
+                let (line, column) = line_column(&content, span.start);
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        format!(
+            "failed to parse {}{location}: invalid secret store (check TOML syntax and quote secret values)",
+            path.display()
+        )
+    })?;
     Ok(doc.secrets)
+}
+
+fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    let mut consumed = 0;
+    for ch in content.chars() {
+        if consumed >= byte_index {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+        consumed += ch.len_utf8();
+    }
+    (line, column)
 }
 
 pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
@@ -184,6 +214,18 @@ mod tests {
     }
 
     #[test]
+    fn malformed_store_column_counts_characters_not_bytes() {
+        let root = temp_root("column");
+        let store_path = root.join(".suzi/secrets.local.toml");
+        let _ = load_store(&root).unwrap();
+        fs::write(&store_path, "[secrets]\napi = \"päss\" x\n").unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("line 2, column 14"), "{err}");
+        assert!(!err.contains("päss"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn env_precedence_over_store() {
         let root = temp_root("envprec");
         set_secret(&root, "env_prec_token", "store-value").unwrap();
@@ -200,6 +242,26 @@ mod tests {
         let mut known = BTreeSet::new();
         assert_eq!(resolve_secret("env_prec_token", &store, &mut known).unwrap(), "store-value");
         assert!(known.contains("store-value"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_store_error_hides_source_value() {
+        let root = temp_root("malformed");
+        fs::create_dir_all(root.join(STORE_DIR)).unwrap();
+        fs::write(
+            root.join(STORE_DIR).join(STORE_FILE),
+            "[secrets]\napi = \"super-secret-value\n",
+        )
+        .unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(!err.contains("super-secret-value"), "{err}");
+        assert!(err.contains("failed to parse"), "{err}");
+        assert!(err.contains("line 2, column"), "{err}");
+        fs::write(root.join(STORE_DIR).join(STORE_FILE), "[secrets]\napi = 123456789\n").unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(!err.contains("123456789"), "{err}");
+        assert!(err.contains("line 2, column"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
 

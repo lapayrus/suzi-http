@@ -1,38 +1,421 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+const MAX_MATCH_LENGTHS: usize = 8;
+const SPARSE_POPCOUNT: usize = 64;
+const ANCHOR_MIN_RAW_LEN: usize = 64;
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, skipping empty values.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    values: Vec<String>,
+    matchers: Vec<ValueMatcher>,
 }
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let unique: BTreeSet<String> = values.into_iter().filter(|v| !v.is_empty()).collect();
-        let mut values: Vec<String> = unique.into_iter().collect();
-        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        Self { values }
+        let unique: BTreeSet<String> = values
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect();
+        let matchers = unique.iter().map(|value| ValueMatcher::new(value)).collect();
+        Self { matchers }
     }
 
     pub fn redact(&self, input: &str) -> String {
-        if self.values.is_empty() || input.is_empty() {
+        if self.matchers.is_empty() || input.is_empty() {
             return input.to_string();
         }
+        let bytes = input.as_bytes();
+        let anchors: Vec<Option<Anchor>> = self
+            .matchers
+            .iter()
+            .map(|matcher| matcher.anchor_for(bytes))
+            .collect();
         let mut out = String::with_capacity(input.len());
-        let mut rest = input;
-        while !rest.is_empty() {
-            if let Some(v) = self.values.iter().find(|v| rest.starts_with(v.as_str())) {
+        let mut pos = 0;
+        while pos < input.len() {
+            let rest = &input[pos..];
+            let mut matched = 0;
+            for (index, matcher) in self.matchers.iter().enumerate() {
+                if let Some(anchor) = &anchors[index] {
+                    if !anchor.may_match(pos) {
+                        continue;
+                    }
+                }
+                matched = matched.max(matcher.match_at(rest));
+            }
+            if matched > 0 {
                 out.push_str("***");
-                rest = &rest[v.len()..];
+                pos += matched;
             } else {
                 let ch = rest.chars().next().unwrap();
                 out.push(ch);
-                rest = &rest[ch.len_utf8()..];
+                pos += ch.len_utf8();
             }
         }
         out
     }
+}
+
+#[derive(Debug, Clone)]
+struct Anchor {
+    prefix_min: usize,
+    prefix_max: usize,
+    ends: Vec<usize>,
+}
+
+impl Anchor {
+    fn may_match(&self, pos: usize) -> bool {
+        let low = pos.saturating_add(self.prefix_min);
+        let high = pos.saturating_add(self.prefix_max);
+        let index = self.ends.partition_point(|&end| end < low);
+        self.ends.get(index).is_some_and(|&end| end <= high)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ValueMatcher {
+    chars: Vec<char>,
+    suffix_min: Vec<usize>,
+    suffix_max: Vec<usize>,
+}
+
+impl ValueMatcher {
+    /// Precomputes where an encoding of the rarest (and latest) value character
+    /// can end in the whole input; any real match must hit one of those ends.
+    fn anchor_for(&self, bytes: &[u8]) -> Option<Anchor> {
+        if self.suffix_min[0] < ANCHOR_MIN_RAW_LEN || bytes.len() < self.suffix_min[0] {
+            return None;
+        }
+        let mut frequencies: HashMap<char, usize> = HashMap::new();
+        for &ch in &self.chars {
+            *frequencies.entry(ch).or_default() += 1;
+        }
+        let mut index = 0usize;
+        let mut best_frequency = usize::MAX;
+        for (candidate, &ch) in self.chars.iter().enumerate() {
+            let frequency = frequencies[&ch];
+            if frequency < best_frequency || (frequency == best_frequency && candidate > index) {
+                index = candidate;
+                best_frequency = frequency;
+            }
+        }
+        let anchor_char = self.chars[index];
+        let mut ends = Vec::new();
+        for start in 0..bytes.len() {
+            for len in matching_lengths(bytes, start, anchor_char) {
+                if len > 0 && start + len <= bytes.len() {
+                    ends.push(start + len);
+                }
+            }
+        }
+        ends.sort_unstable();
+        ends.dedup();
+        Some(Anchor {
+            prefix_min: self.suffix_min[0] - self.suffix_min[index + 1],
+            prefix_max: self.suffix_max[0] - self.suffix_max[index + 1],
+            ends,
+        })
+    }
+
+    fn new(value: &str) -> Self {
+        let chars: Vec<char> = value.chars().collect();
+        let mut suffix_min = vec![0usize; chars.len() + 1];
+        let mut suffix_max = vec![0usize; chars.len() + 1];
+        for index in (0..chars.len()).rev() {
+            let ch = chars[index];
+            suffix_min[index] = suffix_min[index + 1] + ch.len_utf8();
+            suffix_max[index] = suffix_max[index + 1] + max_encoded_len(ch);
+        }
+        Self {
+            chars,
+            suffix_min,
+            suffix_max,
+        }
+    }
+
+    /// Longest byte length of an encoded form of the known value matching at the
+    /// start of `input`; 0 when none matches.
+    fn match_at(&self, input: &str) -> usize {
+        let bytes = input.as_bytes();
+        let Some(&first) = self.chars.first() else {
+            return 0;
+        };
+        if bytes.len() < self.suffix_min[0] {
+            return 0;
+        }
+        if !matching_lengths(bytes, 0, first)
+            .iter()
+            .any(|&len| len > 0 && len + self.suffix_min[1] <= bytes.len())
+        {
+            return 0;
+        }
+        let max_len = self.suffix_max[0].min(bytes.len());
+        let words = max_len / 64 + 1;
+        let mut cur = vec![0u64; words];
+        let mut next = vec![0u64; words];
+        cur[0] = 1;
+        let mut cur_start = 0usize;
+        let mut cur_end = 0usize;
+        let mut masks: HashMap<char, Vec<(usize, Vec<u64>)>> = HashMap::new();
+
+        for (index, &ch) in self.chars.iter().enumerate() {
+            let popcount: usize = cur[cur_start..=cur_end]
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum();
+            let next_limit = bytes
+                .len()
+                .saturating_sub(self.suffix_min[index + 1])
+                .min(max_len);
+            let mut any_next = false;
+            let mut next_start = words;
+            let mut next_end = 0usize;
+
+            if popcount <= SPARSE_POPCOUNT {
+                for word_index in cur_start..=cur_end {
+                    let mut word = cur[word_index];
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let pos = word_index * 64 + bit;
+                        for len in matching_lengths(bytes, pos, ch) {
+                            if len == 0 {
+                                continue;
+                            }
+                            let next_pos = pos + len;
+                            if next_pos > next_limit {
+                                continue;
+                            }
+                            let target = next_pos / 64;
+                            next[target] |= 1u64 << (next_pos % 64);
+                            if !any_next {
+                                any_next = true;
+                                next_start = target;
+                                next_end = target;
+                            } else {
+                                next_start = next_start.min(target);
+                                next_end = next_end.max(target);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let char_masks = masks
+                    .entry(ch)
+                    .or_insert_with(|| build_masks(bytes, ch, max_len, words));
+                for (len, mask) in char_masks.iter() {
+                    let shift = *len;
+                    let word_shift = shift / 64;
+                    let bit_shift = shift % 64;
+                    for word_index in cur_start..=cur_end {
+                        let value = cur[word_index] & mask[word_index];
+                        if value == 0 {
+                            continue;
+                        }
+                        let target = word_index + word_shift;
+                        if target >= words {
+                            continue;
+                        }
+                        next[target] |= value << bit_shift;
+                        let mut high = target;
+                        if bit_shift != 0 && target + 1 < words {
+                            let carried = value >> (64 - bit_shift);
+                            next[target + 1] |= carried;
+                            if carried != 0 {
+                                high = target + 1;
+                            }
+                        }
+                        if !any_next {
+                            any_next = true;
+                            next_start = target;
+                            next_end = high;
+                        } else {
+                            next_start = next_start.min(target);
+                            next_end = next_end.max(high);
+                        }
+                    }
+                }
+                if any_next {
+                    let limit_word = next_limit / 64;
+                    if next_start > limit_word {
+                        any_next = false;
+                    } else {
+                        next[limit_word] &= tail_mask(next_limit);
+                        if next_end > limit_word {
+                            next[(limit_word + 1)..=next_end].fill(0);
+                            next_end = limit_word;
+                        }
+                        while next_start < next_end && next[next_start] == 0 {
+                            next_start += 1;
+                        }
+                        while next_end > next_start && next[next_end] == 0 {
+                            next_end -= 1;
+                        }
+                        if next[next_start] == 0 {
+                            any_next = false;
+                        }
+                    }
+                }
+            }
+
+            cur[cur_start..=cur_end].fill(0);
+            std::mem::swap(&mut cur, &mut next);
+            if !any_next {
+                return 0;
+            }
+            cur_start = next_start;
+            cur_end = next_end;
+        }
+
+        for word_index in (cur_start..=cur_end).rev() {
+            let word = cur[word_index];
+            if word != 0 {
+                return word_index * 64 + (63 - word.leading_zeros() as usize);
+            }
+        }
+        0
+    }
+}
+
+fn max_encoded_len(ch: char) -> usize {
+    let mut buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut buf).len();
+    (3 * ch.len_utf8()).max(6 * units)
+}
+
+fn tail_mask(limit: usize) -> u64 {
+    let bits = limit % 64 + 1;
+    if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+fn build_masks(
+    bytes: &[u8],
+    ch: char,
+    max_len: usize,
+    words: usize,
+) -> Vec<(usize, Vec<u64>)> {
+    let mut by_len: Vec<(usize, Vec<u64>)> = Vec::new();
+    for pos in 0..=max_len {
+        for len in matching_lengths(bytes, pos, ch) {
+            if len == 0 || pos + len > max_len {
+                continue;
+            }
+            let entry = match by_len.iter().position(|(known, _)| *known == len) {
+                Some(index) => index,
+                None => {
+                    by_len.push((len, vec![0u64; words]));
+                    by_len.len() - 1
+                }
+            };
+            by_len[entry].1[pos / 64] |= 1u64 << (pos % 64);
+        }
+    }
+    by_len.retain(|(_, mask)| mask.iter().any(|&word| word != 0));
+    by_len
+}
+
+fn hex_matches(actual: u8, nibble: u8) -> bool {
+    let lower = if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + nibble - 10
+    };
+    actual.to_ascii_lowercase() == lower
+}
+
+fn matches_percent(bytes: &[u8], pos: usize, raw: &[u8]) -> bool {
+    let Some(slice) = bytes.get(pos..pos.saturating_add(3 * raw.len())) else {
+        return false;
+    };
+    for (index, &byte) in raw.iter().enumerate() {
+        let offset = index * 3;
+        if slice[offset] != b'%'
+            || !hex_matches(slice[offset + 1], byte >> 4)
+            || !hex_matches(slice[offset + 2], byte & 0x0f)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_unicode_escape(bytes: &[u8], pos: usize, units: &[u16]) -> bool {
+    let Some(slice) = bytes.get(pos..pos.saturating_add(6 * units.len())) else {
+        return false;
+    };
+    let mut offset = 0;
+    for &unit in units {
+        if slice[offset] != b'\\' || slice[offset + 1] != b'u' {
+            return false;
+        }
+        for (digit, shift) in [12, 8, 4, 0].iter().enumerate() {
+            if !hex_matches(slice[offset + 2 + digit], ((unit >> shift) & 0x0f) as u8) {
+                return false;
+            }
+        }
+        offset += 6;
+    }
+    true
+}
+
+fn short_escape_byte(ch: char) -> Option<u8> {
+    match ch {
+        '"' => Some(b'"'),
+        '\\' => Some(b'\\'),
+        '/' => Some(b'/'),
+        '\u{08}' => Some(b'b'),
+        '\u{0c}' => Some(b'f'),
+        '\n' => Some(b'n'),
+        '\r' => Some(b'r'),
+        '\t' => Some(b't'),
+        _ => None,
+    }
+}
+
+fn add_encodings(
+    lengths: &mut [usize; MAX_MATCH_LENGTHS],
+    count: &mut usize,
+    bytes: &[u8],
+    pos: usize,
+    ch: char,
+) {
+    let mut raw_buf = [0u8; 4];
+    let raw = ch.encode_utf8(&mut raw_buf).as_bytes();
+    if bytes.get(pos..pos.saturating_add(raw.len())) == Some(raw) {
+        lengths[*count] = raw.len();
+        *count += 1;
+    }
+    if matches_percent(bytes, pos, raw) {
+        lengths[*count] = 3 * raw.len();
+        *count += 1;
+    }
+    if let Some(code) = short_escape_byte(ch) {
+        if bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&code) {
+            lengths[*count] = 2;
+            *count += 1;
+        }
+    }
+    let mut unit_buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut unit_buf);
+    if matches_unicode_escape(bytes, pos, units) {
+        lengths[*count] = 6 * units.len();
+        *count += 1;
+    }
+}
+
+fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
+    let mut lengths = [0usize; MAX_MATCH_LENGTHS];
+    let mut count = 0;
+    add_encodings(&mut lengths, &mut count, bytes, pos, ch);
+    if ch == '\\' {
+        add_encodings(&mut lengths, &mut count, bytes, pos, '/');
+    }
+    lengths
 }
 
 #[cfg(test)]
@@ -61,6 +444,131 @@ mod tests {
         assert_eq!(r.redact("Authorization: Bearer s3cr3t"), "Authorization: Bearer ***");
         assert_eq!(r.redact("{\"v\":\"cap_val\"}"), "{\"v\":\"***\"}");
         assert_eq!(r.redact("error: cap_val failed"), "error: *** failed");
+    }
+
+    #[test]
+    fn redacts_percent_encoded_and_json_escaped_variants() {
+        let secret = "pa ss\"q\\w";
+        let r = Redactor::new(vec![secret.to_string()]);
+        assert_eq!(r.redact("?t=pa%20ss%22q\\w"), "?t=***");
+        assert_eq!(r.redact("?t=pa+ss"), "?t=pa+ss");
+        assert_eq!(r.redact("{\"seen\":\"pa ss\\\"q\\\\w\"}"), "{\"seen\":\"***\"}");
+        assert_eq!(r.redact("{\"seen\":\"pa%20ss%22q\\w\"}"), "{\"seen\":\"***\"}");
+        assert_eq!(r.redact("https://x/pa%20ss%22q%5Cw"), "https://x/***");
+        assert_eq!(r.redact("https://x/p/pa%20ss%22q/w"), "https://x/p/***");
+        let apostrophe = Redactor::new(vec!["pass word's".to_string()]);
+        assert_eq!(apostrophe.redact("https://x/p/pass%20word's"), "https://x/p/***");
+        assert_eq!(apostrophe.redact("https://x/?q=pass%20word%27s"), "https://x/?q=***");
+    }
+
+    #[test]
+    fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
+        let r = Redactor::new(vec![
+            "abc/def".to_string(),
+            "päss".to_string(),
+            "a<b&c".to_string(),
+            "a+b".to_string(),
+            "x=y'z".to_string(),
+        ]);
+        assert_eq!(r.redact("{\"t\":\"abc\\/def\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"p\\u00e4ss\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"p\\u00E4ss\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"a\\u003cb\\u0026c\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"a\\u002Bb\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"x\\u003dy\\u0027z\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("?t=abc%2fdef"), "?t=***");
+        assert_eq!(r.redact("?t=p%c3%a4ss"), "?t=***");
+    }
+
+    #[test]
+    fn redacts_per_character_json_escape_subsets_and_component_percent_forms() {
+        let r = Redactor::new(vec![
+            "pa ss\"q\\w".to_string(),
+            "a`b".to_string(),
+            "a=b'c".to_string(),
+            "a=b<c".to_string(),
+            "a=b&c".to_string(),
+            "pa ss@!w".to_string(),
+        ]);
+        assert_eq!(r.redact("{\"x\":\"pa ss\\u0022q\\\\w\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a\\u0060b\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u0027c\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u003cc\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u003Cc\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u0026c\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("?q=pa%20ss%40!w"), "?q=***");
+    }
+
+    #[test]
+    fn backtracks_over_ambiguous_backslash_and_percent_encodings() {
+        let r = Redactor::new(vec![r"\\".to_string()]);
+        assert_eq!(r.redact(r"\\%"), "***%");
+        assert_eq!(r.redact(r"\\\\"), "***");
+        let pct = Redactor::new(vec!["%25".to_string()]);
+        assert_eq!(pct.redact("%2525"), "***");
+    }
+
+    #[test]
+    fn redacts_large_values_without_panicking() {
+        let big = "a\"b\\".repeat(10_000);
+        let r = Redactor::new(vec![big.clone()]);
+        assert_eq!(r.redact(&format!("x{big}y")), "x***y");
+    }
+
+    #[test]
+    fn redacts_normalized_backslash_with_escaped_slashes() {
+        let r = Redactor::new(vec!["a\\bc".to_string()]);
+        assert_eq!(
+            r.redact("{\"t\":\"\\/start\\/a\\/bc\"}"),
+            "{\"t\":\"\\/start\\/***\"}"
+        );
+        assert_eq!(
+            r.redact("{\"t\":\"\\/start\\/a\\u002fbc\"}"),
+            "{\"t\":\"\\/start\\/***\"}"
+        );
+        assert_eq!(
+            r.redact("{\"t\":\"\\/start\\/a\\u002Fbc\"}"),
+            "{\"t\":\"\\/start\\/***\"}"
+        );
+        assert_eq!(r.redact("https://x/start/a%2Fbc"), "https://x/start/***");
+    }
+
+    #[test]
+    fn redacts_large_json_escaped_backslash_value_quickly() {
+        use std::time::{Duration, Instant};
+
+        let value = "\\".repeat(20_000);
+        let escaped = value.replace('\\', "\\\\");
+        let input = format!("{{\"v\":\"{escaped}\"}}");
+        let r = Redactor::new(vec![value]);
+        let started = Instant::now();
+        let output = r.redact(&input);
+        let elapsed = started.elapsed();
+        assert_eq!(output, "{\"v\":\"***\"}");
+        assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
+    }
+
+    #[test]
+    fn prefilter_rejects_long_late_mismatch_quickly() {
+        use std::time::{Duration, Instant};
+
+        let value = format!("{}x", "\\".repeat(2_000));
+        let body = "\\".repeat(40_001);
+        let r = Redactor::new(vec![value]);
+        let started = Instant::now();
+        let output = r.redact(&body);
+        let elapsed = started.elapsed();
+        assert_eq!(output, body);
+        assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
+    }
+
+    #[test]
+    fn long_value_with_rare_anchor_still_redacts() {
+        let value = format!("{}x", "\\".repeat(100));
+        let r = Redactor::new(vec![value.clone()]);
+        assert_eq!(r.redact(&format!("pre{value}post")), "pre***post");
+        let escaped = format!("{}x", "\\".repeat(200));
+        assert_eq!(r.redact(&format!("pre{escaped}post")), "pre***post");
     }
 
     #[test]

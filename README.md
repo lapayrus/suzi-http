@@ -76,7 +76,7 @@ See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive refer
 - Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it.
 - Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > local store > missing.
 - Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages.
-- **Limit:** response bodies are not scanned for unknown credentials or sensitive content that was never resolved as a secret or captured during the run.
+- **Limit:** response bodies are not scanned for unknown credentials or sensitive content that was never resolved as a secret or captured during the run. Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.
 
 ## MCP server
 
