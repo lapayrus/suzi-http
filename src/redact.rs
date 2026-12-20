@@ -56,16 +56,12 @@ fn add_variant(out: &mut BTreeSet<String>, value: String) {
     }
 }
 
-fn json_escaped(value: &str) -> String {
-    serde_json::to_string(value)
-        .ok()
-        .and_then(|quoted| {
-            quoted
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| value.to_string())
+fn push_unicode_escape(out: &mut String, unit: u32, uppercase: bool) {
+    if uppercase {
+        let _ = write!(out, "\\u{:04X}", unit);
+    } else {
+        let _ = write!(out, "\\u{:04x}", unit);
+    }
 }
 
 fn json_escape_variant(
@@ -73,6 +69,7 @@ fn json_escape_variant(
     escape_slash: bool,
     escape_non_ascii: bool,
     escape_tags: bool,
+    uppercase_hex: bool,
 ) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -85,19 +82,19 @@ fn json_escape_variant(
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '/' if escape_slash => out.push_str("\\/"),
-            '<' | '>' | '&' if escape_tags => {
-                let _ = write!(out, "\\u{:04x}", ch as u32);
+            '<' | '>' | '&' | '\'' | '=' | '+' if escape_tags => {
+                push_unicode_escape(&mut out, ch as u32, uppercase_hex);
             }
             '\u{2028}' | '\u{2029}' if escape_tags => {
-                let _ = write!(out, "\\u{:04x}", ch as u32);
+                push_unicode_escape(&mut out, ch as u32, uppercase_hex);
             }
             c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                push_unicode_escape(&mut out, c as u32, uppercase_hex);
             }
             c if escape_non_ascii && !c.is_ascii() => {
                 let mut buf = [0u16; 2];
                 for unit in c.encode_utf16(&mut buf) {
-                    let _ = write!(out, "\\u{:04x}", unit);
+                    push_unicode_escape(&mut out, *unit as u32, uppercase_hex);
                 }
             }
             c => out.push(c),
@@ -108,16 +105,18 @@ fn json_escape_variant(
 
 fn json_variants(value: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    out.insert(json_escaped(value));
     for escape_slash in [false, true] {
         for escape_non_ascii in [false, true] {
             for escape_tags in [false, true] {
-                out.insert(json_escape_variant(
-                    value,
-                    escape_slash,
-                    escape_non_ascii,
-                    escape_tags,
-                ));
+                for uppercase_hex in [false, true] {
+                    out.insert(json_escape_variant(
+                        value,
+                        escape_slash,
+                        escape_non_ascii,
+                        escape_tags,
+                        uppercase_hex,
+                    ));
+                }
             }
         }
     }
@@ -259,10 +258,15 @@ mod tests {
             "abc/def".to_string(),
             "päss".to_string(),
             "a<b&c".to_string(),
+            "a+b".to_string(),
+            "x=y'z".to_string(),
         ]);
         assert_eq!(r.redact("{\"t\":\"abc\\/def\"}"), "{\"t\":\"***\"}");
         assert_eq!(r.redact("{\"t\":\"p\\u00e4ss\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"p\\u00E4ss\"}"), "{\"t\":\"***\"}");
         assert_eq!(r.redact("{\"t\":\"a\\u003cb\\u0026c\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"a\\u002Bb\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"x\\u003dy\\u0027z\"}"), "{\"t\":\"***\"}");
         assert_eq!(r.redact("?t=abc%2fdef"), "?t=***");
         assert_eq!(r.redact("?t=p%c3%a4ss"), "?t=***");
     }

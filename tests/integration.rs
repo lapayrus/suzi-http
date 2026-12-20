@@ -178,7 +178,7 @@ fn route(req: &Recorded) -> Response {
         "/redact-alt" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
-            body: br#"{"slash":"abc\/def","uni":"p\u00e4ss","tag":"a\u003cb\u0026c","lower":"abc%2fdef","urllower":"p%c3%a4ss"}"#
+            body: br#"{"slash":"abc\/def","uni":"p\u00e4ss","tag":"a\u003cb\u0026c","lower":"abc%2fdef","urllower":"p%c3%a4ss","uniUpper":"p\u00E4ss","plus":"a\u002Bb","gson":"x\u003dy\u0027z"}"#
                 .to_vec(),
         },
         _ if path.starts_with("/redact-echo") => {
@@ -643,13 +643,20 @@ fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
     let slash = "abc/def";
     let uni = "päss";
     let tag = "a<b&c";
+    let plus = "a+b";
+    let gson = "x=y'z";
     let leaks = [
         slash,
         "abc\\/def",
         uni,
         "p\\u00e4ss",
+        "p\\u00E4ss",
         tag,
         "a\\u003cb\\u0026c",
+        plus,
+        "a\\u002Bb",
+        gson,
+        "x\\u003dy\\u0027z",
         "abc%2fdef",
         "p%c3%a4ss",
     ];
@@ -662,7 +669,7 @@ fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
 POST {}/redact-alt
 Content-Type: application/json
 
-{{\"a\":\"{{{{secret:it_slash}}}}\",\"u\":\"{{{{secret:it_uni}}}}\",\"t\":\"{{{{secret:it_tag}}}}\"}}
+{{\"a\":\"{{{{secret:it_slash}}}}\",\"u\":\"{{{{secret:it_uni}}}}\",\"t\":\"{{{{secret:it_tag}}}}\",\"p\":\"{{{{secret:it_plus}}}}\",\"g\":\"{{{{secret:it_gson}}}}\"}}
 ",
             server.base()
         ),
@@ -674,6 +681,8 @@ Content-Type: application/json
             ("SUZI_SECRET_IT_SLASH", slash),
             ("SUZI_SECRET_IT_UNI", uni),
             ("SUZI_SECRET_IT_TAG", tag),
+            ("SUZI_SECRET_IT_PLUS", plus),
+            ("SUZI_SECRET_IT_GSON", gson),
         ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -690,7 +699,7 @@ Content-Type: application/json
     for leak in leaks {
         assert!(!body.contains(leak), "response body leaked {leak:?}: {body}");
     }
-    assert_eq!(body.matches("***").count(), 5, "body: {body}");
+    assert_eq!(body.matches("***").count(), 8, "body: {body}");
     assert_eq!(server.request_count(), 1);
 }
 
