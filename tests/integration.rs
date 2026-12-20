@@ -3941,6 +3941,609 @@ Authorization: Bearer manual-dry-token\n",
     assert_eq!(server.request_count(), 0);
 }
 
+fn assert_no_leaks(out: &Output, leaks: &[&str], label: &str) {
+    let text = stdout(out);
+    let err = stderr(out);
+    for leak in leaks {
+        assert!(!text.contains(leak), "{label}: stdout leaked {leak:?}: {text}");
+        assert!(!err.contains(leak), "{label}: stderr leaked {leak:?}: {err}");
+    }
+}
+
+#[test]
+fn oauth_refresh_token_acquires_caches_and_redacts() {
+    let dir = TestDir::new("oauth-refresh");
+    let server = TestServer::start();
+    let base = server.base();
+    let refresh = "refresh-tok&en=123";
+    let refresh2 = "refresh-other-456";
+    let client_secret = "rt-sec+ret&=/";
+    let token = "oauth-bearer-token-7c3d";
+    let leaks = [refresh, refresh2, client_secret, token];
+    let src = format!(
+        "@base = {base}\n\
+@client = client id&rt\n\
+@client_secret = {client_secret}\n\
+@refresh = {refresh}\n\
+@refresh_other = {refresh2}\n\
+@scope = read write\n\
+# @name rt-1\n\
+# @oauth refresh_token {{{{base}}}}/oauth/token refresh_token={{{{refresh}}}} client_id={{{{client}}}} client_secret={{{{client_secret}}}} scope={{{{scope}}}}\n\
+# @assert status == 200\n\
+# @assert header x-oauth-seen contains Bearer\n\
+GET {{{{base}}}}/oauth/protected?rt={{{{refresh}}}}&secret={{{{client_secret}}}}\n\
+###\n\
+# @name rt-2\n\
+# @oauth refresh_token {{{{base}}}}/oauth/token client_id={{{{client}}}} refresh_token={{{{refresh}}}} client_secret={{{{client_secret}}}} scope={{{{scope}}}}\n\
+# @assert status == 200\n\
+# @assert jsonpath $.seen == mismatch\n\
+GET {{{{base}}}}/oauth/protected?n=2\n\
+###\n\
+# @name rt-3\n\
+# @oauth refresh_token {{{{base}}}}/oauth/token client_id={{{{client}}}} refresh_token={{{{refresh_other}}}} client_secret={{{{client_secret}}}} scope={{{{scope}}}}\n\
+# @assert status == 200\n\
+GET {{{{base}}}}/oauth/protected?n=3\n"
+    );
+    dir.write("api.http", &src);
+
+    let out = suzi(dir.path(), &["run", "api.http"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("PASS  rt-1  200"), "{human}");
+    assert!(human.contains("FAIL  rt-2  200"), "{human}");
+    assert!(human.contains("PASS  rt-3  200"), "{human}");
+    assert!(
+        human.contains("  jsonpath $.seen == mismatch (actual: Bearer ***)"),
+        "{human}"
+    );
+    assert_no_leaks(&out, &leaks, "refresh human");
+
+    let requests = server.requests();
+    let token_requests: Vec<_> = requests
+        .iter()
+        .filter(|r| r.target == "/oauth/token")
+        .collect();
+    assert_eq!(
+        token_requests.len(),
+        2,
+        "expected one token call per distinct refresh token"
+    );
+    let forms: Vec<_> = token_requests
+        .iter()
+        .map(|r| form_pairs(&r.body))
+        .collect();
+    assert_eq!(
+        forms[0].get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(
+        forms[0].get("client_id").map(String::as_str),
+        Some("client id&rt")
+    );
+    assert_eq!(
+        forms[0].get("refresh_token").map(String::as_str),
+        Some(refresh)
+    );
+    assert_eq!(
+        forms[0].get("client_secret").map(String::as_str),
+        Some(client_secret)
+    );
+    assert_eq!(forms[0].get("scope").map(String::as_str), Some("read write"));
+    assert_eq!(forms[0].len(), 5, "{:?}", forms[0]);
+    assert_eq!(
+        forms[1].get("refresh_token").map(String::as_str),
+        Some(refresh2)
+    );
+    assert_eq!(forms[1].len(), 5, "{:?}", forms[1]);
+    let raw = &token_requests[0].body;
+    assert!(raw.contains("grant_type=refresh_token"), "{raw}");
+    assert!(raw.contains("client_id=client+id%26rt"), "{raw}");
+    assert!(raw.contains("refresh_token=refresh-tok%26en%3D123"), "{raw}");
+    assert!(raw.contains("client_secret=rt-sec%2Bret%26%3D%2F"), "{raw}");
+    assert!(raw.contains("scope=read+write"), "{raw}");
+    let protected: Vec<_> = requests
+        .iter()
+        .filter(|r| r.target.starts_with("/oauth/protected"))
+        .collect();
+    assert_eq!(protected.len(), 3);
+    for req in protected {
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer oauth-bearer-token-7c3d")
+        );
+    }
+
+    let out = suzi(
+        dir.path(),
+        &["run", "api.http", "--json", "--junit", "report.xml"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_no_leaks(&out, &leaks, "refresh json");
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 3, "passed": 2, "failed": 1})
+    );
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(
+        results[0]["url"],
+        format!("{base}/oauth/protected?rt=***&secret=***")
+    );
+    assert_eq!(results[0]["response"]["headers"]["x-oauth-seen"], "Bearer ***");
+    let body = results[0]["response"]["body"].as_str().unwrap();
+    assert!(body.contains("Bearer ***"), "{body}");
+    assert_eq!(results[1]["assertions"][1]["actual"], "Bearer ***");
+    assert_eq!(results[2]["url"], format!("{base}/oauth/protected?n=3"));
+    let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(junit.contains("Bearer ***"), "{junit}");
+    for leak in leaks {
+        assert!(!junit.contains(leak), "junit leaked {leak:?}: {junit}");
+    }
+    let requests = server.requests();
+    assert_eq!(
+        requests.iter().filter(|r| r.target == "/oauth/token").count(),
+        4,
+        "expected one token call per refresh token value per run"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.target.starts_with("/oauth/protected"))
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn oauth_authorization_code_pkce_caches_and_separates_inputs() {
+    let dir = TestDir::new("oauth-code");
+    let server = TestServer::start();
+    let base = server.base();
+    let token = "oauth-bearer-token-7c3d";
+    let client_secret = "ac-sec+/=&";
+    let code = "auth-code&x=1";
+    let verifier = "pkce verifier+/=";
+    let verifier2 = "pkce verifier two";
+    let redirect = "http://app.example/callback?state=a&b=c";
+    let leaks = [token, client_secret, code, verifier, verifier2];
+    let src = format!(
+        "@base = {base}\n\
+@client = client id&ac\n\
+@client_secret = {client_secret}\n\
+@code = {code}\n\
+@verifier = {verifier}\n\
+@verifier2 = {verifier2}\n\
+@redirect = {redirect}\n\
+@scope = openid profile\n\
+# @name ac-1\n\
+# @oauth authorization_code {{{{base}}}}/oauth/token code_verifier={{{{verifier}}}} redirect_uri={{{{redirect}}}} scope={{{{scope}}}} client_id={{{{client}}}} code={{{{code}}}} client_secret={{{{client_secret}}}}\n\
+# @assert status == 200\n\
+# @assert jsonpath $.auth contains Bearer\n\
+# @assert jsonpath $.target == mismatch\n\
+GET {{{{base}}}}/redact-echo?code={{{{code}}}}&verifier={{{{verifier}}}}&secret={{{{client_secret}}}}\n\
+###\n\
+# @name ac-2\n\
+# @oauth authorization_code {{{{base}}}}/oauth/token client_id={{{{client}}}} client_secret={{{{client_secret}}}} code={{{{code}}}} redirect_uri={{{{redirect}}}} code_verifier={{{{verifier}}}} scope={{{{scope}}}}\n\
+# @assert status == 200\n\
+GET {{{{base}}}}/oauth/protected?n=2\n\
+###\n\
+# @name ac-3\n\
+# @oauth authorization_code {{{{base}}}}/oauth/token client_id={{{{client}}}} client_secret={{{{client_secret}}}} code={{{{code}}}} redirect_uri={{{{redirect}}}} code_verifier={{{{verifier2}}}} scope={{{{scope}}}}\n\
+# @assert status == 200\n\
+GET {{{{base}}}}/oauth/protected?n=3\n\
+###\n\
+# @name ac-4\n\
+# @oauth authorization_code {{{{base}}}}/oauth/token client_id={{{{client}}}} code={{{{code}}}} redirect_uri={{{{redirect}}}}\n\
+# @assert status == 200\n\
+GET {{{{base}}}}/oauth/protected?n=4\n"
+    );
+    dir.write("api.http", &src);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "api.http", "--json", "--junit", "report.xml"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_no_leaks(&out, &leaks, "code json");
+
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 4, "passed": 3, "failed": 1})
+    );
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        results[0]["url"],
+        format!("{base}/redact-echo?code=***&verifier=***&secret=***")
+    );
+    assert_eq!(
+        results[0]["assertions"][1]["actual"],
+        "Bearer ***"
+    );
+    let actual = results[0]["assertions"][2]["actual"].as_str().unwrap();
+    assert!(
+        actual.contains("code=***") && actual.contains("verifier=***") && actual.contains("secret=***"),
+        "{actual}"
+    );
+    let body = results[0]["response"]["body"].as_str().unwrap();
+    assert!(body.contains("Bearer ***"), "{body}");
+    assert!(!body.contains(code), "{body}");
+    assert!(!body.contains(verifier), "{body}");
+    assert!(!body.contains(client_secret), "{body}");
+    assert_eq!(results[0]["response"]["headers"]["x-echo-target"], format!("/redact-echo?code=***&verifier=***&secret=***"));
+    assert_eq!(results[0]["response"]["headers"]["x-echo-custom"], "");
+    for result in &results[1..] {
+        assert_eq!(result["response"]["status"], 200);
+        assert_eq!(result["assertions"][0]["passed"], true);
+    }
+    let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(junit.contains("assertion failed: jsonpath $.target == mismatch (actual: /redact-echo?code=***&amp;verifier=***&amp;secret=***)"), "{junit}");
+    for leak in leaks {
+        assert!(!junit.contains(leak), "junit leaked {leak:?}: {junit}");
+    }
+
+    let requests = server.requests();
+    let token_requests: Vec<_> = requests
+        .iter()
+        .filter(|r| r.target == "/oauth/token")
+        .collect();
+    assert_eq!(token_requests.len(), 3, "expected ac-2 cached and ac-3/ac-4 separate");
+    let forms: Vec<_> = token_requests
+        .iter()
+        .map(|r| form_pairs(&r.body))
+        .collect();
+    assert_eq!(forms[0].len(), 7, "{:?}", forms[0]);
+    assert_eq!(
+        forms[0].get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(forms[0].get("client_id").map(String::as_str), Some("client id&ac"));
+    assert_eq!(forms[0].get("code").map(String::as_str), Some(code));
+    assert_eq!(forms[0].get("redirect_uri").map(String::as_str), Some(redirect));
+    assert_eq!(forms[0].get("client_secret").map(String::as_str), Some(client_secret));
+    assert_eq!(forms[0].get("code_verifier").map(String::as_str), Some(verifier));
+    assert_eq!(forms[0].get("scope").map(String::as_str), Some("openid profile"));
+    let raw = &token_requests[0].body;
+    assert!(raw.contains("grant_type=authorization_code"), "{raw}");
+    assert!(raw.contains("client_id=client+id%26ac"), "{raw}");
+    assert!(raw.contains("code=auth-code%26x%3D1"), "{raw}");
+    assert!(
+        raw.contains("redirect_uri=http%3A%2F%2Fapp.example%2Fcallback%3Fstate%3Da%26b%3Dc"),
+        "{raw}"
+    );
+    assert!(raw.contains("client_secret=ac-sec%2B%2F%3D%26"), "{raw}");
+    assert!(raw.contains("code_verifier=pkce+verifier%2B%2F%3D"), "{raw}");
+    assert!(raw.contains("scope=openid+profile"), "{raw}");
+    assert_eq!(
+        forms[1].get("code_verifier").map(String::as_str),
+        Some(verifier2)
+    );
+    assert_eq!(forms[1].get("code").map(String::as_str), Some(code));
+    assert_eq!(forms[2].len(), 4, "{:?}", forms[2]);
+    assert!(!forms[2].contains_key("client_secret"));
+    assert!(!forms[2].contains_key("code_verifier"));
+    assert!(!forms[2].contains_key("scope"));
+    assert_eq!(
+        forms[2].get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    let protected: Vec<_> = requests
+        .iter()
+        .filter(|r| !r.target.starts_with("/oauth/token"))
+        .collect();
+    assert_eq!(protected.len(), 4);
+    for req in protected {
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer oauth-bearer-token-7c3d")
+        );
+    }
+
+    let out = suzi(dir.path(), &["run", "api.http"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("PASS  ac-2  200"), "{human}");
+    assert!(human.contains("FAIL  ac-1  200"), "{human}");
+    assert!(
+        human.contains(
+            "jsonpath $.target == mismatch (actual: /redact-echo?code=***&verifier=***&secret=***)"
+        ),
+        "{human}"
+    );
+    assert_no_leaks(&out, &leaks, "code human");
+}
+
+#[test]
+fn oauth_new_flows_explicit_authorization_and_dry_run_skip_acquisition() {
+    let dir = TestDir::new("oauth-explicit-new");
+    let server = TestServer::start();
+    let base = server.base();
+    let token = "oauth-bearer-token-7c3d";
+    dir.write(
+        "manual.http",
+        &format!(
+            "# @name refresh-manual\n\
+# @oauth refresh_token {base}/oauth/token client_id=c client_secret={{{{secret:oauth_never_used}}}} refresh_token={{{{secret:oauth_never_used}}}}\n\
+# @assert status == 200\n\
+GET {base}/oauth/protected?manual=rt\n\
+authorization: Bearer manual-token-123\n\
+###\n\
+# @name code-manual\n\
+# @oauth authorization_code {base}/oauth/token client_id=c client_secret={{{{secret:oauth_never_used}}}} code={{{{secret:oauth_never_used}}}} redirect_uri=http://app.example/cb\n\
+# @assert status == 200\n\
+GET {base}/oauth/protected?manual=code\n\
+Authorization: Bearer manual-token-456\n",
+            base = base
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "manual.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].target, "/oauth/protected?manual=rt");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer manual-token-123")
+    );
+    assert_eq!(requests[1].target, "/oauth/protected?manual=code");
+    assert_eq!(
+        requests[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer manual-token-456")
+    );
+    assert!(!stdout(&out).contains(token));
+
+    dir.write(
+        "dry.http",
+        &format!(
+            "# @name refresh-dry\n\
+# @oauth refresh_token {base}/oauth/token client_id=c refresh_token={{{{secret:oauth_dry_never_set}}}}\n\
+GET {base}/oauth/protected?auto=rt\n\
+###\n\
+# @name code-dry\n\
+# @oauth authorization_code {base}/oauth/token client_id=c code={{{{secret:oauth_dry_never_set}}}} redirect_uri=http://app.example/cb\n\
+GET {base}/oauth/protected?auto=code\n\
+###\n\
+# @name manual-dry\n\
+# @oauth authorization_code {base}/oauth/token client_id=c code={{{{secret:oauth_dry_never_set}}}} redirect_uri=http://app.example/cb\n\
+GET {base}/oauth/protected?manual=1\n\
+Authorization: Bearer manual-dry-token\n",
+            base = base
+        ),
+    );
+    let out = suzi_with_env(dir.path(), &["run", "dry.http", "--dry-run"], &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("DRY-RUN  refresh-dry"), "{text}");
+    assert!(text.contains("DRY-RUN  code-dry"), "{text}");
+    assert!(text.contains("DRY-RUN  manual-dry"), "{text}");
+    assert!(text.contains("  Authorization: Bearer manual-dry-token\n"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.trim_start().starts_with("Authorization:"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains(token), "{text}");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn oauth_new_flow_token_failures_fail_without_sending_target() {
+    let dir = TestDir::new("oauth-fail-new");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "newflow-secret-a1b2";
+    let refresh = "newflow-refresh-b2c3";
+    let code = "newflow-code-c3d4";
+    let verifier = "newflow-verifier-d4e5";
+    let leaks = [
+        secret,
+        refresh,
+        code,
+        verifier,
+        "oauth-bearer-token-7c3d",
+    ];
+    let cases = [
+        (
+            "denied",
+            "OAuth token request failed with HTTP 400",
+            "oauth-denied-body-marker-444",
+        ),
+        (
+            "badjson",
+            "OAuth token response is not valid JSON",
+            "oauth-badjson-marker-555",
+        ),
+        (
+            "missing",
+            "OAuth token response missing `access_token`",
+            "oauth-missing-marker-666",
+        ),
+        (
+            "empty",
+            "OAuth token response has empty `access_token`",
+            "oauth-empty-marker-777",
+        ),
+    ];
+    for flow in ["refresh_token", "authorization_code"] {
+        for (mode, expected, marker) in cases {
+            let name = format!("{flow}-{mode}");
+            let file = format!("fail-{flow}-{mode}.http");
+            let (oauth, query) = if flow == "refresh_token" {
+                (
+                    format!(
+                        "# @oauth refresh_token {base}/oauth/token/{mode} client_id=client-{flow}-{mode} client_secret={{{{client_secret}}}} refresh_token={{{{refresh}}}}"
+                    ),
+                    "refresh={{refresh}}&secret={{client_secret}}",
+                )
+            } else {
+                (
+                    format!(
+                        "# @oauth authorization_code {base}/oauth/token/{mode} client_id=client-{flow}-{mode} client_secret={{{{client_secret}}}} code={{{{code}}}} redirect_uri=http://app.example/cb code_verifier={{{{verifier}}}}"
+                    ),
+                    "code={{code}}&secret={{client_secret}}&verifier={{verifier}}",
+                )
+            };
+            let src = format!(
+                "@client_secret = {secret}\n\
+@refresh = {refresh}\n\
+@code = {code}\n\
+@verifier = {verifier}\n\
+# @name {name}\n\
+{oauth}\n\
+GET {base}/oauth/protected?{query}\n"
+            );
+            dir.write(&file, &src);
+            let before = server.requests().len();
+            let out = suzi(
+                dir.path(),
+                &["run", &file, "--json", "--junit", "report.xml"],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{name}: stdout={} stderr={}",
+                stdout(&out),
+                stderr(&out)
+            );
+            let mut leaks_with_marker = leaks.to_vec();
+            leaks_with_marker.push(marker);
+            assert_no_leaks(&out, &leaks_with_marker, &name);
+            let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+            assert!(junit.contains(expected), "{name}: {junit}");
+            for leak in leaks_with_marker {
+                assert!(!junit.contains(leak), "{name}: junit leaked {leak:?}: {junit}");
+            }
+            let value = json(&out);
+            let result = &value["results"][0];
+            assert_eq!(result["status"], Value::Null, "{name}");
+            assert!(result.get("response").is_none(), "{name}");
+            assert_eq!(result["error"], expected, "{name}");
+            let url = result["url"].as_str().unwrap();
+            assert!(url.contains("=***"), "{name}: {url}");
+            for leak in [secret, refresh, code, verifier] {
+                assert!(!url.contains(leak), "{name}: url leaked {leak:?}: {url}");
+            }
+            let requests = server.requests();
+            let new: Vec<_> = requests[before..].to_vec();
+            assert_eq!(new.len(), 1, "{name}: {new:?}");
+            assert_eq!(new[0].target, format!("/oauth/token/{mode}"), "{name}");
+        }
+    }
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target.starts_with("/oauth/protected"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn replay_skips_new_flow_oauth_and_records_only_target_responses() {
+    let dir = TestDir::new("replay-oauth-new");
+    let server = TestServer::start();
+    let base = server.base();
+    let refresh = "replay-refresh-77a1";
+    let code = "replay-code-88b2";
+    let verifier = "replay-verifier-99c3";
+    let secret = "replay-secret-aa44";
+    let token = "oauth-bearer-token-7c3d";
+    let leaks = [refresh, code, verifier, secret, token];
+    let src = format!(
+        "@base = {base}\n\
+@client_secret = {secret}\n\
+@refresh = {refresh}\n\
+@code = {code}\n\
+@verifier = {verifier}\n\
+# @name protected-refresh\n\
+# @oauth refresh_token {{{{base}}}}/oauth/token client_id=client refresh_token={{{{refresh}}}} client_secret={{{{client_secret}}}}\n\
+# @assert status == 200\n\
+# @assert header x-oauth-seen contains Bearer\n\
+GET {{{{base}}}}/oauth/protected?flow=refresh\n\
+###\n\
+# @name protected-code\n\
+# @oauth authorization_code {{{{base}}}}/oauth/token client_id=client code={{{{code}}}} redirect_uri=http://app.example/cb code_verifier={{{{verifier}}}} client_secret={{{{client_secret}}}}\n\
+# @assert status == 200\n\
+# @assert header x-oauth-seen contains Bearer\n\
+GET {{{{base}}}}/oauth/protected?flow=code\n"
+    );
+    dir.write("oauth.http", &src);
+
+    let record_args = ["run", "oauth.http", "--record", "fixtures", "--json"];
+    let out = suzi(dir.path(), &record_args);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_no_leaks(&out, &leaks, "record");
+
+    let fixture_dir = dir.path().join("fixtures");
+    let fixtures: Vec<_> = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(fixtures.len(), 2, "expected only target response fixtures");
+    let mut names = Vec::new();
+    for path in &fixtures {
+        let value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let name = value["name"].as_str().unwrap().to_string();
+        assert!(!name.contains("token"), "{name}");
+        assert_eq!(value["method"], "GET");
+        assert_eq!(value["status"], 200);
+        assert!(value["headers"]["x-oauth-seen"]
+            .as_str()
+            .unwrap()
+            .contains(token));
+        names.push(name);
+    }
+    names.sort();
+    assert_eq!(names, ["protected-code", "protected-refresh"]);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.iter().filter(|r| r.target == "/oauth/token").count(),
+        2
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.target.starts_with("/oauth/protected"))
+            .count(),
+        2
+    );
+    let recorded = server.request_count();
+    assert_eq!(recorded, 4);
+
+    let replay_args = ["run", "oauth.http", "--replay", "fixtures", "--json"];
+    let out = suzi(dir.path(), &replay_args);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_no_leaks(&out, &leaks, "replay");
+    assert_eq!(server.request_count(), recorded);
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result["status"], 200);
+        assert_eq!(result["response"]["headers"]["x-oauth-seen"], "Bearer ***");
+        assert!(result["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer ***"));
+    }
+
+    drop(server);
+    let out = suzi(dir.path(), &replay_args);
+    assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
+    assert_no_leaks(&out, &leaks, "replay offline");
+    assert_eq!(json(&out)["summary"]["passed"], 2);
+}
+
 #[test]
 fn graphql_transforms_request_and_redacts_secret_and_capture() {
     let dir = TestDir::new("graphql");

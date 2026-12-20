@@ -7,7 +7,7 @@ use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, OAuthDirective, ParseError, Request, RequestFile};
+use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
 use crate::redact::collect_response_credentials;
 use crate::secrets;
 use crate::vars::Vars;
@@ -275,7 +275,7 @@ pub fn run_file_groups(
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
     let mut known_values: BTreeSet<String> = BTreeSet::new();
-    let mut token_cache: BTreeMap<(String, String, Option<String>), String> = BTreeMap::new();
+    let mut token_cache: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
@@ -676,7 +676,7 @@ fn apply_oauth(
     resolved: &mut ResolvedRequest,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
-    token_cache: &mut BTreeMap<(String, String, Option<String>), String>,
+    token_cache: &mut BTreeMap<(String, String), String>,
     known_values: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     if resolved
@@ -687,26 +687,13 @@ fn apply_oauth(
         return Ok(());
     }
     let token_url = vars.resolve(&oauth.token_url, known_values)?;
-    let client_id = vars.resolve(&oauth.client_id, known_values)?;
-    let client_secret = vars.resolve(&oauth.client_secret, known_values)?;
-    if !client_secret.is_empty() {
-        known_values.insert(client_secret.clone());
-    }
-    let scope = match &oauth.scope {
-        Some(scope) => Some(vars.resolve(scope, known_values)?),
-        None => None,
-    };
-    let key = (token_url.clone(), client_id.clone(), scope.clone());
+    let grant = resolve_oauth_grant(&oauth.grant, vars, known_values)?;
+    let form = oauth_form_body(&grant);
+    let key = (token_url, form);
     let token = match token_cache.get(&key) {
         Some(token) => token.clone(),
         None => {
-            let token = acquire_oauth_token(
-                &token_url,
-                &client_id,
-                &client_secret,
-                scope.as_deref(),
-                client,
-            )?;
+            let token = acquire_oauth_token(&key.0, &key.1, client)?;
             if !token.is_empty() {
                 known_values.insert(token.clone());
             }
@@ -720,29 +707,183 @@ fn apply_oauth(
     Ok(())
 }
 
+fn resolve_oauth_optional(
+    raw: &Option<String>,
+    vars: &Vars<'_>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    match raw {
+        Some(raw) => Ok(Some(vars.resolve(raw, known_values)?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_oauth_sensitive(
+    raw: &str,
+    vars: &Vars<'_>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let value = vars.resolve(raw, known_values)?;
+    if !value.is_empty() {
+        known_values.insert(value.clone());
+    }
+    Ok(value)
+}
+
+fn resolve_oauth_optional_sensitive(
+    raw: &Option<String>,
+    vars: &Vars<'_>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    match raw {
+        Some(raw) => Ok(Some(resolve_oauth_sensitive(raw, vars, known_values)?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_oauth_grant(
+    grant: &OAuthGrant,
+    vars: &Vars<'_>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<OAuthGrant, String> {
+    match grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            let client_id = vars.resolve(client_id, known_values)?;
+            let client_secret = resolve_oauth_sensitive(client_secret, vars, known_values)?;
+            let scope = resolve_oauth_optional(scope, vars, known_values)?;
+            Ok(OAuthGrant::ClientCredentials {
+                client_id,
+                client_secret,
+                scope,
+            })
+        }
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            let client_id = vars.resolve(client_id, known_values)?;
+            let client_secret =
+                resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
+            let refresh_token = resolve_oauth_sensitive(refresh_token, vars, known_values)?;
+            let scope = resolve_oauth_optional(scope, vars, known_values)?;
+            Ok(OAuthGrant::RefreshToken {
+                client_id,
+                client_secret,
+                refresh_token,
+                scope,
+            })
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            let client_id = vars.resolve(client_id, known_values)?;
+            let client_secret =
+                resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
+            let code = resolve_oauth_sensitive(code, vars, known_values)?;
+            let redirect_uri = vars.resolve(redirect_uri, known_values)?;
+            let code_verifier =
+                resolve_oauth_optional_sensitive(code_verifier, vars, known_values)?;
+            let scope = resolve_oauth_optional(scope, vars, known_values)?;
+            Ok(OAuthGrant::AuthorizationCode {
+                client_id,
+                client_secret,
+                code,
+                redirect_uri,
+                code_verifier,
+                scope,
+            })
+        }
+    }
+}
+
+fn oauth_form_body(grant: &OAuthGrant) -> String {
+    let mut body = String::new();
+    let mut push = |key: &str, value: &str| {
+        if !body.is_empty() {
+            body.push('&');
+        }
+        body.push_str(key);
+        body.push('=');
+        body.push_str(&form_encode(value));
+    };
+    match grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            push("grant_type", "client_credentials");
+            push("client_id", client_id);
+            push("client_secret", client_secret);
+            if let Some(scope) = scope {
+                push("scope", scope);
+            }
+        }
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            push("grant_type", "refresh_token");
+            push("client_id", client_id);
+            push("refresh_token", refresh_token);
+            if let Some(client_secret) = client_secret {
+                push("client_secret", client_secret);
+            }
+            if let Some(scope) = scope {
+                push("scope", scope);
+            }
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            push("grant_type", "authorization_code");
+            push("client_id", client_id);
+            push("code", code);
+            push("redirect_uri", redirect_uri);
+            if let Some(client_secret) = client_secret {
+                push("client_secret", client_secret);
+            }
+            if let Some(code_verifier) = code_verifier {
+                push("code_verifier", code_verifier);
+            }
+            if let Some(scope) = scope {
+                push("scope", scope);
+            }
+        }
+    }
+    body
+}
+
 fn acquire_oauth_token(
     token_url: &str,
-    client_id: &str,
-    client_secret: &str,
-    scope: Option<&str>,
+    form_body: &str,
     client: &reqwest::blocking::Client,
 ) -> Result<String, String> {
-    let mut body = format!(
-        "grant_type=client_credentials&client_id={}&client_secret={}",
-        form_encode(client_id),
-        form_encode(client_secret)
-    );
-    if let Some(scope) = scope {
-        body.push_str("&scope=");
-        body.push_str(&form_encode(scope));
-    }
     let response = client
         .post(token_url)
         .header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
         )
-        .body(body)
+        .body(form_body.to_string())
         .send()
         .map_err(|err| format!("OAuth token request failed: {err}"))?;
     let status = response.status();
@@ -1422,6 +1563,74 @@ GET https://x/x
         assert_eq!(
             form_encode("a b&c=d/%+~-._"),
             "a+b%26c%3Dd%2F%25%2B~-._"
+        );
+    }
+
+    #[test]
+    fn oauth_form_bodies_cover_all_grants_and_optional_fields() {
+        let credentials = OAuthGrant::ClientCredentials {
+            client_id: "client id&x".into(),
+            client_secret: "s/+=".into(),
+            scope: Some("read write".into()),
+        };
+        assert_eq!(
+            oauth_form_body(&credentials),
+            "grant_type=client_credentials&client_id=client+id%26x&client_secret=s%2F%2B%3D&scope=read+write"
+        );
+        let credentials_no_scope = OAuthGrant::ClientCredentials {
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            scope: None,
+        };
+        assert_eq!(
+            oauth_form_body(&credentials_no_scope),
+            "grant_type=client_credentials&client_id=c&client_secret=s"
+        );
+
+        let refresh = OAuthGrant::RefreshToken {
+            client_id: "client id&x".into(),
+            client_secret: Some("sec+r=t".into()),
+            refresh_token: "refresh tok&en".into(),
+            scope: Some("read write".into()),
+        };
+        assert_eq!(
+            oauth_form_body(&refresh),
+            "grant_type=refresh_token&client_id=client+id%26x&refresh_token=refresh+tok%26en&client_secret=sec%2Br%3Dt&scope=read+write"
+        );
+        let refresh_required_only = OAuthGrant::RefreshToken {
+            client_id: "c".into(),
+            client_secret: None,
+            refresh_token: "r".into(),
+            scope: None,
+        };
+        assert_eq!(
+            oauth_form_body(&refresh_required_only),
+            "grant_type=refresh_token&client_id=c&refresh_token=r"
+        );
+
+        let code = OAuthGrant::AuthorizationCode {
+            client_id: "c&1".into(),
+            client_secret: Some("s 2".into()),
+            code: "a+b/c=".into(),
+            redirect_uri: "https://app.example/cb?x=1&y=2".into(),
+            code_verifier: Some("v~._-".into()),
+            scope: Some("openid profile".into()),
+        };
+        assert_eq!(
+            oauth_form_body(&code),
+            "grant_type=authorization_code&client_id=c%261&code=a%2Bb%2Fc%3D&redirect_uri=https%3A%2F%2Fapp.example%2Fcb%3Fx%3D1%26y%3D2&client_secret=s+2&code_verifier=v~._-&scope=openid+profile"
+        );
+        let code_required_only = OAuthGrant::AuthorizationCode {
+            client_id: "c".into(),
+            client_secret: None,
+            code: "x".into(),
+            redirect_uri: "u".into(),
+            code_verifier: None,
+            scope: None,
+        };
+        assert_eq!(
+            oauth_form_body(&code_required_only),
+            "grant_type=authorization_code&client_id=c&code=x&redirect_uri=u"
         );
     }
 }
