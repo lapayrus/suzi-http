@@ -71,7 +71,7 @@ suzi mcp
 - `--fail-fast`: stop after the first failed request.
 - `--timeout <secs>`: request timeout, default 30 seconds.
 - `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
-- `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check`. Use `suzi skill --check` in CI to detect a stale installed skill.
+- `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
 - `suzi secret rm NAME`: removes the named secret from the local store (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`).
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.

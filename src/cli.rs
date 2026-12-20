@@ -287,7 +287,7 @@ fn skill_command(stdout: bool, check: bool) -> i32 {
             }
             Err(err) => {
                 eprintln!("error: {err}");
-                1
+                2
             }
         };
     }

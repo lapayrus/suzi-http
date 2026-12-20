@@ -1390,6 +1390,23 @@ fn skill_check_match_missing_stale_and_conflict() {
 }
 
 #[test]
+fn skill_check_non_file_path_is_config_error() {
+    let dir = TestDir::new("skillcheckio");
+    let skill_path = dir.path().join(".claude/skills/suzi/SKILL.md");
+    fs::create_dir_all(&skill_path).unwrap();
+
+    let out = suzi(dir.path(), &["skill", "--check"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("error: failed to read"), "stderr was: {err}");
+    assert!(
+        err.contains(".claude/skills/suzi/SKILL.md"),
+        "stderr was: {err}"
+    );
+}
+
+#[test]
 fn skill_write_overwrite_and_stdout() {
     let dir = TestDir::new("skill");
     let out = suzi(dir.path(), &["skill"]);
