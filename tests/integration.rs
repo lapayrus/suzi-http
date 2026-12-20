@@ -2163,7 +2163,7 @@ fn mcp_stdio_protocol_and_tools() {
     let list_pattern = format!("{}/a.http", dir.path().display());
     let run_pattern = format!("{}/run.http", dir.path().display());
     let input = format!(
-        "{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -2187,6 +2187,12 @@ fn mcp_stdio_protocol_and_tools() {
             "id": 4,
             "method": "tools/call",
             "params": {"name": "run_requests", "arguments": {"pattern": run_pattern, "dry_run": true}}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "list_requests", "arguments": {"pattern": "["}}
         }),
     );
 
@@ -2230,6 +2236,15 @@ fn mcp_stdio_protocol_and_tools() {
     assert_eq!(run_call["structuredContent"], run_text);
     assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
     assert_eq!(run_text["results"][0]["url"], "https://file.example/run?t=***");
+
+    let error_call = &responses[&5]["result"];
+    assert_eq!(error_call["isError"], true);
+    assert!(
+        error_call.get("structuredContent").is_none(),
+        "error result should not carry structuredContent: {error_call}"
+    );
+    let error_text = error_call["content"][0]["text"].as_str().unwrap();
+    assert!(error_text.contains("invalid glob pattern `[`"), "{error_text}");
     assert!(!stdout_text.contains("legacy-mcp-secret-123"));
     assert!(!stderr_text.contains("legacy-mcp-secret-123"));
 }
@@ -2286,12 +2301,11 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
     }]);
     assert_eq!(list_call["structuredContent"], expected);
     assert_eq!(listed, expected);
-    if let Some(result_type) = list_call.get("resultType") {
-        assert_eq!(result_type, "complete");
-    }
+    assert_eq!(list_call["resultType"], "complete");
 
     let run_call = &responses[&2]["result"];
     assert_eq!(run_call["isError"], false);
+    assert_eq!(run_call["resultType"], "complete");
     let run_text: Value =
         serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(run_call["structuredContent"], run_text);
