@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1178,4 +1179,66 @@ fn clap_usage_errors_exit_2() {
     let out = suzi(dir.path(), &["--help"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(stdout(&out).contains("Usage:"));
+}
+
+struct ReadOnlyDirGuard {
+    path: PathBuf,
+}
+
+impl ReadOnlyDirGuard {
+    fn new(path: &Path) -> Self {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        Self { path: path.to_path_buf() }
+    }
+}
+
+impl Drop for ReadOnlyDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn directory_symlink_loop_runs_request_once() {
+    let dir = TestDir::new("symlinkloop");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        &format!("# @name ping\nGET {}/ping\n", server.base()),
+    );
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    symlink(dir.path(), sub.join("loop")).unwrap();
+
+    let out = suzi(dir.path(), &["run", ".", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn read_only_cwd_dry_run_and_env_secret_resolution() {
+    let dir = TestDir::new("readonly");
+    dir.write(
+        "a.http",
+        "GET https://example.test/ping?t={{secret:ro_tok}}&u={{ro_user}}\n",
+    );
+    let guard = ReadOnlyDirGuard::new(dir.path());
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "a.http", "--dry-run"],
+        &[("SUZI_SECRET_RO_TOK", "ro-secret-abc"), ("ro_user", "alice")],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("t=***"), "{text}");
+    assert!(text.contains("u=alice"), "{text}");
+    assert!(!text.contains("ro-secret-abc"), "{text}");
+    assert!(!dir.path().join(".suzi").exists());
+    drop(guard);
 }

@@ -43,13 +43,16 @@ fn ensure_gitignore(root: &Path) -> Result<(), String> {
 
 /// Load the local secret store under `root`. Missing store = empty map.
 pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
-    ensure_gitignore(root)?;
     let path = root.join(STORE_DIR).join(STORE_FILE);
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = ensure_gitignore(root);
+            return Ok(BTreeMap::new());
+        }
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
+    let _ = ensure_gitignore(root);
     let doc: StoreDoc = toml::from_str(&content).map_err(|e| {
         let location = e
             .span()

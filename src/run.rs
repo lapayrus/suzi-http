@@ -149,8 +149,9 @@ pub fn collect_http_files(path: &Path) -> Result<Vec<PathBuf>, RunFailure> {
 fn visit_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             visit_dir(&path, out)?;
         } else if path.is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("http")
