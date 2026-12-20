@@ -41,6 +41,12 @@ pub enum Command {
         /// Load plain variables and SUZI_SECRET_* values from PATH for this run
         #[arg(long, value_name = "PATH")]
         env_file: Option<std::path::PathBuf>,
+        /// Save completed HTTP responses as JSON fixtures under DIR after a live run
+        #[arg(long, value_name = "DIR", conflicts_with = "replay")]
+        record: Option<std::path::PathBuf>,
+        /// Replay saved response fixtures from DIR without network calls
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "dry_run"])]
+        replay: Option<std::path::PathBuf>,
     },
     /// Manage locally stored secrets
     Secret {
@@ -102,7 +108,20 @@ pub fn execute(cli: Cli) -> i32 {
             cacert,
             junit,
             env_file,
-        } => run_command(&path, dry_run, json, fail_fast, timeout, cacert, junit, env_file),
+            record,
+            replay,
+        } => run_command(
+            &path,
+            dry_run,
+            json,
+            fail_fast,
+            timeout,
+            cacert,
+            junit,
+            env_file,
+            record,
+            replay,
+        ),
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
@@ -129,6 +148,8 @@ fn run_command(
     cacert: Option<std::path::PathBuf>,
     junit: Option<std::path::PathBuf>,
     env_file: Option<std::path::PathBuf>,
+    record: Option<std::path::PathBuf>,
+    replay: Option<std::path::PathBuf>,
 ) -> i32 {
     let root = match current_root() {
         Ok(root) => root,
@@ -142,6 +163,8 @@ fn run_command(
     }
     options.cacert = cacert;
     options.env_file = env_file;
+    options.record = record;
+    options.replay = replay;
     match run::run_path(std::path::Path::new(path), &options) {
         Ok(output) => {
             if let Some(junit_path) = junit {
@@ -329,7 +352,18 @@ mod tests {
 
         let cli = Cli::try_parse_from(["suzi", "run"]).unwrap();
         match cli.command {
-            Command::Run { path, dry_run, json, fail_fast, timeout, cacert, junit, env_file } => {
+            Command::Run {
+                path,
+                dry_run,
+                json,
+                fail_fast,
+                timeout,
+                cacert,
+                junit,
+                env_file,
+                record,
+                replay,
+            } => {
                 assert_eq!(path, ".");
                 assert!(!dry_run);
                 assert!(!json);
@@ -338,16 +372,30 @@ mod tests {
                 assert_eq!(cacert, None);
                 assert_eq!(junit, None);
                 assert_eq!(env_file, None);
+                assert_eq!(record, None);
+                assert_eq!(replay, None);
             }
             _ => panic!("expected run"),
         }
         let cli = Cli::try_parse_from([
             "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
             "--cacert", "ca.pem", "--junit", "report.xml", "--env-file", "vars.env",
+            "--record", "fixtures",
         ])
         .unwrap();
         match cli.command {
-            Command::Run { path, dry_run, json, fail_fast, timeout, cacert, junit, env_file } => {
+            Command::Run {
+                path,
+                dry_run,
+                json,
+                fail_fast,
+                timeout,
+                cacert,
+                junit,
+                env_file,
+                record,
+                replay,
+            } => {
                 assert_eq!(path, "dir");
                 assert!(dry_run);
                 assert!(json);
@@ -356,9 +404,33 @@ mod tests {
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));
+                assert_eq!(record, Some(std::path::PathBuf::from("fixtures")));
+                assert_eq!(replay, None);
             }
             _ => panic!("expected run"),
         }
+        let cli = Cli::try_parse_from(["suzi", "run", "--replay", "fixtures"]).unwrap();
+        match cli.command {
+            Command::Run { record, replay, dry_run, .. } => {
+                assert_eq!(record, None);
+                assert_eq!(replay, Some(std::path::PathBuf::from("fixtures")));
+                assert!(!dry_run);
+            }
+            _ => panic!("expected run"),
+        }
+        let err = Cli::try_parse_from([
+            "suzi", "run", "--record", "a", "--replay", "b",
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from([
+            "suzi", "run", "--replay", "a", "--dry-run",
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--record <DIR>"));
+        assert!(help.to_string().contains("--replay <DIR>"));
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--junit <PATH>"));
         let err = Cli::try_parse_from(["suzi", "run", "--insecure"]).unwrap_err();

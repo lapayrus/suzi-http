@@ -3589,3 +3589,422 @@ POST {}/graphql\n\nquery Ping {{ ping }}\n",
         r#"  {"query":"query Ping { ping }","variables":{"token":"***"},"operationName":"Ping"}"#;
     assert!(text.contains(expected_body), "{text}");
 }
+
+#[test]
+fn record_then_replay_offline_preserves_assertions_captures_cookies_and_redaction() {
+    let dir = TestDir::new("record-replay");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "record-secret-8f2a";
+    let cookie = "cookie-secret-5a7c";
+    dir.write(
+        "session.http",
+        &format!(
+            "\
+@base = {base}
+# @name login
+# @assert status == 200
+# @capture token = jsonpath $.sid
+POST {{{{base}}}}/session-login?key={{{{secret:api_key}}}}
+Content-Type: application/json
+
+{{}}
+###
+# @name me
+# @assert status == 200
+# @assert jsonpath $.authorized == true
+GET {{{{base}}}}/session-me?token={{{{token}}}}
+"
+        ),
+    );
+    let record_args = ["run", "session.http", "--record", "fixtures", "--json"];
+    let out = suzi_with_env(dir.path(), &record_args, &[("SUZI_SECRET_API_KEY", secret)]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains(secret));
+    assert!(!stdout(&out).contains(cookie));
+    assert!(!stderr(&out).contains(secret));
+    assert!(!stderr(&out).contains(cookie));
+
+    let fixture_dir = dir.path().join("fixtures");
+    let read_fixtures = || -> BTreeMap<String, Vec<u8>> {
+        let mut fixtures = BTreeMap::new();
+        for entry in fs::read_dir(&fixture_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(name.ends_with(".json"), "{name}");
+            assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+            assert!(!name.contains(".."), "{name}");
+            assert!(!name.starts_with('.'), "{name}");
+            fixtures.insert(name, fs::read(entry.path()).unwrap());
+        }
+        fixtures
+    };
+    let first = read_fixtures();
+    assert_eq!(first.len(), 2);
+    let mut parsed: BTreeMap<String, Value> = BTreeMap::new();
+    for bytes in first.values() {
+        let value: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(value["file"], "session.http");
+        assert_eq!(value["status"], 200);
+        assert!(value["url"].as_str().unwrap().starts_with(&base));
+        assert!(value["headers"].is_object());
+        assert!(value["body"].is_string());
+        parsed.insert(value["name"].as_str().unwrap().to_string(), value);
+    }
+    let login = &parsed["login"];
+    assert_eq!(login["method"], "POST");
+    assert!(login["body"].as_str().unwrap().contains(cookie));
+    assert!(login["headers"]["set-cookie"].as_str().unwrap().contains(cookie));
+    assert_eq!(parsed["me"]["method"], "GET");
+
+    let out = suzi_with_env(dir.path(), &record_args, &[("SUZI_SECRET_API_KEY", secret)]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(first, read_fixtures());
+
+    let recorded = server.request_count();
+    let replay_args = ["run", "session.http", "--replay", "fixtures", "--json"];
+    let out = suzi_with_env(dir.path(), &replay_args, &[("SUZI_SECRET_API_KEY", secret)]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), recorded);
+    let text = stdout(&out);
+    let err = stderr(&out);
+    for leaked in [secret, cookie] {
+        assert!(!text.contains(leaked), "replay leaked `{leaked}`: {text}");
+        assert!(!err.contains(leaked), "replay leaked `{leaked}`: {err}");
+    }
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results[0]["name"], "login");
+    assert_eq!(results[0]["status"], 200);
+    assert_eq!(results[0]["duration_ms"], 0);
+    assert!(results[0]["url"].as_str().unwrap().contains("key=***"));
+    assert_eq!(
+        results[0]["response"]["headers"]["set-cookie"],
+        "sid=***; Path=/; HttpOnly"
+    );
+    assert!(results[0]["response"]["body"].as_str().unwrap().contains("\"sid\":\"***\""));
+    let me = &results[1];
+    assert_eq!(me["name"], "me");
+    assert_eq!(me["status"], 200);
+    assert_eq!(me["duration_ms"], 0);
+    assert!(me["url"].as_str().unwrap().contains("token=***"));
+    assert!(me["assertions"].as_array().unwrap().iter().all(|a| a["passed"] == true));
+    assert!(me["response"]["body"].as_str().unwrap().contains("\"authorized\":true"));
+    assert!(me["response"]["body"].as_str().unwrap().contains("sid=***"));
+    assert!(
+        me["response"]["headers"]["x-session-seen"]
+            .as_str()
+            .unwrap()
+            .contains("sid=***")
+    );
+
+    drop(server);
+    let out = suzi_with_env(dir.path(), &replay_args, &[("SUZI_SECRET_API_KEY", secret)]);
+    assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
+    assert!(!stdout(&out).contains(secret));
+    assert!(!stdout(&out).contains(cookie));
+}
+
+#[test]
+fn replay_missing_and_malformed_fixtures_are_per_request_errors() {
+    let dir = TestDir::new("replay-errors");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name one\n# @assert status == 200\nGET {base}/status/200\n\
+###\n# @name two\n# @assert status == 200\nGET {base}/status/200\n"
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "two.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let fixture_dir = dir.path().join("fixtures");
+    let mut by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in fs::read_dir(&fixture_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        by_name.insert(value["name"].as_str().unwrap().to_string(), path);
+    }
+    assert_eq!(by_name.len(), 2);
+    let one_path = by_name["one"].clone();
+    let one_bytes = fs::read(&one_path).unwrap();
+    let before = server.request_count();
+
+    fs::remove_file(&one_path).unwrap();
+    let out = suzi(dir.path(), &["run", "two.http", "--replay", "fixtures", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    let missing = &doc["results"][0];
+    assert_eq!(missing["name"], "one");
+    assert_eq!(missing["status"], Value::Null);
+    assert!(missing.get("response").is_none());
+    let err = missing["error"].as_str().unwrap();
+    assert!(err.contains("failed to read fixture"), "{err}");
+    assert!(err.contains("fixtures/"), "{err}");
+    assert!(err.contains(one_path.file_name().unwrap().to_str().unwrap()), "{err}");
+    let valid = &doc["results"][1];
+    assert_eq!(valid["name"], "two");
+    assert_eq!(valid["status"], 200);
+    assert_eq!(valid["assertions"][0]["passed"], true);
+    assert_eq!(server.request_count(), before);
+
+    fs::write(&one_path, &one_bytes).unwrap();
+    let two_path = by_name["two"].clone();
+    fs::write(&two_path, "{not json").unwrap();
+    let out = suzi(dir.path(), &["run", "two.http", "--replay", "fixtures", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    let valid = &doc["results"][0];
+    assert_eq!(valid["name"], "one");
+    assert_eq!(valid["status"], 200);
+    assert_eq!(valid["assertions"][0]["passed"], true);
+    let corrupt = &doc["results"][1];
+    assert_eq!(corrupt["name"], "two");
+    assert_eq!(corrupt["status"], Value::Null);
+    let err = corrupt["error"].as_str().unwrap();
+    assert!(err.contains("failed to parse fixture"), "{err}");
+    assert!(err.contains("fixtures/"), "{err}");
+    assert!(err.contains(two_path.file_name().unwrap().to_str().unwrap()), "{err}");
+    assert_eq!(server.request_count(), before);
+}
+
+#[test]
+fn record_and_replay_reject_duplicate_fixture_keys() {
+    let dir = TestDir::new("fixture-duplicates");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "dup.http",
+        &format!(
+            "# @name dup\nGET {base}/status/200\n###\n# @name dup\nGET {base}/status/201\n"
+        ),
+    );
+    fs::create_dir_all(dir.path().join("fixtures")).unwrap();
+    for (label, args) in [
+        ("record", ["run", "dup.http", "--record", "recorded"]),
+        ("replay", ["run", "dup.http", "--replay", "fixtures"]),
+    ] {
+        let out = suzi(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{label}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("duplicate fixture key"), "{label}: {err}");
+        assert!(err.contains("dup.http"), "{label}: {err}");
+        assert!(err.contains("dup"), "{label}: {err}");
+        assert_eq!(server.request_count(), 0, "{label}: sent HTTP");
+    }
+}
+
+#[test]
+fn fixture_flag_conflicts_and_directory_errors_exit_2() {
+    let dir = TestDir::new("fixture-conflicts");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "ok.http",
+        &format!("# @name ping\nGET {base}/status/200\n"),
+    );
+    dir.write("notdir", "x");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--record", "a", "--replay", "b", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("--record") && err.contains("--replay"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--replay", "a", "--dry-run"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("--replay") && err.contains("--dry-run"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--replay", "missing", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("fixture directory not found"), "{err}");
+    assert!(err.contains("missing"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--replay", "notdir", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("fixture directory is not a directory"), "{err}");
+    assert!(err.contains("notdir"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--record", "notdir", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("failed to create fixture directory"), "{err}");
+    assert!(err.contains("notdir"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 1);
+    let fixture_dir = dir.path().join("fixtures");
+    let fixture_path = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(&fixture_path).unwrap();
+    fs::create_dir(&fixture_path).unwrap();
+    let out = suzi(
+        dir.path(),
+        &["run", "ok.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("failed to write fixture"), "{err}");
+    assert!(
+        err.contains(fixture_path.file_name().unwrap().to_str().unwrap()),
+        "{err}"
+    );
+    assert_eq!(server.request_count(), 2);
+    assert_eq!(fs::read_dir(&fixture_dir).unwrap().count(), 1);
+}
+
+#[test]
+fn replay_skips_oauth_token_acquisition_and_records_only_target_responses() {
+    let dir = TestDir::new("replay-oauth");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "oauth-replay-secret-3d1c";
+    let token = "oauth-bearer-token-7c3d";
+    dir.write(
+        "oauth.http",
+        &format!(
+            "\
+@base = {base}
+# @name protected
+# @oauth client_credentials {{{{base}}}}/oauth/token client_id=client client_secret={{{{secret:oauth_replay_secret}}}}
+# @assert status == 200
+# @assert header x-oauth-seen contains Bearer
+# @assert jsonpath $.data.id == u1
+GET {{{{base}}}}/oauth/protected?n=1
+"
+        ),
+    );
+    let record_args = ["run", "oauth.http", "--record", "fixtures", "--json"];
+    let out = suzi_with_env(
+        dir.path(),
+        &record_args,
+        &[("SUZI_SECRET_OAUTH_REPLAY_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains(secret));
+    assert!(!stdout(&out).contains(token));
+    assert!(!stderr(&out).contains(secret));
+    assert!(!stderr(&out).contains(token));
+
+    let fixture_dir = dir.path().join("fixtures");
+    let fixtures: Vec<_> = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(fixtures.len(), 1);
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    assert_eq!(value["name"], "protected");
+    assert_eq!(value["method"], "GET");
+    assert_eq!(value["status"], 200);
+    assert!(value["headers"]["x-oauth-seen"].as_str().unwrap().contains(token));
+    assert!(value["body"].as_str().unwrap().contains(token));
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.iter().filter(|r| r.target == "/oauth/token").count(),
+        1
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.target.starts_with("/oauth/protected"))
+            .count(),
+        1
+    );
+    let recorded = server.request_count();
+
+    let replay_args = ["run", "oauth.http", "--replay", "fixtures", "--json"];
+    let out = suzi_with_env(
+        dir.path(),
+        &replay_args,
+        &[("SUZI_SECRET_OAUTH_REPLAY_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), recorded);
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains(token), "{text}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(!err.contains(token), "{err}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    let result = &doc["results"][0];
+    assert_eq!(result["name"], "protected");
+    assert_eq!(result["status"], 200);
+    assert_eq!(result["duration_ms"], 0);
+    assert!(result["assertions"].as_array().unwrap().iter().all(|a| a["passed"] == true));
+    assert!(
+        result["response"]["headers"]["x-oauth-seen"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer ***")
+    );
+    assert!(result["response"]["body"].as_str().unwrap().contains("Bearer ***"));
+
+    drop(server);
+    let out = suzi_with_env(
+        dir.path(),
+        &replay_args,
+        &[("SUZI_SECRET_OAUTH_REPLAY_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
+    assert!(!stdout(&out).contains(token));
+}

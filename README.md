@@ -32,6 +32,10 @@ suzi run api.http --env-file .env.local
 
 # Trust a custom PEM CA bundle for HTTPS (e.g. a local dev server)
 suzi run api.http --cacert ca.pem
+
+# Record completed responses as fixtures, then replay offline
+suzi run api.http --record fixtures
+suzi run api.http --replay fixtures
 ```
 
 Example `api.http`:
@@ -60,7 +64,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
@@ -75,6 +79,8 @@ suzi mcp
 - `--timeout <secs>`: request timeout, default 30 seconds.
 - `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
 - `--env-file <path>`: load a dotenv-style file into a per-run map without modifying the process environment. Blank lines and full-line `#` comments are ignored; an optional leading `export ` is allowed; keys must match `[A-Za-z_][A-Za-z0-9_]*`; `=` is required. Single-quoted values are literal; double-quoted values support `\n`, `\r`, `\t`, `\"`, and `\\`; unquoted values are trimmed; `KEY=` is allowed; duplicate keys last wins; only trailing whitespace is allowed after a closing quote. Malformed files report `path:line: message`, missing/unreadable files report `failed to read env file`, and both are config errors (exit 2) before any request is sent. Plain-variable precedence: captures > file `@name` vars > process environment > env-file. Secret precedence: process env `SUZI_SECRET_<NAME>` > env-file `SUZI_SECRET_<NAME>` > local store. Env-file `SUZI_SECRET_<NAME>` values are treated as known secrets and redacted; other env-file values are plain variables and are not redacted.
+- `--record <dir>`: run live requests normally and, after the run, save each completed response (including responses whose assertions or captures failed) as a JSON fixture under `<dir>`, creating the directory if needed. Fixtures are written atomically (temp file + rename); duplicate fixture keys or directory/write errors are config errors (exit 2). With `--dry-run`, no requests are sent and no fixtures are written. Conflicting flags (`--record` with `--replay`) exit `2`.
+- `--replay <dir>`: skip network calls entirely and evaluate saved fixtures from `<dir>`, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. A missing or malformed fixture is a per-request error naming the fixture path (exit `1`); other requests still run unless `--fail-fast` stops the run. Replay skips OAuth token acquisition and evaluates only saved target responses. `--replay` with `--dry-run` or `--record` exits `2`.
 - `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
 - `suzi secret rm NAME`: removes the named secret from the local store (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`).
 - `--json`: one JSON document on stdout:
@@ -130,8 +136,29 @@ GET {{base}}/oauth/protected
 - Tokens are cached for the run by resolved `(token-url, client_id, scope)`, so repeated requests with the same key make one token call. Tokens are not refreshed on expiry within a run.
 - The resolved client secret and the acquired token are known values and are redacted (`***`) from all output, headers, response bodies, and errors.
 - `--dry-run` skips token acquisition and does not add an automatic `Authorization` header (explicit headers are kept as written).
-- Replay against saved fixtures (when fixture support exists) will likewise skip token acquisition and store only the target response.
+- `--record <dir>` saves only completed target responses (never OAuth token responses); `--replay <dir>` skips token acquisition and evaluates saved target responses offline.
 - Out of scope: authorization-code, refresh-token, and PKCE flows.
+
+## Record and replay fixtures
+
+`--record <dir>` saves each completed HTTP response after a live run as a deterministic JSON fixture under `<dir>`; `--replay <dir>` loads those fixtures by request file display path + request name and evaluates them without network calls. Fixture files use deterministic, safe filenames derived from the request key (no path separators or `..`), and are written with a temp file + rename. A fixture contains:
+
+```json
+{
+  "file": "api.http",
+  "name": "login",
+  "method": "POST",
+  "url": "http://localhost:3000/auth/login",
+  "status": 200,
+  "headers": {"content-type": "application/json"},
+  "body": "{\"token\":\"...\"}"
+}
+```
+
+- The fixture key is `(file, name)` where `file` is the request file display path passed to `run` and `name` is the request name (`# @name` or default `<file-stem>#<n>`). Duplicate keys in the selected requests are a config error (exit `2`) for both record and replay before any request runs.
+- Record writes fixtures only after the live run finishes. Requests that fail before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Record directory creation, write, and rename errors are config errors (exit `2`).
+- Replay resolves variables/secrets and runs assertions, captures, cookie handling, and response credential scanning against the saved status, headers, and body. It sends no HTTP and skips OAuth token acquisition. Missing or malformed fixture files are per-request failures naming the fixture path (exit `1`); other requests still run unless `--fail-fast`. Conflicting flags (`--record` + `--replay`, or `--replay` + `--dry-run`) are usage/config errors (exit `2`).
+- **Fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or other sensitive response content.** Do not commit, publish, or paste fixtures from production or authenticated runs; handle and delete them like secret material. Normal `suzi` human/JSON/JUnit output still applies known-value redaction when replaying.
 
 ## Secrets and redaction
 
@@ -156,6 +183,5 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 ## Ideas (not in v1)
 
 - OAuth flows beyond client_credentials (authorization code, refresh tokens, PKCE)
-- Mocking / saved response fixtures
 - GUI
 - Entropy- or base64-based credential scanning beyond the listed response heuristics
