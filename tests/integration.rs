@@ -246,6 +246,39 @@ fn route(req: &Recorded) -> Response {
                 }
             }
         }
+        "/credscan" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Authorization".into(), "Bearer header-bearer-token-9a1b".into()),
+                (
+                    "Proxy-Authorization".into(),
+                    "Basic proxy-basic-secret-9a1b".into(),
+                ),
+                (
+                    "Set-Cookie".into(),
+                    "sid=cookie-scan-secret-9a1b; Path=/; HttpOnly".into(),
+                ),
+                ("X-Api-Key".into(), "header-api-key-9a1b".into()),
+                ("X-Auth-Token".into(), "header-auth-token-9a1b".into()),
+            ],
+            body: r#"{"access_token":"json-access-token-9a1b","github":"ghp_abcdefghijklmnopqrstuvwxyz1234567890","jwt":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U","bearer":"Bearer body-bearer-token-9a1b","form":"token=form-token-9a1b&api_key=form-api-key-9a1b","note":"ordinary words"}"#
+                .as_bytes()
+                .to_vec(),
+        },
+        "/credscan-form" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+                ("X-Form-Token".into(), "form-body-token-9a1b".into()),
+                ("X-Echo-Form".into(), "form-body-token-9a1b".into()),
+            ],
+            body: b"token=form-body-token-9a1b&password=form-body-password-9a1b".to_vec(),
+        },
+        "/credscan-safe" => json_response(
+            200,
+            r#"{"note":"ordinary words","token":"abc","password":"12345","cred":"raw-unknown-secret-999"}"#,
+        ),
         "/header-echo" => Response {
             status: 200,
             headers: vec![
@@ -1890,6 +1923,160 @@ fn junit_not_written_on_run_error() {
     assert_eq!(out.status.code(), Some(2));
     assert!(!dir.path().join("report.xml").exists());
     assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn response_scan_redacts_unknown_credentials_and_preserves_raw_captures() {
+    let dir = TestDir::new("credscan");
+    let server = TestServer::start();
+    dir.write(
+        "credscan.http",
+        &format!(
+            "\
+# @name scan
+# @assert status == 200
+# @assert jsonpath $.access_token == json-access-token-9a1b
+# @assert jsonpath $.access_token == mismatch
+# @assert jsonpath $.github == mismatch
+# @assert jsonpath $.jwt == mismatch
+# @assert jsonpath $.bearer == mismatch
+# @assert jsonpath $.form == mismatch
+# @assert header x-api-key == mismatch
+# @assert header x-auth-token == mismatch
+# @assert header authorization == mismatch
+# @assert header proxy-authorization == mismatch
+# @assert header set-cookie == mismatch
+# @capture token = jsonpath $.access_token
+GET {base}/credscan
+
+###
+# @name form
+# @assert status == 200
+# @assert header x-echo-form == mismatch
+# @capture form_token = header x-form-token
+GET {base}/credscan-form
+
+###
+# @name replay
+# @assert status == 200
+# @assert jsonpath $.auth == Bearer json-access-token-9a1b
+GET {base}/redact-echo?token={{{{token}}}}&form={{{{form_token}}}}
+Authorization: Bearer {{{{token}}}}
+X-Custom: {{{{form_token}}}}
+",
+            base = server.base()
+        ),
+    );
+    let secrets = [
+        "json-access-token-9a1b",
+        "ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "body-bearer-token-9a1b",
+        "form-token-9a1b",
+        "form-api-key-9a1b",
+        "header-bearer-token-9a1b",
+        "proxy-basic-secret-9a1b",
+        "cookie-scan-secret-9a1b",
+        "header-api-key-9a1b",
+        "header-auth-token-9a1b",
+        "form-body-token-9a1b",
+        "form-body-password-9a1b",
+    ];
+
+    let out = suzi(
+        dir.path(),
+        &["run", "credscan.http", "--junit", "report.xml"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    let err = stderr(&out);
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    for secret in secrets {
+        assert!(!human.contains(secret), "human leaked {secret}: {human}");
+        assert!(!err.contains(secret), "stderr leaked {secret}: {err}");
+        assert!(!xml.contains(secret), "junit leaked {secret}: {xml}");
+    }
+    assert!(human.contains("(actual: ***)"), "{human}");
+    assert!(human.contains("(actual: Bearer ***)"), "{human}");
+    assert!(xml.contains("assertion failed: header x-api-key == mismatch (actual: ***)"), "{xml}");
+    assert!(xml.contains("actual: Bearer ***"), "{xml}");
+
+    let out = suzi(dir.path(), &["run", "credscan.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let rendered = stdout(&out);
+    for secret in secrets {
+        assert!(!rendered.contains(secret), "json leaked {secret}: {rendered}");
+    }
+    let doc = json(&out);
+    let scan = &doc["results"][0];
+    let body = scan["response"]["body"].as_str().unwrap();
+    assert!(body.contains("\"access_token\":\"***\""), "{body}");
+    assert!(body.contains("\"github\":\"***\""), "{body}");
+    assert!(body.contains("\"jwt\":\"***\""), "{body}");
+    assert!(body.contains("\"bearer\":\"Bearer ***\""), "{body}");
+    assert!(body.contains("\"form\":\"token=***&api_key=***\""), "{body}");
+    let headers = &scan["response"]["headers"];
+    assert_eq!(headers["authorization"], "Bearer ***");
+    assert_eq!(headers["proxy-authorization"], "Basic ***");
+    assert_eq!(headers["set-cookie"], "sid=***; Path=/; HttpOnly");
+    assert_eq!(headers["x-api-key"], "***");
+    assert_eq!(headers["x-auth-token"], "***");
+    assert_eq!(scan["assertions"][0]["passed"], true);
+    assert_eq!(scan["assertions"][0]["actual"], "200");
+    assert_eq!(scan["assertions"][1]["passed"], true);
+    assert_eq!(scan["assertions"][1]["actual"], "***");
+    assert_eq!(scan["assertions"][2]["passed"], false);
+    assert_eq!(scan["assertions"][2]["actual"], "***");
+
+    let form = &doc["results"][1];
+    assert_eq!(
+        form["response"]["body"],
+        "token=***&password=***"
+    );
+    assert_eq!(form["response"]["headers"]["x-echo-form"], "***");
+    assert_eq!(form["assertions"][1]["actual"], "***");
+
+    let replay = &doc["results"][2];
+    assert_eq!(replay["assertions"][1]["passed"], true);
+    assert_eq!(replay["assertions"][1]["actual"], "Bearer ***");
+    let replay_url = replay["url"].as_str().unwrap();
+    assert!(replay_url.contains("token=***"), "{replay_url}");
+    assert!(replay_url.contains("form=***"), "{replay_url}");
+    let replay_body = replay["response"]["body"].as_str().unwrap();
+    assert!(replay_body.contains("\"auth\":\"Bearer ***\""), "{replay_body}");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 6);
+    let last = recorded.last().unwrap();
+    assert!(last.target.contains("token=json-access-token-9a1b"), "{}", last.target);
+    assert!(last.target.contains("form=form-body-token-9a1b"), "{}", last.target);
+    assert_eq!(
+        last.headers.get("authorization").map(String::as_str),
+        Some("Bearer json-access-token-9a1b")
+    );
+    assert_eq!(
+        last.headers.get("x-custom").map(String::as_str),
+        Some("form-body-token-9a1b")
+    );
+}
+
+#[test]
+fn response_scan_does_not_over_redact_short_or_unrelated_values() {
+    let dir = TestDir::new("credscansafe");
+    let server = TestServer::start();
+    dir.write(
+        "safe.http",
+        &format!("# @name safe\n# @assert status == 200\nGET {}/credscan-safe\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "safe.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let rendered = stdout(&out);
+    assert!(!rendered.contains("***"), "{rendered}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["body"],
+        r#"{"note":"ordinary words","token":"abc","password":"12345","cred":"raw-unknown-secret-999"}"#
+    );
 }
 
 #[test]

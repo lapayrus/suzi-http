@@ -95,7 +95,11 @@ See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive refer
 - Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it. `suzi secret rm NAME` rewrites the store atomically without that entry (or does nothing if it is absent).
 - Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > local store > missing.
 - Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages. Cookie values received via `Set-Cookie` and explicit request `Cookie` headers are also known values and are redacted everywhere, including response headers/bodies and dry-run request headers.
-- **Limit:** response bodies are not scanned for unknown credentials or sensitive content that was never resolved as a secret or captured during the run. Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.
+- **Response scanning:** after every HTTP response, the response body and sensitive response headers are scanned for credential-like values and added to the run's known values before human, JSON, error, and JUnit rendering. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and remain redacted in output.
+  - Sensitive headers (case-insensitive): `authorization` and `proxy-authorization` (the credential after the scheme), `set-cookie` (cookie values), `x-api-key`, and `x-auth-token`.
+  - Body patterns: `Bearer <token>` values of at least 8 characters; GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`); AWS access key IDs (`AKIA`/`ASIA` + 16 uppercase alphanumerics); Slack tokens (`xox[baprs]-...`); JWTs (`eyJ...` with three dot-separated segments); JSON string values under sensitive keys (case-insensitive `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, and `token`); and form `key=value` pairs for those same keys (with percent-decoded values also added).
+  - Empty values, values shorter than 6 characters for the generic JSON/form/header values, values with no ASCII alphanumeric, and `***` are ignored so ordinary short words are not redacted.
+- **Limit:** only the heuristics above are scanned; there is no entropy or arbitrary base64 scanning, and non-JSON response bodies are checked only for the token patterns and form pairs (JSON key walking requires a valid JSON body). Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.
 
 ## MCP server
 
@@ -113,4 +117,4 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 - GraphQL support
 - Mocking / saved response fixtures
 - GUI
-- Response-body secret scanning for unknown credentials
+- Entropy- or base64-based credential scanning beyond the listed response heuristics
