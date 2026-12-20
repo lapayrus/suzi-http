@@ -21,11 +21,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 struct ServerConfig {
     path: PathBuf,
     root: PathBuf,
+    port: u16,
 }
 
 struct Request {
     method: String,
     target: String,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -97,6 +99,7 @@ pub fn serve(path: &str, port: u16) -> i32 {
     let config = ServerConfig {
         path: PathBuf::from(path),
         root,
+        port: local_addr.port(),
     };
     for incoming in listener.incoming() {
         match incoming {
@@ -123,9 +126,14 @@ fn handle_connection(stream: &mut TcpStream, config: &ServerConfig) -> std::io::
             return Ok(());
         }
     };
+    if let Err(response) = validate_host_and_origin(&request.headers, config.port) {
+        write_response(stream, &response)?;
+        return Ok(());
+    }
     let response = route_request(
         &request.method,
         &request.target,
+        &request.headers,
         &request.body,
         &config.path,
         &config.root,
@@ -193,8 +201,42 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse>
     Ok(Some(Request {
         method,
         target,
+        headers,
         body,
     }))
+}
+
+fn validate_host_and_origin(
+    headers: &BTreeMap<String, String>,
+    port: u16,
+) -> Result<(), HttpResponse> {
+    let host = headers
+        .get("host")
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    if !allowed_hosts.contains(&host) {
+        return Err(HttpResponse::error(403, "forbidden host"));
+    }
+    if let Some(origin) = headers.get("origin") {
+        let origin = origin.to_ascii_lowercase();
+        let allowed_origins = [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+        ];
+        if !allowed_origins.contains(&origin) {
+            return Err(HttpResponse::error(403, "forbidden origin"));
+        }
+    }
+    Ok(())
+}
+
+fn is_json_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .map(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+        .unwrap_or(false)
 }
 
 fn parse_head(head: &str) -> Result<(String, String, BTreeMap<String, String>), String> {
@@ -208,7 +250,7 @@ fn parse_head(head: &str) -> Result<(String, String, BTreeMap<String, String>), 
     if !version.starts_with("HTTP/1.") || target.is_empty() {
         return Err("malformed request line".to_string());
     }
-    let mut headers = BTreeMap::new();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -220,7 +262,17 @@ fn parse_head(head: &str) -> Result<(String, String, BTreeMap<String, String>), 
         if !is_header_name(name) {
             return Err("malformed header name".to_string());
         }
-        headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+        let key = name.to_ascii_lowercase();
+        let value = value.trim().to_string();
+        match headers.get_mut(&key) {
+            Some(existing) if matches!(key.as_str(), "host" | "origin" | "content-type") => {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            }
+            _ => {
+                headers.insert(key, value);
+            }
+        }
     }
     Ok((method.to_string(), target.to_string(), headers))
 }
@@ -257,6 +309,7 @@ fn parse_run_body(body: &[u8]) -> Result<bool, String> {
 fn route_request(
     method: &str,
     target: &str,
+    headers: &BTreeMap<String, String>,
     body: &[u8],
     path: &Path,
     root: &Path,
@@ -282,6 +335,10 @@ fn route_request(
         "/api/run" => {
             if method != "POST" {
                 return HttpResponse::method_not_allowed("POST");
+            }
+            let content_type = headers.get("content-type").map(String::as_str).unwrap_or("");
+            if !is_json_content_type(content_type) {
+                return HttpResponse::error(415, "content type must be application/json");
             }
             let dry_run = match parse_run_body(body) {
                 Ok(dry_run) => dry_run,
@@ -317,9 +374,11 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Content Too Large",
+        415 => "Unsupported Media Type",
         500 => "Internal Server Error",
         _ => "Error",
     }
@@ -352,6 +411,10 @@ fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> std::io::R
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    fn json_headers() -> BTreeMap<String, String> {
+        BTreeMap::from([("content-type".to_string(), "application/json".to_string())])
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("suzi-ui-test-{}-{label}", std::process::id()));
@@ -390,6 +453,86 @@ mod tests {
         assert!(parse_run_body(br#"{"dry_run": null}"#).is_err());
         assert!(parse_run_body(b"{bad").is_err());
         assert!(parse_run_body(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn validate_host_and_origin_enforces_loopback_and_port() {
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<BTreeMap<String, String>>()
+        };
+        for host in ["127.0.0.1:8080", "localhost:8080", "LOCALHOST:8080"] {
+            assert!(validate_host_and_origin(&headers(&[("host", host)]), 8080).is_ok());
+        }
+        for host in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1:8081",
+            "localhost:8080.",
+            "localhost.:8080",
+            "example.com:8080",
+            "127.0.0.2:8080",
+        ] {
+            let response = validate_host_and_origin(&headers(&[("host", host)]), 8080).unwrap_err();
+            assert_eq!(response.status, 403, "host: {host}");
+            assert_eq!(response.content_type, "application/json");
+        }
+        let response = validate_host_and_origin(&headers(&[]), 8080).unwrap_err();
+        assert_eq!(response.status, 403, "missing host");
+
+        for origin in ["http://127.0.0.1:8080", "http://localhost:8080"] {
+            let map = headers(&[("host", "127.0.0.1:8080"), ("origin", origin)]);
+            assert!(validate_host_and_origin(&map, 8080).is_ok());
+        }
+        for origin in [
+            "null",
+            "http://127.0.0.1:8081",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.1:8080/",
+            "http://localhost:8080/path",
+            "http://example.com:8080",
+            "http://127.0.0.1:8080.evil",
+        ] {
+            let map = headers(&[("host", "127.0.0.1:8080"), ("origin", origin)]);
+            let response = validate_host_and_origin(&map, 8080).unwrap_err();
+            assert_eq!(response.status, 403, "origin: {origin}");
+            assert_eq!(response.content_type, "application/json");
+        }
+    }
+
+    #[test]
+    fn json_content_type_ignores_parameters_and_case() {
+        for value in [
+            "application/json",
+            "Application/JSON",
+            " application/json ; charset=utf-8",
+            "application/json;charset=UTF-8",
+        ] {
+            assert!(is_json_content_type(value), "value: {value}");
+        }
+        for value in ["", "text/plain", "application/jsonx", "application/x-www-form-urlencoded"] {
+            assert!(!is_json_content_type(value), "value: {value}");
+        }
+
+        let dir = temp_dir("contenttype");
+        let missing = dir.join("missing");
+        let mut headers = BTreeMap::new();
+        let response = route_request("POST", "/api/run", &headers, b"", &missing, &dir);
+        assert_eq!(response.status, 415);
+        headers.insert("content-type".to_string(), "text/plain".to_string());
+        let response = route_request("POST", "/api/run", &headers, b"", &missing, &dir);
+        assert_eq!(response.status, 415);
+        headers.insert(
+            "content-type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        );
+        let response = route_request("POST", "/api/run", &headers, b"", &missing, &dir);
+        assert_eq!(response.status, 404);
+        let response = route_request("GET", "/api/run", &BTreeMap::new(), b"", &missing, &dir);
+        assert_eq!(response.status, 405);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -449,35 +592,35 @@ mod tests {
         let dir = temp_dir("errors");
         let missing = dir.join("missing");
 
-        let response = route_request("GET", "/", b"", &missing, &dir);
+        let response = route_request("GET", "/", &BTreeMap::new(), b"", &missing, &dir);
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "text/html; charset=utf-8");
         assert!(response.body.contains("Dry-run"));
 
-        let response = route_request("POST", "/", b"", &missing, &dir);
+        let response = route_request("POST", "/", &BTreeMap::new(), b"", &missing, &dir);
         assert_eq!(response.status, 405);
         assert_eq!(response.allow, Some("GET"));
 
-        let response = route_request("GET", "/api/run", b"", &missing, &dir);
+        let response = route_request("GET", "/api/run", &BTreeMap::new(), b"", &missing, &dir);
         assert_eq!(response.status, 405);
         assert_eq!(response.allow, Some("POST"));
 
-        let response = route_request("GET", "/api/requests", b"", &missing, &dir);
+        let response = route_request("GET", "/api/requests", &BTreeMap::new(), b"", &missing, &dir);
         assert_eq!(response.status, 404);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert!(parsed["error"].as_str().unwrap().contains("path not found"));
 
-        let response = route_request("POST", "/api/run", b"{bad", &missing, &dir);
+        let response = route_request("POST", "/api/run", &json_headers(), b"{bad", &missing, &dir);
         assert_eq!(response.status, 400);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert!(parsed["error"].is_string());
 
-        let response = route_request("POST", "/api/run", br#"{"dry_run":true}"#, &missing, &dir);
+        let response = route_request("POST", "/api/run", &json_headers(), br#"{"dry_run":true}"#, &missing, &dir);
         assert_eq!(response.status, 404);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert!(parsed["error"].as_str().unwrap().contains("path not found"));
 
-        let response = route_request("GET", "/nope", b"", &missing, &dir);
+        let response = route_request("GET", "/nope", &BTreeMap::new(), b"", &missing, &dir);
         assert_eq!(response.status, 404);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(parsed, json!({"error": "not found"}));
@@ -494,7 +637,7 @@ mod tests {
         )
         .unwrap();
 
-        let response = route_request("GET", "/api/requests?path=/ignored", b"", &dir, &dir);
+        let response = route_request("GET", "/api/requests?path=/ignored", &BTreeMap::new(), b"", &dir, &dir);
         assert_eq!(response.status, 200);
         let listed: Value = serde_json::from_str(&response.body).unwrap();
         let items = listed.as_array().unwrap();
@@ -504,7 +647,7 @@ mod tests {
         assert_eq!(items[1]["name"], "secret");
         assert_eq!(items[1]["url"], "https://example.invalid/secret?t=***");
 
-        let response = route_request("POST", "/api/run", br#"{"dry_run":true}"#, &dir, &dir);
+        let response = route_request("POST", "/api/run", &json_headers(), br#"{"dry_run":true}"#, &dir, &dir);
         assert_eq!(response.status, 200);
         let run: Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(run["summary"]["total"], 2);
