@@ -1103,6 +1103,75 @@ fn parse_error_anywhere_exit_2_zero_requests() {
 }
 
 #[test]
+fn invalid_header_or_method_parse_errors_exit_2_zero_requests_live_and_dry_run() {
+    let dir = TestDir::new("parsevalidation");
+    let server = TestServer::start();
+    dir.write(
+        "a-good.http",
+        &format!("GET {}/status/200\n", server.base()),
+    );
+    let bad_cases = [
+        (
+            "invalid header name",
+            format!("GET {}/header-echo\nBad Name: x\n", server.base()),
+            2,
+        ),
+        (
+            "control header value",
+            format!("GET {}/header-echo\nX-Bad: a\u{1}b\n", server.base()),
+            2,
+        ),
+        (
+            "non-ascii header value",
+            format!("GET {}/header-echo\nX-Bad: caf\u{e9}\n", server.base()),
+            2,
+        ),
+        (
+            "lowercase method",
+            format!("get {}/header-echo\n", server.base()),
+            1,
+        ),
+    ];
+    for (label, bad, line) in bad_cases {
+        dir.write("z-bad.http", &bad);
+        for args in [vec!["run", "."], vec!["run", ".", "--dry-run"]] {
+            let out = suzi(dir.path(), &args);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{label} {args:?}: stderr: {}",
+                stderr(&out)
+            );
+            assert_eq!(stdout(&out), "", "{label} {args:?}");
+            let err = stderr(&out);
+            assert!(err.contains(&format!("z-bad.http:{line}:")), "{label}: {err}");
+            assert_eq!(server.request_count(), 0, "{label} {args:?}");
+        }
+    }
+}
+
+#[test]
+fn token_method_m_search_runs_and_sends() {
+    let dir = TestDir::new("msearch");
+    let server = TestServer::start();
+    dir.write(
+        "msearch.http",
+        &format!(
+            "# @name search\n# @assert status == 200\nM-SEARCH {}/header-echo\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "msearch.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["method"], "M-SEARCH");
+    assert_eq!(doc["results"][0]["status"], 200);
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].method, "M-SEARCH");
+}
+
+#[test]
 fn fail_fast_stops_after_first_failure() {
     let dir = TestDir::new("failfast");
     let server = TestServer::start();

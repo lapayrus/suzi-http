@@ -259,6 +259,15 @@ fn parse_segment(
         if header_name.is_empty() {
             return Err((line_no, "malformed header: empty header name".to_string()));
         }
+        if !is_valid_header_name(header_name) {
+            return Err((line_no, "malformed header: invalid header name".to_string()));
+        }
+        if !header_value
+            .bytes()
+            .all(|b| b == b'\t' || (32..=126).contains(&b))
+        {
+            return Err((line_no, "malformed header: invalid header value".to_string()));
+        }
         headers.push((header_name.to_string(), header_value.trim().to_string()));
     }
 
@@ -308,7 +317,7 @@ fn parse_request_line(line: &str) -> Option<(&str, &str)> {
     if parts.next().is_some() {
         return None;
     }
-    if method.is_empty() || !method.chars().all(|c| c.is_ascii_uppercase()) {
+    if !is_valid_header_name(method) || method.bytes().any(|b| b.is_ascii_lowercase()) {
         return None;
     }
     Some((method, url))
@@ -709,6 +718,54 @@ GET https://x
 
         let err = parse_str("bad.http", "GET https://x\nNot-A-Header\n").unwrap_err();
         assert!(err.to_string().starts_with("bad.http:2: malformed header"));
+    }
+
+    #[test]
+    fn token_methods_like_m_search_parse_and_lowercase_methods_rejected() {
+        let file = parse_str("msearch.http", "M-SEARCH https://a.example/x\n").unwrap();
+        assert_eq!(file.requests[0].method, "M-SEARCH");
+
+        for src in [
+            "get https://x\n",
+            "Get https://x\n",
+            "M-SEARCH/1 https://x\n",
+            "M SEARCH https://x\n",
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "bad.http:1: malformed request line: expected uppercase METHOD and URL",
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_headers_validate_name_token_and_value_bytes() {
+        let file = parse_str("ok.http", "GET https://x\nX-Custom: a\tb\nEmpty:\n").unwrap();
+        assert_eq!(
+            file.requests[0].headers,
+            vec![
+                ("X-Custom".to_string(), "a\tb".to_string()),
+                ("Empty".to_string(), "".to_string()),
+            ]
+        );
+
+        let err = parse_str("bad.http", "GET https://x\nBad Name: x\n").unwrap_err();
+        assert_eq!(err.line, 2);
+        assert_eq!(err.to_string(), "bad.http:2: malformed header: invalid header name");
+
+        for src in [
+            "GET https://x\nX-Bad: a\x01b\n",
+            "GET https://x\nX-Bad: a\x01\n",
+            "GET https://x\nX-Bad: a\u{b}\n",
+            "GET https://x\nX-Bad: caf\u{e9}\n",
+            "GET https://x\nX-Bad: \u{a0}lead\n",
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, 2);
+            assert_eq!(err.to_string(), "bad.http:2: malformed header: invalid header value");
+        }
     }
 
     #[test]
