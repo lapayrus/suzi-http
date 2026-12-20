@@ -175,6 +175,12 @@ fn route(req: &Recorded) -> Response {
             body: "x".repeat(5000).into_bytes(),
         },
         "/unknown" => json_response(200, r#"{"cred":"raw-unknown-secret-999"}"#),
+        "/redact-alt" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: br#"{"slash":"abc\/def","uni":"p\u00e4ss","tag":"a\u003cb\u0026c","lower":"abc%2fdef","urllower":"p%c3%a4ss"}"#
+                .to_vec(),
+        },
         _ if path.starts_with("/redact-echo") => {
             let custom = req.headers.get("x-custom").cloned().unwrap_or_default();
             let body = serde_json::json!({
@@ -628,6 +634,64 @@ X-Custom: {{{{secret:tricky}}}}
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_no_tricky_leak(&stdout(&out), &stderr(&out), "echo run human");
+}
+
+#[test]
+fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
+    let dir = TestDir::new("altescapes");
+    let server = TestServer::start();
+    let slash = "abc/def";
+    let uni = "päss";
+    let tag = "a<b&c";
+    let leaks = [
+        slash,
+        "abc\\/def",
+        uni,
+        "p\\u00e4ss",
+        tag,
+        "a\\u003cb\\u0026c",
+        "abc%2fdef",
+        "p%c3%a4ss",
+    ];
+    dir.write(
+        "alt.http",
+        &format!(
+            "\
+# @name alt
+# @assert status == 200
+POST {}/redact-alt
+Content-Type: application/json
+
+{{\"a\":\"{{{{secret:it_slash}}}}\",\"u\":\"{{{{secret:it_uni}}}}\",\"t\":\"{{{{secret:it_tag}}}}\"}}
+",
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "alt.http", "--json"],
+        &[
+            ("SUZI_SECRET_IT_SLASH", slash),
+            ("SUZI_SECRET_IT_UNI", uni),
+            ("SUZI_SECRET_IT_TAG", tag),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let stdout_text = stdout(&out);
+    let stderr_text = stderr(&out);
+    for leak in leaks {
+        assert!(
+            !stdout_text.contains(leak) && !stderr_text.contains(leak),
+            "stdout/stderr leaked {leak:?}: stdout={stdout_text:?} stderr={stderr_text:?}"
+        );
+    }
+    let value = json(&out);
+    let body = value["results"][0]["response"]["body"].as_str().unwrap();
+    for leak in leaks {
+        assert!(!body.contains(leak), "response body leaked {leak:?}: {body}");
+    }
+    assert_eq!(body.matches("***").count(), 5, "body: {body}");
+    assert_eq!(server.request_count(), 1);
 }
 
 #[test]

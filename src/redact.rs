@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, skipping empty values.
@@ -49,9 +50,9 @@ enum PercentMode {
     Path,
 }
 
-fn add_variant(out: &mut Vec<String>, value: String) {
-    if !value.is_empty() && !out.contains(&value) {
-        out.push(value);
+fn add_variant(out: &mut BTreeSet<String>, value: String) {
+    if !value.is_empty() {
+        out.insert(value);
     }
 }
 
@@ -65,6 +66,62 @@ fn json_escaped(value: &str) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| value.to_string())
+}
+
+fn json_escape_variant(
+    value: &str,
+    escape_slash: bool,
+    escape_non_ascii: bool,
+    escape_tags: bool,
+) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '/' if escape_slash => out.push_str("\\/"),
+            '<' | '>' | '&' if escape_tags => {
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            '\u{2028}' | '\u{2029}' if escape_tags => {
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if escape_non_ascii && !c.is_ascii() => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "\\u{:04x}", unit);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_variants(value: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    out.insert(json_escaped(value));
+    for escape_slash in [false, true] {
+        for escape_non_ascii in [false, true] {
+            for escape_tags in [false, true] {
+                out.insert(json_escape_variant(
+                    value,
+                    escape_slash,
+                    escape_non_ascii,
+                    escape_tags,
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn percent_encode(value: &str, mode: PercentMode) -> String {
@@ -99,21 +156,55 @@ fn percent_encode(value: &str, mode: PercentMode) -> String {
     out
 }
 
-/// Raw value, URL-percent-encoded forms, JSON-string-escaped forms, and combinations,
-/// so a known value is caught however a URL, JSON body, or error echoes it.
-fn redaction_variants(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    add_variant(&mut out, value.to_string());
-    let json = json_escaped(value);
-    add_variant(&mut out, json.clone());
-    for source in [value.to_string(), json] {
+fn lowercase_percent(encoded: &str) -> String {
+    debug_assert!(encoded.is_ascii());
+    let bytes = encoded.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1].to_ascii_lowercase() as char);
+            out.push(bytes[i + 2].to_ascii_lowercase() as char);
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Raw value, URL-percent-encoded forms (either hex case), JSON-string-escaped forms
+/// (including alternate encoder escapes), and combinations, so a known value is caught
+/// however a URL, JSON body, or error echoes it.
+fn redaction_variants(value: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut sources = json_variants(value);
+    sources.insert(value.to_string());
+    for source in &sources {
+        add_variant(&mut out, source.clone());
         for mode in [PercentMode::Full, PercentMode::Query, PercentMode::Path] {
-            let encoded = percent_encode(&source, mode);
-            if encoded == source {
+            let encoded = percent_encode(source, mode);
+            if encoded == source.as_str() {
                 continue;
             }
-            add_variant(&mut out, encoded.clone());
-            add_variant(&mut out, json_escaped(&encoded));
+            let lower = lowercase_percent(&encoded);
+            let forms = if lower == encoded {
+                vec![encoded]
+            } else {
+                vec![encoded, lower]
+            };
+            for form in forms {
+                add_variant(&mut out, form.clone());
+                for json in json_variants(&form) {
+                    add_variant(&mut out, json);
+                }
+            }
         }
     }
     out
@@ -160,6 +251,20 @@ mod tests {
         let apostrophe = Redactor::new(vec!["pass word's".to_string()]);
         assert_eq!(apostrophe.redact("https://x/p/pass%20word's"), "https://x/p/***");
         assert_eq!(apostrophe.redact("https://x/?q=pass%20word%27s"), "https://x/?q=***");
+    }
+
+    #[test]
+    fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
+        let r = Redactor::new(vec![
+            "abc/def".to_string(),
+            "päss".to_string(),
+            "a<b&c".to_string(),
+        ]);
+        assert_eq!(r.redact("{\"t\":\"abc\\/def\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"p\\u00e4ss\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("{\"t\":\"a\\u003cb\\u0026c\"}"), "{\"t\":\"***\"}");
+        assert_eq!(r.redact("?t=abc%2fdef"), "?t=***");
+        assert_eq!(r.redact("?t=p%c3%a4ss"), "?t=***");
     }
 
     #[test]
