@@ -92,7 +92,26 @@ suzi mcp
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials ...`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+
+## OAuth client credentials
+
+Requests that need a client-credentials bearer token can declare it before the request line:
+
+```http
+# @oauth client_credentials {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} scope=read
+GET {{base}}/oauth/protected
+```
+
+- Syntax: `# @oauth client_credentials <token-url> [client_id=<value>] [client_secret=<value>] [scope=<scope>]` (options may appear in any order). `client_id` and `client_secret` are required; unknown or duplicate keys, a missing flow/token URL, an unsupported flow, or a duplicate `@oauth` directive on one request are parse errors (`file:line`, exit `2`).
+- Values support `{{name}}` and `{{secret:NAME}}` placeholders and resolve like other request values.
+- Before the target request is sent, suzi posts `grant_type=client_credentials&client_id=...&client_secret=...[&scope=...]` as `application/x-www-form-urlencoded` to `<token-url>` using the run's `--timeout` and `--cacert` settings. On a non-2xx response, transport error, invalid JSON, or a missing/empty `access_token`, the request fails with a clear error and the target request is not sent (per-request failure, exit `1`); token response bodies are never included in errors or output.
+- Unless the request already has an explicit `Authorization` header (case-insensitive), suzi adds `Authorization: Bearer <token>`. An explicit `Authorization` header skips token acquisition and placeholder resolution for the `@oauth` directive.
+- Tokens are cached for the run by resolved `(token-url, client_id, scope)`, so repeated requests with the same key make one token call. Tokens are not refreshed on expiry within a run.
+- The resolved client secret and the acquired token are known values and are redacted (`***`) from all output, headers, response bodies, and errors.
+- `--dry-run` skips token acquisition and does not add an automatic `Authorization` header (explicit headers are kept as written).
+- Replay against saved fixtures (when fixture support exists) will likewise skip token acquisition and store only the target response.
+- Out of scope: authorization-code, refresh-token, and PKCE flows.
 
 ## Secrets and redaction
 
@@ -116,7 +135,7 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 
 ## Ideas (not in v1)
 
-- OAuth flows
+- OAuth flows beyond client_credentials (authorization code, refresh tokens, PKCE)
 - GraphQL support
 - Mocking / saved response fixtures
 - GUI
