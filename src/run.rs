@@ -134,6 +134,11 @@ pub fn collect_http_files(path: &Path) -> Result<Vec<PathBuf>, RunFailure> {
             ))
         })?;
         files.sort_by_key(|p| normalize_display_path(p));
+        let mut seen = std::collections::HashSet::new();
+        files.retain(|p| {
+            let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            seen.insert(key)
+        });
         if files.is_empty() {
             return Err(RunFailure::Config(format!(
                 "no .http files found in directory `{}`",
@@ -689,6 +694,45 @@ mod tests {
     #[test]
     fn collect_files_and_empty_dir_error() {
         collect_dirs_and_empty();
+    }
+
+    #[test]
+    fn collect_dedupes_symlink_aliases_by_canonical_path() {
+        use std::os::unix::fs::symlink;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("suzi-run-dedupe-test-{pid}"));
+        let outside = std::env::temp_dir().join(format!("suzi-run-dedupe-outside-{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(base.join("a.http"), "GET https://x/a\n").unwrap();
+        fs::write(outside.join("target.http"), "GET https://x/ext\n").unwrap();
+        symlink(base.join("a.http"), base.join("link.http")).unwrap();
+
+        let suffixes = |files: &[PathBuf]| -> Vec<String> {
+            files
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let files = collect_http_files(&base).unwrap();
+        assert_eq!(suffixes(&files), vec!["a.http"]);
+
+        fs::write(base.join("b.http"), "GET https://x/b\n").unwrap();
+        symlink(base.join("a.http"), base.join("0-alias.http")).unwrap();
+        symlink(outside.join("target.http"), base.join("ext-a.http")).unwrap();
+        symlink(outside.join("target.http"), base.join("ext-b.http")).unwrap();
+        let files = collect_http_files(&base).unwrap();
+        assert_eq!(
+            suffixes(&files),
+            vec!["0-alias.http", "b.http", "ext-a.http"]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
