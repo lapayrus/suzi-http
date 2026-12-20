@@ -102,6 +102,8 @@ pub struct RunOptions {
     pub root: PathBuf,
     /// Optional PEM CA certificate bundle trusted for HTTPS requests.
     pub cacert: Option<PathBuf>,
+    /// Optional dotenv-style file supplying plain variables and `SUZI_SECRET_*` values for this run.
+    pub env_file: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -112,6 +114,7 @@ impl RunOptions {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             root,
             cacert: None,
+            env_file: None,
         }
     }
 }
@@ -193,6 +196,16 @@ pub fn run_file_groups(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    let env_file = match &options.env_file {
+        Some(path) => {
+            let display = normalize_display_path(path);
+            let content = fs::read_to_string(path).map_err(|e| {
+                RunFailure::Config(format!("failed to read env file `{display}`: {e}"))
+            })?;
+            crate::vars::parse_env_file(&display, &content).map_err(RunFailure::Config)?
+        }
+        None => BTreeMap::new(),
+    };
     let cacerts = match &options.cacert {
         Some(path) => load_cacerts(path)?,
         None => Vec::new(),
@@ -223,11 +236,11 @@ pub fn run_file_groups(
     for file in &parsed_files {
         for request in &file.requests {
             let result = if options.dry_run {
-                let vars = Vars::new(&captures, &file.file_vars, &store);
+                let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
                 run_dry(file, request, &vars, &mut known_values)
             } else {
                 let resolved = {
-                    let vars = Vars::new(&captures, &file.file_vars, &store);
+                    let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
                     resolve_request(request, &vars, &mut known_values)
                 };
                 match resolved {
