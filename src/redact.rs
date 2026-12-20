@@ -1,212 +1,126 @@
+use regex::Regex;
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, skipping empty values.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    values: Vec<String>,
+    matchers: Vec<Regex>,
 }
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         let unique: BTreeSet<String> = values
             .into_iter()
-            .flat_map(|v| redaction_variants(&v))
             .filter(|v| !v.is_empty())
             .collect();
-        let mut values: Vec<String> = unique.into_iter().collect();
-        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        Self { values }
+        let matchers = unique
+            .into_iter()
+            .map(|v| Regex::new(&format!("^(?:{})", value_pattern(&v))).expect("valid redaction pattern"))
+            .collect();
+        Self { matchers }
     }
 
     pub fn redact(&self, input: &str) -> String {
-        if self.values.is_empty() || input.is_empty() {
+        if self.matchers.is_empty() || input.is_empty() {
             return input.to_string();
         }
         let mut out = String::with_capacity(input.len());
-        let mut rest = input;
-        while !rest.is_empty() {
-            if let Some(v) = self.values.iter().find(|v| rest.starts_with(v.as_str())) {
+        let mut pos = 0;
+        while pos < input.len() {
+            let rest = &input[pos..];
+            let mut matched = 0;
+            for matcher in &self.matchers {
+                if let Some(found) = matcher.find(rest) {
+                    matched = matched.max(found.end());
+                }
+            }
+            if matched > 0 {
                 out.push_str("***");
-                rest = &rest[v.len()..];
+                pos += matched;
             } else {
                 let ch = rest.chars().next().unwrap();
                 out.push(ch);
-                rest = &rest[ch.len_utf8()..];
+                pos += ch.len_utf8();
             }
         }
         out
     }
 }
 
-enum PercentMode {
-    /// Percent-encode everything outside RFC 3986 unreserved characters.
-    Full,
-    /// Characters the URL parser percent-encodes in a special-scheme query.
-    Query,
-    /// Characters the URL parser percent-encodes in a special-scheme path;
-    /// a backslash is treated as a path delimiter and normalizes to `/`.
-    Path,
-}
-
-fn add_variant(out: &mut BTreeSet<String>, value: String) {
-    if !value.is_empty() {
-        out.insert(value);
+fn push_hex_digit_pattern(out: &mut String, nibble: u8) {
+    match nibble {
+        0..=9 => out.push((b'0' + nibble) as char),
+        10..=15 => {
+            out.push('[');
+            out.push((b'a' + nibble - 10) as char);
+            out.push((b'A' + nibble - 10) as char);
+            out.push(']');
+        }
+        _ => unreachable!(),
     }
 }
 
-fn push_unicode_escape(out: &mut String, unit: u32, uppercase: bool) {
-    if uppercase {
-        let _ = write!(out, "\\u{:04X}", unit);
-    } else {
-        let _ = write!(out, "\\u{:04x}", unit);
+fn percent_pattern(ch: char) -> String {
+    let mut buf = [0u8; 4];
+    let mut out = String::new();
+    for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+        out.push('%');
+        push_hex_digit_pattern(&mut out, byte >> 4);
+        push_hex_digit_pattern(&mut out, byte & 0x0f);
     }
+    out
 }
 
-fn json_escape_variant(
-    value: &str,
-    escape_slash: bool,
-    escape_non_ascii: bool,
-    escape_tags: bool,
-    uppercase_hex: bool,
-) -> String {
-    let mut out = String::with_capacity(value.len());
+fn unicode_escape_pattern(unit: u16) -> String {
+    let mut out = String::from("\\\\u");
+    for shift in [12, 8, 4, 0] {
+        push_hex_digit_pattern(&mut out, ((unit >> shift) & 0x0f) as u8);
+    }
+    out
+}
+
+/// Build a regex matching one known value in raw, URL-percent-encoded (any percent
+/// char set or hex case), or JSON-string-escaped (any per-character escape subset
+/// or hex case) form, including mixes such as percent-encoded strings in JSON.
+fn value_pattern(value: &str) -> String {
+    let mut parts = Vec::with_capacity(value.chars().count());
     for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '/' if escape_slash => out.push_str("\\/"),
-            '<' | '>' | '&' | '\'' | '=' | '+' if escape_tags => {
-                push_unicode_escape(&mut out, ch as u32, uppercase_hex);
-            }
-            '\u{2028}' | '\u{2029}' if escape_tags => {
-                push_unicode_escape(&mut out, ch as u32, uppercase_hex);
-            }
-            c if (c as u32) < 0x20 => {
-                push_unicode_escape(&mut out, c as u32, uppercase_hex);
-            }
-            c if escape_non_ascii && !c.is_ascii() => {
-                let mut buf = [0u16; 2];
-                for unit in c.encode_utf16(&mut buf) {
-                    push_unicode_escape(&mut out, *unit as u32, uppercase_hex);
-                }
-            }
-            c => out.push(c),
+        let mut alternatives = BTreeSet::new();
+        alternatives.insert(regex::escape(&ch.to_string()));
+        alternatives.insert(percent_pattern(ch));
+        if ch == '\\' {
+            // URL path handling treats a backslash as a path delimiter.
+            alternatives.insert("/".to_string());
         }
-    }
-    out
-}
 
-fn json_variants(value: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for escape_slash in [false, true] {
-        for escape_non_ascii in [false, true] {
-            for escape_tags in [false, true] {
-                for uppercase_hex in [false, true] {
-                    out.insert(json_escape_variant(
-                        value,
-                        escape_slash,
-                        escape_non_ascii,
-                        escape_tags,
-                        uppercase_hex,
-                    ));
-                }
-            }
+        let mut buf = [0u16; 2];
+        let mut escaped_units = String::new();
+        for unit in ch.encode_utf16(&mut buf) {
+            escaped_units.push_str(&unicode_escape_pattern(*unit));
         }
-    }
-    out
-}
+        alternatives.insert(escaped_units);
 
-fn percent_encode(value: &str, mode: PercentMode) -> String {
-    let mut out = String::with_capacity(value.len());
-    for &byte in value.as_bytes() {
-        if matches!(mode, PercentMode::Path) && byte == b'\\' {
-            out.push('/');
-            continue;
+        if let Some(short) = match ch {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '/' => Some("\\/"),
+            '\u{08}' => Some("\\b"),
+            '\u{0c}' => Some("\\f"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            _ => None,
+        } {
+            alternatives.insert(regex::escape(short));
         }
-        let encode = match mode {
-            PercentMode::Full => {
-                !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
-            }
-            PercentMode::Query => {
-                byte <= 0x20
-                    || byte >= 0x7F
-                    || matches!(byte, b'"' | b'\'' | b'#' | b'<' | b'>')
-            }
-            PercentMode::Path => {
-                byte <= 0x20
-                    || byte >= 0x7F
-                    || matches!(byte, b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}')
-            }
-        };
-        if encode {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        } else {
-            out.push(byte as char);
-        }
-    }
-    out
-}
 
-fn lowercase_percent(encoded: &str) -> String {
-    debug_assert!(encoded.is_ascii());
-    let bytes = encoded.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            out.push('%');
-            out.push(bytes[i + 1].to_ascii_lowercase() as char);
-            out.push(bytes[i + 2].to_ascii_lowercase() as char);
-            i += 3;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
+        parts.push(format!(
+            "(?:{})",
+            alternatives.into_iter().collect::<Vec<_>>().join("|")
+        ));
     }
-    out
-}
-
-/// Raw value, URL-percent-encoded forms (either hex case), JSON-string-escaped forms
-/// (including alternate encoder escapes), and combinations, so a known value is caught
-/// however a URL, JSON body, or error echoes it.
-fn redaction_variants(value: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut sources = json_variants(value);
-    sources.insert(value.to_string());
-    for source in &sources {
-        add_variant(&mut out, source.clone());
-        for mode in [PercentMode::Full, PercentMode::Query, PercentMode::Path] {
-            let encoded = percent_encode(source, mode);
-            if encoded == source.as_str() {
-                continue;
-            }
-            let lower = lowercase_percent(&encoded);
-            let forms = if lower == encoded {
-                vec![encoded]
-            } else {
-                vec![encoded, lower]
-            };
-            for form in forms {
-                add_variant(&mut out, form.clone());
-                for json in json_variants(&form) {
-                    add_variant(&mut out, json);
-                }
-            }
-        }
-    }
-    out
+    parts.join("")
 }
 
 #[cfg(test)]
@@ -269,6 +183,25 @@ mod tests {
         assert_eq!(r.redact("{\"t\":\"x\\u003dy\\u0027z\"}"), "{\"t\":\"***\"}");
         assert_eq!(r.redact("?t=abc%2fdef"), "?t=***");
         assert_eq!(r.redact("?t=p%c3%a4ss"), "?t=***");
+    }
+
+    #[test]
+    fn redacts_per_character_json_escape_subsets_and_component_percent_forms() {
+        let r = Redactor::new(vec![
+            "pa ss\"q\\w".to_string(),
+            "a`b".to_string(),
+            "a=b'c".to_string(),
+            "a=b<c".to_string(),
+            "a=b&c".to_string(),
+            "pa ss@!w".to_string(),
+        ]);
+        assert_eq!(r.redact("{\"x\":\"pa ss\\u0022q\\\\w\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a\\u0060b\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u0027c\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u003cc\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u003Cc\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("{\"x\":\"a=b\\u0026c\"}"), "{\"x\":\"***\"}");
+        assert_eq!(r.redact("?q=pa%20ss%40!w"), "?q=***");
     }
 
     #[test]

@@ -69,13 +69,18 @@ pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
 fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
     let mut line = 1;
     let mut column = 1;
-    for &byte in content.as_bytes().iter().take(byte_index) {
-        if byte == b'\n' {
+    let mut consumed = 0;
+    for ch in content.chars() {
+        if consumed >= byte_index {
+            break;
+        }
+        if ch == '\n' {
             line += 1;
             column = 1;
         } else {
             column += 1;
         }
+        consumed += ch.len_utf8();
     }
     (line, column)
 }
@@ -205,6 +210,18 @@ mod tests {
         assert!(set_secret(&root, "1bad", "x").is_err());
         assert!(set_secret(&root, "bad-name", "x").is_err());
         assert!(set_secret(&root, "", "x").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_store_column_counts_characters_not_bytes() {
+        let root = temp_root("column");
+        let store_path = root.join(".suzi/secrets.local.toml");
+        let _ = load_store(&root).unwrap();
+        fs::write(&store_path, "[secrets]\napi = \"päss\" x\n").unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("line 2, column 14"), "{err}");
+        assert!(!err.contains("päss"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -178,7 +178,7 @@ fn route(req: &Recorded) -> Response {
         "/redact-alt" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
-            body: br#"{"slash":"abc\/def","uni":"p\u00e4ss","tag":"a\u003cb\u0026c","lower":"abc%2fdef","urllower":"p%c3%a4ss","uniUpper":"p\u00E4ss","plus":"a\u002Bb","gson":"x\u003dy\u0027z"}"#
+            body: br#"{"slash":"abc\/def","uni":"p\u00e4ss","tag":"a\u003cb\u0026c","lower":"abc%2fdef","urllower":"p%c3%a4ss","uniUpper":"p\u00E4ss","plus":"a\u002Bb","gson":"x\u003dy\u0027z","quote":"pa\u0022ss","tick":"a\u0060b","eqapos":"a=b\u0027c","eqlt":"a=b\u003cc","eqltU":"a=b\u003Cc","eqamp":"a=b\u0026c","component":"pa%20ss%40!w"}"#
                 .to_vec(),
         },
         _ if path.starts_with("/redact-echo") => {
@@ -560,6 +560,13 @@ fn malformed_store_error_hides_secret_value() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout(&out), "");
     assert!(!stderr(&out).contains("123456789"), "{}", stderr(&out));
+
+    dir.write(".suzi/secrets.local.toml", "[secrets]\napi = \"päss\" x\n");
+    let out = suzi(dir.path(), &["secret", "list"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("line 2, column 14"), "{err}");
+    assert!(!err.contains("päss"), "{err}");
 }
 
 #[test]
@@ -645,6 +652,12 @@ fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
     let tag = "a<b&c";
     let plus = "a+b";
     let gson = "x=y'z";
+    let quote = "pa\"ss";
+    let backtick = "a`b";
+    let eq_apos = "a=b'c";
+    let eq_lt = "a=b<c";
+    let eq_amp = "a=b&c";
+    let component = "pa ss@!w";
     let leaks = [
         slash,
         "abc\\/def",
@@ -659,6 +672,19 @@ fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
         "x\\u003dy\\u0027z",
         "abc%2fdef",
         "p%c3%a4ss",
+        quote,
+        "pa\\u0022ss",
+        backtick,
+        "a\\u0060b",
+        eq_apos,
+        "a=b\\u0027c",
+        eq_lt,
+        "a=b\\u003cc",
+        "a=b\\u003Cc",
+        eq_amp,
+        "a=b\\u0026c",
+        component,
+        "pa%20ss%40!w",
     ];
     dir.write(
         "alt.http",
@@ -668,6 +694,12 @@ fn redacts_alternate_json_escapes_and_lowercase_percent_escapes() {
 # @assert status == 200
 POST {}/redact-alt
 Content-Type: application/json
+X-Quote: {{{{secret:it_quote}}}}
+X-Backtick: {{{{secret:it_backtick}}}}
+X-EqApos: {{{{secret:it_eq_apos}}}}
+X-EqLt: {{{{secret:it_eq_lt}}}}
+X-EqAmp: {{{{secret:it_eq_amp}}}}
+X-Component: {{{{secret:it_component}}}}
 
 {{\"a\":\"{{{{secret:it_slash}}}}\",\"u\":\"{{{{secret:it_uni}}}}\",\"t\":\"{{{{secret:it_tag}}}}\",\"p\":\"{{{{secret:it_plus}}}}\",\"g\":\"{{{{secret:it_gson}}}}\"}}
 ",
@@ -683,6 +715,12 @@ Content-Type: application/json
             ("SUZI_SECRET_IT_TAG", tag),
             ("SUZI_SECRET_IT_PLUS", plus),
             ("SUZI_SECRET_IT_GSON", gson),
+            ("SUZI_SECRET_IT_QUOTE", quote),
+            ("SUZI_SECRET_IT_BACKTICK", backtick),
+            ("SUZI_SECRET_IT_EQ_APOS", eq_apos),
+            ("SUZI_SECRET_IT_EQ_LT", eq_lt),
+            ("SUZI_SECRET_IT_EQ_AMP", eq_amp),
+            ("SUZI_SECRET_IT_COMPONENT", component),
         ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -699,7 +737,7 @@ Content-Type: application/json
     for leak in leaks {
         assert!(!body.contains(leak), "response body leaked {leak:?}: {body}");
     }
-    assert_eq!(body.matches("***").count(), 8, "body: {body}");
+    assert_eq!(body.matches("***").count(), 15, "body: {body}");
     assert_eq!(server.request_count(), 1);
 }
 
