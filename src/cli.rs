@@ -226,7 +226,7 @@ fn skill_command(stdout: bool) -> i32 {
     };
     match skill::write_skill(&root) {
         Ok(_) => {
-            println!(".claude/skills/suzi/SKILL.md");
+            println!("{}", skill::SKILL_REL_PATH);
             0
         }
         Err(err) => {

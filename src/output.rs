@@ -180,7 +180,6 @@ mod tests {
             status: 200,
             headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
             body: body.into(),
-            truncated: false,
         }
     }
 
@@ -207,7 +206,6 @@ mod tests {
             status: 500,
             headers: BTreeMap::new(),
             body: "boom".into(),
-            truncated: false,
         });
         let output = RunOutput {
             results: vec![ok, bad],
@@ -331,7 +329,6 @@ Summary: 1 passed, 1 failed, 2 total
                 ("x-multi".into(), "a, b".into()),
             ]),
             body: "{\"x\":\"z\"}".into(),
-            truncated: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -375,7 +372,6 @@ Summary: 1 passed, 1 failed, 2 total
             status: 200,
             headers: BTreeMap::from([("x-auth".into(), "s3cr3t cap123".into())]),
             body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
-            truncated: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -412,7 +408,6 @@ Summary: 1 passed, 1 failed, 2 total
             status: 200,
             headers: BTreeMap::new(),
             body: raw_body,
-            truncated: false,
         });
         let output = RunOutput {
             results: vec![result],
