@@ -60,6 +60,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>]
 suzi secret set NAME
 suzi secret list
+suzi secret rm NAME
 suzi skill [--stdout] [--check]
 suzi mcp
 ```
@@ -71,6 +72,7 @@ suzi mcp
 - `--timeout <secs>`: request timeout, default 30 seconds.
 - `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
 - `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check`. Use `suzi skill --check` in CI to detect a stale installed skill.
+- `suzi secret rm NAME`: removes the named secret from the local store (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`).
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
   `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`.
@@ -89,7 +91,7 @@ See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive refer
 
 ## Secrets and redaction
 
-- Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it.
+- Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it. `suzi secret rm NAME` rewrites the store atomically without that entry (or does nothing if it is absent).
 - Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > local store > missing.
 - Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages. Cookie values received via `Set-Cookie` and explicit request `Cookie` headers are also known values and are redacted everywhere, including response headers/bodies and dry-run request headers.
 - **Limit:** response bodies are not scanned for unknown credentials or sensitive content that was never resolved as a secret or captured during the run. Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.

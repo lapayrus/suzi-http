@@ -1235,6 +1235,57 @@ fn secret_list_missing_store_and_invalid_name() {
 }
 
 #[test]
+fn secret_rm_removes_entry_and_is_idempotent() {
+    let dir = TestDir::new("secretrm");
+    let out = suzi_piped(dir.path(), &["secret", "set", "keep_token"], "keep-secret-111\n");
+    assert_eq!(out.status.code(), Some(0));
+    let out = suzi_piped(dir.path(), &["secret", "set", "drop_token"], "drop-secret-222\n");
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = suzi(dir.path(), &["secret", "rm", "drop_token"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "drop_token\n");
+    assert_eq!(stderr(&out), "");
+    assert!(!stdout(&out).contains("drop-secret-222"));
+    assert!(!stderr(&out).contains("drop-secret-222"));
+
+    let out = suzi(dir.path(), &["secret", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "keep_token\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".suzi/.gitignore")).unwrap(),
+        "secrets.local.toml\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.path().join(".suzi/secrets.local.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(!dir.path().join(".suzi/secrets.local.toml.tmp").exists());
+    let store = fs::read_to_string(dir.path().join(".suzi/secrets.local.toml")).unwrap();
+    assert!(store.contains("keep-secret-111"));
+    assert!(!store.contains("drop-secret-222"));
+
+    let out = suzi(dir.path(), &["secret", "rm", "drop_token"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "drop_token\n");
+    assert_eq!(stderr(&out), "");
+
+    let out = suzi(dir.path(), &["secret", "rm", "bad-name"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("invalid secret name"), "stderr: {err}");
+    assert!(!err.contains("keep-secret-111"));
+    assert!(!err.contains("drop-secret-222"));
+}
+
+#[test]
 fn skill_check_match_missing_stale_and_conflict() {
     let dir = TestDir::new("skillcheck");
     let skill_path = dir.path().join(".claude/skills/suzi/SKILL.md");
