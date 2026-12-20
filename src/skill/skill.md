@@ -51,4 +51,4 @@ Authorization: Bearer {{token}}
 ## Redaction and its limits
 
 - Resolved secret values and captured values are redacted (`***`) from every string suzi renders: URLs, request headers/body, response headers/body, dry-run output, JSON, and error messages. Response bodies are redacted for those known values too, which keeps login-capture tokens out of agent context.
-- **Limit:** response bodies are not scanned for unknown credentials or arbitrary sensitive content that was never resolved as a secret or captured during the run. Treat response bodies accordingly.
+- **Limit:** response bodies are not scanned for unknown credentials or arbitrary sensitive content that was never resolved as a secret or captured during the run. Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.

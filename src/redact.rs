@@ -9,7 +9,11 @@ pub struct Redactor {
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let unique: BTreeSet<String> = values.into_iter().filter(|v| !v.is_empty()).collect();
+        let unique: BTreeSet<String> = values
+            .into_iter()
+            .flat_map(|v| redaction_variants(&v))
+            .filter(|v| !v.is_empty())
+            .collect();
         let mut values: Vec<String> = unique.into_iter().collect();
         values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Self { values }
@@ -33,6 +37,84 @@ impl Redactor {
         }
         out
     }
+}
+
+enum PercentMode {
+    /// Percent-encode everything outside RFC 3986 unreserved characters.
+    Full,
+    /// Characters the URL parser percent-encodes in a special-scheme query.
+    Query,
+    /// Characters the URL parser percent-encodes in a path.
+    Path,
+}
+
+fn add_variant(out: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !out.contains(&value) {
+        out.push(value);
+    }
+}
+
+fn json_escaped(value: &str) -> String {
+    serde_json::to_string(value)
+        .ok()
+        .and_then(|quoted| {
+            quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn percent_encode(value: &str, mode: PercentMode) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        let encode = match mode {
+            PercentMode::Full => {
+                !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+            }
+            PercentMode::Query => {
+                byte <= 0x20
+                    || byte >= 0x7F
+                    || matches!(byte, b'"' | b'\'' | b'#' | b'<' | b'>')
+            }
+            PercentMode::Path => {
+                byte <= 0x20
+                    || byte >= 0x7F
+                    || matches!(
+                        byte,
+                        b'"' | b'\'' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
+                    )
+            }
+        };
+        if encode {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+/// Raw value, URL-percent-encoded forms, JSON-string-escaped forms, and combinations,
+/// so a known value is caught however a URL, JSON body, or error echoes it.
+fn redaction_variants(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    add_variant(&mut out, value.to_string());
+    let json = json_escaped(value);
+    add_variant(&mut out, json.clone());
+    for source in [value.to_string(), json] {
+        for mode in [PercentMode::Full, PercentMode::Query, PercentMode::Path] {
+            let encoded = percent_encode(&source, mode);
+            if encoded == source {
+                continue;
+            }
+            add_variant(&mut out, encoded.clone());
+            add_variant(&mut out, json_escaped(&encoded));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -61,6 +143,17 @@ mod tests {
         assert_eq!(r.redact("Authorization: Bearer s3cr3t"), "Authorization: Bearer ***");
         assert_eq!(r.redact("{\"v\":\"cap_val\"}"), "{\"v\":\"***\"}");
         assert_eq!(r.redact("error: cap_val failed"), "error: *** failed");
+    }
+
+    #[test]
+    fn redacts_percent_encoded_and_json_escaped_variants() {
+        let secret = "pa ss\"q\\w";
+        let r = Redactor::new(vec![secret.to_string()]);
+        assert_eq!(r.redact("?t=pa%20ss%22q\\w"), "?t=***");
+        assert_eq!(r.redact("?t=pa+ss"), "?t=pa+ss");
+        assert_eq!(r.redact("{\"seen\":\"pa ss\\\"q\\\\w\"}"), "{\"seen\":\"***\"}");
+        assert_eq!(r.redact("{\"seen\":\"pa%20ss%22q\\w\"}"), "{\"seen\":\"***\"}");
+        assert_eq!(r.redact("https://x/pa%20ss%22q%5Cw"), "https://x/***");
     }
 
     #[test]

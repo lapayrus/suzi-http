@@ -175,6 +175,16 @@ fn route(req: &Recorded) -> Response {
             body: "x".repeat(5000).into_bytes(),
         },
         "/unknown" => json_response(200, r#"{"cred":"raw-unknown-secret-999"}"#),
+        "/redact-echo" => json_response(
+            200,
+            serde_json::json!({
+                "target": req.target,
+                "auth": req.headers.get("authorization").cloned().unwrap_or_default(),
+                "custom": req.headers.get("x-custom").cloned().unwrap_or_default(),
+                "body": req.body,
+            })
+            .to_string(),
+        ),
         _ if path.starts_with("/status/") => {
             let code: u16 = path.trim_start_matches("/status/").parse().unwrap_or(200);
             json_response(code, format!(r#"{{"code":{code}}}"#))
@@ -489,6 +499,110 @@ Authorization: Bearer {{{{token}}}}
     assert_eq!(out.status.code(), Some(0));
     assert!(!stdout(&out).contains("tok-secret-9f3a"));
     assert!(!stderr(&out).contains("tok-secret-9f3a"));
+}
+
+const TRICKY_SECRET: &str = "pa ss\"q\\w-9f3a";
+
+fn assert_no_tricky_leak(stdout_js: &str, stderr_js: &str, context: &str) {
+    let leaks = [
+        TRICKY_SECRET.to_string(),
+        "pa%20ss%22q\\w-9f3a".to_string(),
+        "pa ss\\\"q\\\\w-9f3a".to_string(),
+        "pa%20ss%22q\\\\w-9f3a".to_string(),
+        "pa%20ss%22q%5Cw-9f3a".to_string(),
+    ];
+    for leak in leaks {
+        assert!(
+            !stdout_js.contains(&leak) && !stderr_js.contains(&leak),
+            "{context} leaked {leak:?}: stdout={stdout_js:?} stderr={stderr_js:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_store_error_hides_secret_value() {
+    let dir = TestDir::new("malformedstore");
+    dir.write(
+        ".suzi/secrets.local.toml",
+        "[secrets]\napi = \"super-secret-value\n",
+    );
+    let out = suzi(dir.path(), &["secret", "list"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("failed to parse"), "{err}");
+    assert!(err.contains("line 2, column"), "{err}");
+    assert!(!err.contains("super-secret-value"), "{err}");
+
+    dir.write("x.http", "GET http://127.0.0.1:1/x\n");
+    let out = suzi(dir.path(), &["run", "x.http", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert!(!stderr(&out).contains("super-secret-value"), "{}", stderr(&out));
+}
+
+#[test]
+fn redacts_url_encoded_and_json_escaped_secret_forms() {
+    let dir = TestDir::new("encodedredact");
+    let server = TestServer::start();
+    dir.write(
+        "echo.http",
+        &format!(
+            "\
+# @name echo
+# @assert status == 200
+GET {}/redact-echo?t={{{{secret:tricky}}}}
+X-Custom: {{{{secret:tricky}}}}
+
+{{\"v\":\"{{{{secret:tricky}}}}\"}}
+",
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "echo.http", "--json"],
+        &[("SUZI_SECRET_TRICKY", TRICKY_SECRET)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_no_tricky_leak(&stdout(&out), &stderr(&out), "echo run");
+    let value = json(&out);
+    let url = value["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("t=***"), "{url}");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].target.contains("pa%20ss%22q"),
+        "server target did not exercise percent-encoding: {:?}",
+        recorded[0].target
+    );
+    assert_eq!(
+        recorded[0].headers.get("x-custom").map(String::as_str),
+        Some(TRICKY_SECRET)
+    );
+}
+
+#[test]
+fn connection_error_redacts_encoded_secret_forms() {
+    let dir = TestDir::new("encodedconnerr");
+    let closed_addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    dir.write(
+        "err.http",
+        &format!("GET http://{closed_addr}/x?t={{{{secret:tricky}}}}\n"),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "err.http", "--json"],
+        &[("SUZI_SECRET_TRICKY", TRICKY_SECRET)],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_no_tricky_leak(&stdout(&out), &stderr(&out), "connection error");
+    let value = json(&out);
+    let err = value["results"][0]["error"].as_str().unwrap();
+    assert!(err.contains("request failed"), "{err}");
 }
 
 #[test]

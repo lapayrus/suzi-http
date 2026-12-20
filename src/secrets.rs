@@ -50,9 +50,35 @@ pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
-    let doc: StoreDoc =
-        toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let doc: StoreDoc = toml::from_str(&content).map_err(|e| {
+        let location = e
+            .span()
+            .map(|span| {
+                let (line, column) = line_column(&content, span.start);
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        format!(
+            "failed to parse {}{location}: {}",
+            path.display(),
+            e.message()
+        )
+    })?;
     Ok(doc.secrets)
+}
+
+fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    for &byte in content.as_bytes().iter().take(byte_index) {
+        if byte == b'\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
@@ -200,6 +226,22 @@ mod tests {
         let mut known = BTreeSet::new();
         assert_eq!(resolve_secret("env_prec_token", &store, &mut known).unwrap(), "store-value");
         assert!(known.contains("store-value"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_store_error_hides_source_value() {
+        let root = temp_root("malformed");
+        fs::create_dir_all(root.join(STORE_DIR)).unwrap();
+        fs::write(
+            root.join(STORE_DIR).join(STORE_FILE),
+            "[secrets]\napi = \"super-secret-value\n",
+        )
+        .unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(!err.contains("super-secret-value"), "{err}");
+        assert!(err.contains("failed to parse"), "{err}");
+        assert!(err.contains("line 2, column"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
 
