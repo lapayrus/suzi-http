@@ -6,9 +6,9 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -1241,4 +1241,118 @@ fn read_only_cwd_dry_run_and_env_secret_resolution() {
     assert!(!text.contains("ro-secret-abc"), "{text}");
     assert!(!dir.path().join(".suzi").exists());
     drop(guard);
+}
+
+#[test]
+fn mcp_stdio_protocol_and_tools() {
+    let dir = TestDir::new("mcpstdio");
+    let request_file = dir.write(
+        "a.http",
+        "# @name ping\nGET https://example.test/ping?t={{secret:tok}}&q={{plain}}\n",
+    );
+    let pattern = format!("{}/**/*.http", dir.path().display());
+    let input = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_requests", "arguments": {"pattern": pattern}}
+        }),
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+        .current_dir(dir.path())
+        .args(["mcp"])
+        .env_remove("SUZI_SECRET_TOK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+
+    let mut child_stdout = child.stdout.take().unwrap();
+    let mut child_stderr = child.stderr.take().unwrap();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("suzi mcp did not exit after stdin closed");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stdout_bytes = out_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out reading suzi mcp stdout");
+    let stderr_bytes = err_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out reading suzi mcp stderr");
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).to_string();
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+
+    let mut responses = BTreeMap::new();
+    for line in stdout_text.lines() {
+        let msg: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}\nstderr: {stderr_text}"));
+        assert_eq!(msg["jsonrpc"], "2.0", "not a JSON-RPC message: {line}");
+        let id = msg["id"].as_i64().unwrap_or_else(|| panic!("missing id: {line}"));
+        assert!(msg.get("result").is_some() || msg.get("error").is_some(), "{line}");
+        assert!(responses.insert(id, msg).is_none(), "duplicate id {id}");
+    }
+    assert!(!stderr_text.contains("\"jsonrpc\""), "protocol leaked to stderr: {stderr_text}");
+
+    assert!(responses[&1]["error"].is_null(), "{:?}", responses[&1]);
+    assert!(responses[&1]["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(responses[&1]["result"]["protocolVersion"], "2025-06-18");
+
+    let tools = responses[&2]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["list_requests", "run_requests"]);
+
+    let call = &responses[&3]["result"];
+    assert_eq!(call["isError"], false);
+    assert_eq!(call["content"][0]["type"], "text");
+    let listed: Value = serde_json::from_str(call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([{
+            "file": request_file.display().to_string(),
+            "name": "ping",
+            "method": "GET",
+            "url": "https://example.test/ping?t=***&q={{plain}}"
+        }])
+    );
 }
