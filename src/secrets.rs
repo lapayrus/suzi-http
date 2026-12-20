@@ -59,9 +59,8 @@ pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
             })
             .unwrap_or_default();
         format!(
-            "failed to parse {}{location}: {}",
-            path.display(),
-            e.message()
+            "failed to parse {}{location}: invalid secret store (check TOML syntax and quote secret values)",
+            path.display()
         )
     })?;
     Ok(doc.secrets)
@@ -241,6 +240,10 @@ mod tests {
         let err = load_store(&root).unwrap_err();
         assert!(!err.contains("super-secret-value"), "{err}");
         assert!(err.contains("failed to parse"), "{err}");
+        assert!(err.contains("line 2, column"), "{err}");
+        fs::write(root.join(STORE_DIR).join(STORE_FILE), "[secrets]\napi = 123456789\n").unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(!err.contains("123456789"), "{err}");
         assert!(err.contains("line 2, column"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }

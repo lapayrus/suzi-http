@@ -44,7 +44,8 @@ enum PercentMode {
     Full,
     /// Characters the URL parser percent-encodes in a special-scheme query.
     Query,
-    /// Characters the URL parser percent-encodes in a path.
+    /// Characters the URL parser percent-encodes in a special-scheme path;
+    /// a backslash is treated as a path delimiter and normalizes to `/`.
     Path,
 }
 
@@ -69,6 +70,10 @@ fn json_escaped(value: &str) -> String {
 fn percent_encode(value: &str, mode: PercentMode) -> String {
     let mut out = String::with_capacity(value.len());
     for &byte in value.as_bytes() {
+        if matches!(mode, PercentMode::Path) && byte == b'\\' {
+            out.push('/');
+            continue;
+        }
         let encode = match mode {
             PercentMode::Full => {
                 !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
@@ -81,10 +86,7 @@ fn percent_encode(value: &str, mode: PercentMode) -> String {
             PercentMode::Path => {
                 byte <= 0x20
                     || byte >= 0x7F
-                    || matches!(
-                        byte,
-                        b'"' | b'\'' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
-                    )
+                    || matches!(byte, b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}')
             }
         };
         if encode {
@@ -154,6 +156,10 @@ mod tests {
         assert_eq!(r.redact("{\"seen\":\"pa ss\\\"q\\\\w\"}"), "{\"seen\":\"***\"}");
         assert_eq!(r.redact("{\"seen\":\"pa%20ss%22q\\w\"}"), "{\"seen\":\"***\"}");
         assert_eq!(r.redact("https://x/pa%20ss%22q%5Cw"), "https://x/***");
+        assert_eq!(r.redact("https://x/p/pa%20ss%22q/w"), "https://x/p/***");
+        let apostrophe = Redactor::new(vec!["pass word's".to_string()]);
+        assert_eq!(apostrophe.redact("https://x/p/pass%20word's"), "https://x/p/***");
+        assert_eq!(apostrophe.redact("https://x/?q=pass%20word%27s"), "https://x/?q=***");
     }
 
     #[test]
