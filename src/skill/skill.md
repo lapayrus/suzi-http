@@ -50,7 +50,7 @@ When the login response sends `Set-Cookie`, the resulting session cookie is stor
 
 - File-level variables are `@name = value` lines at the very top of the file, before the first request and before any `###` separator. They apply to every request in the file. Names match `[A-Za-z_][A-Za-z0-9_]*`; duplicate names last wins; values are literal (no `{{...}}` expansion). Invalid names, malformed lines, or placement after the first request/separator are parse errors (`file:line`).
 - Requests are separated by a line starting `###`. `### name` names the next request unless a `# @name` directive is present (`@name` wins). The first request starts at the top of the file.
-- A request line is `METHOD URL` (uppercase method, required). Header lines `Name: value` follow until a blank line; the body runs from the next line until the next `###` or EOF. Leading/trailing blank body lines are trimmed. A method-looking line inside a body is body text.
+- A request line is `METHOD URL` (uppercase RFC token method, e.g. `M-SEARCH`; required). Header lines `Name: value` follow until a blank line; the body runs from the next line until the next `###` or EOF. Header names must be valid RFC tokens and header values visible ASCII plus tab; malformed request lines, methods, or headers fail as parse errors (`file:line`, exit `2`) before any request is sent. Leading/trailing blank body lines are trimmed. A method-looking line inside a body is body text.
 - Directives are `# @...` lines before the request line:
   - `# @name <name>` — display name. Default: `<file-stem>#<n>`.
   - `# @assert status (==|!=) <int>`
