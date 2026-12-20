@@ -1662,6 +1662,151 @@ Cookie: session=explicit-cookie-9d2a; theme=dark-mode-4b
 }
 
 #[test]
+fn junit_report_written_with_human_and_json_output() {
+    let dir = TestDir::new("junit");
+    let server = TestServer::start();
+    dir.write(
+        "suite.http",
+        &format!(
+            "\
+# @name ok
+# @assert status == 200
+GET {}/status/200
+
+###
+# @name bad
+# @assert status == 201
+GET {}/status/200
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "suite.http", "--junit", "report.xml"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("PASS  ok  200  "), "{human}");
+    assert!(human.contains("FAIL  bad  200  "), "{human}");
+    assert!(human.contains("  status == 201 (actual: 200)\n"), "{human}");
+    assert!(human.contains("Summary: 1 passed, 1 failed, 2 total\n"), "{human}");
+    assert!(!human.contains("<?xml"), "{human}");
+    assert!(!human.contains("<testsuite"), "{human}");
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(xml.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"), "{xml}");
+    assert!(xml.contains("<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\""), "{xml}");
+    assert_eq!(xml.matches("<testcase ").count(), 2, "{xml}");
+    assert!(xml.contains("name=\"ok\" classname=\"suite.http\""), "{xml}");
+    assert!(xml.contains("name=\"bad\" classname=\"suite.http\""), "{xml}");
+    assert!(xml.contains("<failure message="), "{xml}");
+    assert!(xml.contains("assertion failed: status == 201 (actual: 200)"), "{xml}");
+
+    let json_out = suzi(dir.path(), &["run", "suite.http", "--json", "--junit", "report-json.xml"]);
+    assert_eq!(json_out.status.code(), Some(1), "stderr: {}", stderr(&json_out));
+    let stdout_text = stdout(&json_out);
+    assert!(!stdout_text.contains("<?xml"), "{stdout_text}");
+    assert!(!stdout_text.contains("<testsuite"), "{stdout_text}");
+    let value = json(&json_out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    let json_xml = fs::read_to_string(dir.path().join("report-json.xml")).unwrap();
+    assert!(
+        json_xml.contains("<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\""),
+        "{json_xml}"
+    );
+    assert_eq!(json_xml.matches("<testcase ").count(), 2, "{json_xml}");
+    assert!(
+        json_xml.contains("assertion failed: status == 201 (actual: 200)"),
+        "{json_xml}"
+    );
+}
+
+#[test]
+fn junit_pass_exit_0_contains_self_closing_testcase() {
+    let dir = TestDir::new("junitpass");
+    let server = TestServer::start();
+    dir.write(
+        "ok.http",
+        &format!("# @name ok\n# @assert status == 200\nGET {}/status/200\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "ok.http", "--junit", "report.xml"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("PASS  ok  200  "));
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(xml.contains("tests=\"1\" failures=\"0\""), "{xml}");
+    assert!(xml.contains("<testcase name=\"ok\" classname=\"ok.http\" time=\"") && xml.contains("\"/>"), "{xml}");
+    assert!(!xml.contains("<failure"), "{xml}");
+}
+
+#[test]
+fn junit_request_error_in_failure_details() {
+    let dir = TestDir::new("juniterror");
+    dir.write("missing.http", "GET http://127.0.0.1:1/x?t={{missing_junit_var}}\n");
+    let out = suzi(dir.path(), &["run", "missing.http", "--junit", "report.xml"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(xml.contains("failures=\"1\""), "{xml}");
+    assert!(xml.contains("request error: missing variable `missing_junit_var`"), "{xml}");
+    assert!(xml.contains("<failure message="), "{xml}");
+}
+
+#[test]
+fn junit_redacts_secret_in_failure_actual() {
+    let dir = TestDir::new("junitredact");
+    let server = TestServer::start();
+    let secret = "junit-secret-7c3e";
+    dir.write(
+        "redact.http",
+        &format!(
+            "\
+# @name redact
+# @assert jsonpath $.target == nope
+GET {}/redact-echo?token={{{{secret:it_junit}}}}
+",
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "redact.http", "--junit", "report.xml"],
+        &[("SUZI_SECRET_IT_JUNIT", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains(secret));
+    assert!(!stderr(&out).contains(secret));
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(!xml.contains(secret), "secret leaked in XML: {xml}");
+    assert!(xml.contains("assertion failed: jsonpath $.target == nope (actual: /redact-echo?token=***)"), "{xml}");
+    assert!(xml.contains("***"), "{xml}");
+}
+
+#[test]
+fn junit_write_failure_exit_2_no_normal_output() {
+    let dir = TestDir::new("junitwrite");
+    let server = TestServer::start();
+    dir.write(
+        "ok.http",
+        &format!("# @name ok\n# @assert status == 200\nGET {}/status/200\n", server.base()),
+    );
+    fs::create_dir_all(dir.path().join("reportdir")).unwrap();
+    let out = suzi(dir.path(), &["run", "ok.http", "--junit", "reportdir"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(!stdout(&out).contains("<?xml"));
+    let err = stderr(&out);
+    assert!(err.contains("error: failed to write"), "stderr: {err}");
+    assert!(err.contains("reportdir"), "stderr: {err}");
+}
+
+#[test]
+fn junit_not_written_on_run_error() {
+    let dir = TestDir::new("juniterrnowrite");
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    let out = suzi(dir.path(), &["run", "empty", "--junit", "report.xml"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!dir.path().join("report.xml").exists());
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
 fn clap_usage_errors_exit_2() {
     let dir = TestDir::new("clap");
     let out = suzi(dir.path(), &["run", "--timeout", "0"]);

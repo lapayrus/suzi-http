@@ -57,7 +57,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
@@ -76,6 +76,7 @@ suzi mcp
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
   `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`.
+- `--junit <path>`: writes a JUnit XML report to `<path>` after the run (never to stdout), with one `<testcase>` per request, testsuite pass/fail counts (`tests`, `failures`), request names/files, and durations in seconds. Failed testcases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped like all other output. Works with or without `--json`; existing stdout and exit codes are unchanged. If the file cannot be written, suzi prints a config error to stderr and exits `2` without printing normal output; parse/config errors from the run itself exit `2` and write no report.
 
 ## Transport
 
