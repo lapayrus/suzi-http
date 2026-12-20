@@ -97,8 +97,10 @@ See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive refer
 
 `suzi mcp` runs a stdio MCP server with two tools:
 
-- `list_requests(pattern?)` — returns `[{file,name,method,url}]` for matching `.http` files (default pattern `**/*.http`). Secret placeholders become `***`; other placeholders stay literal.
-- `run_requests(pattern?, dry_run?)` — returns the same JSON document as `suzi run --json`.
+- `list_requests(pattern?)` — returns `[{file,name,method,url}]` for matching `.http` files (default pattern `**/*.http`). Secret placeholders become `***`; other placeholders stay literal. Annotated read-only, non-destructive, idempotent, and closed-world.
+- `run_requests(pattern?, dry_run?)` — returns the same JSON document as `suzi run --json`. Annotated mutating/destructive and open-world; `dry_run=true` is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.
+
+Both tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because rmcp strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using the `2026-07-28` inline lifecycle receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both.
 
 ## Ideas (not in v1)
 

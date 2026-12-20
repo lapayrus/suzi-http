@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::json;
@@ -48,31 +48,44 @@ impl SuziServer {
 impl SuziServer {
     #[tool(
         name = "list_requests",
-        description = "List requests from .http files matching a glob pattern. Secret placeholders are shown as *** and other placeholders stay literal."
+        description = "List requests from .http files matching a glob pattern. Secret placeholders are shown as *** and other placeholders stay literal.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_requests(
         &self,
         Parameters(args): Parameters<ListRequestsArgs>,
-    ) -> Result<String, String> {
-        list_requests_impl(&args)
+    ) -> Result<CallToolResult, String> {
+        list_requests_impl(&args).map(CallToolResult::structured)
     }
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`."
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. With dry_run=true it resolves variables and prints requests without sending HTTP or mutating anything; otherwise it sends real HTTP requests.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn run_requests(
         &self,
         Parameters(args): Parameters<RunRequestsArgs>,
-    ) -> Result<String, String> {
+    ) -> Result<CallToolResult, String> {
         // reqwest::blocking builds its own Tokio runtime; keep it off the MCP runtime threads.
-        tokio::task::spawn_blocking(move || {
+        let value = tokio::task::spawn_blocking(move || {
             let root = std::env::current_dir()
                 .map_err(|e| format!("failed to determine current directory: {e}"))?;
             run_requests_impl(&args, root)
         })
         .await
-        .map_err(|e| format!("run_requests task failed: {e}"))?
+        .map_err(|e| format!("run_requests task failed: {e}"))??;
+        Ok(CallToolResult::structured(value))
     }
 }
 
@@ -109,7 +122,7 @@ fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(files)
 }
 
-fn list_requests_impl(args: &ListRequestsArgs) -> Result<String, String> {
+fn list_requests_impl(args: &ListRequestsArgs) -> Result<serde_json::Value, String> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern)?;
     let mut out = Vec::new();
@@ -126,10 +139,10 @@ fn list_requests_impl(args: &ListRequestsArgs) -> Result<String, String> {
             }));
         }
     }
-    serde_json::to_string(&out).map_err(|e| format!("failed to serialize request list: {e}"))
+    Ok(serde_json::Value::Array(out))
 }
 
-fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<String, String> {
+fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json::Value, String> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern)?;
     if files.is_empty() {
@@ -138,7 +151,7 @@ fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<String, St
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
     match run::run_file_groups(files, &options) {
-        Ok(output) => Ok(crate::output::render_json(&output)),
+        Ok(output) => Ok(crate::output::to_json_value(&output)),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -199,8 +212,7 @@ mod tests {
         fs::write(dir.join("ignored.txt"), "GET https://x/ignore\n").unwrap();
         let pattern = format!("{}/**/*.http", dir.display());
         let args = ListRequestsArgs { pattern: Some(pattern.clone()) };
-        let text = list_requests_impl(&args).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let value = list_requests_impl(&args).unwrap();
         let items = value.as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items[0]["file"].as_str().unwrap().ends_with("b.http"));
@@ -210,7 +222,7 @@ mod tests {
         assert_eq!(items[1]["url"], "{{base_url}}/a");
 
         let empty = ListRequestsArgs { pattern: Some(format!("{}/**/*.nothing", dir.display())) };
-        assert_eq!(list_requests_impl(&empty).unwrap(), "[]");
+        assert_eq!(list_requests_impl(&empty).unwrap(), json!([]));
 
         let invalid = ListRequestsArgs { pattern: Some("[".into()) };
         assert!(list_requests_impl(&invalid).is_err());
@@ -232,8 +244,7 @@ mod tests {
             pattern: Some(format!("{}/**/*.http", dir.display())),
             dry_run: Some(true),
         };
-        let text = run_requests_impl(&args, dir.clone()).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let value = run_requests_impl(&args, dir.clone()).unwrap();
         assert_eq!(value["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
         assert!(value["results"][0]["error"].is_null());
         assert!(value["results"][0]["url"].as_str().unwrap().contains("t=***"));
