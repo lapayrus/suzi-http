@@ -99,7 +99,7 @@ suzi ui [PATH] [--port <PORT>]
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials|refresh_token|authorization_code ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
 
 ## GraphQL
 
@@ -121,24 +121,27 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 - Existing assertions and captures operate on the response normally. Resolved secrets used in the query, variables, or operation name stay known values and are redacted (`***`) from output, including JSON-escaped forms in response bodies; explicit `Content-Type` does not affect the JSON body transformation.
 - `--dry-run` shows the transformed JSON body and headers, with secrets redacted, and sends no HTTP.
 
-## OAuth client credentials
+## OAuth
 
-Requests that need a client-credentials bearer token can declare it before the request line:
+Requests that need a bearer token can declare an OAuth grant before the request line:
 
 ```http
-# @oauth client_credentials {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} scope=read
+# @oauth refresh_token {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} refresh_token={{secret:oauth_refresh_token}} scope=offline_access
 GET {{base}}/oauth/protected
 ```
 
-- Syntax: `# @oauth client_credentials <token-url> [client_id=<value>] [client_secret=<value>] [scope=<scope>]` (options may appear in any order). `client_id` and `client_secret` are required; unknown or duplicate keys, a missing flow/token URL, an unsupported flow, or a duplicate `@oauth` directive on one request are parse errors (`file:line`, exit `2`).
-- Values support `{{name}}` and `{{secret:NAME}}` placeholders and resolve like other request values.
-- Before the target request is sent, suzi posts `grant_type=client_credentials&client_id=...&client_secret=...[&scope=...]` as `application/x-www-form-urlencoded` to `<token-url>` using the run's `--timeout` and `--cacert` settings. On a non-2xx response, transport error, invalid JSON, or a missing/empty `access_token`, the request fails with a clear error and the target request is not sent (per-request failure, exit `1`); token response bodies are never included in errors or output.
+- Supported grants (options may appear in any order after flow and token URL; values support `{{name}}` and `{{secret:NAME}}` placeholders and resolve like other request values):
+  - `# @oauth client_credentials <token-url> client_id=<value> client_secret=<value> [scope=<scope>]` — required `client_id`, `client_secret`; optional `scope`. Posts `grant_type=client_credentials&client_id=...&client_secret=...[&scope=...]`.
+  - `# @oauth refresh_token <token-url> client_id=<value> [client_secret=<value>] refresh_token=<value> [scope=<scope>]` — required `client_id`, `refresh_token`; optional `client_secret`, `scope`. Posts `grant_type=refresh_token&client_id=...&refresh_token=...[&client_secret=...][&scope=...]`.
+  - `# @oauth authorization_code <token-url> client_id=<value> [client_secret=<value>] code=<value> redirect_uri=<value> [code_verifier=<value>] [scope=<scope>]` — required `client_id`, `code`, `redirect_uri`; optional `client_secret`, PKCE `code_verifier`, `scope`. Posts `grant_type=authorization_code&client_id=...&code=...&redirect_uri=...[&client_secret=...][&code_verifier=...][&scope=...]`.
+- Token requests are `application/x-www-form-urlencoded` POSTs to `<token-url>` using the run's `--timeout` and `--cacert` settings. On a non-2xx response, transport error, invalid JSON, or a missing/empty `access_token`, the request fails with a clear error and the target request is not sent (per-request failure, exit `1`); token response bodies are never included in errors or output.
+- Unsupported flows, unknown or duplicate keys for the chosen flow, missing required keys, empty values, bad syntax, a missing flow/token URL, or a duplicate `@oauth` directive on one request are parse errors (`file:line`, exit `2`).
 - Unless the request already has an explicit `Authorization` header (case-insensitive), suzi adds `Authorization: Bearer <token>`. An explicit `Authorization` header skips token acquisition and placeholder resolution for the `@oauth` directive.
-- Tokens are cached for the run by resolved `(token-url, client_id, scope)`, so repeated requests with the same key make one token call. Tokens are not refreshed on expiry within a run.
-- The resolved client secret and the acquired token are known values and are redacted (`***`) from all output, headers, response bodies, and errors.
+- Tokens are cached for the run by resolved `(token-url, form body)`, covering flow, client id, scope, and every resolved grant input (`client_secret`, `refresh_token`, `code`, `redirect_uri`, `code_verifier`, and so on), so repeated matching requests make one token call while differing grant inputs make separate calls. Tokens are not refreshed on expiry within a run.
+- The resolved `client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, and the acquired token are known values and are redacted (`***`) from all output, headers, response bodies, and errors, including token-request failures.
 - `--dry-run` skips token acquisition and does not add an automatic `Authorization` header (explicit headers are kept as written).
 - `--record <dir>` saves only completed target responses (never OAuth token responses); `--replay <dir>` skips token acquisition and evaluates saved target responses offline.
-- Out of scope: authorization-code, refresh-token, and PKCE flows.
+- Obtaining a refresh token or authorization code, launching a browser, and running a redirect listener stays external: supply `refresh_token`, `code`, and the PKCE `code_verifier` to suzi through `{{name}}`/`{{secret:NAME}}` placeholders.
 
 ## Record and replay fixtures
 
@@ -195,7 +198,3 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 Every request must send a `Host` header matching the listener: `127.0.0.1:<port>` or `localhost:<port>` (host comparison case-insensitive, no trailing dot). A missing or mismatched `Host` returns `403` JSON before routing. If an `Origin` header is present, its scheme and host must match `http://127.0.0.1:<port>` or `http://localhost:<port>` (case-insensitive, no path); any other origin (including `null`, another port, `https`, or a path) returns `403` JSON, while an absent `Origin` is allowed for same-origin navigation. Rejected requests never start a run.
 
 Top-level errors are JSON objects `{"error":"..."}` with an appropriate 4xx/5xx status. Unknown routes return `404`; wrong methods return `405` with an `Allow` header. There are no CORS headers. The UI is loopback-only and does not implement authentication; do not expose it beyond the local machine.
-
-## Ideas (not in v1)
-
-- OAuth flows beyond client_credentials (authorization code, refresh tokens, PKCE)

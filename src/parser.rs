@@ -32,9 +32,30 @@ pub struct Directives {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OAuthDirective {
     pub token_url: String,
-    pub client_id: String,
-    pub client_secret: String,
-    pub scope: Option<String>,
+    pub grant: OAuthGrant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OAuthGrant {
+    ClientCredentials {
+        client_id: String,
+        client_secret: String,
+        scope: Option<String>,
+    },
+    RefreshToken {
+        client_id: String,
+        client_secret: Option<String>,
+        refresh_token: String,
+        scope: Option<String>,
+    },
+    AuthorizationCode {
+        client_id: String,
+        client_secret: Option<String>,
+        code: String,
+        redirect_uri: String,
+        code_verifier: Option<String>,
+        scope: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -450,34 +471,53 @@ fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
     let mut tokens = rest.split_whitespace();
     let flow = tokens.next()?;
     let token_url = tokens.next()?.to_string();
-    if flow != "client_credentials" {
-        return None;
-    }
-    let mut client_id: Option<String> = None;
-    let mut client_secret: Option<String> = None;
-    let mut scope: Option<String> = None;
+    let allowed: &[&str] = match flow {
+        "client_credentials" => &["client_id", "client_secret", "scope"],
+        "refresh_token" => &["client_id", "client_secret", "refresh_token", "scope"],
+        "authorization_code" => &[
+            "client_id",
+            "client_secret",
+            "code",
+            "redirect_uri",
+            "code_verifier",
+            "scope",
+        ],
+        _ => return None,
+    };
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
     for token in tokens {
         let (key, value) = token.split_once('=')?;
-        if key.is_empty() || value.is_empty() {
+        if key.is_empty() || value.is_empty() || !allowed.contains(&key) {
             return None;
         }
-        let slot = match key {
-            "client_id" => &mut client_id,
-            "client_secret" => &mut client_secret,
-            "scope" => &mut scope,
-            _ => return None,
-        };
-        if slot.is_some() {
+        if fields.insert(key.to_string(), value.to_string()).is_some() {
             return None;
         }
-        *slot = Some(value.to_string());
     }
-    Some(OAuthDirective {
-        token_url,
-        client_id: client_id?,
-        client_secret: client_secret?,
-        scope,
-    })
+    let mut take = |key: &str| fields.remove(key);
+    let grant = match flow {
+        "client_credentials" => OAuthGrant::ClientCredentials {
+            client_id: take("client_id")?,
+            client_secret: take("client_secret")?,
+            scope: take("scope"),
+        },
+        "refresh_token" => OAuthGrant::RefreshToken {
+            client_id: take("client_id")?,
+            client_secret: take("client_secret"),
+            refresh_token: take("refresh_token")?,
+            scope: take("scope"),
+        },
+        "authorization_code" => OAuthGrant::AuthorizationCode {
+            client_id: take("client_id")?,
+            client_secret: take("client_secret"),
+            code: take("code")?,
+            redirect_uri: take("redirect_uri")?,
+            code_verifier: take("code_verifier"),
+            scope: take("scope"),
+        },
+        _ => return None,
+    };
+    Some(OAuthDirective { token_url, grant })
 }
 
 fn parse_assert(rest: &str) -> Option<Assertion> {
@@ -828,7 +868,7 @@ GET https://x
     }
 
     #[test]
-    fn oauth_directive_parses_and_reports_errors() {
+    fn oauth_directive_parses_all_flows_and_reports_errors() {
         let src = "\
 # @oauth client_credentials {{base_url}}/oauth/token client_id={{client}} client_secret={{secret:oauth_secret}} scope=read write
 # @name token
@@ -847,9 +887,11 @@ POST https://a.example/protected
             file.requests[0].directives.oauth,
             Some(OAuthDirective {
                 token_url: "{{base_url}}/oauth/token".into(),
-                client_id: "{{client}}".into(),
-                client_secret: "{{secret:oauth_secret}}".into(),
-                scope: Some("read".into()),
+                grant: OAuthGrant::ClientCredentials {
+                    client_id: "{{client}}".into(),
+                    client_secret: "{{secret:oauth_secret}}".into(),
+                    scope: Some("read".into()),
+                },
             })
         );
 
@@ -858,10 +900,93 @@ POST https://a.example/protected
 GET https://a.example/x
 ";
         let file = parse_str("oauth.http", src).unwrap();
-        let oauth = file.requests[0].directives.oauth.as_ref().unwrap();
-        assert_eq!(oauth.client_id, "c");
-        assert_eq!(oauth.client_secret, "s");
-        assert_eq!(oauth.scope, None);
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "https://a.example/token".into(),
+                grant: OAuthGrant::ClientCredentials {
+                    client_id: "c".into(),
+                    client_secret: "s".into(),
+                    scope: None,
+                },
+            })
+        );
+
+        let src = "\
+# @oauth refresh_token https://a.example/token refresh_token={{refresh}} client_id={{client}}
+GET https://a.example/x
+";
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "https://a.example/token".into(),
+                grant: OAuthGrant::RefreshToken {
+                    client_id: "{{client}}".into(),
+                    client_secret: None,
+                    refresh_token: "{{refresh}}".into(),
+                    scope: None,
+                },
+            })
+        );
+
+        let src = "\
+# @oauth refresh_token https://a.example/token scope=read client_secret={{secret:s}} refresh_token={{refresh}} client_id={{client}}
+GET https://a.example/x
+";
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "https://a.example/token".into(),
+                grant: OAuthGrant::RefreshToken {
+                    client_id: "{{client}}".into(),
+                    client_secret: Some("{{secret:s}}".into()),
+                    refresh_token: "{{refresh}}".into(),
+                    scope: Some("read".into()),
+                },
+            })
+        );
+
+        let src = "\
+# @oauth authorization_code https://a.example/token redirect_uri={{redirect}} code={{code}} client_id={{client}}
+GET https://a.example/x
+";
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "https://a.example/token".into(),
+                grant: OAuthGrant::AuthorizationCode {
+                    client_id: "{{client}}".into(),
+                    client_secret: None,
+                    code: "{{code}}".into(),
+                    redirect_uri: "{{redirect}}".into(),
+                    code_verifier: None,
+                    scope: None,
+                },
+            })
+        );
+
+        let src = "\
+# @oauth authorization_code https://a.example/token scope=read code_verifier={{verifier}} redirect_uri={{redirect}} client_secret={{secret:s}} code={{code}} client_id={{client}}
+GET https://a.example/x
+";
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "https://a.example/token".into(),
+                grant: OAuthGrant::AuthorizationCode {
+                    client_id: "{{client}}".into(),
+                    client_secret: Some("{{secret:s}}".into()),
+                    code: "{{code}}".into(),
+                    redirect_uri: "{{redirect}}".into(),
+                    code_verifier: Some("{{verifier}}".into()),
+                    scope: Some("read".into()),
+                },
+            })
+        );
 
         let cases = [
             "# @oauth\nGET https://x\n",
@@ -875,6 +1000,27 @@ GET https://a.example/x
             "# @oauth client_credentials https://a.example/token client_id=c client_secret=s bogus\nGET https://x\n",
             "# @oauth client_credentials https://a.example/token client_id= client_secret=s\nGET https://x\n",
             "# @oauth client_credentials https://a.example/token =c client_secret=s\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id=c client_secret=s refresh_token=r\nGET https://x\n",
+            "# @oauth refresh_token\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token refresh_token=r\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c refresh_token=r code=x\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c refresh_token=r refresh_token=r2\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c refresh_token=r scope=a scope=b\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c refresh_token=r client_secret=\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c refresh_token=\nGET https://x\n",
+            "# @oauth refresh_token https://a.example/token client_id=c refresh_token=r bogus\nGET https://x\n",
+            "# @oauth authorization_code\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c code=x\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c redirect_uri=u\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token code=x redirect_uri=u\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u refresh_token=r\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u code_verifier=v code_verifier=w\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u client_secret=a client_secret=b\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c code= redirect_uri=u\nGET https://x\n",
+            "# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u scope=\nGET https://x\n",
         ];
         for src in cases {
             let err = parse_str("bad.http", src).unwrap_err();
@@ -887,8 +1033,29 @@ GET https://a.example/x
         }
 
         let src = "\
+# @name first
+GET https://x
+###
+# @name second
+# @oauth refresh_token https://a.example/token client_id=c
+GET https://x
+";
+        let err = parse_str("bad.http", src).unwrap_err();
+        assert_eq!(err.line, 5);
+        assert!(err.to_string().starts_with("bad.http:5: malformed @oauth directive"));
+
+        let src = "\
 # @oauth client_credentials https://a.example/token client_id=c client_secret=s
 # @oauth client_credentials https://a.example/token client_id=c client_secret=s
+GET https://x
+";
+        let err = parse_str("bad.http", src).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert_eq!(err.message, "duplicate @oauth directive");
+
+        let src = "\
+# @oauth refresh_token https://a.example/token client_id=c refresh_token=r
+# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u
 GET https://x
 ";
         let err = parse_str("bad.http", src).unwrap_err();
