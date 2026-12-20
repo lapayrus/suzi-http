@@ -181,6 +181,12 @@ fn route(req: &Recorded) -> Response {
             body: br#"{"slash":"abc\/def","uni":"p\u00e4ss","tag":"a\u003cb\u0026c","lower":"abc%2fdef","urllower":"p%c3%a4ss","uniUpper":"p\u00E4ss","plus":"a\u002Bb","gson":"x\u003dy\u0027z","quote":"pa\u0022ss","tick":"a\u0060b","eqapos":"a=b\u0027c","eqlt":"a=b\u003cc","eqltU":"a=b\u003Cc","eqamp":"a=b\u0026c","component":"pa%20ss%40!w"}"#
                 .to_vec(),
         },
+        _ if path.starts_with("/redact-php") => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: br#"{"target":"\/redact-php\/start\/a\/bc","unicode":"\/redact-php\/start\/a\u002fbc","percent":"\/redact-php\/start\/a%2Fbc"}"#
+                .to_vec(),
+        },
         _ if path.starts_with("/redact-echo") => {
             let custom = req.headers.get("x-custom").cloned().unwrap_or_default();
             let body = serde_json::json!({
@@ -567,6 +573,55 @@ fn malformed_store_error_hides_secret_value() {
     let err = stderr(&out);
     assert!(err.contains("line 2, column 14"), "{err}");
     assert!(!err.contains("päss"), "{err}");
+}
+
+#[test]
+fn redacts_normalized_path_backslash_with_json_escaped_slashes() {
+    let dir = TestDir::new("phpslash");
+    let server = TestServer::start();
+    let secret = r"a\bc";
+    dir.write(
+        "php.http",
+        &format!(
+            "# @name php\n# @assert status == 200\nGET {}/redact-php/start/{{{{secret:it_path}}}}\n",
+            server.base()
+        ),
+    );
+    let leaks = [
+        secret,
+        r"a\/bc",
+        r"a\u002fbc",
+        r"a\u002Fbc",
+        r"a%2Fbc",
+        r"a\\\/bc",
+        r"a\\u002fbc",
+    ];
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "php.http", "--json"],
+        &[("SUZI_SECRET_IT_PATH", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let stdout_text = stdout(&out);
+    let stderr_text = stderr(&out);
+    for leak in leaks {
+        assert!(
+            !stdout_text.contains(leak) && !stderr_text.contains(leak),
+            "stdout/stderr leaked {leak:?}: stdout={stdout_text:?} stderr={stderr_text:?}"
+        );
+    }
+    let value = json(&out);
+    let result = &value["results"][0];
+    assert!(result["url"].as_str().unwrap().contains("***"), "{result}");
+    let body = result["response"]["body"].as_str().unwrap();
+    assert_eq!(body.matches("***").count(), 3, "{body}");
+    for leak in leaks {
+        assert!(!body.contains(leak), "response body leaked {leak:?}: {body}");
+    }
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].target, "/redact-php/start/a/bc");
 }
 
 #[test]

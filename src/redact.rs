@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
+
+const MAX_MATCH_LENGTHS: usize = 8;
+const SPARSE_POPCOUNT: usize = 64;
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, skipping empty values.
@@ -73,51 +76,140 @@ impl ValueMatcher {
         let Some(&first) = self.chars.first() else {
             return 0;
         };
-        if input.len() < self.suffix_min[0] {
+        if bytes.len() < self.suffix_min[0] {
             return 0;
         }
-        let first_lens = matching_lengths(bytes, 0, first);
-        if !first_lens
+        if !matching_lengths(bytes, 0, first)
             .iter()
-            .any(|&len| len > 0 && len + self.suffix_min[1] <= input.len())
+            .any(|&len| len > 0 && len + self.suffix_min[1] <= bytes.len())
         {
             return 0;
         }
+        let max_len = self.suffix_max[0].min(bytes.len());
+        let words = max_len / 64 + 1;
+        let mut cur = vec![0u64; words];
+        let mut next = vec![0u64; words];
+        cur[0] = 1;
+        let mut cur_start = 0usize;
+        let mut cur_end = 0usize;
+        let mut masks: HashMap<char, Vec<(usize, Vec<u64>)>> = HashMap::new();
 
-        let mut best = 0usize;
-        let mut stack = vec![(0usize, 0usize)];
-        let mut seen = HashSet::new();
-        seen.insert((0usize, 0usize));
-        let last = self.chars.len();
-        while let Some((index, pos)) = stack.pop() {
-            if index == last {
-                best = best.max(pos);
-                continue;
+        for (index, &ch) in self.chars.iter().enumerate() {
+            let popcount: usize = cur[cur_start..=cur_end]
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum();
+            let next_limit = bytes
+                .len()
+                .saturating_sub(self.suffix_min[index + 1])
+                .min(max_len);
+            let mut any_next = false;
+            let mut next_start = words;
+            let mut next_end = 0usize;
+
+            if popcount <= SPARSE_POPCOUNT {
+                for word_index in cur_start..=cur_end {
+                    let mut word = cur[word_index];
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let pos = word_index * 64 + bit;
+                        for len in matching_lengths(bytes, pos, ch) {
+                            if len == 0 {
+                                continue;
+                            }
+                            let next_pos = pos + len;
+                            if next_pos > next_limit {
+                                continue;
+                            }
+                            let target = next_pos / 64;
+                            next[target] |= 1u64 << (next_pos % 64);
+                            if !any_next {
+                                any_next = true;
+                                next_start = target;
+                                next_end = target;
+                            } else {
+                                next_start = next_start.min(target);
+                                next_end = next_end.max(target);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let char_masks = masks
+                    .entry(ch)
+                    .or_insert_with(|| build_masks(bytes, ch, max_len, words));
+                for (len, mask) in char_masks.iter() {
+                    let shift = *len;
+                    let word_shift = shift / 64;
+                    let bit_shift = shift % 64;
+                    for word_index in cur_start..=cur_end {
+                        let value = cur[word_index] & mask[word_index];
+                        if value == 0 {
+                            continue;
+                        }
+                        let target = word_index + word_shift;
+                        if target >= words {
+                            continue;
+                        }
+                        next[target] |= value << bit_shift;
+                        let mut high = target;
+                        if bit_shift != 0 && target + 1 < words {
+                            let carried = value >> (64 - bit_shift);
+                            next[target + 1] |= carried;
+                            if carried != 0 {
+                                high = target + 1;
+                            }
+                        }
+                        if !any_next {
+                            any_next = true;
+                            next_start = target;
+                            next_end = high;
+                        } else {
+                            next_start = next_start.min(target);
+                            next_end = next_end.max(high);
+                        }
+                    }
+                }
+                if any_next {
+                    let limit_word = next_limit / 64;
+                    if next_start > limit_word {
+                        any_next = false;
+                    } else {
+                        next[limit_word] &= tail_mask(next_limit);
+                        if next_end > limit_word {
+                            next[(limit_word + 1)..=next_end].fill(0);
+                            next_end = limit_word;
+                        }
+                        while next_start < next_end && next[next_start] == 0 {
+                            next_start += 1;
+                        }
+                        while next_end > next_start && next[next_end] == 0 {
+                            next_end -= 1;
+                        }
+                        if next[next_start] == 0 {
+                            any_next = false;
+                        }
+                    }
+                }
             }
-            if pos + self.suffix_min[index] > input.len()
-                || pos + self.suffix_max[index] <= best
-            {
-                continue;
+
+            cur[cur_start..=cur_end].fill(0);
+            std::mem::swap(&mut cur, &mut next);
+            if !any_next {
+                return 0;
             }
-            let mut lens = matching_lengths(bytes, pos, self.chars[index]);
-            lens.sort_unstable();
-            let next = index + 1;
-            let min_rest = self.suffix_min[next];
-            for &len in &lens {
-                if len == 0 {
-                    continue;
-                }
-                let next_pos = pos + len;
-                if next_pos + min_rest > input.len() {
-                    continue;
-                }
-                let state = (next, next_pos);
-                if seen.insert(state) {
-                    stack.push(state);
-                }
+            cur_start = next_start;
+            cur_end = next_end;
+        }
+
+        for word_index in (cur_start..=cur_end).rev() {
+            let word = cur[word_index];
+            if word != 0 {
+                return word_index * 64 + (63 - word.leading_zeros() as usize);
             }
         }
-        best
+        0
     }
 }
 
@@ -125,6 +217,41 @@ fn max_encoded_len(ch: char) -> usize {
     let mut buf = [0u16; 2];
     let units = ch.encode_utf16(&mut buf).len();
     (3 * ch.len_utf8()).max(6 * units)
+}
+
+fn tail_mask(limit: usize) -> u64 {
+    let bits = limit % 64 + 1;
+    if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+fn build_masks(
+    bytes: &[u8],
+    ch: char,
+    max_len: usize,
+    words: usize,
+) -> Vec<(usize, Vec<u64>)> {
+    let mut by_len: Vec<(usize, Vec<u64>)> = Vec::new();
+    for pos in 0..=max_len {
+        for len in matching_lengths(bytes, pos, ch) {
+            if len == 0 || pos + len > max_len {
+                continue;
+            }
+            let entry = match by_len.iter().position(|(known, _)| *known == len) {
+                Some(index) => index,
+                None => {
+                    by_len.push((len, vec![0u64; words]));
+                    by_len.len() - 1
+                }
+            };
+            by_len[entry].1[pos / 64] |= 1u64 << (pos % 64);
+        }
+    }
+    by_len.retain(|(_, mask)| mask.iter().any(|&word| word != 0));
+    by_len
 }
 
 fn hex_matches(actual: u8, nibble: u8) -> bool {
@@ -185,33 +312,43 @@ fn short_escape_byte(ch: char) -> Option<u8> {
     }
 }
 
-fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; 5] {
-    let mut lengths = [0usize; 5];
-    let mut count = 0;
+fn add_encodings(
+    lengths: &mut [usize; MAX_MATCH_LENGTHS],
+    count: &mut usize,
+    bytes: &[u8],
+    pos: usize,
+    ch: char,
+) {
     let mut raw_buf = [0u8; 4];
     let raw = ch.encode_utf8(&mut raw_buf).as_bytes();
     if bytes.get(pos..pos.saturating_add(raw.len())) == Some(raw) {
-        lengths[count] = raw.len();
-        count += 1;
+        lengths[*count] = raw.len();
+        *count += 1;
     }
     if matches_percent(bytes, pos, raw) {
-        lengths[count] = 3 * raw.len();
-        count += 1;
-    }
-    if ch == '\\' && bytes.get(pos) == Some(&b'/') {
-        lengths[count] = 1;
-        count += 1;
+        lengths[*count] = 3 * raw.len();
+        *count += 1;
     }
     if let Some(code) = short_escape_byte(ch) {
         if bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&code) {
-            lengths[count] = 2;
-            count += 1;
+            lengths[*count] = 2;
+            *count += 1;
         }
     }
     let mut unit_buf = [0u16; 2];
     let units = ch.encode_utf16(&mut unit_buf);
     if matches_unicode_escape(bytes, pos, units) {
-        lengths[count] = 6 * units.len();
+        lengths[*count] = 6 * units.len();
+        *count += 1;
+    }
+}
+
+fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
+    let mut lengths = [0usize; MAX_MATCH_LENGTHS];
+    let mut count = 0;
+    add_encodings(&mut lengths, &mut count, bytes, pos, ch);
+    if ch == '\\' {
+        add_encodings(&mut lengths, &mut count, bytes, pos, '/');
     }
     lengths
 }
@@ -311,6 +448,39 @@ mod tests {
         let big = "a\"b\\".repeat(10_000);
         let r = Redactor::new(vec![big.clone()]);
         assert_eq!(r.redact(&format!("x{big}y")), "x***y");
+    }
+
+    #[test]
+    fn redacts_normalized_backslash_with_escaped_slashes() {
+        let r = Redactor::new(vec!["a\\bc".to_string()]);
+        assert_eq!(
+            r.redact("{\"t\":\"\\/start\\/a\\/bc\"}"),
+            "{\"t\":\"\\/start\\/***\"}"
+        );
+        assert_eq!(
+            r.redact("{\"t\":\"\\/start\\/a\\u002fbc\"}"),
+            "{\"t\":\"\\/start\\/***\"}"
+        );
+        assert_eq!(
+            r.redact("{\"t\":\"\\/start\\/a\\u002Fbc\"}"),
+            "{\"t\":\"\\/start\\/***\"}"
+        );
+        assert_eq!(r.redact("https://x/start/a%2Fbc"), "https://x/start/***");
+    }
+
+    #[test]
+    fn redacts_large_json_escaped_backslash_value_quickly() {
+        use std::time::{Duration, Instant};
+
+        let value = "\\".repeat(20_000);
+        let escaped = value.replace('\\', "\\\\");
+        let input = format!("{{\"v\":\"{escaped}\"}}");
+        let r = Redactor::new(vec![value]);
+        let started = Instant::now();
+        let output = r.redact(&input);
+        let elapsed = started.elapsed();
+        assert_eq!(output, "{\"v\":\"***\"}");
+        assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
     }
 
     #[test]
