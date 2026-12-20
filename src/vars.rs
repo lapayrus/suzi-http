@@ -23,11 +23,87 @@ pub fn mask_secret_refs(input: &str) -> String {
         .into_owned()
 }
 
-/// Run-scoped variable resolver: captured values > file variables > process env.
+/// Parse a dotenv-style file into a key/value map. Errors are formatted as `path:line: message`.
+/// Supports blank lines, full-line `#` comments, optional leading `export `, single-quoted literal
+/// values, double-quoted values with `\n`, `\r`, `\t`, `\"`, `\\` escapes, and trimmed unquoted
+/// values. Duplicate keys: last wins.
+pub fn parse_env_file(path: &str, content: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut vars = BTreeMap::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = idx + 1;
+        let err = |msg: &str| format!("{path}:{line}: {msg}");
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = match trimmed.strip_prefix("export") {
+            Some(rest) if rest.chars().next().is_some_and(|c| c.is_whitespace()) => rest.trim_start(),
+            _ => trimmed,
+        };
+        let Some((key_part, value_part)) = rest.split_once('=') else {
+            return Err(err("expected `KEY=VALUE`"));
+        };
+        let key = key_part.trim();
+        if key.is_empty() {
+            return Err(err("expected a key before `=`"));
+        }
+        if !crate::parser::is_valid_ident(key) {
+            return Err(err("invalid key (must match [A-Za-z_][A-Za-z0-9_]*)"));
+        }
+        let raw = value_part.trim();
+        let value = if let Some(inner) = raw.strip_prefix('\'') {
+            let Some(end) = inner.find('\'') else {
+                return Err(err("unterminated single-quoted value"));
+            };
+            if !inner[end + 1..].trim().is_empty() {
+                return Err(err("unexpected characters after closing single quote"));
+            }
+            inner[..end].to_string()
+        } else if let Some(inner) = raw.strip_prefix('"') {
+            let mut parsed = String::new();
+            let mut chars = inner.chars();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    '\\' => match chars.next() {
+                        Some('n') => parsed.push('\n'),
+                        Some('r') => parsed.push('\r'),
+                        Some('t') => parsed.push('\t'),
+                        Some('"') => parsed.push('"'),
+                        Some('\\') => parsed.push('\\'),
+                        Some(_) => {
+                            return Err(err("unknown escape sequence (supported: \\n, \\r, \\t, \\\", \\\\)"))
+                        }
+                        None => return Err(err("unterminated double-quoted value")),
+                    },
+                    other => parsed.push(other),
+                }
+            }
+            if !closed {
+                return Err(err("unterminated double-quoted value"));
+            }
+            if !chars.collect::<String>().trim().is_empty() {
+                return Err(err("unexpected characters after closing double quote"));
+            }
+            parsed
+        } else {
+            raw.to_string()
+        };
+        vars.insert(key.to_string(), value);
+    }
+    Ok(vars)
+}
+
+/// Run-scoped variable resolver: captured values > file variables > process env > env-file.
 pub struct Vars<'a> {
     pub captures: &'a BTreeMap<String, String>,
     pub file_vars: &'a BTreeMap<String, String>,
     pub store: &'a BTreeMap<String, String>,
+    pub env_file: Option<&'a BTreeMap<String, String>>,
 }
 
 impl<'a> Vars<'a> {
@@ -40,7 +116,13 @@ impl<'a> Vars<'a> {
             captures,
             file_vars,
             store,
+            env_file: None,
         }
+    }
+
+    pub fn with_env_file(mut self, env_file: &'a BTreeMap<String, String>) -> Self {
+        self.env_file = Some(env_file);
+        self
     }
 
     /// Resolve every `{{...}}` placeholder in `input`. Records resolved secret values in `known`.
@@ -52,7 +134,7 @@ impl<'a> Vars<'a> {
             let inner = input[m.start() + 2..m.end() - 2].trim();
             if let Some(secret_rest) = inner.strip_prefix("secret:") {
                 let name = secret_rest.trim();
-                let value = secrets::resolve_secret(name, self.store, known).map_err(|e| {
+                let value = secrets::resolve_secret_with_env(name, self.store, self.env_file, known).map_err(|e| {
                     if e.starts_with("missing secret") {
                         format!("{e}; available captures: {}", self.capture_names())
                     } else {
@@ -68,6 +150,8 @@ impl<'a> Vars<'a> {
                 out.push_str(v);
             } else if let Ok(v) = env::var(inner) {
                 out.push_str(&v);
+            } else if let Some(v) = self.env_file.and_then(|env| env.get(inner)) {
+                out.push_str(v);
             } else {
                 return Err(self.missing_var_message(inner));
             }
@@ -79,7 +163,7 @@ impl<'a> Vars<'a> {
 
     fn missing_var_message(&self, name: &str) -> String {
         format!(
-            "missing variable `{name}` (set environment variable `{name}`; available captures: {})",
+            "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file; available captures: {})",
             self.capture_names()
         )
     }
@@ -228,5 +312,109 @@ mod tests {
         let vars = Vars::new(&captures, &file_vars, &store);
         let mut known = BTreeSet::new();
         assert!(vars.resolve("{{ }}", &mut known).is_err());
+    }
+
+    #[test]
+    fn parse_env_file_supports_dotenv_subset() {
+        let content = r#"# comment
+
+export PLAIN = value with spaces
+SINGLE='keep spaces # and \n literal'
+DOUBLE="line\nnext\ttab\r\"quote\"\\slash"
+EMPTY=
+DUP=first
+DUP=second
+UNQUOTED=  trimmed  
+"#;
+        let vars = parse_env_file("vars.env", content).unwrap();
+        assert_eq!(vars.get("PLAIN").unwrap(), "value with spaces");
+        assert_eq!(vars.get("SINGLE").unwrap(), r"keep spaces # and \n literal");
+        assert_eq!(vars.get("DOUBLE").unwrap(), "line\nnext\ttab\r\"quote\"\\slash");
+        assert_eq!(vars.get("EMPTY").unwrap(), "");
+        assert_eq!(vars.get("DUP").unwrap(), "second");
+        assert_eq!(vars.get("UNQUOTED").unwrap(), "trimmed");
+        assert_eq!(vars.len(), 6);
+    }
+
+    #[test]
+    fn parse_env_file_errors_include_path_line_and_message() {
+        let cases = [
+            ("NO_EQUALS\n", "env:1: expected `KEY=VALUE`"),
+            ("OK=1\n1BAD=x\n", "env:2: invalid key"),
+            ("OK=1\nBAD-KEY=x\n", "env:2: invalid key"),
+            ("=value\n", "env:1: expected a key"),
+            ("A=\"unterminated\n", "env:1: unterminated double-quoted"),
+            ("A='unterminated\n", "env:1: unterminated single-quoted"),
+            ("A=\"bad\\qescape\"\n", "env:1: unknown escape sequence"),
+            ("A=\"ok\" trailing\n", "env:1: unexpected characters after closing double quote"),
+            ("A='ok' trailing\n", "env:1: unexpected characters after closing single quote"),
+            ("\n# c\nexport\n", "env:3: expected `KEY=VALUE`"),
+        ];
+        for (content, expected) in cases {
+            let err = parse_env_file("env", content).unwrap_err();
+            assert!(err.starts_with(expected), "{content:?} -> {err}");
+        }
+    }
+
+    #[test]
+    fn env_file_precedence_and_secret_known_values() {
+        // SAFETY: unique env var names, sequential within this test.
+        unsafe { env::remove_var("ENV_WINS") };
+        unsafe { env::remove_var("SUZI_SECRET_ENV_SECRET") };
+        let captures = BTreeMap::from([("CAP_ONLY".to_string(), "cap".to_string())]);
+        let file_vars = BTreeMap::from([
+            ("CAP_ONLY".to_string(), "file".to_string()),
+            ("FILE_WINS".to_string(), "fileval".to_string()),
+        ]);
+        let store = BTreeMap::from([("env_secret".to_string(), "store-secret".to_string())]);
+        let env_file = BTreeMap::from([
+            ("CAP_ONLY".to_string(), "envfile".to_string()),
+            ("FILE_WINS".to_string(), "envfile".to_string()),
+            ("ENV_WINS".to_string(), "envfile".to_string()),
+            ("SUZI_SECRET_ENV_SECRET".to_string(), "file-secret-value".to_string()),
+            ("PLAIN_NOT_SECRET".to_string(), "plain-env-file-value".to_string()),
+        ]);
+        let vars = Vars::new(&captures, &file_vars, &store).with_env_file(&env_file);
+
+        unsafe { env::set_var("ENV_WINS", "process") };
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve(
+                "{{CAP_ONLY}}/{{FILE_WINS}}/{{ENV_WINS}}/{{PLAIN_NOT_SECRET}}",
+                &mut known
+            )
+            .unwrap(),
+            "cap/fileval/process/plain-env-file-value"
+        );
+        assert!(known.is_empty());
+        unsafe { env::remove_var("ENV_WINS") };
+
+        let mut known = BTreeSet::new();
+        assert_eq!(vars.resolve("{{ENV_WINS}}", &mut known).unwrap(), "envfile");
+        assert!(known.is_empty());
+
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve("{{secret:env_secret}}", &mut known).unwrap(),
+            "file-secret-value"
+        );
+        assert!(known.contains("file-secret-value"));
+
+        unsafe { env::set_var("SUZI_SECRET_ENV_SECRET", "process-secret-value") };
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve("{{secret:env_secret}}", &mut known).unwrap(),
+            "process-secret-value"
+        );
+        assert!(known.contains("process-secret-value"));
+        assert!(!known.contains("file-secret-value"));
+        unsafe { env::remove_var("SUZI_SECRET_ENV_SECRET") };
+
+        let no_env_file = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            no_env_file.resolve("{{secret:env_secret}}", &mut known).unwrap(),
+            "store-secret"
+        );
     }
 }

@@ -27,6 +27,9 @@ suzi run api.http --dry-run
 # Machine-readable output for agents and scripts
 suzi run api.http --json
 
+# Load plain variables and SUZI_SECRET_* values from a dotenv-style file
+suzi run api.http --env-file .env.local
+
 # Trust a custom PEM CA bundle for HTTPS (e.g. a local dev server)
 suzi run api.http --cacert ca.pem
 ```
@@ -52,12 +55,12 @@ GET {{base}}/api/users
 X-CSRF-Token: {{csrf}}
 ```
 
-Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment. If the login response sends `Set-Cookie`, the session cookie is kept in an in-memory cookie jar for the rest of that run and sent automatically to later requests (no explicit `Cookie` header needed); cookies are not persisted across separate `suzi run` invocations. Explicit `Cookie` request headers also work.
+Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment, then `--env-file` values. If the login response sends `Set-Cookie`, the session cookie is kept in an in-memory cookie jar for the rest of that run and sent automatically to later requests (no explicit `Cookie` header needed); cookies are not persisted across separate `suzi run` invocations. Explicit `Cookie` request headers also work.
 
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
@@ -71,6 +74,7 @@ suzi mcp
 - `--fail-fast`: stop after the first failed request.
 - `--timeout <secs>`: request timeout, default 30 seconds.
 - `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
+- `--env-file <path>`: load a dotenv-style file into a per-run map without modifying the process environment. Blank lines and full-line `#` comments are ignored; an optional leading `export ` is allowed; keys must match `[A-Za-z_][A-Za-z0-9_]*`; `=` is required. Single-quoted values are literal; double-quoted values support `\n`, `\r`, `\t`, `\"`, and `\\`; unquoted values are trimmed; `KEY=` is allowed; duplicate keys last wins; only trailing whitespace is allowed after a closing quote. Malformed files report `path:line: message`, missing/unreadable files report `failed to read env file`, and both are config errors (exit 2) before any request is sent. Plain-variable precedence: captures > file `@name` vars > process environment > env-file. Secret precedence: process env `SUZI_SECRET_<NAME>` > env-file `SUZI_SECRET_<NAME>` > local store. Env-file `SUZI_SECRET_<NAME>` values are treated as known secrets and redacted; other env-file values are plain variables and are not redacted.
 - `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
 - `suzi secret rm NAME`: removes the named secret from the local store (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`).
 - `--json`: one JSON document on stdout:
@@ -93,7 +97,7 @@ See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive refer
 ## Secrets and redaction
 
 - Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it. `suzi secret rm NAME` rewrites the store atomically without that entry (or does nothing if it is absent).
-- Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > local store > missing.
+- Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > `--env-file` `SUZI_SECRET_<NAME>` > local store > missing. Secret values from the env file are known secrets and are redacted like store/env secrets; plain env-file values are not treated as secrets.
 - Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages. Cookie values received via `Set-Cookie` and explicit request `Cookie` headers are also known values and are redacted everywhere, including response headers/bodies and dry-run request headers.
 - **Response scanning:** after every HTTP response, the response body and sensitive response headers are scanned for credential-like values and added to the run's known values before human, JSON, error, and JUnit rendering. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and remain redacted in output.
   - Sensitive headers (case-insensitive): `authorization` and `proxy-authorization` (the credential after the scheme), `set-cookie` (cookie values), `x-api-key`, and `x-auth-token`.
@@ -112,7 +116,6 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 
 ## Ideas (not in v1)
 
-- Environment files (`.env`/environment sets)
 - OAuth flows
 - GraphQL support
 - Mocking / saved response fixtures

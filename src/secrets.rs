@@ -142,6 +142,17 @@ pub fn resolve_secret(
     store: &BTreeMap<String, String>,
     known: &mut BTreeSet<String>,
 ) -> Result<String, String> {
+    resolve_secret_with_env(name, store, None, known)
+}
+
+/// Resolve a named secret with precedence process env `SUZI_SECRET_<NAME>` > env-file
+/// `SUZI_SECRET_<NAME>` > store > missing. Records resolved values in `known` for redaction.
+pub fn resolve_secret_with_env(
+    name: &str,
+    store: &BTreeMap<String, String>,
+    env_file: Option<&BTreeMap<String, String>>,
+    known: &mut BTreeSet<String>,
+) -> Result<String, String> {
     if !is_valid_name(name) {
         return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
     }
@@ -149,6 +160,10 @@ pub fn resolve_secret(
     if let Ok(value) = env::var(&env_key) {
         known.insert(value.clone());
         return Ok(value);
+    }
+    if let Some(value) = env_file.and_then(|env| env.get(&env_key)) {
+        known.insert(value.clone());
+        return Ok(value.clone());
     }
     if let Some(value) = store.get(name) {
         known.insert(value.clone());
@@ -334,5 +349,37 @@ mod tests {
         assert!(err.contains("SUZI_SECRET_NOSUCH_SECRET_XYZ"));
         assert!(err.contains("suzi secret set"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn env_file_secret_precedence_and_known_values() {
+        // SAFETY: unique test env var name, sequential within this test.
+        unsafe { env::remove_var("SUZI_SECRET_FILE_SECRET") };
+        let store = BTreeMap::from([("file_secret".to_string(), "store-value".to_string())]);
+        let env_file =
+            BTreeMap::from([("SUZI_SECRET_FILE_SECRET".to_string(), "file-value".to_string())]);
+
+        let mut known = BTreeSet::new();
+        let value =
+            resolve_secret_with_env("file_secret", &store, Some(&env_file), &mut known).unwrap();
+        assert_eq!(value, "file-value");
+        assert!(known.contains("file-value"));
+        assert!(!known.contains("store-value"));
+
+        unsafe { env::set_var("SUZI_SECRET_FILE_SECRET", "process-value") };
+        let mut known = BTreeSet::new();
+        let value =
+            resolve_secret_with_env("file_secret", &store, Some(&env_file), &mut known).unwrap();
+        assert_eq!(value, "process-value");
+        assert!(known.contains("process-value"));
+        assert!(!known.contains("file-value"));
+        unsafe { env::remove_var("SUZI_SECRET_FILE_SECRET") };
+
+        let empty = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let value =
+            resolve_secret_with_env("file_secret", &store, Some(&empty), &mut known).unwrap();
+        assert_eq!(value, "store-value");
+        assert!(known.contains("store-value"));
     }
 }

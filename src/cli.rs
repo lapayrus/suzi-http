@@ -38,6 +38,9 @@ pub enum Command {
         /// Write a JUnit XML report to PATH after the run
         #[arg(long, value_name = "PATH")]
         junit: Option<std::path::PathBuf>,
+        /// Load plain variables and SUZI_SECRET_* values from PATH for this run
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<std::path::PathBuf>,
     },
     /// Manage locally stored secrets
     Secret {
@@ -98,7 +101,8 @@ pub fn execute(cli: Cli) -> i32 {
             timeout,
             cacert,
             junit,
-        } => run_command(&path, dry_run, json, fail_fast, timeout, cacert, junit),
+            env_file,
+        } => run_command(&path, dry_run, json, fail_fast, timeout, cacert, junit, env_file),
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
@@ -124,6 +128,7 @@ fn run_command(
     timeout: Option<u64>,
     cacert: Option<std::path::PathBuf>,
     junit: Option<std::path::PathBuf>,
+    env_file: Option<std::path::PathBuf>,
 ) -> i32 {
     let root = match current_root() {
         Ok(root) => root,
@@ -136,6 +141,7 @@ fn run_command(
         options.timeout_secs = timeout;
     }
     options.cacert = cacert;
+    options.env_file = env_file;
     match run::run_path(std::path::Path::new(path), &options) {
         Ok(output) => {
             if let Some(junit_path) = junit {
@@ -323,7 +329,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["suzi", "run"]).unwrap();
         match cli.command {
-            Command::Run { path, dry_run, json, fail_fast, timeout, cacert, junit } => {
+            Command::Run { path, dry_run, json, fail_fast, timeout, cacert, junit, env_file } => {
                 assert_eq!(path, ".");
                 assert!(!dry_run);
                 assert!(!json);
@@ -331,16 +337,17 @@ mod tests {
                 assert_eq!(timeout, None);
                 assert_eq!(cacert, None);
                 assert_eq!(junit, None);
+                assert_eq!(env_file, None);
             }
             _ => panic!("expected run"),
         }
         let cli = Cli::try_parse_from([
             "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
-            "--cacert", "ca.pem", "--junit", "report.xml",
+            "--cacert", "ca.pem", "--junit", "report.xml", "--env-file", "vars.env",
         ])
         .unwrap();
         match cli.command {
-            Command::Run { path, dry_run, json, fail_fast, timeout, cacert, junit } => {
+            Command::Run { path, dry_run, json, fail_fast, timeout, cacert, junit, env_file } => {
                 assert_eq!(path, "dir");
                 assert!(dry_run);
                 assert!(json);
@@ -348,6 +355,7 @@ mod tests {
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
+                assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));
             }
             _ => panic!("expected run"),
         }

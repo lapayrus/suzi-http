@@ -413,7 +413,9 @@ fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .args(args)
         .env_remove("SUZI_SECRET_API_TOKEN")
         .env_remove("SUZI_SECRET_DRY_TOK")
-        .env_remove("BASE_URL");
+        .env_remove("BASE_URL")
+        .env_remove("SUZI_IT_ENV_PLAIN")
+        .env_remove("SUZI_IT_ENV_PREC");
     for key in [
         "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
         "ALL_PROXY", "all_proxy",
@@ -2842,4 +2844,127 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
     );
     assert!(!stdout_text.contains("inline-mcp-secret-456"));
     assert!(!stderr_text.contains("inline-mcp-secret-456"));
+}
+
+#[test]
+fn env_file_supplies_variables_and_redacts_env_file_secrets() {
+    let dir = TestDir::new("envfile");
+    let server = TestServer::start();
+    dir.write(
+        "vars.env",
+        "# local env\n\nexport SUZI_IT_ENV_PLAIN = plain-env-value\nSINGLE_IT='literal-value'\nSUZI_SECRET_API_TOKEN=\"env-file-secret-4d2a\"\n",
+    );
+    dir.write(
+        "env.http",
+        &format!(
+            "# @name echo\n# @assert status == 200\nGET {}/redact-echo?plain={{{{SUZI_IT_ENV_PLAIN}}}}&sq={{{{SINGLE_IT}}}}&tok={{{{secret:api_token}}}}\nX-Note: {{{{SUZI_IT_ENV_PLAIN}}}}\n",
+            server.base()
+        ),
+    );
+
+    let out = suzi(
+        dir.path(),
+        &["run", "env.http", "--env-file", "vars.env", "--dry-run"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let dry = stdout(&out);
+    assert!(dry.contains("plain=plain-env-value"), "{dry}");
+    assert!(dry.contains("tok=***"), "{dry}");
+    assert!(dry.contains("  X-Note: plain-env-value\n"), "{dry}");
+    assert!(!dry.contains("env-file-secret-4d2a"), "{dry}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "env.http", "--env-file", "vars.env", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(!text.contains("env-file-secret-4d2a"), "{text}");
+    assert!(text.contains("plain-env-value"), "{text}");
+    let value = json(&out);
+    let url = value["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("plain=plain-env-value"), "{url}");
+    assert!(url.contains("tok=***"), "{url}");
+    assert!(
+        !value["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("env-file-secret-4d2a")
+    );
+    let request = server.requests().last().cloned().unwrap();
+    assert!(request.target.contains("plain=plain-env-value"), "{}", request.target);
+    assert!(request.target.contains("sq=literal-value"), "{}", request.target);
+    assert!(request.target.contains("tok=env-file-secret-4d2a"), "{}", request.target);
+    assert_eq!(
+        request.headers.get("x-note").map(String::as_str),
+        Some("plain-env-value")
+    );
+}
+
+#[test]
+fn env_file_process_env_wins_for_plain_and_secret() {
+    let dir = TestDir::new("envfileprec");
+    let server = TestServer::start();
+    dir.write(
+        "vars.env",
+        "SUZI_IT_ENV_PREC=from-env-file\nSUZI_SECRET_API_TOKEN=env-file-secret-111\n",
+    );
+    dir.write(
+        "prec.http",
+        &format!(
+            "# @assert status == 200\nGET {}/redact-echo?p={{{{SUZI_IT_ENV_PREC}}}}&t={{{{secret:api_token}}}}\n",
+            server.base()
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "prec.http", "--env-file", "vars.env", "--json"],
+        &[
+            ("SUZI_IT_ENV_PREC", "from-process"),
+            ("SUZI_SECRET_API_TOKEN", "process-secret-222"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(!text.contains("process-secret-222"), "{text}");
+    assert!(!text.contains("env-file-secret-111"), "{text}");
+    assert!(text.contains("p=from-process"), "{text}");
+    let value = json(&out);
+    let url = value["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("p=from-process"), "{url}");
+    assert!(url.contains("t=***"), "{url}");
+    let request = server.requests().last().cloned().unwrap();
+    assert!(request.target.contains("p=from-process"), "{}", request.target);
+    assert!(request.target.contains("t=process-secret-222"), "{}", request.target);
+    assert!(!request.target.contains("env-file-secret-111"), "{}", request.target);
+}
+
+#[test]
+fn env_file_parse_and_missing_errors_exit_2_before_requests() {
+    let dir = TestDir::new("envfileerr");
+    let server = TestServer::start();
+    dir.write("good.http", &format!("GET {}/ping\n", server.base()));
+    dir.write("bad.env", "# comment\nVALID=1\nnot a valid line\n");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "good.http", "--env-file", "bad.env", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("bad.env:3:"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "good.http", "--env-file", "missing.env", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("failed to read env file `missing.env`"), "{err}");
+    assert_eq!(server.request_count(), 0);
 }
