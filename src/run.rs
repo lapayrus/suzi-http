@@ -7,6 +7,7 @@ use jsonpath_rust::JsonPath;
 use serde_json::Value;
 
 use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, ParseError, Request};
+use crate::redact::collect_response_credentials;
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -511,6 +512,7 @@ pub fn evaluate_response(
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
 ) -> (Vec<AssertionResult>, Option<String>) {
+    collect_response_credentials(body, headers, known_values);
     let json: Result<Value, _> = serde_json::from_str(body);
     let assertions = evaluate_assertions(status, json.as_ref().ok(), headers, &directives.assertions);
 

@@ -1,4 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
 
 const MAX_MATCH_LENGTHS: usize = 8;
 const SPARSE_POPCOUNT: usize = 64;
@@ -418,9 +422,305 @@ fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; MAX_MATCH_LEN
     lengths
 }
 
+const MIN_GENERIC_SECRET_LEN: usize = 6;
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "private_key",
+    "token",
+];
+
+static BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})").unwrap()
+});
+static GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b").unwrap()
+});
+static AWS_ACCESS_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap());
+static SLACK_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{8,}\b").unwrap());
+static JWT_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}=*").unwrap()
+});
+static SENSITIVE_FORM_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:^|[?&;\s"'])(?:password|passwd|secret|client_secret|access_token|refresh_token|id_token|api_key|apikey|authorization|private_key|token)=([^&\s;"'<>]+)"#,
+    )
+    .unwrap()
+});
+static SET_COOKIE_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|,\s*)[^=;,\s]+=([^;,\r\n]*)").unwrap());
+
+/// Scan a response body and sensitive response headers for credential-like values
+/// not already known to the run, adding raw detected values to `known`.
+pub fn collect_response_credentials(
+    body: &str,
+    headers: &BTreeMap<String, String>,
+    known: &mut BTreeSet<String>,
+) {
+    scan_body_credentials(body, known);
+    for (name, value) in headers {
+        match name.to_ascii_lowercase().as_str() {
+            "authorization" | "proxy-authorization" => {
+                let trimmed = value.trim();
+                let credential = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or(trimmed);
+                insert_generic_secret(credential, known);
+            }
+            "x-api-key" | "x-auth-token" => insert_generic_secret(value, known),
+            "set-cookie" => {
+                for captures in SET_COOKIE_VALUE.captures_iter(value) {
+                    if let Some(captured) = captures.get(1) {
+                        insert_generic_secret(captured.as_str(), known);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) {
+    if body.is_empty() {
+        return;
+    }
+    for captures in BEARER_TOKEN.captures_iter(body) {
+        if let Some(captured) = captures.get(1) {
+            let token = captured.as_str();
+            if token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+                known.insert(token.to_string());
+            }
+        }
+    }
+    for regex in [
+        &*GITHUB_TOKEN,
+        &*AWS_ACCESS_KEY,
+        &*SLACK_TOKEN,
+        &*JWT_TOKEN,
+    ] {
+        for matched in regex.find_iter(body) {
+            known.insert(matched.as_str().to_string());
+        }
+    }
+    for captures in SENSITIVE_FORM_PAIR.captures_iter(body) {
+        if let Some(captured) = captures.get(1) {
+            let raw = captured.as_str();
+            insert_generic_secret(raw, known);
+            if let Some(decoded) = percent_decode(raw) {
+                if decoded != raw {
+                    insert_generic_secret(&decoded, known);
+                }
+            }
+        }
+    }
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(value) = serde_json::from_str::<Value>(body) {
+            scan_json_value(&value, known);
+        }
+    }
+}
+
+fn scan_json_value(value: &Value, known: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if is_sensitive_key(key) {
+                    if let Value::String(text) = nested {
+                        insert_generic_secret(text, known);
+                    }
+                }
+                scan_json_value(nested, known);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scan_json_value(item, known);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_KEYS.contains(&lower.as_str())
+}
+
+fn insert_generic_secret(value: &str, known: &mut BTreeSet<String>) {
+    let trimmed = value.trim();
+    if trimmed.len() >= MIN_GENERIC_SECRET_LEN
+        && trimmed != "***"
+        && trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        known.insert(trimmed.to_string());
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex_value(bytes[index + 1]);
+            let low = hex_value(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(output).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_scanner_detects_body_patterns() {
+        let body = "\
+ghp_abcdefgh12345678 \
+github_pat_abcdefgh_12345678 \
+AKIAABCDEFGHIJKLMNOP \
+ASIAABCDEFGHIJKLMNOP \
+xoxb-1234567890-abcdef \
+Bearer body-bearer-token-123 \
+eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
+        let mut known = BTreeSet::new();
+        collect_response_credentials(body, &BTreeMap::new(), &mut known);
+        for expected in [
+            "ghp_abcdefgh12345678",
+            "github_pat_abcdefgh_12345678",
+            "AKIAABCDEFGHIJKLMNOP",
+            "ASIAABCDEFGHIJKLMNOP",
+            "xoxb-1234567890-abcdef",
+            "body-bearer-token-123",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345",
+        ] {
+            assert!(known.contains(expected), "missing {expected}: {known:?}");
+        }
+    }
+
+    #[test]
+    fn response_scanner_detects_json_and_form_values() {
+        let body = r#"{
+            "access_token": "json-access-token-123",
+            "nested": {"Password": "nested-password-456", "token": "token-value-789"},
+            "note": "token=form-token-abc%20def&api_key=form-api-key-123",
+            "short": "x"
+        }"#;
+        let mut known = BTreeSet::new();
+        collect_response_credentials(body, &BTreeMap::new(), &mut known);
+        for expected in [
+            "json-access-token-123",
+            "nested-password-456",
+            "token-value-789",
+            "form-token-abc%20def",
+            "form-token-abc def",
+            "form-api-key-123",
+        ] {
+            assert!(known.contains(expected), "missing {expected}: {known:?}");
+        }
+    }
+
+    #[test]
+    fn response_scanner_detects_sensitive_headers() {
+        let headers = BTreeMap::from([
+            (
+                "authorization".to_string(),
+                "Bearer hdr-bearer-token-123".to_string(),
+            ),
+            (
+                "proxy-authorization".to_string(),
+                "Basic dXNlcjpwYXNzd29yZA==".to_string(),
+            ),
+            (
+                "set-cookie".to_string(),
+                "sid=cookie-secret-999; Path=/; HttpOnly".to_string(),
+            ),
+            ("x-api-key".to_string(), "header-api-key-123".to_string()),
+            (
+                "x-auth-token".to_string(),
+                "header-auth-token-456".to_string(),
+            ),
+        ]);
+        let mut known = BTreeSet::new();
+        collect_response_credentials("", &headers, &mut known);
+        for expected in [
+            "hdr-bearer-token-123",
+            "dXNlcjpwYXNzd29yZA==",
+            "cookie-secret-999",
+            "header-api-key-123",
+            "header-auth-token-456",
+        ] {
+            assert!(known.contains(expected), "missing {expected}: {known:?}");
+        }
+        assert!(!known.contains("Bearer"));
+        assert!(!known.contains("Basic"));
+        assert!(!known.contains("HttpOnly"));
+        assert!(!known.contains("Path=/"));
+    }
+
+    #[test]
+    fn response_scanner_skips_short_and_normal_values() {
+        let body = r#"{"token":"abc","password":"12345","secret":"","api_key":"-----","data":"normal words"}"#;
+        let headers = BTreeMap::from([
+            ("authorization".to_string(), "Bearer short".to_string()),
+            ("x-api-key".to_string(), "abc".to_string()),
+            ("set-cookie".to_string(), "a=1; Path=/".to_string()),
+        ]);
+        let mut known = BTreeSet::new();
+        collect_response_credentials(body, &headers, &mut known);
+        assert!(known.is_empty(), "unexpected redactions: {known:?}");
+
+        let mut known = BTreeSet::new();
+        collect_response_credentials("plain text normal words", &BTreeMap::new(), &mut known);
+        assert!(known.is_empty(), "unexpected redactions: {known:?}");
+    }
+
+    #[test]
+    fn response_scanner_redacts_encoded_forms_via_redactor() {
+        let token = "tok \"with\" spaces";
+        let json_body = format!("{{\"access_token\":{:?}}}", token);
+        let mut known = BTreeSet::new();
+        collect_response_credentials(&json_body, &BTreeMap::new(), &mut known);
+        assert!(known.contains(token));
+        let redactor = Redactor::new(known);
+        assert_eq!(
+            redactor.redact("{\"access_token\":\"tok%20%22with%22%20spaces\"}"),
+            "{\"access_token\":\"***\"}"
+        );
+        assert_eq!(
+            redactor.redact(&json_body),
+            "{\"access_token\":\"***\"}"
+        );
+    }
 
     #[test]
     fn redacts_longest_first_and_skips_empty() {
