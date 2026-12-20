@@ -4,8 +4,26 @@ use std::path::{Path, PathBuf};
 pub const SKILL: &str = include_str!("skill/skill.md");
 pub const SKILL_REL_PATH: &str = ".claude/skills/suzi/SKILL.md";
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SkillStatus {
+    UpToDate,
+    Missing,
+    Stale,
+}
+
 pub fn content() -> &'static str {
     SKILL
+}
+
+/// Compare the installed skill under `root` with the embedded content.
+pub fn check_skill(root: &Path) -> Result<SkillStatus, String> {
+    let dest = root.join(SKILL_REL_PATH);
+    match fs::read_to_string(&dest) {
+        Ok(installed) if installed == SKILL => Ok(SkillStatus::UpToDate),
+        Ok(_) => Ok(SkillStatus::Stale),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SkillStatus::Missing),
+        Err(e) => Err(format!("failed to read {}: {e}", dest.display())),
+    }
 }
 
 /// Write (or overwrite) the embedded skill under `root`, creating directories.
@@ -28,6 +46,7 @@ mod tests {
         for needle in [
             "--json",
             "--dry-run",
+            "--check",
             ".suzi/secrets.local.toml",
             "suzi secret set",
             "SUZI_SECRET_",
@@ -38,6 +57,19 @@ mod tests {
         ] {
             assert!(SKILL.contains(needle), "skill is missing `{needle}`");
         }
+    }
+
+    #[test]
+    fn check_skill_reports_match_missing_and_stale() {
+        let root = std::env::temp_dir().join(format!("suzi-check-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(check_skill(&root).unwrap(), SkillStatus::Missing);
+        write_skill(&root).unwrap();
+        assert_eq!(check_skill(&root).unwrap(), SkillStatus::UpToDate);
+        fs::write(root.join(SKILL_REL_PATH), "stale").unwrap();
+        assert_eq!(check_skill(&root).unwrap(), SkillStatus::Stale);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
