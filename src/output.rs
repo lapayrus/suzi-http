@@ -201,6 +201,12 @@ fn xml_escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => out.push('\u{fffd}'),
             _ => out.push(ch),
         }
     }
@@ -577,5 +583,34 @@ Summary: 1 passed, 1 failed, 2 total
         assert!(xml.contains("assertion failed: jsonpath $.v == *** (actual: &lt;***&amp;&gt;)"), "{xml}");
         assert!(!xml.contains("s3cr3t <boom>"), "{xml}");
         assert!(!xml.contains("&amp;amp;"), "{xml}");
+    }
+
+    #[test]
+    fn junit_replaces_xml_illegal_control_characters() {
+        let mut result = base_result();
+        result.name = "a\u{0}b\u{b}c\u{1f}d\u{fffe}e".into();
+        result.status = None;
+        result.error = Some("err\u{c} & <\u{1}>\ttab\nline".into());
+        result.assertions.push(AssertionResult {
+            expr: "jsonpath $.v == x".into(),
+            passed: false,
+            actual: "\u{0}bad\u{b}\u{ffff}".into(),
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 0, failed: 1 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+        };
+        let xml = render_junit(&output);
+        for bad in ['\u{0}', '\u{b}', '\u{c}', '\u{1}', '\u{1f}', '\u{fffe}', '\u{ffff}'] {
+            assert!(!xml.contains(bad), "{xml}");
+        }
+        assert!(xml.contains("name=\"a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\""), "{xml}");
+        assert!(
+            xml.contains("err\u{fffd} &amp; &lt;\u{fffd}&gt;\ttab\nline"),
+            "{xml}"
+        );
+        assert!(xml.contains("(actual: \u{fffd}bad\u{fffd}\u{fffd})"), "{xml}");
     }
 }
