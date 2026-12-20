@@ -1,11 +1,10 @@
-use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, skipping empty values.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    matchers: Vec<Regex>,
+    matchers: Vec<ValueMatcher>,
 }
 
 impl Redactor {
@@ -14,10 +13,7 @@ impl Redactor {
             .into_iter()
             .filter(|v| !v.is_empty())
             .collect();
-        let matchers = unique
-            .into_iter()
-            .map(|v| Regex::new(&format!("^(?:{})", value_pattern(&v))).expect("valid redaction pattern"))
-            .collect();
+        let matchers = unique.iter().map(|value| ValueMatcher::new(value)).collect();
         Self { matchers }
     }
 
@@ -31,9 +27,7 @@ impl Redactor {
             let rest = &input[pos..];
             let mut matched = 0;
             for matcher in &self.matchers {
-                if let Some(found) = matcher.find(rest) {
-                    matched = matched.max(found.end());
-                }
+                matched = matched.max(matcher.match_at(rest));
             }
             if matched > 0 {
                 out.push_str("***");
@@ -48,79 +42,178 @@ impl Redactor {
     }
 }
 
-fn push_hex_digit_pattern(out: &mut String, nibble: u8) {
-    match nibble {
-        0..=9 => out.push((b'0' + nibble) as char),
-        10..=15 => {
-            out.push('[');
-            out.push((b'a' + nibble - 10) as char);
-            out.push((b'A' + nibble - 10) as char);
-            out.push(']');
+#[derive(Debug, Clone)]
+struct ValueMatcher {
+    chars: Vec<char>,
+    suffix_min: Vec<usize>,
+    suffix_max: Vec<usize>,
+}
+
+impl ValueMatcher {
+    fn new(value: &str) -> Self {
+        let chars: Vec<char> = value.chars().collect();
+        let mut suffix_min = vec![0usize; chars.len() + 1];
+        let mut suffix_max = vec![0usize; chars.len() + 1];
+        for index in (0..chars.len()).rev() {
+            let ch = chars[index];
+            suffix_min[index] = suffix_min[index + 1] + ch.len_utf8();
+            suffix_max[index] = suffix_max[index + 1] + max_encoded_len(ch);
         }
-        _ => unreachable!(),
+        Self {
+            chars,
+            suffix_min,
+            suffix_max,
+        }
+    }
+
+    /// Longest byte length of an encoded form of the known value matching at the
+    /// start of `input`; 0 when none matches.
+    fn match_at(&self, input: &str) -> usize {
+        let bytes = input.as_bytes();
+        let Some(&first) = self.chars.first() else {
+            return 0;
+        };
+        if input.len() < self.suffix_min[0] {
+            return 0;
+        }
+        let first_lens = matching_lengths(bytes, 0, first);
+        if !first_lens
+            .iter()
+            .any(|&len| len > 0 && len + self.suffix_min[1] <= input.len())
+        {
+            return 0;
+        }
+
+        let mut best = 0usize;
+        let mut stack = vec![(0usize, 0usize)];
+        let mut seen = HashSet::new();
+        seen.insert((0usize, 0usize));
+        let last = self.chars.len();
+        while let Some((index, pos)) = stack.pop() {
+            if index == last {
+                best = best.max(pos);
+                continue;
+            }
+            if pos + self.suffix_min[index] > input.len()
+                || pos + self.suffix_max[index] <= best
+            {
+                continue;
+            }
+            let mut lens = matching_lengths(bytes, pos, self.chars[index]);
+            lens.sort_unstable();
+            let next = index + 1;
+            let min_rest = self.suffix_min[next];
+            for &len in &lens {
+                if len == 0 {
+                    continue;
+                }
+                let next_pos = pos + len;
+                if next_pos + min_rest > input.len() {
+                    continue;
+                }
+                let state = (next, next_pos);
+                if seen.insert(state) {
+                    stack.push(state);
+                }
+            }
+        }
+        best
     }
 }
 
-fn percent_pattern(ch: char) -> String {
-    let mut buf = [0u8; 4];
-    let mut out = String::new();
-    for &byte in ch.encode_utf8(&mut buf).as_bytes() {
-        out.push('%');
-        push_hex_digit_pattern(&mut out, byte >> 4);
-        push_hex_digit_pattern(&mut out, byte & 0x0f);
-    }
-    out
+fn max_encoded_len(ch: char) -> usize {
+    let mut buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut buf).len();
+    (3 * ch.len_utf8()).max(6 * units)
 }
 
-fn unicode_escape_pattern(unit: u16) -> String {
-    let mut out = String::from("\\\\u");
-    for shift in [12, 8, 4, 0] {
-        push_hex_digit_pattern(&mut out, ((unit >> shift) & 0x0f) as u8);
-    }
-    out
+fn hex_matches(actual: u8, nibble: u8) -> bool {
+    let lower = if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + nibble - 10
+    };
+    actual.to_ascii_lowercase() == lower
 }
 
-/// Build a regex matching one known value in raw, URL-percent-encoded (any percent
-/// char set or hex case), or JSON-string-escaped (any per-character escape subset
-/// or hex case) form, including mixes such as percent-encoded strings in JSON.
-fn value_pattern(value: &str) -> String {
-    let mut parts = Vec::with_capacity(value.chars().count());
-    for ch in value.chars() {
-        let mut alternatives = BTreeSet::new();
-        alternatives.insert(regex::escape(&ch.to_string()));
-        alternatives.insert(percent_pattern(ch));
-        if ch == '\\' {
-            // URL path handling treats a backslash as a path delimiter.
-            alternatives.insert("/".to_string());
+fn matches_percent(bytes: &[u8], pos: usize, raw: &[u8]) -> bool {
+    let Some(slice) = bytes.get(pos..pos.saturating_add(3 * raw.len())) else {
+        return false;
+    };
+    for (index, &byte) in raw.iter().enumerate() {
+        let offset = index * 3;
+        if slice[offset] != b'%'
+            || !hex_matches(slice[offset + 1], byte >> 4)
+            || !hex_matches(slice[offset + 2], byte & 0x0f)
+        {
+            return false;
         }
-
-        let mut buf = [0u16; 2];
-        let mut escaped_units = String::new();
-        for unit in ch.encode_utf16(&mut buf) {
-            escaped_units.push_str(&unicode_escape_pattern(*unit));
-        }
-        alternatives.insert(escaped_units);
-
-        if let Some(short) = match ch {
-            '"' => Some("\\\""),
-            '\\' => Some("\\\\"),
-            '/' => Some("\\/"),
-            '\u{08}' => Some("\\b"),
-            '\u{0c}' => Some("\\f"),
-            '\n' => Some("\\n"),
-            '\r' => Some("\\r"),
-            '\t' => Some("\\t"),
-            _ => None,
-        } {
-            alternatives.insert(regex::escape(short));
-        }
-
-        parts.push(format!(
-            "(?:{})",
-            alternatives.into_iter().collect::<Vec<_>>().join("|")
-        ));
     }
-    parts.join("")
+    true
+}
+
+fn matches_unicode_escape(bytes: &[u8], pos: usize, units: &[u16]) -> bool {
+    let Some(slice) = bytes.get(pos..pos.saturating_add(6 * units.len())) else {
+        return false;
+    };
+    let mut offset = 0;
+    for &unit in units {
+        if slice[offset] != b'\\' || slice[offset + 1] != b'u' {
+            return false;
+        }
+        for (digit, shift) in [12, 8, 4, 0].iter().enumerate() {
+            if !hex_matches(slice[offset + 2 + digit], ((unit >> shift) & 0x0f) as u8) {
+                return false;
+            }
+        }
+        offset += 6;
+    }
+    true
+}
+
+fn short_escape_byte(ch: char) -> Option<u8> {
+    match ch {
+        '"' => Some(b'"'),
+        '\\' => Some(b'\\'),
+        '/' => Some(b'/'),
+        '\u{08}' => Some(b'b'),
+        '\u{0c}' => Some(b'f'),
+        '\n' => Some(b'n'),
+        '\r' => Some(b'r'),
+        '\t' => Some(b't'),
+        _ => None,
+    }
+}
+
+fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; 5] {
+    let mut lengths = [0usize; 5];
+    let mut count = 0;
+    let mut raw_buf = [0u8; 4];
+    let raw = ch.encode_utf8(&mut raw_buf).as_bytes();
+    if bytes.get(pos..pos.saturating_add(raw.len())) == Some(raw) {
+        lengths[count] = raw.len();
+        count += 1;
+    }
+    if matches_percent(bytes, pos, raw) {
+        lengths[count] = 3 * raw.len();
+        count += 1;
+    }
+    if ch == '\\' && bytes.get(pos) == Some(&b'/') {
+        lengths[count] = 1;
+        count += 1;
+    }
+    if let Some(code) = short_escape_byte(ch) {
+        if bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&code) {
+            lengths[count] = 2;
+            count += 1;
+        }
+    }
+    let mut unit_buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut unit_buf);
+    if matches_unicode_escape(bytes, pos, units) {
+        lengths[count] = 6 * units.len();
+    }
+    lengths
 }
 
 #[cfg(test)]
@@ -202,6 +295,22 @@ mod tests {
         assert_eq!(r.redact("{\"x\":\"a=b\\u003Cc\"}"), "{\"x\":\"***\"}");
         assert_eq!(r.redact("{\"x\":\"a=b\\u0026c\"}"), "{\"x\":\"***\"}");
         assert_eq!(r.redact("?q=pa%20ss%40!w"), "?q=***");
+    }
+
+    #[test]
+    fn backtracks_over_ambiguous_backslash_and_percent_encodings() {
+        let r = Redactor::new(vec![r"\\".to_string()]);
+        assert_eq!(r.redact(r"\\%"), "***%");
+        assert_eq!(r.redact(r"\\\\"), "***");
+        let pct = Redactor::new(vec!["%25".to_string()]);
+        assert_eq!(pct.redact("%2525"), "***");
+    }
+
+    #[test]
+    fn redacts_large_values_without_panicking() {
+        let big = "a\"b\\".repeat(10_000);
+        let r = Redactor::new(vec![big.clone()]);
+        assert_eq!(r.redact(&format!("x{big}y")), "x***y");
     }
 
     #[test]
