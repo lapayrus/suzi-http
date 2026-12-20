@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -122,9 +122,7 @@ fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(files)
 }
 
-fn list_requests_impl(args: &ListRequestsArgs) -> Result<serde_json::Value, String> {
-    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
-    let files = matching_files(pattern)?;
+fn list_requests_from_files(files: Vec<(String, PathBuf)>) -> Result<serde_json::Value, String> {
     let mut out = Vec::new();
     for (display, path) in files {
         let content = fs::read_to_string(&path)
@@ -140,6 +138,24 @@ fn list_requests_impl(args: &ListRequestsArgs) -> Result<serde_json::Value, Stri
         }
     }
     Ok(serde_json::Value::Array(out))
+}
+
+fn list_requests_impl(args: &ListRequestsArgs) -> Result<serde_json::Value, String> {
+    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
+    let files = matching_files(pattern)?;
+    list_requests_from_files(files)
+}
+
+pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, String> {
+    let paths = run::collect_http_files(path).map_err(|e| e.to_string())?;
+    let files = paths
+        .into_iter()
+        .map(|p| {
+            let display = run::normalize_display_path(&p);
+            (display, p)
+        })
+        .collect();
+    list_requests_from_files(files)
 }
 
 fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json::Value, String> {

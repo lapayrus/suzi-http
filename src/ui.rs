@@ -1,0 +1,518 @@
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::mcp;
+use crate::output;
+use crate::run::{self, RunFailure, RunOptions};
+
+pub const INDEX_HTML: &str = include_str!("ui/index.html");
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
+struct ServerConfig {
+    path: PathBuf,
+    root: PathBuf,
+}
+
+struct Request {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpResponse {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+    allow: Option<&'static str>,
+}
+
+impl HttpResponse {
+    fn html(body: String) -> Self {
+        Self {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body,
+            allow: None,
+        }
+    }
+
+    fn json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body,
+            allow: None,
+        }
+    }
+
+    fn error(status: u16, message: impl Into<String>) -> Self {
+        Self::json(status, json!({ "error": message.into() }).to_string())
+    }
+
+    fn method_not_allowed(allow: &'static str) -> Self {
+        let mut response = Self::error(405, format!("method not allowed; expected {allow}"));
+        response.allow = Some(allow);
+        response
+    }
+}
+
+pub fn serve(path: &str, port: u16) -> i32 {
+    let root = match std::env::current_dir() {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("error: failed to determine current directory: {err}");
+            return 2;
+        }
+    };
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("error: failed to bind 127.0.0.1:{port}: {err}");
+            return 2;
+        }
+    };
+    let local_addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("error: failed to read listening address: {err}");
+            return 2;
+        }
+    };
+    println!("http://127.0.0.1:{}", local_addr.port());
+    if let Err(err) = std::io::stdout().flush() {
+        eprintln!("error: failed to print listening URL: {err}");
+        return 2;
+    }
+    let config = ServerConfig {
+        path: PathBuf::from(path),
+        root,
+    };
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(mut stream) => {
+                let config = config.clone();
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                    let _ = handle_connection(&mut stream, &config);
+                });
+            }
+            Err(err) => eprintln!("error: ui accept failed: {err}"),
+        }
+    }
+    0
+}
+
+fn handle_connection(stream: &mut TcpStream, config: &ServerConfig) -> std::io::Result<()> {
+    let request = match read_request(stream) {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
+        Err(response) => {
+            write_response(stream, &response)?;
+            return Ok(());
+        }
+    };
+    let response = route_request(
+        &request.method,
+        &request.target,
+        &request.body,
+        &config.path,
+        &config.root,
+    );
+    write_response(stream, &response)
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse> {
+    let mut buf = Vec::new();
+    let header_end = loop {
+        if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(HttpResponse::error(400, "request headers too large"));
+        }
+        let mut chunk = [0u8; 4096];
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::error(400, "incomplete HTTP request"));
+            }
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    if header_end - 4 > MAX_HEADER_BYTES {
+        return Err(HttpResponse::error(400, "request headers too large"));
+    }
+    let head = std::str::from_utf8(&buf[..header_end - 4])
+        .map_err(|_| HttpResponse::error(400, "request headers are not valid UTF-8"))?;
+    let (method, target, headers) = parse_head(head).map_err(|msg| HttpResponse::error(400, msg))?;
+    if headers.contains_key("transfer-encoding") {
+        return Err(HttpResponse::error(
+            400,
+            "chunked transfer encoding is not supported",
+        ));
+    }
+    let content_length = match headers.get("content-length") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| HttpResponse::error(400, "invalid Content-Length"))?,
+        None => 0,
+    };
+    if content_length > MAX_BODY_BYTES {
+        return Err(HttpResponse::error(413, "request body too large"));
+    }
+    let mut body = Vec::new();
+    let available = buf.len().saturating_sub(header_end);
+    let initial = available.min(content_length);
+    body.extend_from_slice(&buf[header_end..header_end + initial]);
+    while body.len() < content_length {
+        let mut chunk = [0u8; 8192];
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => return Err(HttpResponse::error(400, "incomplete request body")),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err(HttpResponse::error(400, "failed to read request body")),
+        }
+    }
+    Ok(Some(Request {
+        method,
+        target,
+        body,
+    }))
+}
+
+fn parse_head(head: &str) -> Result<(String, String, BTreeMap<String, String>), String> {
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| "empty request".to_string())?;
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() != 3 {
+        return Err("malformed request line".to_string());
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if !version.starts_with("HTTP/1.") || target.is_empty() {
+        return Err("malformed request line".to_string());
+    }
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| "malformed header line".to_string())?;
+        let name = name.trim();
+        if !is_header_name(name) {
+            return Err("malformed header name".to_string());
+        }
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+    }
+    Ok((method.to_string(), target.to_string(), headers))
+}
+
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_run_body(body: &[u8]) -> Result<bool, String> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| "request body must be valid UTF-8 JSON".to_string())?;
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| format!("request body must be valid JSON: {err}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_string())?;
+    match object.get("dry_run") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err("`dry_run` must be a boolean".to_string()),
+    }
+}
+
+fn route_request(
+    method: &str,
+    target: &str,
+    body: &[u8],
+    path: &Path,
+    root: &Path,
+) -> HttpResponse {
+    let route = target.split('?').next().unwrap_or(target);
+    match route {
+        "/" => {
+            if method == "GET" {
+                HttpResponse::html(INDEX_HTML.to_string())
+            } else {
+                HttpResponse::method_not_allowed("GET")
+            }
+        }
+        "/api/requests" => {
+            if method != "GET" {
+                return HttpResponse::method_not_allowed("GET");
+            }
+            match mcp::list_requests_for_path(path) {
+                Ok(value) => HttpResponse::json(200, value.to_string()),
+                Err(err) => HttpResponse::error(path_error_status(&err), err),
+            }
+        }
+        "/api/run" => {
+            if method != "POST" {
+                return HttpResponse::method_not_allowed("POST");
+            }
+            let dry_run = match parse_run_body(body) {
+                Ok(dry_run) => dry_run,
+                Err(err) => return HttpResponse::error(400, err),
+            };
+            let mut options = RunOptions::new(root.to_path_buf());
+            options.dry_run = dry_run;
+            match run::run_path(path, &options) {
+                Ok(output) => HttpResponse::json(200, output::render_json(&output)),
+                Err(RunFailure::Parse(err)) => HttpResponse::error(400, err.to_string()),
+                Err(RunFailure::Config(err)) => {
+                    HttpResponse::error(path_error_status(&err), err)
+                }
+            }
+        }
+        _ => HttpResponse::error(404, "not found"),
+    }
+}
+
+fn path_error_status(message: &str) -> u16 {
+    if message.starts_with("path not found:")
+        || message.starts_with("no .http files found in directory")
+    {
+        404
+    } else if message.starts_with("failed to read directory") {
+        500
+    } else {
+        400
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+fn format_response(response: &HttpResponse) -> Vec<u8> {
+    let body = response.body.as_bytes();
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+        response.status,
+        reason_phrase(response.status),
+        response.content_type,
+        body.len()
+    );
+    if let Some(allow) = response.allow {
+        head.push_str(&format!("Allow: {allow}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> std::io::Result<()> {
+    stream.write_all(&format_response(response))?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("suzi-ui-test-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_head_accepts_request_line_and_headers() {
+        let (method, target, headers) = parse_head(
+            "GET /api/requests?x=1 HTTP/1.1\r\nHost: localhost\r\nX-Test: a:b",
+        )
+        .unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(target, "/api/requests?x=1");
+        assert_eq!(headers.get("host").unwrap(), "localhost");
+        assert_eq!(headers.get("x-test").unwrap(), "a:b");
+
+        assert!(parse_head("BAD").is_err());
+        assert!(parse_head("GET /").is_err());
+        assert!(parse_head("GET / HTTPS/1.1").is_err());
+        assert!(parse_head("GET / HTTP/1.1\r\nBadHeader").is_err());
+        assert!(parse_head("GET / HTTP/1.1\r\nBad Header: x").is_err());
+    }
+
+    #[test]
+    fn parse_run_body_defaults_and_validates_dry_run() {
+        assert_eq!(parse_run_body(b"").unwrap(), false);
+        assert_eq!(parse_run_body(b" \n\t").unwrap(), false);
+        assert_eq!(parse_run_body(b"{}").unwrap(), false);
+        assert_eq!(parse_run_body(br#"{"dry_run": true}"#).unwrap(), true);
+        assert_eq!(parse_run_body(br#"{"dry_run": false}"#).unwrap(), false);
+        assert!(parse_run_body(b"[]").is_err());
+        assert!(parse_run_body(br#"{"dry_run": "true"}"#).is_err());
+        assert!(parse_run_body(br#"{"dry_run": null}"#).is_err());
+        assert!(parse_run_body(b"{bad").is_err());
+        assert!(parse_run_body(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn format_response_sets_headers_without_cors() {
+        let html = HttpResponse::html("<p>hi</p>".to_string());
+        let text = String::from_utf8(format_response(&html)).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        assert!(text.contains("Content-Length: 9\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(text.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("access-control"));
+        assert!(!text.contains("Allow:"));
+        assert!(text.ends_with("\r\n\r\n<p>hi</p>"));
+
+        let mut response = HttpResponse::method_not_allowed("POST");
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(parsed["error"].is_string());
+        response.allow = Some("POST");
+        let text = String::from_utf8(format_response(&response)).unwrap();
+        assert!(text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("Allow: POST\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("access-control"));
+    }
+
+    #[test]
+    fn index_html_is_self_contained_and_renders_with_text_content() {
+        for needle in [
+            "id=\"dry-run\"",
+            "id=\"run\"",
+            "Dry-run",
+            "Run",
+            "/api/requests",
+            "/api/run",
+            "textContent",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "index.html missing `{needle}`");
+        }
+        for forbidden in [
+            "http://",
+            "https://",
+            "<link",
+            "<script src",
+            "src=",
+            "innerHTML",
+        ] {
+            assert!(
+                !INDEX_HTML.contains(forbidden),
+                "index.html contains external/unsafe `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn route_handles_methods_and_errors() {
+        let dir = temp_dir("errors");
+        let missing = dir.join("missing");
+
+        let response = route_request("GET", "/", b"", &missing, &dir);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "text/html; charset=utf-8");
+        assert!(response.body.contains("Dry-run"));
+
+        let response = route_request("POST", "/", b"", &missing, &dir);
+        assert_eq!(response.status, 405);
+        assert_eq!(response.allow, Some("GET"));
+
+        let response = route_request("GET", "/api/run", b"", &missing, &dir);
+        assert_eq!(response.status, 405);
+        assert_eq!(response.allow, Some("POST"));
+
+        let response = route_request("GET", "/api/requests", b"", &missing, &dir);
+        assert_eq!(response.status, 404);
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(parsed["error"].as_str().unwrap().contains("path not found"));
+
+        let response = route_request("POST", "/api/run", b"{bad", &missing, &dir);
+        assert_eq!(response.status, 400);
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(parsed["error"].is_string());
+
+        let response = route_request("POST", "/api/run", br#"{"dry_run":true}"#, &missing, &dir);
+        assert_eq!(response.status, 404);
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(parsed["error"].as_str().unwrap().contains("path not found"));
+
+        let response = route_request("GET", "/nope", b"", &missing, &dir);
+        assert_eq!(response.status, 404);
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(parsed, json!({"error": "not found"}));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_lists_requests_and_dry_runs() {
+        let dir = temp_dir("routes");
+        std::fs::write(
+            dir.join("a.http"),
+            "# @name ping\nGET https://example.invalid/ping\n###\n# @name secret\nGET https://example.invalid/secret?t={{secret:tok}}\n",
+        )
+        .unwrap();
+
+        let response = route_request("GET", "/api/requests?path=/ignored", b"", &dir, &dir);
+        assert_eq!(response.status, 200);
+        let listed: Value = serde_json::from_str(&response.body).unwrap();
+        let items = listed.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], "ping");
+        assert_eq!(items[0]["url"], "https://example.invalid/ping");
+        assert_eq!(items[1]["name"], "secret");
+        assert_eq!(items[1]["url"], "https://example.invalid/secret?t=***");
+
+        let response = route_request("POST", "/api/run", br#"{"dry_run":true}"#, &dir, &dir);
+        assert_eq!(response.status, 200);
+        let run: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(run["summary"]["total"], 2);
+        assert_eq!(run["summary"]["passed"], 1);
+        assert_eq!(run["summary"]["failed"], 1);
+        assert!(run["results"][0]["url"].as_str().unwrap().contains("example.invalid/ping"));
+        assert!(run["results"][1]["error"].as_str().unwrap().contains("tok"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
