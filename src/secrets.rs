@@ -128,6 +128,17 @@ pub fn list_secret_names(root: &Path) -> Result<Vec<String>, String> {
     Ok(secrets.into_keys().collect())
 }
 
+pub fn remove_secret(root: &Path, name: &str) -> Result<(), String> {
+    if !is_valid_name(name) {
+        return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
+    }
+    let mut secrets = load_store(root)?;
+    if secrets.remove(name).is_some() {
+        save_store(root, &secrets)?;
+    }
+    Ok(())
+}
+
 /// Resolve a named secret with precedence env `SUZI_SECRET_<NAME>` > store > missing.
 /// Records resolved values in `known` for redaction.
 pub fn resolve_secret(
@@ -213,6 +224,55 @@ mod tests {
         assert!(set_secret(&root, "1bad", "x").is_err());
         assert!(set_secret(&root, "bad-name", "x").is_err());
         assert!(set_secret(&root, "", "x").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_secret_preserves_other_secrets_and_permissions() {
+        let root = temp_root("remove");
+        set_secret(&root, "keep_me", "keep-value").unwrap();
+        set_secret(&root, "drop_me", "drop-value").unwrap();
+        remove_secret(&root, "drop_me").unwrap();
+        assert_eq!(list_secret_names(&root).unwrap(), vec!["keep_me".to_string()]);
+        let store = load_store(&root).unwrap();
+        assert_eq!(store.get("keep_me").unwrap(), "keep-value");
+        assert!(!store.contains_key("drop_me"));
+        assert_eq!(fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(), "secrets.local.toml\n");
+        let mode = fs::metadata(root.join(".suzi/secrets.local.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!root.join(".suzi/secrets.local.toml.tmp").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_last_secret_and_missing_name_are_idempotent() {
+        let root = temp_root("removeidem");
+        assert!(remove_secret(&root, "never_set").is_ok());
+        assert!(!root.join(".suzi/secrets.local.toml").exists());
+        set_secret(&root, "only_one", "only-value").unwrap();
+        remove_secret(&root, "only_one").unwrap();
+        assert!(list_secret_names(&root).unwrap().is_empty());
+        assert_eq!(fs::metadata(root.join(".suzi/secrets.local.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+        let content = fs::read_to_string(root.join(".suzi/secrets.local.toml")).unwrap();
+        remove_secret(&root, "only_one").unwrap();
+        assert_eq!(fs::read_to_string(root.join(".suzi/secrets.local.toml")).unwrap(), content);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_secret_invalid_name_errors_without_value() {
+        let root = temp_root("removeinvalid");
+        set_secret(&root, "real_secret", "super-secret-value").unwrap();
+        for bad in ["1bad", "bad-name", ""] {
+            let err = remove_secret(&root, bad).unwrap_err();
+            assert!(err.contains("invalid secret name"), "{err}");
+            assert!(!err.contains("super-secret-value"), "{err}");
+        }
+        assert_eq!(list_secret_names(&root).unwrap(), vec!["real_secret".to_string()]);
         fs::remove_dir_all(&root).unwrap();
     }
 

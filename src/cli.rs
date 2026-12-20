@@ -60,6 +60,8 @@ pub enum SecretCommand {
     Set { name: String },
     /// List stored secret names
     List,
+    /// Remove a stored secret
+    Rm { name: String },
 }
 
 fn parse_timeout(value: &str) -> Result<u64, String> {
@@ -96,6 +98,7 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
+            SecretCommand::Rm { name } => secret_rm_command(&name),
         },
         Command::Skill { stdout, check } => skill_command(stdout, check),
         Command::Mcp => crate::mcp::serve(),
@@ -200,6 +203,23 @@ pub fn read_piped_secret<R: BufRead>(reader: &mut R) -> Result<String, String> {
         }
     }
     Ok(line)
+}
+
+fn secret_rm_command(name: &str) -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match secrets::remove_secret(&root, name) {
+        Ok(()) => {
+            println!("{name}");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
 }
 
 fn secret_list_command() -> i32 {
@@ -328,6 +348,10 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let cli = Cli::try_parse_from(["suzi", "secret", "set", "NAME"]).unwrap();
         assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Set { name } } if name == "NAME"));
+        let cli = Cli::try_parse_from(["suzi", "secret", "rm", "NAME"]).unwrap();
+        assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Rm { name } } if name == "NAME"));
+        let err = Cli::try_parse_from(["suzi", "secret", "rm"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
     }
 
     #[test]
