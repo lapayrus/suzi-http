@@ -124,7 +124,7 @@ pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
 
     let mut requests = Vec::new();
     for segment in segments {
-        parse_segment(path, &stem, &segment.lines, segment.separator_name.as_deref(), &mut requests)
+        parse_segment(&stem, &segment.lines, segment.separator_name.as_deref(), &mut requests)
             .map_err(|(line, message)| ParseError {
                 file: path.to_string(),
                 line,
@@ -139,7 +139,6 @@ pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
 }
 
 fn parse_segment(
-    path: &str,
     stem: &str,
     lines: &[(usize, &str)],
     separator_name: Option<&str>,
@@ -246,7 +245,6 @@ fn parse_segment(
         body,
         directives,
     });
-    let _ = path;
     Ok(())
 }
 

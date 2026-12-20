@@ -31,7 +31,6 @@ pub struct ResponseResult {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
-    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,7 +445,6 @@ fn run_live_resolved(
         status,
         headers,
         body,
-        truncated: false,
     });
     result
 }
