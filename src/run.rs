@@ -210,11 +210,11 @@ pub fn run_file_groups(
     for file in &parsed_files {
         for request in &file.requests {
             let result = if options.dry_run {
-                let vars = Vars::new(&captures, &store);
+                let vars = Vars::new(&captures, &file.file_vars, &store);
                 run_dry(file, request, &vars, &mut known_values)
             } else {
                 let resolved = {
-                    let vars = Vars::new(&captures, &store);
+                    let vars = Vars::new(&captures, &file.file_vars, &store);
                     resolve_request(request, &vars, &mut known_values)
                 };
                 match resolved {
