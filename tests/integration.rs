@@ -2038,45 +2038,22 @@ fn read_only_cwd_dry_run_and_env_secret_resolution() {
     drop(guard);
 }
 
-#[test]
-fn mcp_stdio_protocol_and_tools() {
-    let dir = TestDir::new("mcpstdio");
-    let request_file = dir.write(
-        "a.http",
-        "@base = https://file.example\n# @name ping\nGET {{base}}/ping?t={{secret:tok}}&q={{plain}}\n",
-    );
-    let pattern = format!("{}/**/*.http", dir.path().display());
-    let input = format!(
-        "{}\n{}\n{}\n{}\n",
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
-            }
-        }),
-        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {"name": "list_requests", "arguments": {"pattern": pattern}}
-        }),
-    );
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
-        .current_dir(dir.path())
+fn run_mcp_session(
+    dir: &TestDir,
+    envs: &[(&str, &str)],
+    input: &str,
+) -> (std::process::ExitStatus, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    cmd.current_dir(dir.path())
         .args(["mcp"])
         .env_remove("SUZI_SECRET_TOK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.as_bytes()).unwrap();
     drop(stdin);
@@ -2114,20 +2091,115 @@ fn mcp_stdio_protocol_and_tools() {
     let stderr_bytes = err_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("timed out reading suzi mcp stderr");
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let stderr_text = String::from_utf8_lossy(&stderr_bytes).to_string();
-    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    (
+        status,
+        String::from_utf8_lossy(&stdout_bytes).to_string(),
+        String::from_utf8_lossy(&stderr_bytes).to_string(),
+    )
+}
 
+fn parse_mcp_responses(stdout_text: &str, stderr_text: &str) -> BTreeMap<i64, Value> {
     let mut responses = BTreeMap::new();
     for line in stdout_text.lines() {
-        let msg: Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}\nstderr: {stderr_text}"));
+        let msg: Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("stdout line is not JSON ({e}): {line:?}\nstderr: {stderr_text}")
+        });
         assert_eq!(msg["jsonrpc"], "2.0", "not a JSON-RPC message: {line}");
-        let id = msg["id"].as_i64().unwrap_or_else(|| panic!("missing id: {line}"));
-        assert!(msg.get("result").is_some() || msg.get("error").is_some(), "{line}");
+        let id = msg["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("missing id: {line}"));
+        assert!(
+            msg.get("result").is_some() || msg.get("error").is_some(),
+            "{line}"
+        );
         assert!(responses.insert(id, msg).is_none(), "duplicate id {id}");
     }
-    assert!(!stderr_text.contains("\"jsonrpc\""), "protocol leaked to stderr: {stderr_text}");
+    assert!(
+        !stderr_text.contains("\"jsonrpc\""),
+        "protocol leaked to stderr: {stderr_text}"
+    );
+    responses
+}
+
+fn assert_tool_annotations(tools: &[Value]) {
+    let annotations = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))["annotations"]
+            .clone()
+    };
+    assert_eq!(
+        annotations("list_requests"),
+        serde_json::json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
+        annotations("run_requests"),
+        serde_json::json!({
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        })
+    );
+}
+
+#[test]
+fn mcp_stdio_protocol_and_tools() {
+    let dir = TestDir::new("mcpstdio");
+    let request_file = dir.write(
+        "a.http",
+        "@base = https://file.example\n# @name ping\nGET {{base}}/ping?t={{secret:tok}}&q={{plain}}\n",
+    );
+    dir.write(
+        "run.http",
+        "# @name dry\n# @assert status == 200\nGET https://file.example/run?t={{secret:tok}}\n",
+    );
+    let list_pattern = format!("{}/a.http", dir.path().display());
+    let run_pattern = format!("{}/run.http", dir.path().display());
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_requests", "arguments": {"pattern": list_pattern}}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {"pattern": run_pattern, "dry_run": true}}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "list_requests", "arguments": {"pattern": "["}}
+        }),
+    );
+
+    let (status, stdout_text, stderr_text) =
+        run_mcp_session(&dir, &[("SUZI_SECRET_TOK", "legacy-mcp-secret-123")], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
 
     assert!(responses[&1]["error"].is_null(), "{:?}", responses[&1]);
     assert!(responses[&1]["result"]["capabilities"]["tools"].is_object());
@@ -2136,10 +2208,16 @@ fn mcp_stdio_protocol_and_tools() {
     let tools = responses[&2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["list_requests", "run_requests"]);
+    assert_tool_annotations(tools);
 
     let call = &responses[&3]["result"];
     assert_eq!(call["isError"], false);
     assert_eq!(call["content"][0]["type"], "text");
+    // Legacy peers get a text fallback for non-object structured content.
+    assert!(
+        call.get("structuredContent").is_none(),
+        "legacy list_requests should not carry array structuredContent: {call}"
+    );
     let listed: Value = serde_json::from_str(call["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         listed,
@@ -2150,4 +2228,92 @@ fn mcp_stdio_protocol_and_tools() {
             "url": "{{base}}/ping?t=***&q={{plain}}"
         }])
     );
+
+    let run_call = &responses[&4]["result"];
+    assert_eq!(run_call["isError"], false);
+    let run_text: Value =
+        serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_call["structuredContent"], run_text);
+    assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(run_text["results"][0]["url"], "https://file.example/run?t=***");
+
+    let error_call = &responses[&5]["result"];
+    assert_eq!(error_call["isError"], true);
+    assert!(
+        error_call.get("structuredContent").is_none(),
+        "error result should not carry structuredContent: {error_call}"
+    );
+    let error_text = error_call["content"][0]["text"].as_str().unwrap();
+    assert!(error_text.contains("invalid glob pattern `[`"), "{error_text}");
+    assert!(!stdout_text.contains("legacy-mcp-secret-123"));
+    assert!(!stderr_text.contains("legacy-mcp-secret-123"));
+}
+
+#[test]
+fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
+    let dir = TestDir::new("mcpinline");
+    let request_file = dir.write(
+        "a.http",
+        "@base = https://file.example\n# @name ping\nGET {{base}}/ping?t={{secret:tok}}\n",
+    );
+    let pattern = format!("{}/a.http", dir.path().display());
+    let meta = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let input = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta,
+                "name": "list_requests",
+                "arguments": {"pattern": pattern}
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta,
+                "name": "run_requests",
+                "arguments": {"pattern": pattern, "dry_run": true}
+            }
+        }),
+    );
+
+    let (status, stdout_text, stderr_text) =
+        run_mcp_session(&dir, &[("SUZI_SECRET_TOK", "inline-mcp-secret-456")], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let list_call = &responses[&1]["result"];
+    assert_eq!(list_call["isError"], false);
+    let listed: Value = serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    let expected = serde_json::json!([{
+        "file": request_file.display().to_string(),
+        "name": "ping",
+        "method": "GET",
+        "url": "{{base}}/ping?t=***"
+    }]);
+    assert_eq!(list_call["structuredContent"], expected);
+    assert_eq!(listed, expected);
+    assert_eq!(list_call["resultType"], "complete");
+
+    let run_call = &responses[&2]["result"];
+    assert_eq!(run_call["isError"], false);
+    assert_eq!(run_call["resultType"], "complete");
+    let run_text: Value =
+        serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_call["structuredContent"], run_text);
+    assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        run_text["results"][0]["url"],
+        "https://file.example/ping?t=***"
+    );
+    assert!(!stdout_text.contains("inline-mcp-secret-456"));
+    assert!(!stderr_text.contains("inline-mcp-secret-456"));
 }

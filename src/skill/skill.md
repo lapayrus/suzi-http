@@ -20,7 +20,7 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
 - `suzi secret set NAME` — stores a secret locally (hidden prompt on a TTY, one line on piped stdin). Only the name is printed.
 - `suzi secret list` — prints stored secret names sorted, one per line.
 - `suzi skill [--stdout]` — writes or prints this skill.
-- `suzi mcp` — runs the stdio MCP server (tools `list_requests` and `run_requests`).
+- `suzi mcp` — runs the stdio MCP server (tools `list_requests` and `run_requests`). Both return the same JSON in text content and `structuredContent`: `list_requests` is annotated read-only, non-destructive, idempotent, closed-world; `run_requests` is destructive/open-world, so use `dry_run: true` when you only want resolved requests without HTTP or mutation. On legacy protocol versions (< `2026-07-28`) `list_requests` returns its array only as text because rmcp strips non-object `structuredContent`; `2026-07-28` inline peers also get the array in `structuredContent`.
 - Never pass `--insecure` (it does not exist); if TLS verification fails against a local or self-signed server, pass its CA bundle with `--cacert <path>`.
 
 ## `.http` file format
