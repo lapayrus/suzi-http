@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jsonpath_rust::JsonPath;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, OAuthDirective, ParseError, Request};
+use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, OAuthDirective, ParseError, Request, RequestFile};
 use crate::redact::collect_response_credentials;
 use crate::secrets;
 use crate::vars::Vars;
@@ -32,6 +33,17 @@ pub struct ResponseResult {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Fixture {
+    file: String,
+    name: String,
+    method: String,
+    url: String,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +116,10 @@ pub struct RunOptions {
     pub cacert: Option<PathBuf>,
     /// Optional dotenv-style file supplying plain variables and `SUZI_SECRET_*` values for this run.
     pub env_file: Option<PathBuf>,
+    /// Record completed HTTP responses as JSON fixtures under this directory.
+    pub record: Option<PathBuf>,
+    /// Replay saved response fixtures from this directory without network calls.
+    pub replay: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -115,6 +131,8 @@ impl RunOptions {
             root,
             cacert: None,
             env_file: None,
+            record: None,
+            replay: None,
         }
     }
 }
@@ -196,6 +214,19 @@ pub fn run_file_groups(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    if options.record.is_some() && options.replay.is_some() {
+        return Err(RunFailure::Config(
+            "--record and --replay cannot be combined".to_string(),
+        ));
+    }
+    if options.replay.is_some() && options.dry_run {
+        return Err(RunFailure::Config(
+            "--replay and --dry-run cannot be combined".to_string(),
+        ));
+    }
+    if let Some(dir) = &options.replay {
+        validate_replay_dir(dir)?;
+    }
     let env_file = match &options.env_file {
         Some(path) => {
             let display = normalize_display_path(path);
@@ -206,9 +237,13 @@ pub fn run_file_groups(
         }
         None => BTreeMap::new(),
     };
-    let cacerts = match &options.cacert {
-        Some(path) => load_cacerts(path)?,
-        None => Vec::new(),
+    let cacerts = if options.replay.is_some() {
+        Vec::new()
+    } else {
+        match &options.cacert {
+            Some(path) => load_cacerts(path)?,
+            None => Vec::new(),
+        }
     };
 
     // Read and parse all files up front so parse errors abort before any request is sent.
@@ -221,8 +256,18 @@ pub fn run_file_groups(
         parsed_files.push(file);
     }
 
+    if options.record.is_some() || options.replay.is_some() {
+        validate_fixture_keys(&parsed_files)?;
+    }
+    if let Some(dir) = &options.record {
+        if !options.dry_run {
+            ensure_fixture_dir(dir)?;
+        }
+    }
+
     let store = secrets::load_store(&options.root).map_err(RunFailure::Config)?;
-    let client = if options.dry_run {
+    let replay_dir = options.replay.as_deref();
+    let client = if options.dry_run || replay_dir.is_some() {
         None
     } else {
         Some(build_client(options.timeout_secs, cacerts)?)
@@ -232,11 +277,28 @@ pub fn run_file_groups(
     let mut known_values: BTreeSet<String> = BTreeSet::new();
     let mut token_cache: BTreeMap<(String, String, Option<String>), String> = BTreeMap::new();
     let mut results: Vec<RequestResult> = Vec::new();
+    let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
 
     for file in &parsed_files {
         for request in &file.requests {
-            let result = if options.dry_run {
+            let result = if let Some(replay_dir) = replay_dir {
+                let resolved = {
+                    let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
+                    resolve_request(request, &vars, &mut known_values)
+                };
+                match resolved {
+                    Ok(resolved) => replay_response(
+                        file,
+                        request,
+                        resolved,
+                        replay_dir,
+                        &mut captures,
+                        &mut known_values,
+                    ),
+                    Err((err, url)) => failure_result(&file.path, request, url, err),
+                }
+            } else if options.dry_run {
                 let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
                 run_dry(file, request, &vars, &mut known_values)
             } else {
@@ -276,6 +338,19 @@ pub fn run_file_groups(
                     Err((err, url)) => failure_result(&file.path, request, url, err),
                 }
             };
+            if options.record.is_some() && !options.dry_run && replay_dir.is_none() {
+                if let Some(response) = &result.response {
+                    fixtures.push(Fixture {
+                        file: result.file.clone(),
+                        name: result.name.clone(),
+                        method: result.method.clone(),
+                        url: result.url.clone(),
+                        status: response.status,
+                        headers: response.headers.clone(),
+                        body: response.body.clone(),
+                    });
+                }
+            }
             let failed = !result.passed();
             results.push(result);
             if options.fail_fast && failed {
@@ -286,6 +361,10 @@ pub fn run_file_groups(
         if stopped {
             break;
         }
+    }
+
+    if let (Some(dir), false) = (&options.record, options.dry_run) {
+        write_fixtures(dir, &fixtures)?;
     }
 
     let total = results.len();
@@ -302,6 +381,181 @@ pub fn run_file_groups(
         known_values,
         dry_run: options.dry_run,
     })
+}
+
+fn validate_replay_dir(dir: &Path) -> Result<(), RunFailure> {
+    let display = normalize_display_path(dir);
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(RunFailure::Config(format!(
+            "fixture directory is not a directory: `{display}`"
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RunFailure::Config(
+            format!("fixture directory not found: `{display}`"),
+        )),
+        Err(err) => Err(RunFailure::Config(format!(
+            "failed to read fixture directory `{display}`: {err}"
+        ))),
+    }
+}
+
+fn ensure_fixture_dir(dir: &Path) -> Result<(), RunFailure> {
+    fs::create_dir_all(dir).map_err(|err| {
+        RunFailure::Config(format!(
+            "failed to create fixture directory `{}`: {err}",
+            normalize_display_path(dir)
+        ))
+    })
+}
+
+fn validate_fixture_keys(parsed_files: &[RequestFile]) -> Result<(), RunFailure> {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for file in parsed_files {
+        for request in &file.requests {
+            if !seen.insert((file.path.clone(), request.name.clone())) {
+                return Err(RunFailure::Config(format!(
+                    "duplicate fixture key: file `{}`, request `{}`",
+                    file.path, request.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_fixture_part(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        if out.len() >= 48 {
+            break;
+        }
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => {
+                out.push(byte as char)
+            }
+            _ => out.push('_'),
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.replace("..", "_")
+    }
+}
+
+fn fixture_file_name(file: &str, name: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in file.as_bytes().iter().chain(b"\0").chain(name.as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!(
+        "{}-{}-{:016x}.json",
+        sanitize_fixture_part(file),
+        sanitize_fixture_part(name),
+        hash
+    )
+}
+
+fn write_fixtures(dir: &Path, fixtures: &[Fixture]) -> Result<(), RunFailure> {
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let file_name = fixture_file_name(&fixture.file, &fixture.name);
+        let final_path = dir.join(&file_name);
+        let display = normalize_display_path(&final_path);
+        let tmp_path = dir.join(format!(".{file_name}.{}.{index}.tmp", std::process::id()));
+        let mut data = serde_json::to_string_pretty(fixture).map_err(|err| {
+            RunFailure::Config(format!("failed to serialize fixture `{display}`: {err}"))
+        })?;
+        data.push('\n');
+        if let Err(err) = fs::write(&tmp_path, data) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RunFailure::Config(format!(
+                "failed to write fixture `{display}`: {err}"
+            )));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RunFailure::Config(format!(
+                "failed to write fixture `{display}`: {err}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn replay_response(
+    file: &RequestFile,
+    request: &Request,
+    resolved: ResolvedRequest,
+    replay_dir: &Path,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut BTreeSet<String>,
+) -> RequestResult {
+    let fixture_path = replay_dir.join(fixture_file_name(&file.path, &request.name));
+    let display = normalize_display_path(&fixture_path);
+    let content = match fs::read_to_string(&fixture_path) {
+        Ok(content) => content,
+        Err(err) => {
+            return failure_result(
+                &file.path,
+                request,
+                resolved.url,
+                format!("failed to read fixture `{display}`: {err}"),
+            )
+        }
+    };
+    let fixture: Fixture = match serde_json::from_str(&content) {
+        Ok(fixture) => fixture,
+        Err(err) => {
+            return failure_result(
+                &file.path,
+                request,
+                resolved.url,
+                format!("failed to parse fixture `{display}`: {err}"),
+            )
+        }
+    };
+    if fixture.file != file.path || fixture.name != request.name {
+        return failure_result(
+            &file.path,
+            request,
+            resolved.url,
+            format!(
+                "fixture `{display}` does not match request `{}` / `{}`",
+                file.path, request.name
+            ),
+        );
+    }
+    for (name, value) in &fixture.headers {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            add_set_cookie_value(value, known_values);
+        }
+    }
+    let (assertions, capture_error) = evaluate_response(
+        fixture.status,
+        &fixture.body,
+        &fixture.headers,
+        &request.directives,
+        captures,
+        known_values,
+    );
+    RequestResult {
+        file: file.path.clone(),
+        name: request.name.clone(),
+        method: request.method.clone(),
+        url: resolved.url,
+        status: Some(fixture.status),
+        duration_ms: 0,
+        assertions,
+        error: capture_error,
+        response: Some(ResponseResult {
+            status: fixture.status,
+            headers: fixture.headers,
+            body: fixture.body,
+        }),
+        dry_run_request: None,
+    }
 }
 
 fn load_cacerts(path: &Path) -> Result<Vec<reqwest::Certificate>, RunFailure> {
@@ -1144,6 +1398,23 @@ GET https://x/x
         assert!(!captures.contains_key("second"));
         assert!(!captures.contains_key("third"));
         assert!(known.contains("hdr-abc"));
+    }
+
+    #[test]
+    fn fixture_file_names_are_safe_deterministic_and_distinct() {
+        let a = fixture_file_name("dir/api.http", "login");
+        let b = fixture_file_name("dir/api.http", "login");
+        let c = fixture_file_name("dir/api.http", "other");
+        let d = fixture_file_name("dir/../evil&/api.http", "../../x y");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.ends_with(".json"));
+        assert!(a.len() <= 130, "{}", a.len());
+        for name in [&a, &c, &d] {
+            assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+            assert!(!name.contains(".."), "{name}");
+            assert!(!name.starts_with('.'), "{name}");
+        }
     }
 
     #[test]
