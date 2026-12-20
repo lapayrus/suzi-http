@@ -60,7 +60,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>]
 suzi secret set NAME
 suzi secret list
-suzi skill [--stdout]
+suzi skill [--stdout] [--check]
 suzi mcp
 ```
 
@@ -70,6 +70,7 @@ suzi mcp
 - `--fail-fast`: stop after the first failed request.
 - `--timeout <secs>`: request timeout, default 30 seconds.
 - `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
+- `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check`. Use `suzi skill --check` in CI to detect a stale installed skill.
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
   `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`.

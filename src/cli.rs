@@ -46,6 +46,9 @@ pub enum Command {
         /// Print the skill to stdout instead of writing a file
         #[arg(long)]
         stdout: bool,
+        /// Check whether the installed skill matches the embedded skill
+        #[arg(long, conflicts_with = "stdout")]
+        check: bool,
     },
     /// Run the stdio MCP server
     Mcp,
@@ -94,7 +97,7 @@ pub fn execute(cli: Cli) -> i32 {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
         },
-        Command::Skill { stdout } => skill_command(stdout),
+        Command::Skill { stdout, check } => skill_command(stdout, check),
         Command::Mcp => crate::mcp::serve(),
     }
 }
@@ -221,7 +224,7 @@ fn secret_list_command() -> i32 {
     }
 }
 
-fn skill_command(stdout: bool) -> i32 {
+fn skill_command(stdout: bool, check: bool) -> i32 {
     if stdout {
         print!("{}", skill::content());
         return 0;
@@ -230,6 +233,29 @@ fn skill_command(stdout: bool) -> i32 {
         Ok(root) => root,
         Err(code) => return code,
     };
+    if check {
+        return match skill::check_skill(&root) {
+            Ok(skill::SkillStatus::UpToDate) => 0,
+            Ok(skill::SkillStatus::Missing) => {
+                eprintln!(
+                    "error: skill is missing at {}; run `suzi skill` to install it",
+                    skill::SKILL_REL_PATH
+                );
+                1
+            }
+            Ok(skill::SkillStatus::Stale) => {
+                eprintln!(
+                    "error: skill is stale at {}; run `suzi skill` to update it",
+                    skill::SKILL_REL_PATH
+                );
+                1
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                1
+            }
+        };
+    }
     match skill::write_skill(&root) {
         Ok(_) => {
             println!("{}", skill::SKILL_REL_PATH);
@@ -295,7 +321,11 @@ mod tests {
         assert!(help.to_string().contains("--cacert"));
         assert!(!help.to_string().contains("--insecure"));
         let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();
-        assert!(matches!(cli.command, Command::Skill { stdout: true }));
+        assert!(matches!(cli.command, Command::Skill { stdout: true, check: false }));
+        let cli = Cli::try_parse_from(["suzi", "skill", "--check"]).unwrap();
+        assert!(matches!(cli.command, Command::Skill { stdout: false, check: true }));
+        let err = Cli::try_parse_from(["suzi", "skill", "--stdout", "--check"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let cli = Cli::try_parse_from(["suzi", "secret", "set", "NAME"]).unwrap();
         assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Set { name } } if name == "NAME"));
     }

@@ -1235,6 +1235,41 @@ fn secret_list_missing_store_and_invalid_name() {
 }
 
 #[test]
+fn skill_check_match_missing_stale_and_conflict() {
+    let dir = TestDir::new("skillcheck");
+    let skill_path = dir.path().join(".claude/skills/suzi/SKILL.md");
+
+    let out = suzi(dir.path(), &["skill", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("missing"), "stderr was: {err}");
+    assert!(err.contains(".claude/skills/suzi/SKILL.md"), "stderr was: {err}");
+    assert!(err.contains("suzi skill"), "stderr was: {err}");
+
+    let out = suzi(dir.path(), &["skill"]);
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = suzi(dir.path(), &["skill", "--check"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+
+    fs::write(&skill_path, "stale content").unwrap();
+    let out = suzi(dir.path(), &["skill", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("stale"), "stderr was: {err}");
+    assert!(err.contains(".claude/skills/suzi/SKILL.md"), "stderr was: {err}");
+    assert!(err.contains("suzi skill"), "stderr was: {err}");
+
+    let out = suzi(dir.path(), &["skill", "--stdout", "--check"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("--stdout"));
+}
+
+#[test]
 fn skill_write_overwrite_and_stdout() {
     let dir = TestDir::new("skill");
     let out = suzi(dir.path(), &["skill"]);
