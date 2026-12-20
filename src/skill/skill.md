@@ -11,12 +11,13 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
 
 ## Commands
 
-- `suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>]`
+- `suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>]`
   - `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
   - Exit codes: `0` all requests passed, `1` any request failed/assertion failed/missing variable, `2` usage, parse, or config error. Parse errors report `file:line` and abort before any request is sent.
   - `--cacert <path>` trusts a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) before any request is sent (including `--dry-run`). There is no `--insecure` flag; use `--cacert` for local or self-signed servers.
   - Transport: HTTP/2 is used when the server negotiates it via ALPN over TLS (HTTP/1.1 otherwise); `Content-Encoding: gzip`, `deflate`, and `brotli` responses are decoded automatically; response bodies are decoded as lossy UTF-8 with no charset transcoding. Standard `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` environment variables are honored.
   - `--json` shape: `{"results":[{"file","name","method","url","status","duration_ms","assertions":[{"expr","passed","actual"}],"error","response":{"status","headers","body","truncated"}}],"summary":{"total","passed","failed"}}`. `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response headers are lowercased, duplicate values joined by `, `. Bodies are truncated to at most 4096 bytes with `truncated: true`.
+  - `--junit <path>` writes a JUnit XML report to the file (never stdout): one `<testcase>` per request, testsuite `tests`/`failures` counts, durations in seconds, and `<failure>` details with the request error and failed assertions. Known secret/captured values are redacted and text is XML-escaped. Works with or without `--json`, leaving normal stdout and exit codes unchanged; a write failure is a config error (exit 2) with no normal output, and parse/config errors write no report.
 - `suzi secret set NAME` — stores a secret locally (hidden prompt on a TTY, one line on piped stdin). Only the name is printed.
 - `suzi secret list` — prints stored secret names sorted, one per line.
 - `suzi secret rm NAME` — removes the named secret from the local store and prints only the name; removing a missing name succeeds idempotently, and an invalid name is a config error (exit 2). Never ask the human to paste the value; use this to clear a secret that is no longer needed.

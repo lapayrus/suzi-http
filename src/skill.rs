@@ -47,6 +47,7 @@ mod tests {
             "--json",
             "--dry-run",
             "--check",
+            "--junit",
             ".suzi/secrets.local.toml",
             "suzi secret set",
             "suzi secret rm",

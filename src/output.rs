@@ -142,6 +142,71 @@ pub fn render_json(output: &RunOutput) -> String {
     to_json_value(output).to_string()
 }
 
+/// Render a JUnit XML report. Known values are redacted before XML escaping.
+pub fn render_junit(output: &RunOutput) -> String {
+    let redactor = Redactor::new(output.known_values.iter().cloned());
+    let total_ms: u64 = output.results.iter().map(|r| r.duration_ms).sum();
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(&format!(
+        "<testsuite name=\"suzi\" tests=\"{}\" failures=\"{}\" time=\"{}\">\n",
+        output.results.len(),
+        output.summary.failed,
+        format_seconds(total_ms)
+    ));
+    for result in &output.results {
+        let name = xml_escape(&redactor.redact(&result.name));
+        let classname = xml_escape(&redactor.redact(&result.file));
+        let time = format_seconds(result.duration_ms);
+        if result.passed() {
+            xml.push_str(&format!(
+                "  <testcase name=\"{name}\" classname=\"{classname}\" time=\"{time}\"/>\n"
+            ));
+        } else {
+            let mut details: Vec<String> = Vec::new();
+            if let Some(error) = &result.error {
+                details.push(format!("request error: {}", redactor.redact(error)));
+            }
+            for assertion in &result.assertions {
+                if !assertion.passed {
+                    details.push(format!(
+                        "assertion failed: {} (actual: {})",
+                        redactor.redact(&assertion.expr),
+                        redactor.redact(&assertion.actual)
+                    ));
+                }
+            }
+            let details: Vec<String> =
+                details.iter().map(|line| xml_escape(line)).collect();
+            let message = details.first().cloned().unwrap_or_default();
+            let body = details.join("\n");
+            xml.push_str(&format!(
+                "  <testcase name=\"{name}\" classname=\"{classname}\" time=\"{time}\">\n    <failure message=\"{message}\">{body}</failure>\n  </testcase>\n"
+            ));
+        }
+    }
+    xml.push_str("</testsuite>\n");
+    xml
+}
+
+fn format_seconds(duration_ms: u64) -> String {
+    format!("{:.3}", duration_ms as f64 / 1000.0)
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Truncate to at most `BODY_LIMIT_BYTES` at a UTF-8 char boundary.
 pub fn truncate_body(body: &str) -> (String, bool) {
     if body.len() <= BODY_LIMIT_BYTES {
@@ -432,5 +497,85 @@ Summary: 1 passed, 1 failed, 2 total
         let value = to_json_value(&output);
         assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 4096);
         assert_eq!(value["results"][0]["response"]["truncated"], true);
+    }
+
+    #[test]
+    fn junit_counts_testcases_and_failure_details() {
+        let mut ok = base_result();
+        ok.name = "ok".into();
+        ok.file = "suite.http".into();
+        ok.duration_ms = 1500;
+        let mut bad = base_result();
+        bad.name = "bad".into();
+        bad.file = "suite.http".into();
+        bad.status = Some(500);
+        bad.duration_ms = 250;
+        bad.assertions.push(AssertionResult {
+            expr: "status == 200".into(),
+            passed: false,
+            actual: "500".into(),
+        });
+        bad.assertions.push(AssertionResult {
+            expr: "jsonpath $.x == y".into(),
+            passed: true,
+            actual: "y".into(),
+        });
+        bad.error = Some("capture `t` failed: missing".into());
+        let output = RunOutput {
+            results: vec![ok, bad],
+            summary: Summary { total: 2, passed: 1, failed: 1 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+        };
+        let xml = render_junit(&output);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(xml.contains(
+            "<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\"1.750\">"
+        ));
+        assert_eq!(xml.matches("<testcase ").count(), 2);
+        assert!(xml.contains(
+            "  <testcase name=\"ok\" classname=\"suite.http\" time=\"1.500\"/>"
+        ));
+        assert!(xml.contains(
+            "  <testcase name=\"bad\" classname=\"suite.http\" time=\"0.250\">"
+        ));
+        assert!(xml.contains("assertion failed: status == 200 (actual: 500)"));
+        assert!(!xml.contains("jsonpath $.x == y"));
+        assert!(xml.contains("request error: capture `t` failed: missing"));
+        assert!(xml.contains("</failure>"));
+        assert!(xml.ends_with("</testsuite>\n"));
+    }
+
+    #[test]
+    fn junit_escapes_xml_and_redacts_known_values() {
+        let mut result = base_result();
+        result.file = "dir/a&b<c>.http".into();
+        result.name = "a&b \"q\" 'x' <tag>".into();
+        result.status = None;
+        result.error = Some("s3cr3t <boom> & \"quoted\" 'apos'".into());
+        result.assertions.push(AssertionResult {
+            expr: "jsonpath $.v == cap123".into(),
+            passed: false,
+            actual: "<cap123&>".into(),
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 0, failed: 1 },
+            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            dry_run: false,
+        };
+        let xml = render_junit(&output);
+        assert!(!xml.contains("s3cr3t"), "{xml}");
+        assert!(!xml.contains("cap123"), "{xml}");
+        assert!(xml.contains("***"), "{xml}");
+        assert!(xml.contains("classname=\"dir/a&amp;b&lt;c&gt;.http\""), "{xml}");
+        assert!(
+            xml.contains("name=\"a&amp;b &quot;q&quot; &apos;x&apos; &lt;tag&gt;\""),
+            "{xml}"
+        );
+        assert!(xml.contains("request error: *** &lt;boom&gt; &amp; &quot;quoted&quot; &apos;apos&apos;"), "{xml}");
+        assert!(xml.contains("assertion failed: jsonpath $.v == *** (actual: &lt;***&amp;&gt;)"), "{xml}");
+        assert!(!xml.contains("s3cr3t <boom>"), "{xml}");
+        assert!(!xml.contains("&amp;amp;"), "{xml}");
     }
 }
