@@ -207,6 +207,52 @@ fn route(req: &Recorded) -> Response {
                 body: body.into_bytes(),
             }
         }
+        "/session-login" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                (
+                    "Set-Cookie".into(),
+                    "sid=cookie-secret-5a7c; Path=/; HttpOnly".into(),
+                ),
+            ],
+            body: br#"{"sid":"cookie-secret-5a7c","ok":true}"#.to_vec(),
+        },
+        "/session-me" => {
+            let cookie = req.headers.get("cookie").cloned().unwrap_or_default();
+            if cookie
+                .split(';')
+                .any(|pair| pair.trim() == "sid=cookie-secret-5a7c")
+            {
+                Response {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("X-Session-Seen".into(), cookie.clone()),
+                    ],
+                    body: format!(
+                        r#"{{"authorized":true,"cookie":"{cookie}"}}"#
+                    )
+                    .into_bytes(),
+                }
+            } else {
+                Response {
+                    status: 401,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: br#"{"authorized":false}"#.to_vec(),
+                }
+            }
+        }
+        "/header-echo" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Dup".into(), "one".into()),
+                ("X-Dup".into(), "two".into()),
+                ("X-Token".into(), "hdr-token-4c1e".into()),
+            ],
+            body: br#"{"token":"hdr-token-4c1e","dup":"one, two"}"#.to_vec(),
+        },
         _ if path.starts_with("/status/") => {
             let code: u16 = path.trim_start_matches("/status/").parse().unwrap_or(200);
             json_response(code, format!(r#"{{"code":{code}}}"#))
@@ -1069,8 +1115,8 @@ fn json_shape_optional_fields_and_truncation() {
     let body = response["body"].as_str().unwrap();
     assert_eq!(body.len(), 4096);
     assert_eq!(response["headers"]["content-type"], "text/plain");
-    assert_eq!(response["headers"]["set-cookie"], "a=1, b=2");
-    assert_eq!(response["headers"]["set-cookie"].as_str().unwrap(), "a=1, b=2");
+    assert_eq!(response["headers"]["set-cookie"], "a=***, b=***");
+    assert_eq!(response["headers"]["set-cookie"].as_str().unwrap(), "a=***, b=***");
 }
 
 #[test]
@@ -1240,6 +1286,249 @@ fn capture_failure_fails_request() {
     let err = result["error"].as_str().unwrap();
     assert!(err.contains("capture `token` failed"), "{err}");
     assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+}
+
+#[test]
+fn header_assertions_and_header_capture_redaction() {
+    let dir = TestDir::new("headers");
+    let server = TestServer::start();
+    dir.write(
+        "headers.http",
+        &format!(
+            "\
+# @name hdr
+# @assert status == 200
+# @assert header X-Dup == \"one, two\"
+# @assert header x-dup != nope
+# @assert header x-token contains hdr-token
+# @assert header X-DUP contains one
+# @capture tok = header x-token
+GET {}/header-echo
+###
+# @name echo
+# @assert status == 200
+# @assert header x-echo-custom == hdr-token-4c1e
+GET {}/redact-echo
+X-Custom: {{{{tok}}}}
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "headers.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let rendered = stdout(&out);
+    assert!(!rendered.contains("hdr-token-4c1e"), "captured header leaked: {rendered}");
+    assert!(!stderr(&out).contains("hdr-token-4c1e"));
+    let doc = json(&out);
+    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    let assertions = doc["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 5);
+    assert!(assertions.iter().all(|a| a["passed"] == true), "{assertions:?}");
+    assert_eq!(assertions[1]["actual"], "one, two");
+    assert_eq!(doc["results"][0]["response"]["headers"]["x-token"], "***");
+    assert!(doc["results"][0]["response"]["headers"]["x-dup"]
+        .as_str()
+        .unwrap()
+        .contains("one, two"));
+    let body = doc["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(body.contains("\"token\":\"***\""), "{body}");
+    assert!(body.contains("\"dup\":\"one, two\""), "{body}");
+    assert_eq!(doc["results"][1]["response"]["headers"]["x-echo-custom"], "***");
+    let body2 = doc["results"][1]["response"]["body"].as_str().unwrap();
+    assert!(body2.contains("\"custom\":\"***\""), "{body2}");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].headers.get("x-custom").map(String::as_str),
+        Some("hdr-token-4c1e")
+    );
+}
+
+#[test]
+fn header_assertion_failure_and_capture_failure_semantics() {
+    let dir = TestDir::new("headerfail");
+    let server = TestServer::start();
+    dir.write(
+        "asserts.http",
+        &format!(
+            "\
+# @assert header X-Missing == x
+# @assert header X-Missing != x
+# @assert header content-type == wrong
+GET {}/header-echo
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "asserts.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200);
+    assert!(result["error"].is_null());
+    let assertions = result["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 3);
+    assert!(assertions.iter().all(|a| a["passed"] == false));
+    assert_eq!(assertions[0]["actual"], "<missing>");
+    assert_eq!(assertions[1]["actual"], "<missing>");
+    assert_eq!(assertions[2]["actual"], "application/json");
+
+    dir.write(
+        "captures.http",
+        &format!(
+            "\
+# @name cap
+# @capture first = header content-type
+# @capture second = header x-missing
+# @capture third = header x-dup
+GET {}/header-echo
+###
+# @name use-first
+# @assert status == 200
+GET {}/header-echo
+X-First: {{{{first}}}}
+###
+# @name use-third
+GET {}/header-echo
+X-Third: {{{{third}}}}
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "captures.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    assert_eq!(doc["summary"], serde_json::json!({"total": 3, "passed": 1, "failed": 2}));
+    let first = &doc["results"][0];
+    assert_eq!(first["status"], 200);
+    let err = first["error"].as_str().unwrap();
+    assert!(err.contains("capture `second` failed"), "{err}");
+    assert!(err.contains("header `x-missing` not found"), "{err}");
+    assert!(doc["results"][1]["error"].is_null());
+    assert!(doc["results"][1]["assertions"][0]["passed"] == true);
+    let third = &doc["results"][2];
+    assert!(third["status"].is_null());
+    let err = third["error"].as_str().unwrap();
+    assert!(err.contains("missing variable `third`"), "{err}");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[2].headers.get("x-first").map(String::as_str),
+        Some("application/json")
+    );
+    assert!(recorded.iter().all(|r| r.headers.get("x-third").is_none()));
+}
+
+#[test]
+fn cookie_session_chain_redaction_and_run_scoped_jar() {
+    let dir = TestDir::new("cookies");
+    let server = TestServer::start();
+    dir.write(
+        "session.http",
+        &format!(
+            "\
+# @name login
+POST {}/session-login
+Content-Type: application/json
+
+{{}}
+###
+# @name me
+# @assert status == 200
+# @assert jsonpath $.authorized == true
+GET {}/session-me
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "session.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let rendered = stdout(&out);
+    assert!(!rendered.contains("cookie-secret-5a7c"), "cookie leaked: {rendered}");
+    assert!(!stderr(&out).contains("cookie-secret-5a7c"));
+    let doc = json(&out);
+    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    let login = &doc["results"][0];
+    let set_cookie = login["response"]["headers"]["set-cookie"].as_str().unwrap();
+    assert!(set_cookie.contains("sid=***"), "{set_cookie}");
+    assert!(set_cookie.contains("Path=/"), "{set_cookie}");
+    let login_body = login["response"]["body"].as_str().unwrap();
+    assert!(login_body.contains("\"sid\":\"***\""), "{login_body}");
+    let me = &doc["results"][1];
+    assert_eq!(me["response"]["status"], 200);
+    let me_body = me["response"]["body"].as_str().unwrap();
+    assert!(me_body.contains("\"authorized\":true"), "{me_body}");
+    assert!(me_body.contains("sid=***"), "{me_body}");
+    let seen = me["response"]["headers"]["x-session-seen"].as_str().unwrap();
+    assert!(seen.contains("sid=***"), "{seen}");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].headers.get("cookie").map(String::as_str),
+        Some("sid=cookie-secret-5a7c")
+    );
+
+    // Human output also redacts the cookie value.
+    let out = suzi(dir.path(), &["run", "session.http"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains("cookie-secret-5a7c"));
+    assert!(!stderr(&out).contains("cookie-secret-5a7c"));
+
+    // A separate run has no access to the previous run's cookie jar.
+    dir.write(
+        "only-me.http",
+        &format!(
+            "# @name me\n# @assert status == 200\nGET {}/session-me\n",
+            server.base()
+        ),
+    );
+    let before = server.requests().len();
+    let out = suzi(dir.path(), &["run", "only-me.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 401);
+    assert_eq!(doc["results"][0]["assertions"][0]["actual"], "401");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), before + 1);
+    assert!(recorded.last().unwrap().headers.get("cookie").is_none());
+}
+
+#[test]
+fn dry_run_redacts_explicit_cookie_header_values() {
+    let dir = TestDir::new("drycookie");
+    let server = TestServer::start();
+    dir.write(
+        "dry.http",
+        &format!(
+            "\
+# @name dry
+GET {}/session-me?seen=explicit-cookie-9d2a
+Cookie: session=explicit-cookie-9d2a; theme=dark-mode-4b
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "dry.http", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(!text.contains("explicit-cookie-9d2a"), "{text}");
+    assert!(!text.contains("dark-mode-4b"), "{text}");
+    assert!(text.contains("seen=***"), "{text}");
+    assert!(text.contains("  Cookie: session=***; theme=***\n"), "{text}");
+
+    let out = suzi(dir.path(), &["run", "dry.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let rendered = stdout(&out);
+    assert!(!rendered.contains("explicit-cookie-9d2a"), "{rendered}");
+    assert!(!rendered.contains("dark-mode-4b"), "{rendered}");
+    let doc = json(&out);
+    assert!(doc["results"][0]["url"].as_str().unwrap().contains("seen=***"));
+    assert_eq!(server.request_count(), 0);
 }
 
 #[test]

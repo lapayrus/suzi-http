@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use jsonpath_rust::JsonPath;
 use serde_json::Value;
 
-use crate::parser::{AssertTarget, Assertion, Capture, Directives, EqOp, JsonOp, ParseError, Request};
+use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, ParseError, Request};
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -263,6 +263,7 @@ pub fn run_file_groups(
 fn build_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, RunFailure> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .cookie_store(true)
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| RunFailure::Config(format!("failed to build HTTP client: {e}")))
@@ -287,7 +288,12 @@ fn resolve_request(
     let mut headers = Vec::with_capacity(request.headers.len());
     for (name, value) in &request.headers {
         match vars.resolve(value, known) {
-            Ok(resolved) => headers.push((name.clone(), resolved)),
+            Ok(resolved) => {
+                if name.eq_ignore_ascii_case("cookie") {
+                    add_cookie_request_values(&resolved, known);
+                }
+                headers.push((name.clone(), resolved));
+            }
             Err(err) => return Err((err, url)),
         }
     }
@@ -401,6 +407,12 @@ fn run_live_resolved(
         }
     };
 
+    for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(text) = value.to_str() {
+            add_set_cookie_value(text, known_values);
+        }
+    }
+
     let status = response.status().as_u16();
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in response.headers() {
@@ -431,6 +443,7 @@ fn run_live_resolved(
     let (assertions, capture_error) = evaluate_response(
         status,
         &body,
+        &headers,
         &request.directives,
         captures,
         known_values,
@@ -454,18 +467,21 @@ fn run_live_resolved(
 pub fn evaluate_response(
     status: u16,
     body: &str,
+    headers: &BTreeMap<String, String>,
     directives: &Directives,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
 ) -> (Vec<AssertionResult>, Option<String>) {
     let json: Result<Value, _> = serde_json::from_str(body);
-    let assertions = evaluate_assertions(status, json.as_ref().ok(), &directives.assertions);
+    let assertions = evaluate_assertions(status, json.as_ref().ok(), headers, &directives.assertions);
 
     let mut capture_error = None;
     for capture in &directives.captures {
-        match evaluate_capture(&json, capture) {
+        match evaluate_capture(&json, headers, capture) {
             Ok(value) => {
-                known_values.insert(value.clone());
+                if !value.is_empty() {
+                    known_values.insert(value.clone());
+                }
                 captures.insert(capture.name.clone(), value);
             }
             Err(err) => {
@@ -480,6 +496,7 @@ pub fn evaluate_response(
 pub fn evaluate_assertions(
     status: u16,
     json: Option<&Value>,
+    headers: &BTreeMap<String, String>,
     assertions: &[Assertion],
 ) -> Vec<AssertionResult> {
     assertions
@@ -517,6 +534,21 @@ pub fn evaluate_assertions(
                     };
                     (passed, actual)
                 }
+                AssertTarget::Header { name, op, literal } => {
+                    let Some(actual) = header_value(headers, name) else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "<missing>".to_string(),
+                        };
+                    };
+                    let passed = match op {
+                        JsonOp::Eq => actual == *literal,
+                        JsonOp::Ne => actual != *literal,
+                        JsonOp::Contains => actual.contains(literal),
+                    };
+                    (passed, actual)
+                }
             };
             AssertionResult {
                 expr: assertion.expr.clone(),
@@ -527,13 +559,59 @@ pub fn evaluate_assertions(
         .collect()
 }
 
-fn evaluate_capture(json: &Result<Value, serde_json::Error>, capture: &Capture) -> Result<String, String> {
-    let json = json
-        .as_ref()
-        .map_err(|_| "response body is not JSON".to_string())?;
-    let value = query_first(json, &capture.jsonpath)
-        .ok_or_else(|| format!("jsonpath `{}` matched nothing", capture.jsonpath))?;
-    Ok(render_json_value(value))
+fn evaluate_capture(
+    json: &Result<Value, serde_json::Error>,
+    headers: &BTreeMap<String, String>,
+    capture: &Capture,
+) -> Result<String, String> {
+    match &capture.source {
+        CaptureSource::Jsonpath(expr) => {
+            let json = json
+                .as_ref()
+                .map_err(|_| "response body is not JSON".to_string())?;
+            let value = query_first(json, expr)
+                .ok_or_else(|| format!("jsonpath `{expr}` matched nothing"))?;
+            Ok(render_json_value(value))
+        }
+        CaptureSource::Header(name) => {
+            header_value(headers, name).ok_or_else(|| format!("header `{name}` not found"))
+        }
+    }
+}
+
+fn header_value(headers: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    let mut values = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str());
+    let first = values.next()?;
+    let mut joined = first.to_string();
+    for value in values {
+        joined.push_str(", ");
+        joined.push_str(value);
+    }
+    Some(joined)
+}
+
+fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet<String>) {
+    for pair in header_value.split(';') {
+        if let Some((_, value)) = pair.split_once('=') {
+            let value = value.trim();
+            if !value.is_empty() {
+                known.insert(value.to_string());
+            }
+        }
+    }
+}
+
+fn add_set_cookie_value(header_value: &str, known: &mut BTreeSet<String>) {
+    let first = header_value.split(';').next().unwrap_or(header_value);
+    if let Some((_, value)) = first.split_once('=') {
+        let value = value.trim();
+        if !value.is_empty() {
+            known.insert(value.to_string());
+        }
+    }
 }
 
 pub fn render_json_value(value: &Value) -> String {
@@ -589,7 +667,7 @@ GET https://x/ping
 ";
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
-        let results = evaluate_assertions(200, None, &d.assertions);
+        let results = evaluate_assertions(200, None, &BTreeMap::new(), &d.assertions);
         assert_eq!(results.len(), 3);
         assert!(results[0].passed);
         assert_eq!(results[0].actual, "200");
@@ -620,7 +698,7 @@ GET https://x/x
             r#"{"data":[{"id":"u1","n":5,"b":true,"arr":[1,2],"obj":{"k":"v"}}]}"#,
         )
         .unwrap();
-        let results = evaluate_assertions(200, Some(&json), &d.assertions);
+        let results = evaluate_assertions(200, Some(&json), &BTreeMap::new(), &d.assertions);
         let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
         assert_eq!(checks, vec![true, true, true, false, true, true, true, true, false, false]);
         assert_eq!(results[0].actual, "u1");
@@ -643,7 +721,7 @@ GET https://x/x
 ";
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
-        let results = evaluate_assertions(200, None, &d.assertions);
+        let results = evaluate_assertions(200, None, &BTreeMap::new(), &d.assertions);
         assert!(results[0].passed);
         assert!(!results[1].passed);
         assert_eq!(results[1].actual, "not JSON");
@@ -667,7 +745,8 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let body = r#"{"token":"abc","num":42,"flag":false,"arr":[1,2],"obj":{"k":"v"},"nested":{"x":"y"}}"#;
-        let (assertions, err) = evaluate_response(200, body, d, &mut captures, &mut known);
+        let (assertions, err) =
+            evaluate_response(200, body, &BTreeMap::new(), d, &mut captures, &mut known);
         assert!(assertions.is_empty());
         assert_eq!(err, None);
         assert_eq!(captures.get("token").unwrap(), "abc");
@@ -692,7 +771,14 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let (assertions, err) =
-            evaluate_response(200, r#"{"token":"abc"}"#, d, &mut captures, &mut known);
+            evaluate_response(
+                200,
+                r#"{"token":"abc"}"#,
+                &BTreeMap::new(),
+                d,
+                &mut captures,
+                &mut known,
+            );
         assert!(!assertions[0].passed);
         assert_eq!(err, None);
         assert_eq!(captures.get("token").unwrap(), "abc");
@@ -711,7 +797,14 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let (_, err) =
-            evaluate_response(200, r#"{"a":"one","b":"two"}"#, d, &mut captures, &mut known);
+            evaluate_response(
+                200,
+                r#"{"a":"one","b":"two"}"#,
+                &BTreeMap::new(),
+                d,
+                &mut captures,
+                &mut known,
+            );
         let err = err.unwrap();
         assert!(err.contains("capture `second` failed"));
         assert!(err.contains("matched nothing"));
@@ -722,7 +815,69 @@ GET https://x/x
         // Non-JSON body fails capture too.
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let (_, err) = evaluate_response(200, "not json", d, &mut captures, &mut known);
+        let (_, err) =
+            evaluate_response(200, "not json", &BTreeMap::new(), d, &mut captures, &mut known);
         assert!(err.unwrap().contains("response body is not JSON"));
+    }
+
+    #[test]
+    fn header_assertions_case_insensitive_and_duplicate_join() {
+        let src = "\
+# @assert header X-Dup == \"one, two\"
+# @assert header x-token != other
+# @assert header X-Token contains hdr
+# @assert header X-Missing == x
+# @assert header X-Missing != x
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let headers = BTreeMap::from([
+            ("x-dup".to_string(), "one, two".to_string()),
+            ("x-token".to_string(), "hdr-abc".to_string()),
+        ]);
+        let results = evaluate_assertions(200, None, &headers, &d.assertions);
+        let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
+        assert_eq!(checks, vec![true, true, true, false, false]);
+        assert_eq!(results[0].actual, "one, two");
+        assert_eq!(results[3].actual, "<missing>");
+        assert_eq!(results[4].actual, "<missing>");
+
+        let duplicate_keys = BTreeMap::from([
+            ("X-Dup".to_string(), "one".to_string()),
+            ("x-dup".to_string(), "two".to_string()),
+        ]);
+        let results = evaluate_assertions(200, None, &duplicate_keys, &[d.assertions[0].clone()]);
+        assert!(results[0].passed);
+        assert_eq!(results[0].actual, "one, two");
+    }
+
+    #[test]
+    fn header_captures_work_without_json_and_failure_stops_later() {
+        let src = "\
+# @assert header X-Token contains hdr
+# @capture first = header X-Token
+# @capture second = header X-Missing
+# @capture third = header X-Dup
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let headers = BTreeMap::from([
+            ("x-token".to_string(), "hdr-abc".to_string()),
+            ("x-dup".to_string(), "one, two".to_string()),
+        ]);
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let (assertions, err) =
+            evaluate_response(200, "not json", &headers, d, &mut captures, &mut known);
+        assert!(assertions[0].passed);
+        let err = err.unwrap();
+        assert!(err.contains("capture `second` failed"), "{err}");
+        assert!(err.contains("header `X-Missing` not found"), "{err}");
+        assert_eq!(captures.get("first").unwrap(), "hdr-abc");
+        assert!(!captures.contains_key("second"));
+        assert!(!captures.contains_key("third"));
+        assert!(known.contains("hdr-abc"));
     }
 }

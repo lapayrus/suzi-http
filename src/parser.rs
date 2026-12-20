@@ -36,6 +36,7 @@ pub struct Assertion {
 pub enum AssertTarget {
     Status { op: EqOp, code: u16 },
     Jsonpath { expr: String, op: JsonOp, literal: String },
+    Header { name: String, op: JsonOp, literal: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +55,13 @@ pub enum JsonOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Capture {
     pub name: String,
-    pub jsonpath: String,
+    pub source: CaptureSource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureSource {
+    Jsonpath(String),
+    Header(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +86,12 @@ pub fn is_valid_ident(s: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_valid_header_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Parse an `.http` file. `path` is used for display, file stem defaults, and errors.
@@ -367,12 +380,7 @@ fn parse_assert(rest: &str) -> Option<Assertion> {
         }
         let after_expr = after_expr.trim_start();
         let (op_token, literal_rest) = split_first_token(after_expr)?;
-        let op = match op_token {
-            "==" => JsonOp::Eq,
-            "!=" => JsonOp::Ne,
-            "contains" => JsonOp::Contains,
-            _ => return None,
-        };
+        let op = parse_op(op_token)?;
         let literal_raw = literal_rest.trim();
         if literal_raw.is_empty() {
             return None;
@@ -380,6 +388,28 @@ fn parse_assert(rest: &str) -> Option<Assertion> {
         let literal = strip_one_pair_of_quotes(literal_raw).to_string();
         AssertTarget::Jsonpath {
             expr: path_expr.to_string(),
+            op,
+            literal,
+        }
+    } else if let Some(header_rest) = expr.strip_prefix("header") {
+        if !header_rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let header_rest = header_rest.trim_start();
+        let (name, after_name) = split_first_token(header_rest)?;
+        if !is_valid_header_name(name) {
+            return None;
+        }
+        let after_name = after_name.trim_start();
+        let (op_token, literal_rest) = split_first_token(after_name)?;
+        let op = parse_op(op_token)?;
+        let literal_raw = literal_rest.trim();
+        if literal_raw.is_empty() {
+            return None;
+        }
+        let literal = strip_one_pair_of_quotes(literal_raw).to_string();
+        AssertTarget::Header {
+            name: name.to_string(),
             op,
             literal,
         }
@@ -400,18 +430,40 @@ fn parse_capture(rest: &str) -> Option<Capture> {
     let after_name = after_name.trim_start();
     let after_eq = after_name.strip_prefix('=')?;
     let after_eq = after_eq.trim_start();
-    let after_jsonpath = after_eq.strip_prefix("jsonpath")?;
-    if !after_jsonpath.starts_with(char::is_whitespace) {
+    let source = if let Some(header_rest) = after_eq.strip_prefix("header") {
+        if !header_rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let header_name = header_rest.trim();
+        if !is_valid_header_name(header_name) {
+            return None;
+        }
+        CaptureSource::Header(header_name.to_string())
+    } else if let Some(jsonpath_rest) = after_eq.strip_prefix("jsonpath") {
+        if !jsonpath_rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let expr = jsonpath_rest.trim();
+        if expr.is_empty() {
+            return None;
+        }
+        CaptureSource::Jsonpath(expr.to_string())
+    } else {
         return None;
-    }
-    let expr = after_jsonpath.trim();
-    if expr.is_empty() {
-        return None;
-    }
+    };
     Some(Capture {
         name: name.to_string(),
-        jsonpath: expr.to_string(),
+        source,
     })
+}
+
+fn parse_op(token: &str) -> Option<JsonOp> {
+    match token {
+        "==" => Some(JsonOp::Eq),
+        "!=" => Some(JsonOp::Ne),
+        "contains" => Some(JsonOp::Contains),
+        _ => None,
+    }
 }
 
 fn split_first_token(s: &str) -> Option<(&str, &str)> {
@@ -557,7 +609,13 @@ GET https://a.example/x
 ";
         let file = parse_str("dirs.http", src).unwrap();
         let d = &file.requests[0].directives;
-        assert_eq!(d.captures, vec![Capture { name: "token".into(), jsonpath: "$.access_token".into() }]);
+        assert_eq!(
+            d.captures,
+            vec![Capture {
+                name: "token".into(),
+                source: CaptureSource::Jsonpath("$.access_token".into()),
+            }]
+        );
         assert_eq!(d.assertions.len(), 4);
         assert_eq!(d.assertions[0].expr, "status != 404");
         assert!(matches!(d.assertions[0].target, AssertTarget::Status { op: EqOp::Ne, code: 404 }));
@@ -574,6 +632,68 @@ GET https://a.example/x
             &d.assertions[3].target,
             AssertTarget::Jsonpath { op: JsonOp::Eq, literal, .. } if literal.is_empty()
         ));
+    }
+
+    #[test]
+    fn header_asserts_and_captures_parse() {
+        let src = "\
+# @assert header X-Request-Id == \"abc\"
+# @assert header set-cookie != \"\"
+# @assert header x-token contains tok
+# @capture session = header Set-Cookie
+# @capture token = jsonpath $.token
+GET https://x
+";
+        let file = parse_str("headers.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        assert_eq!(d.assertions.len(), 3);
+        assert_eq!(d.assertions[0].expr, "header X-Request-Id == \"abc\"");
+        assert!(matches!(
+            &d.assertions[0].target,
+            AssertTarget::Header { name, op: JsonOp::Eq, literal }
+                if name == "X-Request-Id" && literal == "abc"
+        ));
+        assert!(matches!(
+            &d.assertions[1].target,
+            AssertTarget::Header { name, op: JsonOp::Ne, literal }
+                if name == "set-cookie" && literal.is_empty()
+        ));
+        assert!(matches!(
+            &d.assertions[2].target,
+            AssertTarget::Header { name, op: JsonOp::Contains, literal }
+                if name == "x-token" && literal == "tok"
+        ));
+        assert_eq!(
+            d.captures,
+            vec![
+                Capture {
+                    name: "session".into(),
+                    source: CaptureSource::Header("Set-Cookie".into()),
+                },
+                Capture {
+                    name: "token".into(),
+                    source: CaptureSource::Jsonpath("$.token".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_header_directives_report_line() {
+        let cases = [
+            "# @assert header X-Token\nGET https://x\n",
+            "# @assert header X-Token ==\nGET https://x\n",
+            "# @assert header X-Token nope value\nGET https://x\n",
+            "# @assert header bad:name == value\nGET https://x\n",
+            "# @capture tok = header\nGET https://x\n",
+            "# @capture tok = header X Token\nGET https://x\n",
+            "# @capture 9tok = header X-Token\nGET https://x\n",
+        ];
+        for src in cases {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, 1, "{err}");
+            assert!(err.to_string().starts_with("bad.http:1: malformed @"), "{err}");
+        }
     }
 
     #[test]

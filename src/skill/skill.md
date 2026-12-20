@@ -25,7 +25,9 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
 ```http
 @base = http://localhost:3000
 # @name login
-# @capture token = jsonpath $.access_token
+# @assert status == 200
+# @assert header content-type contains json
+# @capture csrf = header x-csrf-token
 POST {{base}}/auth/login
 Content-Type: application/json
 
@@ -36,8 +38,10 @@ Content-Type: application/json
 # @assert status == 200
 # @assert jsonpath $.data[0].id != ""
 GET {{base}}/api/users
-Authorization: Bearer {{token}}
+X-CSRF-Token: {{csrf}}
 ```
+
+When the login response sends `Set-Cookie`, the resulting session cookie is stored in an in-memory cookie jar for the rest of that `suzi run` invocation and sent automatically to later requests; no explicit `Cookie` header is needed. The jar is not persisted across runs. If the login returns a token in JSON instead, capture it with `# @capture token = jsonpath $.access_token` and send it explicitly as in the directives below.
 
 - File-level variables are `@name = value` lines at the very top of the file, before the first request and before any `###` separator. They apply to every request in the file. Names match `[A-Za-z_][A-Za-z0-9_]*`; duplicate names last wins; values are literal (no `{{...}}` expansion). Invalid names, malformed lines, or placement after the first request/separator are parse errors (`file:line`).
 - Requests are separated by a line starting `###`. `### name` names the next request unless a `# @name` directive is present (`@name` wins). The first request starts at the top of the file.
@@ -46,11 +50,13 @@ Authorization: Bearer {{token}}
   - `# @name <name>` — display name. Default: `<file-stem>#<n>`.
   - `# @assert status (==|!=) <int>`
   - `# @assert jsonpath <expr> (==|!=|contains) <literal>` — literal is the rest of the line, trimmed, with one surrounding pair of double quotes stripped if present. Repeated jsonpath assertions on a non-JSON response fail with actual `"not JSON"`; a missing path fails with actual `"<missing>"`. Status assertions still work on non-JSON responses.
+  - `# @assert header <name> (==|!=|contains) <literal>` — looks up a response header case-insensitively; duplicate headers are joined with `, `. Literal handling matches jsonpath assertions. A missing header fails with actual `"<missing>"`. Header assertions do not require a JSON response body.
   - `# @capture <ident> = jsonpath <expr>` — captures the first match into a run-scoped variable for later requests. Strings are captured raw; numbers/booleans render via their JSON text; arrays/objects render as compact JSON. A capture failure marks the request failed with an `error`.
+  - `# @capture <ident> = header <name>` — captures the response header value (case-insensitive lookup, duplicates joined with `, `) without requiring a JSON body. A missing header fails the capture with an `error`, marks the request failed, and stops later captures while keeping earlier captures.
 - Other `#` lines are comments and are ignored.
 - Variables `{{name}}` (plain) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, and body. Plain names resolve from earlier captures first, then file-level `@name = value` variables, then the process environment. Secrets resolve from `SUZI_SECRET_<NAME>` then the local store. Missing values fail the request before any HTTP call; the message names the missing variable/secret and hints the environment variable (`NAME` for plain, `SUZI_SECRET_<NAME>` for secrets) plus available capture names. File variable values are never treated as secrets and are not redacted.
 
 ## Redaction and its limits
 
-- Resolved secret values and captured values are redacted (`***`) from every string suzi renders: URLs, request headers/body, response headers/body, dry-run output, JSON, and error messages. Response bodies are redacted for those known values too, which keeps login-capture tokens out of agent context.
+- Resolved secret values and captured values are redacted (`***`) from every string suzi renders: URLs, request headers/body, response headers/body, dry-run output, JSON, and error messages. Response bodies are redacted for those known values too, which keeps login-capture tokens out of agent context. Cookie values received via `Set-Cookie` and explicit request `Cookie` headers are also added to the known values, so session cookies never appear in output; header capture values are treated the same way.
 - **Limit:** response bodies are not scanned for unknown credentials or arbitrary sensitive content that was never resolved as a secret or captured during the run. Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.
