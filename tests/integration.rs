@@ -886,6 +886,82 @@ Authorization: Bearer {{secret:dry_tok}}
 }
 
 #[test]
+fn file_level_variables_work_end_to_end() {
+    let dir = TestDir::new("filevars");
+    let server = TestServer::start();
+    dir.write(
+        "api.http",
+        &format!(
+            "\
+@base = {}
+@who = alice
+@override = from-file
+# @name first
+GET {{{{base}}}}/redact-echo?q={{{{who}}}}&s={{{{secret:api_token}}}}
+X-Custom: {{{{override}}}} {{{{who}}}}
+Authorization: Bearer {{{{secret:api_token}}}}
+
+body={{{{who}}}}&env={{{{ENV_ONLY}}}}
+###
+# @name second
+# @assert status == 200
+GET {{{{base}}}}/status/200
+",
+            server.base()
+        ),
+    );
+    let secret = "filevars-secret-xyz";
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json"],
+        &[
+            ("SUZI_SECRET_API_TOKEN", secret),
+            ("override", "from-env"),
+            ("ENV_ONLY", "env-only-val"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    let first_url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(first_url.contains("q=alice"), "{first_url}");
+    assert!(first_url.contains("s=***"), "{first_url}");
+    let rendered = stdout(&out);
+    assert!(!rendered.contains(secret), "{rendered}");
+    assert!(rendered.contains("q=alice"), "{rendered}");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0].target,
+        format!("/redact-echo?q=alice&s={secret}")
+    );
+    assert_eq!(recorded[0].headers.get("x-custom").map(String::as_str), Some("from-file alice"));
+    assert_eq!(
+        recorded[0].headers.get("authorization"),
+        Some(&format!("Bearer {secret}"))
+    );
+    assert_eq!(recorded[0].body, "body=alice&env=env-only-val");
+    assert_eq!(recorded[1].target, "/status/200");
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--dry-run"],
+        &[
+            ("SUZI_SECRET_API_TOKEN", secret),
+            ("override", "from-env"),
+            ("ENV_ONLY", "env-only-val"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(&format!("GET {}/redact-echo?q=alice&s=***", server.base())), "{text}");
+    assert!(text.contains("  X-Custom: from-file alice\n"), "{text}");
+    assert!(text.contains("  body=alice&env=env-only-val\n"), "{text}");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
 fn directory_summary_counts_and_default_path() {
     let dir = TestDir::new("dirrun");
     let server = TestServer::start();
@@ -1248,7 +1324,7 @@ fn mcp_stdio_protocol_and_tools() {
     let dir = TestDir::new("mcpstdio");
     let request_file = dir.write(
         "a.http",
-        "# @name ping\nGET https://example.test/ping?t={{secret:tok}}&q={{plain}}\n",
+        "@base = https://file.example\n# @name ping\nGET {{base}}/ping?t={{secret:tok}}&q={{plain}}\n",
     );
     let pattern = format!("{}/**/*.http", dir.path().display());
     let input = format!(
@@ -1352,7 +1428,7 @@ fn mcp_stdio_protocol_and_tools() {
             "file": request_file.display().to_string(),
             "name": "ping",
             "method": "GET",
-            "url": "https://example.test/ping?t=***&q={{plain}}"
+            "url": "{{base}}/ping?t=***&q={{plain}}"
         }])
     );
 }

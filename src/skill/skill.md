@@ -23,9 +23,10 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
 ## `.http` file format
 
 ```http
+@base = http://localhost:3000
 # @name login
 # @capture token = jsonpath $.access_token
-POST {{base_url}}/auth/login
+POST {{base}}/auth/login
 Content-Type: application/json
 
 {"user": "me"}
@@ -34,10 +35,11 @@ Content-Type: application/json
 # @name get-users
 # @assert status == 200
 # @assert jsonpath $.data[0].id != ""
-GET {{base_url}}/api/users
+GET {{base}}/api/users
 Authorization: Bearer {{token}}
 ```
 
+- File-level variables are `@name = value` lines at the very top of the file, before the first request and before any `###` separator. They apply to every request in the file. Names match `[A-Za-z_][A-Za-z0-9_]*`; duplicate names last wins; values are literal (no `{{...}}` expansion). Invalid names, malformed lines, or placement after the first request/separator are parse errors (`file:line`).
 - Requests are separated by a line starting `###`. `### name` names the next request unless a `# @name` directive is present (`@name` wins). The first request starts at the top of the file.
 - A request line is `METHOD URL` (uppercase method, required). Header lines `Name: value` follow until a blank line; the body runs from the next line until the next `###` or EOF. Leading/trailing blank body lines are trimmed. A method-looking line inside a body is body text.
 - Directives are `# @...` lines before the request line:
@@ -46,7 +48,7 @@ Authorization: Bearer {{token}}
   - `# @assert jsonpath <expr> (==|!=|contains) <literal>` — literal is the rest of the line, trimmed, with one surrounding pair of double quotes stripped if present. Repeated jsonpath assertions on a non-JSON response fail with actual `"not JSON"`; a missing path fails with actual `"<missing>"`. Status assertions still work on non-JSON responses.
   - `# @capture <ident> = jsonpath <expr>` — captures the first match into a run-scoped variable for later requests. Strings are captured raw; numbers/booleans render via their JSON text; arrays/objects render as compact JSON. A capture failure marks the request failed with an `error`.
 - Other `#` lines are comments and are ignored.
-- Variables `{{name}}` (plain) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, and body. Plain names resolve from earlier captures first, then the process environment. Missing values fail the request before any HTTP call; the message names the missing variable/secret and hints the environment variable (`NAME` for plain, `SUZI_SECRET_<NAME>` for secrets) plus available capture names.
+- Variables `{{name}}` (plain) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, and body. Plain names resolve from earlier captures first, then file-level `@name = value` variables, then the process environment. Secrets resolve from `SUZI_SECRET_<NAME>` then the local store. Missing values fail the request before any HTTP call; the message names the missing variable/secret and hints the environment variable (`NAME` for plain, `SUZI_SECRET_<NAME>` for secrets) plus available capture names. File variable values are never treated as secrets and are not redacted.
 
 ## Redaction and its limits
 

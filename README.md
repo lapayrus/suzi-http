@@ -31,9 +31,10 @@ suzi run api.http --json
 Example `api.http`:
 
 ```http
+@base = http://localhost:3000
 # @name login
 # @capture token = jsonpath $.access_token
-POST {{base_url}}/auth/login
+POST {{base}}/auth/login
 Content-Type: application/json
 
 {"user": "me"}
@@ -42,11 +43,11 @@ Content-Type: application/json
 # @name get-users
 # @assert status == 200
 # @assert jsonpath $.data[0].id != ""
-GET {{base_url}}/api/users
+GET {{base}}/api/users
 Authorization: Bearer {{token}}
 ```
 
-Run with `BASE_URL=http://localhost:3000 suzi run api.http` (plain variables resolve from the process environment or earlier captures).
+Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment.
 
 ## CLI
 
@@ -69,7 +70,7 @@ suzi mcp
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: `###` request separators, `# @name`, `# @assert status`/`jsonpath`, `# @capture`, `{{name}}`, and `{{secret:NAME}}`.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`, `# @capture`, `{{name}}`, and `{{secret:NAME}}`.
 
 ## Secrets and redaction
 

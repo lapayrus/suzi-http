@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestFile {
     pub path: String,
+    pub file_vars: BTreeMap<String, String>,
     pub requests: Vec<Request>,
 }
 
@@ -122,18 +124,27 @@ pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
     }
     segments.push(current);
 
+    let mut file_vars = BTreeMap::new();
     let mut requests = Vec::new();
-    for segment in segments {
-        parse_segment(&stem, &segment.lines, segment.separator_name.as_deref(), &mut requests)
-            .map_err(|(line, message)| ParseError {
-                file: path.to_string(),
-                line,
-                message,
-            })?;
+    for (idx, segment) in segments.into_iter().enumerate() {
+        let vars = if idx == 0 { Some(&mut file_vars) } else { None };
+        parse_segment(
+            &stem,
+            &segment.lines,
+            segment.separator_name.as_deref(),
+            vars,
+            &mut requests,
+        )
+        .map_err(|(line, message)| ParseError {
+            file: path.to_string(),
+            line,
+            message,
+        })?;
     }
 
     Ok(RequestFile {
         path: path.to_string(),
+        file_vars,
         requests,
     })
 }
@@ -142,6 +153,7 @@ fn parse_segment(
     stem: &str,
     lines: &[(usize, &str)],
     separator_name: Option<&str>,
+    mut file_vars: Option<&mut BTreeMap<String, String>>,
     requests: &mut Vec<Request>,
 ) -> Result<(), (usize, String)> {
     let mut name_directive: Option<String> = None;
@@ -166,6 +178,19 @@ fn parse_segment(
         }
         if trimmed.starts_with('#') {
             // Comment before request line.
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with('@') {
+            let Some(vars) = file_vars.as_deref_mut() else {
+                return Err((
+                    line_no,
+                    "file variable outside file header: must appear before the first request and before any `###`".to_string(),
+                ));
+            };
+            let (name, value) =
+                parse_file_var(trimmed).map_err(|message| (line_no, message))?;
+            vars.insert(name, value);
             idx += 1;
             continue;
         }
@@ -246,6 +271,21 @@ fn parse_segment(
         directives,
     });
     Ok(())
+}
+
+/// Parse a file-level `@name = value` line. Values are literal (no template resolution).
+fn parse_file_var(line: &str) -> Result<(String, String), String> {
+    let Some(rest) = line.strip_prefix('@') else {
+        return Err("malformed file variable: expected `@name = value`".to_string());
+    };
+    let Some((name, value)) = rest.split_once('=') else {
+        return Err("malformed file variable: expected `@name = value`".to_string());
+    };
+    let name = name.trim();
+    if !is_valid_ident(name) {
+        return Err(format!("invalid file variable name `{name}`"));
+    }
+    Ok((name.to_string(), value.trim().to_string()))
 }
 
 fn parse_request_line(line: &str) -> Option<(&str, &str)> {
@@ -594,5 +634,54 @@ GET https://a.example/x
         let file = parse_str("sep.http", "GET https://x/1\n###\nGET https://x/2\n").unwrap();
         assert_eq!(file.requests[0].name, "sep#1");
         assert_eq!(file.requests[1].name, "sep#2");
+    }
+
+    #[test]
+    fn file_vars_apply_to_every_request_and_duplicates_last_win() {
+        let src = "\
+# header comment
+@base = http://localhost:3000
+@base = http://localhost:4000
+@_tok = literal-{{base}}-{{secret:x}}
+
+GET {{base}}/one
+X-Base: {{base}}
+
+body {{base}}
+###
+POST {{base}}/two
+";
+        let file = parse_str("api.http", src).unwrap();
+        assert_eq!(
+            file.file_vars,
+            BTreeMap::from([
+                ("_tok".to_string(), "literal-{{base}}-{{secret:x}}".to_string()),
+                ("base".to_string(), "http://localhost:4000".to_string()),
+            ])
+        );
+        assert_eq!(file.requests.len(), 2);
+        assert_eq!(file.requests[0].url_template, "{{base}}/one");
+        assert_eq!(file.requests[0].body.as_deref(), Some("body {{base}}"));
+        assert_eq!(file.requests[1].url_template, "{{base}}/two");
+    }
+
+    #[test]
+    fn file_var_errors_report_line() {
+        let err = parse_str("bad.http", "GET https://x\n###\n@base = http://x\nGET https://x/2\n")
+            .unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(err.message.contains("file variable outside file header"), "{}", err);
+
+        let err = parse_str("bad.http", "@base = http://x\nGET https://x/1\n###\n@late = 1\nGET https://x/2\n")
+            .unwrap_err();
+        assert_eq!(err.line, 4);
+
+        let err = parse_str("bad.http", "@9bad = x\nGET https://x\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("invalid file variable name `9bad`"), "{}", err);
+
+        let err = parse_str("bad.http", "@base\nGET https://x\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("malformed file variable"), "{}", err);
     }
 }
