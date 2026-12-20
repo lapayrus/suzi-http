@@ -99,6 +99,8 @@ pub struct RunOptions {
     pub timeout_secs: u64,
     /// Working directory; secret store root is `<root>/.suzi/secrets.local.toml`.
     pub root: PathBuf,
+    /// Optional PEM CA certificate bundle trusted for HTTPS requests.
+    pub cacert: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -108,6 +110,7 @@ impl RunOptions {
             fail_fast: false,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             root,
+            cacert: None,
         }
     }
 }
@@ -184,6 +187,10 @@ pub fn run_file_groups(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    let cacerts = match &options.cacert {
+        Some(path) => load_cacerts(path)?,
+        None => Vec::new(),
+    };
 
     // Read and parse all files up front so parse errors abort before any request is sent.
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -199,7 +206,7 @@ pub fn run_file_groups(
     let client = if options.dry_run {
         None
     } else {
-        Some(build_client(options.timeout_secs)?)
+        Some(build_client(options.timeout_secs, cacerts)?)
     };
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
@@ -260,11 +267,38 @@ pub fn run_file_groups(
     })
 }
 
-fn build_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, RunFailure> {
-    reqwest::blocking::Client::builder()
+fn load_cacerts(path: &Path) -> Result<Vec<reqwest::Certificate>, RunFailure> {
+    let display = normalize_display_path(path);
+    let pem = fs::read(path).map_err(|e| {
+        RunFailure::Config(format!(
+            "failed to read CA certificate bundle `{display}`: {e}"
+        ))
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        RunFailure::Config(format!(
+            "invalid CA certificate bundle `{display}`: {e}"
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(RunFailure::Config(format!(
+            "invalid CA certificate bundle `{display}`: no certificates found"
+        )));
+    }
+    Ok(certs)
+}
+
+fn build_client(
+    timeout_secs: u64,
+    cacerts: Vec<reqwest::Certificate>,
+) -> Result<reqwest::blocking::Client, RunFailure> {
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .cookie_store(true)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::limited(10));
+    for cert in cacerts {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
         .build()
         .map_err(|e| RunFailure::Config(format!("failed to build HTTP client: {e}")))
 }

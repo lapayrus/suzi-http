@@ -32,6 +32,9 @@ pub enum Command {
         /// HTTP timeout in seconds (default: 30)
         #[arg(long, value_parser = parse_timeout)]
         timeout: Option<u64>,
+        /// PEM CA certificate bundle to trust for HTTPS requests
+        #[arg(long, value_name = "PATH")]
+        cacert: Option<std::path::PathBuf>,
     },
     /// Manage locally stored secrets
     Secret {
@@ -85,7 +88,8 @@ pub fn execute(cli: Cli) -> i32 {
             json,
             fail_fast,
             timeout,
-        } => run_command(&path, dry_run, json, fail_fast, timeout),
+            cacert,
+        } => run_command(&path, dry_run, json, fail_fast, timeout, cacert),
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
@@ -108,6 +112,7 @@ fn run_command(
     json: bool,
     fail_fast: bool,
     timeout: Option<u64>,
+    cacert: Option<std::path::PathBuf>,
 ) -> i32 {
     let root = match current_root() {
         Ok(root) => root,
@@ -119,6 +124,7 @@ fn run_command(
     if let Some(timeout) = timeout {
         options.timeout_secs = timeout;
     }
+    options.cacert = cacert;
     match run::run_path(std::path::Path::new(path), &options) {
         Ok(output) => {
             if json {
@@ -256,29 +262,38 @@ mod tests {
 
         let cli = Cli::try_parse_from(["suzi", "run"]).unwrap();
         match cli.command {
-            Command::Run { path, dry_run, json, fail_fast, timeout } => {
+            Command::Run { path, dry_run, json, fail_fast, timeout, cacert } => {
                 assert_eq!(path, ".");
                 assert!(!dry_run);
                 assert!(!json);
                 assert!(!fail_fast);
                 assert_eq!(timeout, None);
+                assert_eq!(cacert, None);
             }
             _ => panic!("expected run"),
         }
         let cli = Cli::try_parse_from([
             "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
+            "--cacert", "ca.pem",
         ])
         .unwrap();
         match cli.command {
-            Command::Run { path, dry_run, json, fail_fast, timeout } => {
+            Command::Run { path, dry_run, json, fail_fast, timeout, cacert } => {
                 assert_eq!(path, "dir");
                 assert!(dry_run);
                 assert!(json);
                 assert!(fail_fast);
                 assert_eq!(timeout, Some(5));
+                assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
             }
             _ => panic!("expected run"),
         }
+        let err = Cli::try_parse_from(["suzi", "run", "--insecure"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
+        assert_eq!(help.exit_code(), 0);
+        assert!(help.to_string().contains("--cacert"));
+        assert!(!help.to_string().contains("--insecure"));
         let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();
         assert!(matches!(cli.command, Command::Skill { stdout: true }));
         let cli = Cli::try_parse_from(["suzi", "secret", "set", "NAME"]).unwrap();

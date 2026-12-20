@@ -14,10 +14,19 @@ clap = { version = "4.6", features = ["derive"] }
 glob = "0.3"
 jsonpath-rust = "1.0"
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "json", "rustls", "http2", "system-proxy", "gzip", "deflate", "brotli"] }
 rmcp = { version = "3.16", features = ["macros", "server", "transport-io"] }
 rpassword = "7.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
 toml = "1.2"
+
+[dev-dependencies]
+bytes = "1"
+h2 = "0.4"
+http = "1"
+rcgen = "0.14"
+rustls = "0.23"
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+tokio-rustls = "0.26"

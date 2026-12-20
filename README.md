@@ -26,6 +26,9 @@ suzi run api.http --dry-run
 
 # Machine-readable output for agents and scripts
 suzi run api.http --json
+
+# Trust a custom PEM CA bundle for HTTPS (e.g. a local dev server)
+suzi run api.http --cacert ca.pem
 ```
 
 Example `api.http`:
@@ -54,7 +57,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>]
 suzi secret set NAME
 suzi secret list
 suzi skill [--stdout]
@@ -66,9 +69,18 @@ suzi mcp
 - `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
 - `--fail-fast`: stop after the first failed request.
 - `--timeout <secs>`: request timeout, default 30 seconds.
+- `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
   `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`.
+
+## Transport
+
+- HTTP/2 is negotiated via ALPN over TLS when the server supports it (reqwest `http2` feature); HTTP/1.1 is used otherwise.
+- Compressed responses (`Content-Encoding: gzip`, `deflate`, `brotli`) are decoded automatically.
+- Standard proxy environment variables are honored: `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` (with `ALL_PROXY` also supported by reqwest's system proxy support).
+- Response bodies are decoded as lossy UTF-8; no charset transcoding is performed.
+- No `--insecure` / certificate-verification-disabling option is provided. For self-signed or local servers, pass the CA bundle with `--cacert`.
 
 ## File format
 

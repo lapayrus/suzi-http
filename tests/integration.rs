@@ -10,6 +10,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection};
 use serde_json::Value;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -253,6 +256,9 @@ fn route(req: &Recorded) -> Response {
             ],
             body: br#"{"token":"hdr-token-4c1e","dup":"one, two"}"#.to_vec(),
         },
+        "/gzip" => compressed_response("gzip", GZIP_BODY),
+        "/deflate" => compressed_response("deflate", DEFLATE_BODY),
+        "/brotli" => compressed_response("br", BROTLI_BODY),
         _ if path.starts_with("/status/") => {
             let code: u16 = path.trim_start_matches("/status/").parse().unwrap_or(200);
             json_response(code, format!(r#"{{"code":{code}}}"#))
@@ -261,7 +267,35 @@ fn route(req: &Recorded) -> Response {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
+fn compressed_response(encoding: &str, body: &'static [u8]) -> Response {
+    Response {
+        status: 200,
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), encoding.into()),
+        ],
+        body: body.to_vec(),
+    }
+}
+
+// Plain body: {"compressed":"ok","data":[{"id":"u1"}]}
+const GZIP_BODY: &[u8] = &[
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 207, 45, 40, 74, 45, 46, 78, 77,
+    81, 178, 82, 202, 207, 86, 210, 81, 74, 73, 44, 73, 84, 178, 138, 174, 86, 202, 4, 9,
+    149, 26, 42, 213, 198, 214, 2, 0, 155, 216, 169, 248, 40, 0, 0, 0,
+];
+const DEFLATE_BODY: &[u8] = &[
+    120, 156, 171, 86, 74, 206, 207, 45, 40, 74, 45, 46, 78, 77, 81, 178, 82, 202, 207, 86,
+    210, 81, 74, 73, 44, 73, 84, 178, 138, 174, 86, 202, 4, 9, 149, 26, 42, 213, 198, 214,
+    2, 0, 20, 158, 12, 243,
+];
+const BROTLI_BODY: &[u8] = &[
+    143, 19, 128, 123, 34, 99, 111, 109, 112, 114, 101, 115, 115, 101, 100, 34, 58, 34,
+    111, 107, 34, 44, 34, 100, 97, 116, 97, 34, 58, 91, 123, 34, 105, 100, 34, 58, 34,
+    117, 49, 34, 125, 93, 125, 3,
+];
+
+fn read_request<R: Read>(stream: &mut R) -> Option<Recorded> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
@@ -321,7 +355,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn write_response(stream: &mut TcpStream, response: Response) {
+fn write_response<W: Write>(stream: &mut W, response: Response) {
     let mut head = format!(
         "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -347,6 +381,12 @@ fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env_remove("SUZI_SECRET_API_TOKEN")
         .env_remove("SUZI_SECRET_DRY_TOK")
         .env_remove("BASE_URL");
+    for key in [
+        "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
+        "ALL_PROXY", "all_proxy",
+    ] {
+        cmd.env_remove(key);
+    }
     for (key, value) in envs {
         cmd.env(key, value);
     }
@@ -360,6 +400,10 @@ fn suzi_piped(dir: &Path, args: &[&str], input: &str) -> Output {
         .env_remove("SUZI_SECRET_API_TOKEN")
         .env_remove("SUZI_SECRET_DRY_TOK")
         .env_remove("BASE_URL")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("NO_PROXY")
+        .env_remove("ALL_PROXY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1544,6 +1588,392 @@ fn clap_usage_errors_exit_2() {
     let out = suzi(dir.path(), &["--help"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(stdout(&out).contains("Usage:"));
+}
+
+struct TlsServer {
+    addr: SocketAddr,
+    ca_pem: String,
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn generate_tls_config(alpn: Vec<Vec<u8>>) -> (String, Arc<ServerConfig>) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let server_key = KeyPair::generate().unwrap();
+    let server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let server_cert = server_params
+        .signed_by(&server_key, &Issuer::from_params(&ca_params, &ca_key))
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![server_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        )
+        .unwrap();
+    config.alpn_protocols = alpn;
+    (ca_cert.pem(), Arc::new(config))
+}
+
+impl TlsServer {
+    fn start() -> Self {
+        let (ca_pem, config) = generate_tls_config(Vec::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let connections_thread = Arc::clone(&connections);
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        connections_thread.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let Ok(conn) = ServerConnection::new(Arc::clone(&config)) else {
+                            continue;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        let Some(req) = read_request(&mut tls) else {
+                            continue;
+                        };
+                        let response = route(&req);
+                        write_response(&mut tls, response);
+                        let _ = tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            ca_pem,
+            connections,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TlsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct H2Server {
+    addr: SocketAddr,
+    ca_pem: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl H2Server {
+    fn start() -> Self {
+        let (ca_pem, config) = generate_tls_config(vec![b"h2".to_vec()]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                loop {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        continue;
+                    };
+                    if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                        continue;
+                    }
+                    let Ok(mut conn) = h2::server::handshake(tls).await else {
+                        continue;
+                    };
+                    while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                        let body = br#"{"data":[{"id":"u1"}],"protocol":"h2"}"#;
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut send) = respond.send_response(response, false) {
+                            let _ = send.send_data(bytes::Bytes::from_static(body), true);
+                        }
+                    }
+                }
+            });
+        });
+
+        Self {
+            addr,
+            ca_pem,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for H2Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn http2_is_negotiated_over_tls() {
+    let dir = TestDir::new("http2");
+    let server = H2Server::start();
+    dir.write(
+        "h2.http",
+        &format!(
+            "\
+# @name h2
+# @assert status == 200
+# @assert jsonpath $.protocol == h2
+# @assert jsonpath $.data[0].id == u1
+GET https://{}/h2
+",
+            server.addr
+        ),
+    );
+    dir.write("ca.pem", &server.ca_pem);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "h2.http", "--cacert", "ca.pem", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert!(doc["results"][0].get("error").is_none_or(Value::is_null));
+    assert_eq!(
+        doc["results"][0]["response"]["body"],
+        r#"{"data":[{"id":"u1"}],"protocol":"h2"}"#
+    );
+}
+
+#[test]
+fn compressed_responses_are_decoded() {
+    let dir = TestDir::new("compressed");
+    let server = TestServer::start();
+    dir.write(
+        "compressed.http",
+        &format!(
+            "\
+# @name gzip
+# @assert status == 200
+# @assert jsonpath $.compressed == ok
+# @assert jsonpath $.data[0].id == u1
+GET {}/gzip
+###
+# @name deflate
+# @assert status == 200
+# @assert jsonpath $.compressed == ok
+GET {}/deflate
+###
+# @name brotli
+# @assert status == 200
+# @assert jsonpath $.compressed == ok
+GET {}/brotli
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "compressed.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 3, "passed": 3, "failed": 0})
+    );
+    for result in doc["results"].as_array().unwrap() {
+        assert_eq!(
+            result["response"]["body"],
+            r#"{"compressed":"ok","data":[{"id":"u1"}]}"#
+        );
+    }
+}
+
+#[test]
+fn http_proxy_and_no_proxy_are_honored() {
+    let dir = TestDir::new("proxy");
+    let target = TestServer::start();
+    let proxy = TestServer::start();
+    let target_base = target.base();
+    let proxy_base = proxy.base();
+    dir.write(
+        "proxy.http",
+        &format!(
+            "# @assert status == 200\nGET {target_base}/proxy-target\n"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "proxy.http", "--json"],
+        &[("HTTP_PROXY", &proxy_base)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(proxy.request_count(), 1);
+    let proxied = proxy.requests();
+    assert!(
+        proxied[0].target.starts_with("http://") && proxied[0].target.ends_with("/proxy-target"),
+        "unexpected proxy request target: {}",
+        proxied[0].target
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "proxy.http", "--json"],
+        &[("HTTP_PROXY", &proxy_base), ("NO_PROXY", "127.0.0.1")],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(proxy.request_count(), 1);
+}
+
+#[test]
+fn https_proxy_sends_connect_to_proxy() {
+    let dir = TestDir::new("httpsproxy");
+    let target = TestServer::start();
+    let proxy = TestServer::start();
+    let proxy_base = proxy.base();
+    dir.write(
+        "https.http",
+        &format!("GET https://{}/secure\n", target.addr),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "https.http", "--json"],
+        &[("HTTPS_PROXY", &proxy_base)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(proxy.request_count(), 1);
+    let proxied = proxy.requests();
+    assert_eq!(proxied[0].method, "CONNECT");
+    assert_eq!(proxied[0].target, target.addr.to_string());
+}
+
+#[test]
+fn custom_cacert_trust_works_and_bad_cacert_exits_2() {
+    let dir = TestDir::new("cacert");
+    let tls = TlsServer::start();
+    dir.write(
+        "https.http",
+        &format!(
+            "\
+# @name secure
+# @assert status == 200
+# @assert jsonpath $.data[0].id == u1
+GET https://{}/secure
+",
+            tls.addr
+        ),
+    );
+    dir.write("ca.pem", &tls.ca_pem);
+    dir.write("bad.pem", "not a certificate\n");
+    dir.write("empty.pem", "");
+
+    let out = suzi(dir.path(), &["run", "https.http"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+
+    let out = suzi(
+        dir.path(),
+        &["run", "https.http", "--cacert", "ca.pem", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(
+        doc["results"][0]["response"]["body"],
+        r#"{"data":[{"id":"u1"}]}"#
+    );
+    let connections_after_success = tls.request_count();
+
+    let cases: [(&str, &[&str], &str); 4] = [
+        (
+            "missing.pem",
+            &["run", "https.http", "--cacert", "missing.pem"],
+            "failed to read CA certificate bundle",
+        ),
+        (
+            "bad.pem",
+            &["run", "https.http", "--cacert", "bad.pem"],
+            "invalid CA certificate bundle",
+        ),
+        (
+            "empty.pem",
+            &["run", "https.http", "--cacert", "empty.pem"],
+            "invalid CA certificate bundle",
+        ),
+        (
+            "missing.pem",
+            &["run", "https.http", "--dry-run", "--cacert", "missing.pem"],
+            "failed to read CA certificate bundle",
+        ),
+    ];
+    for (path, args, expected) in cases {
+        let out = suzi(dir.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "case {path} {args:?}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains(expected), "case {path}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "case {path}: {}", stdout(&out));
+        assert_eq!(tls.request_count(), connections_after_success, "case {path}");
+    }
 }
 
 struct ReadOnlyDirGuard {
