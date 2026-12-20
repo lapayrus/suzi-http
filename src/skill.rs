@@ -51,6 +51,7 @@ mod tests {
             ".suzi/secrets.local.toml",
             "suzi secret set",
             "suzi secret rm",
+            "suzi ui",
             "SUZI_SECRET_",
             "{{secret:",
             "@capture",

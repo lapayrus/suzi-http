@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>suzi</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 24px; line-height: 1.45; }
+  h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  h2 { margin: 20px 0 8px; font-size: 1.05rem; }
+  p { margin: 0 0 16px; }
+  button { font: inherit; padding: 6px 14px; margin-right: 8px; cursor: pointer; }
+  button:disabled { cursor: wait; opacity: 0.6; }
+  #status { margin-left: 4px; opacity: 0.8; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #8886; vertical-align: top; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { padding: 12px; overflow: auto; max-height: 70vh; border: 1px solid #8886; white-space: pre-wrap; word-break: break-word; }
+  .empty { opacity: 0.75; font-style: italic; }
+</style>
+</head>
+<body>
+<h1>suzi</h1>
+<p>Requests under the configured path. Dry-run resolves variables without sending HTTP; Run sends real requests.</p>
+<div>
+  <button id="dry-run" type="button">Dry-run</button>
+  <button id="run" type="button">Run</button>
+  <span id="status" role="status" aria-live="polite"></span>
+</div>
+<h2>Requests</h2>
+<div id="requests"></div>
+<h2>Result</h2>
+<pre id="result"></pre>
+<script>
+(function () {
+  "use strict";
+  var requestsEl = document.getElementById("requests");
+  var resultEl = document.getElementById("result");
+  var statusEl = document.getElementById("status");
+  var dryRunButton = document.getElementById("dry-run");
+  var runButton = document.getElementById("run");
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+  }
+
+  function clear(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function cell(tag, text) {
+    var node = document.createElement(tag);
+    node.textContent = text == null ? "" : String(text);
+    return node;
+  }
+
+  function renderRequests(items) {
+    clear(requestsEl);
+    if (!Array.isArray(items) || items.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "No requests found.";
+      requestsEl.appendChild(empty);
+      return;
+    }
+    var table = document.createElement("table");
+    var head = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    ["Method", "Name", "URL", "File"].forEach(function (label) {
+      headRow.appendChild(cell("th", label));
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = document.createElement("tbody");
+    items.forEach(function (item) {
+      var row = document.createElement("tr");
+      row.appendChild(cell("td", item.method));
+      row.appendChild(cell("td", item.name));
+      row.appendChild(cell("td", item.url));
+      row.appendChild(cell("td", item.file));
+      body.appendChild(row);
+    });
+    table.appendChild(body);
+    requestsEl.appendChild(table);
+  }
+
+  async function loadRequests() {
+    setStatus("Loading requests...");
+    try {
+      var response = await fetch("/api/requests");
+      var text = await response.text();
+      var data;
+      try {
+        data = JSON.parse(text);
+      } catch (err) {
+        throw new Error(text || "invalid JSON response");
+      }
+      if (!response.ok) {
+        throw new Error(data && data.error ? data.error : "failed to load requests");
+      }
+      renderRequests(data);
+      setStatus("");
+    } catch (err) {
+      clear(requestsEl);
+      var message = document.createElement("p");
+      message.className = "empty";
+      message.textContent = "Could not load requests: " + err.message;
+      requestsEl.appendChild(message);
+      setStatus("Error");
+    }
+  }
+
+  function setBusy(busy) {
+    dryRunButton.disabled = busy;
+    runButton.disabled = busy;
+  }
+
+  async function runRequests(dryRun) {
+    setBusy(true);
+    setStatus(dryRun ? "Running dry-run..." : "Running requests...");
+    try {
+      var response = await fetch("/api/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: dryRun })
+      });
+      var text = await response.text();
+      try {
+        var data = JSON.parse(text);
+        resultEl.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        resultEl.textContent = text;
+      }
+      setStatus(response.ok ? "Done" : "Request failed");
+    } catch (err) {
+      resultEl.textContent = "Error: " + err.message;
+      setStatus("Error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  dryRunButton.addEventListener("click", function () {
+    runRequests(true);
+  });
+  runButton.addEventListener("click", function () {
+    runRequests(false);
+  });
+  loadRequests();
+})();
+</script>
+</body>
+</html>

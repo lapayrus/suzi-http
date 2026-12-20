@@ -6,4 +6,5 @@ pub mod redact;
 pub mod run;
 pub mod secrets;
 pub mod skill;
+pub mod ui;
 pub mod vars;

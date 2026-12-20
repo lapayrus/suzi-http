@@ -70,6 +70,7 @@ suzi secret list
 suzi secret rm NAME
 suzi skill [--stdout] [--check]
 suzi mcp
+suzi ui [PATH] [--port <PORT>]
 ```
 
 - `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
@@ -180,8 +181,18 @@ GET {{base}}/oauth/protected
 
 Both tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because rmcp strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using the `2026-07-28` inline lifecycle receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both.
 
+## Local browser UI
+
+`suzi ui [PATH] [--port <PORT>]` serves a minimal local browser UI for the configured `PATH` (default `.`) on `127.0.0.1` only. The port defaults to `0`, which picks an ephemeral port. On success suzi prints `http://127.0.0.1:<port>` to stdout and serves until terminated; invalid port arguments and bind/listen errors exit `2` with no URL on stdout.
+
+The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript with no external resources or scripts, and server data is rendered as text rather than HTML. The local JSON API is:
+
+- `GET /api/requests` — the same `[{file,name,method,url}]` array as the MCP `list_requests` tool for the configured `PATH`, with `{{secret:NAME}}` placeholders shown as `***` and other placeholders left literal. The path is fixed by the `suzi ui` invocation; query parameters cannot change it.
+- `POST /api/run` — runs the configured `PATH` through the normal run pipeline and returns the same JSON document as `suzi run --json`, including known-value redaction. The optional JSON body is `{"dry_run": true|false}`; an empty body or omitted `dry_run` defaults to `false`. Malformed JSON, non-object bodies, or a non-boolean `dry_run` return `400` without running. A completed run returns `200` even when requests or assertions fail (the summary reports failures).
+
+Top-level errors are JSON objects `{"error":"..."}` with an appropriate 4xx/5xx status. Unknown routes return `404`; wrong methods return `405` with an `Allow` header. There are no CORS headers. The UI is loopback-only and does not implement authentication; do not expose it beyond the local machine.
+
 ## Ideas (not in v1)
 
 - OAuth flows beyond client_credentials (authorization code, refresh tokens, PKCE)
-- GUI
 - Entropy- or base64-based credential scanning beyond the listed response heuristics

@@ -64,6 +64,15 @@ pub enum Command {
     },
     /// Run the stdio MCP server
     Mcp,
+    /// Serve a local browser UI on 127.0.0.1 for the configured path
+    Ui {
+        /// File or directory to expose (default: current directory)
+        #[arg(default_value = ".")]
+        path: String,
+        /// TCP port on 127.0.0.1 (default: 0 for an ephemeral port)
+        #[arg(long, value_name = "PORT", default_value_t = 0)]
+        port: u16,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -129,6 +138,7 @@ pub fn execute(cli: Cli) -> i32 {
         },
         Command::Skill { stdout, check } => skill_command(stdout, check),
         Command::Mcp => crate::mcp::serve(),
+        Command::Ui { path, port } => crate::ui::serve(&path, port),
     }
 }
 
@@ -451,6 +461,22 @@ mod tests {
         assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Rm { name } } if name == "NAME"));
         let err = Cli::try_parse_from(["suzi", "secret", "rm"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+
+        let cli = Cli::try_parse_from(["suzi", "ui"]).unwrap();
+        assert!(matches!(cli.command, Command::Ui { path, port } if path == "." && port == 0));
+        let cli = Cli::try_parse_from(["suzi", "ui", "dir", "--port", "8080"]).unwrap();
+        assert!(matches!(cli.command, Command::Ui { path, port } if path == "dir" && port == 8080));
+        for args in [
+            vec!["suzi", "ui", "--port", "nope"],
+            vec!["suzi", "ui", "--port", "70000"],
+            vec!["suzi", "ui", "--port", "-1"],
+        ] {
+            let err = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+        }
+        let help = Cli::try_parse_from(["suzi", "ui", "--help"]).unwrap_err();
+        assert_eq!(help.exit_code(), 0);
+        assert!(help.to_string().contains("--port <PORT>"));
     }
 
     #[test]

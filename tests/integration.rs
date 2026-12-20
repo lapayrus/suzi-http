@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -380,6 +380,342 @@ const BROTLI_BODY: &[u8] = &[
     111, 107, 34, 44, 34, 100, 97, 116, 97, 34, 58, 91, 123, 34, 105, 100, 34, 58, 34,
     117, 49, 34, 125, 93, 125, 3,
 ];
+
+fn http_get(addr: &str, path: &str) -> (u16, BTreeMap<String, String>, String) {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    http_call(addr, &request)
+}
+
+fn http_call(addr: &str, request: &str) -> (u16, BTreeMap<String, String>, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = find_bytes(&raw, b"\r\n\r\n").unwrap_or_else(|| {
+        panic!(
+            "no header terminator in UI response: {:?}",
+            String::from_utf8_lossy(&raw)
+        )
+    });
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let body = String::from_utf8_lossy(&raw[split + 4..]).to_string();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("malformed status line: {status_line:?}"))
+        .parse()
+        .unwrap();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    (status, headers, body)
+}
+
+fn http_post(addr: &str, path: &str, body: &str) -> (u16, BTreeMap<String, String>, String) {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    http_call(addr, &request)
+}
+
+fn assert_no_cors(headers: &BTreeMap<String, String>) {
+    for (name, value) in headers {
+        assert!(
+            !name.starts_with("access-control"),
+            "unexpected CORS header `{name}: {value}`"
+        );
+    }
+}
+
+struct UiChild {
+    child: std::process::Child,
+    url: String,
+    addr: String,
+    stderr: Option<ChildStderr>,
+}
+
+impl UiChild {
+    fn start(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        cmd.current_dir(dir)
+            .args(args)
+            .env_remove("SUZI_SECRET_UI_TOK")
+            .env_remove("plain")
+            .env_remove("SUZI_SECRET_API_TOKEN")
+            .env_remove("SUZI_SECRET_DRY_TOK")
+            .env_remove("BASE_URL")
+            .env_remove("SUZI_IT_ENV_PLAIN")
+            .env_remove("SUZI_IT_ENV_PREC");
+        for key in [
+            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
+            "ALL_PROXY", "all_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("failed to read suzi ui URL: {err}");
+            }
+        };
+        if n == 0 {
+            let status = child.wait().unwrap();
+            let mut err_text = String::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_string(&mut err_text);
+            }
+            panic!("suzi ui exited without printing a URL (status {status:?}): {err_text}");
+        }
+        let url = line.trim().to_string();
+        let addr = url
+            .strip_prefix("http://")
+            .unwrap_or_else(|| panic!("unexpected suzi ui URL: {url:?}"))
+            .to_string();
+        Self {
+            child,
+            url,
+            addr,
+            stderr,
+        }
+    }
+
+    fn stop(&mut self) -> (Option<std::process::ExitStatus>, String) {
+        let _ = self.child.kill();
+        let status = self.child.wait().ok();
+        let mut stderr_text = String::new();
+        if let Some(mut stderr) = self.stderr.take() {
+            let _ = stderr.read_to_string(&mut stderr_text);
+        }
+        (status, stderr_text)
+    }
+}
+
+impl Drop for UiChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
+    let dir = TestDir::new("ui");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "ui-secret-abc123";
+    dir.write(
+        "a.http",
+        &format!(
+            "# @name ping\n# @assert status == 200\nGET {base}/login?t={{{{secret:ui_tok}}}}&q={{{{plain}}}}\n"
+        ),
+    );
+    let envs = [("SUZI_SECRET_UI_TOK", secret), ("plain", "alice")];
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &envs);
+    assert!(
+        ui.url.starts_with("http://127.0.0.1:"),
+        "server must bind loopback only: {}",
+        ui.url
+    );
+    assert!(
+        !ui.url.ends_with(":0"),
+        "ephemeral port must be resolved: {}",
+        ui.url
+    );
+    let addr = ui.addr.clone();
+
+    let (status, headers, html) = http_get(&addr, "/");
+    assert_eq!(status, 200, "{html}");
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        headers.get("x-content-type-options").map(String::as_str),
+        Some("nosniff")
+    );
+    assert_no_cors(&headers);
+    for needle in ["Dry-run", "Run", "/api/requests", "/api/run"] {
+        assert!(html.contains(needle), "HTML missing `{needle}`: {html}");
+    }
+    for forbidden in ["http://", "https://", "<link", "<script src", "src="] {
+        assert!(!html.contains(forbidden), "HTML contains external `{forbidden}`");
+    }
+
+    let (status, headers, body) = http_get(&addr, "/api/requests");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_no_cors(&headers);
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([{
+            "file": "a.http",
+            "name": "ping",
+            "method": "GET",
+            "url": format!("{base}/login?t=***&q={{{{plain}}}}")
+        }])
+    );
+    assert!(!body.contains(secret));
+    let (status, _, override_body) = http_get(&addr, "/api/requests?path=/etc");
+    assert_eq!(status, 200);
+    assert_eq!(override_body, body, "query must not override configured path");
+
+    let hits_before = server.request_count();
+    let (status, headers, body) = http_post(&addr, "/api/run", r#"{"dry_run":true}"#);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_no_cors(&headers);
+    let dry_doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        dry_doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert!(dry_doc["results"][0]["status"].is_null());
+    assert!(dry_doc["results"][0]["error"].is_null());
+    assert_eq!(
+        dry_doc["results"][0]["url"],
+        format!("{base}/login?t=***&q=alice")
+    );
+    assert!(!body.contains(secret));
+    assert_eq!(server.request_count(), hits_before, "dry-run must not send HTTP");
+
+    let cli_out = suzi_with_env(
+        dir.path(),
+        &["run", "a.http", "--json", "--dry-run"],
+        &envs,
+    );
+    assert_eq!(cli_out.status.code(), Some(0), "stderr: {}", stderr(&cli_out));
+    let cli_doc: Value = serde_json::from_str(&stdout(&cli_out)).unwrap();
+    assert_eq!(dry_doc, cli_doc, "UI dry-run must match `suzi run --json`");
+    assert!(!stdout(&cli_out).contains(secret));
+
+    for bad_body in ["{bad", "[]", r#"{"dry_run":"yes"}"#] {
+        let (status, headers, body) = http_post(&addr, "/api/run", bad_body);
+        assert_eq!(status, 400, "{bad_body} -> {body}");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_no_cors(&headers);
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert!(error["error"].is_string(), "{body}");
+    }
+    assert_eq!(server.request_count(), hits_before, "bad bodies must not run");
+
+    let (status, _, body) = http_post(&addr, "/api/run", "");
+    assert_eq!(status, 200, "{body}");
+    let live_doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        live_doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(live_doc["results"][0]["status"], 200);
+    assert_eq!(live_doc["results"][0]["response"]["status"], 200);
+    assert_eq!(
+        live_doc["results"][0]["url"],
+        format!("{base}/login?t=***&q=alice")
+    );
+    assert!(!body.contains(secret), "live run JSON leaked secret: {body}");
+    assert_eq!(server.request_count(), hits_before + 1);
+    let recorded = server.requests();
+    assert!(
+        recorded
+            .last()
+            .unwrap()
+            .target
+            .contains(&format!("t={secret}")),
+        "live run should have sent the resolved secret"
+    );
+
+    let (status, headers, body) = http_get(&addr, "/nope");
+    assert_eq!(status, 404);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_no_cors(&headers);
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert!(error["error"].is_string(), "{body}");
+
+    let (status, headers, body) = http_post(&addr, "/", "");
+    assert_eq!(status, 405);
+    assert_eq!(headers.get("allow").map(String::as_str), Some("GET"));
+    assert_no_cors(&headers);
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+
+    let (status, headers, body) = http_get(&addr, "/api/run");
+    assert_eq!(status, 405);
+    assert_eq!(headers.get("allow").map(String::as_str), Some("POST"));
+    assert_no_cors(&headers);
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+
+    let (_, stderr_text) = ui.stop();
+    assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
+    assert!(!stderr_text.contains(secret));
+    assert!(!ui.url.contains(secret));
+}
+
+#[test]
+fn local_browser_ui_bind_error_and_missing_path() {
+    let dir = TestDir::new("uibind");
+    dir.write("a.http", "GET https://example.invalid/ping\n");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let out = suzi_with_env(dir.path(), &["ui", "--port", &port], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("error:"), "stderr: {}", stderr(&out));
+    drop(listener);
+
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0", "missing-dir"], &[]);
+    let addr = ui.addr.clone();
+    let (status, _, body) = http_get(&addr, "/api/requests");
+    assert_eq!(status, 404);
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert!(error["error"].is_string(), "{body}");
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true}"#);
+    assert_eq!(status, 404);
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert!(error["error"].is_string(), "{body}");
+    let (status, _, _) = http_get(&addr, "/");
+    assert_eq!(status, 200);
+    ui.stop();
+}
 
 fn read_request<R: Read>(stream: &mut R) -> Option<Recorded> {
     let mut buf: Vec<u8> = Vec::new();
@@ -2169,6 +2505,10 @@ fn clap_usage_errors_exit_2() {
     let out = suzi(dir.path(), &["bogus"]);
     assert_eq!(out.status.code(), Some(2));
     let out = suzi(dir.path(), &["secret", "set"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = suzi(dir.path(), &["ui", "--port", "nope"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = suzi(dir.path(), &["ui", "--port", "70000"]);
     assert_eq!(out.status.code(), Some(2));
     let out = suzi(dir.path(), &["--help"]);
     assert_eq!(out.status.code(), Some(0));
