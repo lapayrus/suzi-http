@@ -489,7 +489,9 @@ pub fn collect_response_credentials(
                     .unwrap_or(trimmed);
                 insert_generic_secret(credential, known);
             }
-            "x-api-key" | "x-auth-token" => insert_generic_secret(value, known),
+            "x-api-key" | "x-auth-token" => {
+                insert_generic_secret(value, known);
+            }
             "set-cookie" => {
                 for captures in SET_COOKIE_VALUE.captures_iter(value) {
                     if let Some(captured) = captures.get(1) {
@@ -502,15 +504,31 @@ pub fn collect_response_credentials(
     }
 }
 
+const MIN_ENTROPY_TOKEN_LEN: usize = 24;
+const MAX_ENTROPY_TOKEN_LEN: usize = 512;
+const MIN_ENTROPY_BITS_PER_CHAR: f64 = 4.0;
+
 fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) {
     if body.is_empty() {
         return;
     }
-    for captures in BEARER_TOKEN.captures_iter(body) {
+    scan_existing_body_patterns(body, known);
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(value) = serde_json::from_str::<Value>(body) {
+            scan_json_value(&value, known);
+        }
+    }
+}
+
+fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
+    let mut matched = false;
+    for captures in BEARER_TOKEN.captures_iter(text) {
         if let Some(captured) = captures.get(1) {
             let token = captured.as_str();
             if token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
                 known.insert(token.to_string());
+                matched = true;
             }
         }
     }
@@ -520,27 +538,25 @@ fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) {
         &*SLACK_TOKEN,
         &*JWT_TOKEN,
     ] {
-        for matched in regex.find_iter(body) {
-            known.insert(matched.as_str().to_string());
+        for found in regex.find_iter(text) {
+            known.insert(found.as_str().to_string());
+            matched = true;
         }
     }
-    for captures in SENSITIVE_FORM_PAIR.captures_iter(body) {
+    for captures in SENSITIVE_FORM_PAIR.captures_iter(text) {
         if let Some(captured) = captures.get(1) {
             let raw = captured.as_str();
-            insert_generic_secret(raw, known);
+            if insert_generic_secret(raw, known) {
+                matched = true;
+            }
             if let Some(decoded) = percent_decode(raw) {
-                if decoded != raw {
-                    insert_generic_secret(&decoded, known);
+                if decoded != raw && insert_generic_secret(&decoded, known) {
+                    matched = true;
                 }
             }
         }
     }
-    let trimmed = body.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
-            scan_json_value(&value, known);
-        }
-    }
+    matched
 }
 
 fn scan_json_value(value: &Value, known: &mut BTreeSet<String>) {
@@ -560,7 +576,136 @@ fn scan_json_value(value: &Value, known: &mut BTreeSet<String>) {
                 scan_json_value(item, known);
             }
         }
+        Value::String(text) => scan_json_string_candidate(text, known),
         _ => {}
+    }
+}
+
+fn scan_json_sensitive(value: &Value, known: &mut BTreeSet<String>) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut matched = false;
+            for (key, nested) in map {
+                if is_sensitive_key(key) {
+                    if let Value::String(text) = nested {
+                        matched |= insert_generic_secret(text, known);
+                    }
+                }
+                matched |= scan_json_sensitive(nested, known);
+            }
+            matched
+        }
+        Value::Array(items) => {
+            let mut matched = false;
+            for item in items {
+                matched |= scan_json_sensitive(item, known);
+            }
+            matched
+        }
+        _ => false,
+    }
+}
+
+fn scan_json_string_candidate(text: &str, known: &mut BTreeSet<String>) {
+    if !is_token_candidate(text) {
+        return;
+    }
+    if is_high_entropy_candidate(text) {
+        known.insert(text.to_string());
+    }
+    scan_base64_candidate(text, known);
+}
+
+fn is_token_candidate(text: &str) -> bool {
+    (MIN_ENTROPY_TOKEN_LEN..=MAX_ENTROPY_TOKEN_LEN).contains(&text.len())
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+        })
+}
+
+fn is_high_entropy_candidate(text: &str) -> bool {
+    let mut has_letter = false;
+    let mut has_digit = false;
+    for byte in text.bytes() {
+        if byte.is_ascii_alphabetic() {
+            has_letter = true;
+        }
+        if byte.is_ascii_digit() {
+            has_digit = true;
+        }
+    }
+    has_letter
+        && has_digit
+        && !text.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !is_canonical_uuid(text)
+        && shannon_entropy(text) >= MIN_ENTROPY_BITS_PER_CHAR
+}
+
+fn is_canonical_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, &byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn shannon_entropy(text: &str) -> f64 {
+    let mut counts = [0usize; 256];
+    for &byte in text.as_bytes() {
+        counts[byte as usize] += 1;
+    }
+    let len = text.len() as f64;
+    counts
+        .iter()
+        .filter(|&&count| count > 0)
+        .map(|&count| {
+            let probability = count as f64 / len;
+            -probability * probability.log2()
+        })
+        .sum()
+}
+
+fn scan_base64_candidate(candidate: &str, known: &mut BTreeSet<String>) {
+    let Some(decoded) = decode_text_base64(candidate) else {
+        return;
+    };
+    let mut matched = scan_existing_body_patterns(&decoded, known);
+    let trimmed = decoded.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(value) = serde_json::from_str::<Value>(&decoded) {
+            matched |= scan_json_sensitive(&value, known);
+        }
+    }
+    if matched {
+        known.insert(candidate.to_string());
+    }
+}
+
+fn decode_text_base64(candidate: &str) -> Option<String> {
+    let padded = candidate.contains('=');
+    let url_safe = candidate.contains('-') || candidate.contains('_');
+    let standard_only = candidate.contains('+') || candidate.contains('/');
+    if url_safe && standard_only {
+        return None;
+    }
+    let bytes = match (url_safe, padded) {
+        (true, true) => URL_SAFE.decode(candidate).ok()?,
+        (true, false) => URL_SAFE_NO_PAD.decode(candidate).ok()?,
+        (false, true) => STANDARD.decode(candidate).ok()?,
+        (false, false) => STANDARD_NO_PAD.decode(candidate).ok()?,
+    };
+    let text = std::str::from_utf8(&bytes).ok()?;
+    if text
+        .chars()
+        .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\t' | '\r'))
+    {
+        Some(text.to_string())
+    } else {
+        None
     }
 }
 
@@ -569,13 +714,16 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.contains(&lower.as_str())
 }
 
-fn insert_generic_secret(value: &str, known: &mut BTreeSet<String>) {
+fn insert_generic_secret(value: &str, known: &mut BTreeSet<String>) -> bool {
     let trimmed = value.trim();
     if trimmed.len() >= MIN_GENERIC_SECRET_LEN
         && trimmed != "***"
         && trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
     {
         known.insert(trimmed.to_string());
+        true
+    } else {
+        false
     }
 }
 
@@ -953,5 +1101,211 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert_eq!(known_base64.redact("c2VjcmV0"), "***");
         assert_eq!(known_base64.redact("YzJWamNtVjA="), "***");
         assert_eq!(known_base64.redact("WXpKV2FtTnRWakE9"), "WXpKV2FtTnRWakE9");
+    }
+
+    #[test]
+    fn response_scanner_detects_high_entropy_json_values_under_any_key() {
+        let opaque = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        let nested = "aB3dE5fG7hI9jK1lM2nO4pQ6";
+        let body = format!(
+            r#"{{"opaque":"{opaque}","nested":{{"inner":["{nested}"]}},"list":[{{"v":"{opaque}"}}]}}"#
+        );
+        let mut known = BTreeSet::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert!(known.contains(opaque), "missing opaque: {known:?}");
+        assert!(known.contains(nested), "missing nested: {known:?}");
+        let redactor = Redactor::new(known);
+        assert_eq!(redactor.redact(&format!("url?x={opaque}")), "url?x=***");
+        assert_eq!(
+            redactor.redact(&format!("{{\"v\":\"{nested}\"}}")),
+            "{\"v\":\"***\"}"
+        );
+    }
+
+    #[test]
+    fn response_scanner_decodes_base64_wrapped_credentials_in_all_forms() {
+        let cases = [
+            (
+                "sensitive json",
+                [
+                    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=",
+                    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0",
+                    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g-In0=",
+                    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g-In0",
+                ],
+                "secret?a>bc?x>",
+            ),
+            (
+                "form pair",
+                [
+                    "dG9rZW49c2VjcmV0P2E/YmM/eA==",
+                    "dG9rZW49c2VjcmV0P2E/YmM/eA",
+                    "dG9rZW49c2VjcmV0P2E_YmM_eA==",
+                    "dG9rZW49c2VjcmV0P2E_YmM_eA",
+                ],
+                "secret?a?bc?x",
+            ),
+            (
+                "bearer payload",
+                [
+                    "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8=",
+                    "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8",
+                    "QmVhcmVyIGFiY35kZWZ-Z2hpfmprbH5tbm8=",
+                    "QmVhcmVyIGFiY35kZWZ-Z2hpfmprbH5tbm8",
+                ],
+                "abc~def~ghi~jkl~mno",
+            ),
+        ];
+        for (label, forms, expected) in cases {
+            for form in forms {
+                let body = format!(r#"{{"blob":"{form}"}}"#);
+                let mut known = BTreeSet::new();
+                collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+                assert!(
+                    known.contains(form),
+                    "{label}: missing original {form}: {known:?}"
+                );
+                assert!(
+                    known.contains(expected),
+                    "{label}: missing decoded {expected} from {form}: {known:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn response_scanner_decodes_low_entropy_base64_of_sensitive_json() {
+        for form in [
+            "eyJ0b2tlbiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIn0=",
+            "eyJ0b2tlbiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIn0",
+        ] {
+            assert!(
+                !is_high_entropy_candidate(form),
+                "test fixture should be low entropy: {form}"
+            );
+            let body = format!(r#"{{"blob":"{form}"}}"#);
+            let mut known = BTreeSet::new();
+            collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+            assert!(known.contains(form), "missing original: {known:?}");
+            assert!(
+                known.contains("aaaaaaaaaaaaaaaaaaaa"),
+                "missing decoded value: {known:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_scanner_redacts_raw_percent_and_json_escaped_entropy_and_base64_forms() {
+        let opaque = "Zx9Kq2Lm7Rt4Vw8Yb3Nc+6Hd1Pf5/g0";
+        let json_b64 = "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=";
+        let form_b64 = "dG9rZW49c2VjcmV0P2E/YmM/eA==";
+        let bearer_b64 = "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8=";
+        let body = format!(
+            r#"{{"a":"{opaque}","b":"{json_b64}","c":"{form_b64}","d":"{bearer_b64}"}}"#
+        );
+        let mut known = BTreeSet::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert!(known.contains(opaque), "{known:?}");
+        assert!(known.contains("secret?a>bc?x>"), "{known:?}");
+        assert!(known.contains("secret?a?bc?x"), "{known:?}");
+        assert!(known.contains("abc~def~ghi~jkl~mno"), "{known:?}");
+
+        let redactor = Redactor::new(known);
+        assert_eq!(
+            redactor.redact(&format!("raw {opaque}")),
+            "raw ***"
+        );
+        assert_eq!(
+            redactor.redact("Zx9Kq2Lm7Rt4Vw8Yb3Nc%2B6Hd1Pf5%2Fg0"),
+            "***"
+        );
+        assert_eq!(
+            redactor.redact(r#"{"a":"Zx9Kq2Lm7Rt4Vw8Yb3Nc\u002B6Hd1Pf5\/g0"}"#),
+            r#"{"a":"***"}"#
+        );
+        assert_eq!(
+            redactor.redact("b=eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g%2BIn0%3D"),
+            "b=***"
+        );
+        assert_eq!(
+            redactor.redact(r#"b="eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g\u002BIn0\u003d""#),
+            r#"b="***""#
+        );
+        assert_eq!(
+            redactor.redact("c=dG9rZW49c2VjcmV0P2E%2FYmM%2FeA%3D%3D"),
+            "c=***"
+        );
+        assert_eq!(
+            redactor.redact(r#"d="QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8\u003d""#),
+            r#"d="***""#
+        );
+        assert_eq!(
+            redactor.redact("decoded secret?a?bc?x and abc~def~ghi~jkl~mno"),
+            "decoded *** and ***"
+        );
+    }
+
+    #[test]
+    fn response_scanner_skips_non_credential_values_and_bad_base64() {
+        let token_hex = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let too_long = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0".repeat(18);
+        let low_entropy = "z".repeat(23) + "1";
+        let non_utf8_b64 = low_entropy.clone();
+        let invalid_b64 = "w".repeat(24) + "1";
+        let non_sensitive_b64 = [
+            "eyJub3RlIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIn0=",
+            "eyJub3RlIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIn0",
+        ];
+        let body = format!(
+            r#"{{
+                "uuid":"123e4567-e89b-12d3-a456-426614174000",
+                "hash":"{token_hex}",
+                "short":"aB3dE5fG7hI9jK1lM2nO4p",
+                "too_long":"{too_long}",
+                "prose":"ordinary prose with spaces and digits 1234567890",
+                "low":"{low_entropy}",
+                "stars":"***",
+                "non_utf8":"{non_utf8_b64}",
+                "invalid_b64":"{invalid_b64}",
+                "non_sensitive":"{}",
+                "non_sensitive_unpadded":"{}"
+            }}"#,
+            non_sensitive_b64[0], non_sensitive_b64[1]
+        );
+        let mut known = BTreeSet::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert!(known.is_empty(), "unexpected redactions: {known:?}");
+    }
+
+    #[test]
+    fn response_scanner_non_sensitive_base64_can_still_be_added_by_entropy_rule() {
+        let encoded = "eyJub3RlIjoib3JkaW5hcnkgcmVzcG9uc2UgdGV4dCJ9";
+        let body = format!(r#"{{"blob":"{encoded}"}}"#);
+        let mut known = BTreeSet::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert!(known.contains(encoded), "{known:?}");
+        assert!(!known.contains("ordinary response text"), "{known:?}");
+    }
+
+    #[test]
+    fn response_scanner_only_checks_entropy_inside_valid_json_bodies() {
+        let token = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        let mut known = BTreeSet::new();
+        collect_response_credentials(
+            &format!("not json {token}"),
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(!known.contains(token), "unexpected redactions: {known:?}");
+        assert!(known.is_empty(), "unexpected redactions: {known:?}");
+
+        let mut known = BTreeSet::new();
+        collect_response_credentials(
+            "Bearer body-bearer-token-123 token=form-token-xyz",
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("body-bearer-token-123"), "{known:?}");
+        assert!(known.contains("form-token-xyz"), "{known:?}");
     }
 }

@@ -247,6 +247,38 @@ fn route(req: &Recorded) -> Response {
 }"#
             .to_vec(),
         },
+        "/scan-entropy-base64" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: br#"{
+  "opaque": "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0",
+  "nested": {"inner": ["aB3dE5fG7hI9jK1lM2nO4pQ6"]},
+  "wrapped_json_std_pad": "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=",
+  "wrapped_json_std_nopad": "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0",
+  "wrapped_json_url_pad": "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g-In0=",
+  "wrapped_json_url_nopad": "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g-In0",
+  "wrapped_form_std_pad": "dG9rZW49c2VjcmV0P2E/YmM/eA==",
+  "wrapped_form_std_nopad": "dG9rZW49c2VjcmV0P2E/YmM/eA",
+  "wrapped_form_url_pad": "dG9rZW49c2VjcmV0P2E_YmM_eA==",
+  "wrapped_form_url_nopad": "dG9rZW49c2VjcmV0P2E_YmM_eA",
+  "wrapped_bearer_std_pad": "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8=",
+  "wrapped_bearer_std_nopad": "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8",
+  "wrapped_bearer_url_pad": "QmVhcmVyIGFiY35kZWZ-Z2hpfmprbH5tbm8=",
+  "wrapped_bearer_url_nopad": "QmVhcmVyIGFiY35kZWZ-Z2hpfmprbH5tbm8",
+  "percent_json": "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g%2BIn0%3D",
+  "escaped_json": "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g\u002BIn0\u003d",
+  "escaped_form": "dG9rZW49c2VjcmV0P2E\/YmM\/eA==",
+  "echo_json": "secret?a>bc?x>",
+  "echo_form": "secret?a?bc?x",
+  "echo_bearer": "abc~def~ghi~jkl~mno",
+  "uuid": "123e4567-e89b-12d3-a456-426614174000",
+  "hash": "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+  "prose": "ordinary response text with spaces and 1234567890",
+  "short": "aB3dE5fG7hI9jK1lM2nO4p",
+  "low": "zzzzzzzzzzzzzzzzzzzzzzz1"
+}"#
+            .to_vec(),
+        },
         "/big" => Response {
             status: 200,
             headers: vec![
@@ -4598,4 +4630,377 @@ GET {{{{base}}}}/oauth/protected?n=1
     );
     assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
     assert!(!stdout(&out).contains(token));
+}
+
+const SCAN_ENTROPY_LEAKS: [&str; 18] = [
+    "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0",
+    "aB3dE5fG7hI9jK1lM2nO4pQ6",
+    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=",
+    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0",
+    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g-In0=",
+    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g-In0",
+    "dG9rZW49c2VjcmV0P2E/YmM/eA==",
+    "dG9rZW49c2VjcmV0P2E/YmM/eA",
+    "dG9rZW49c2VjcmV0P2E_YmM_eA==",
+    "dG9rZW49c2VjcmV0P2E_YmM_eA",
+    "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8=",
+    "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8",
+    "QmVhcmVyIGFiY35kZWZ-Z2hpfmprbH5tbm8=",
+    "QmVhcmVyIGFiY35kZWZ-Z2hpfmprbH5tbm8",
+    "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g%2BIn0%3D",
+    "secret?a>bc?x>",
+    "secret?a?bc?x",
+    "abc~def~ghi~jkl~mno",
+];
+
+fn scan_entropy_http(base: &str) -> String {
+    format!(
+        r#"# @name scan
+# @assert status == 200
+# @assert jsonpath $.opaque == Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0
+# @assert jsonpath $.opaque == mismatch
+# @assert jsonpath $.wrapped_json_std_pad == mismatch
+# @assert jsonpath $.echo_json == secret?a>bc?x>
+# @assert jsonpath $.echo_form == secret?a?bc?x
+# @assert jsonpath $.echo_bearer == abc~def~ghi~jkl~mno
+# @assert jsonpath $.escaped_json == mismatch
+# @assert jsonpath $.percent_json == mismatch
+# @assert jsonpath $.uuid == 123e4567-e89b-12d3-a456-426614174000
+# @assert jsonpath $.uuid == mismatch
+# @assert jsonpath $.hash == mismatch
+# @capture opaque = jsonpath $.opaque
+# @capture wrapped = jsonpath $.wrapped_json_std_pad
+GET {base}/scan-entropy-base64
+
+###
+# @name use
+# @assert status == 200
+# @assert jsonpath $.target contains cap=Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0
+# @assert header x-echo-custom == eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=
+GET {base}/redact-echo?cap={{{{opaque}}}}&wrapped={{{{wrapped}}}}
+X-Custom: {{{{wrapped}}}}"#,
+        base = base
+    )
+}
+
+fn assert_scan_entropy_body(body: &str) {
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!body.contains(leak), "{body}");
+    }
+    assert!(!body.contains(r"eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g\u002BIn0\u003d"));
+    assert!(!body.contains(r"dG9rZW49c2VjcmV0P2E\/YmM\/eA=="));
+    for kept in [
+        "\"opaque\"",
+        "\"nested\": {\"inner\": [\"***\"]}",
+        "\"wrapped_json_std_pad\": \"***\"",
+        "\"wrapped_json_std_nopad\": \"***\"",
+        "\"wrapped_json_url_pad\": \"***\"",
+        "\"wrapped_json_url_nopad\": \"***\"",
+        "\"wrapped_form_std_pad\": \"***\"",
+        "\"wrapped_form_std_nopad\": \"***\"",
+        "\"wrapped_form_url_pad\": \"***\"",
+        "\"wrapped_form_url_nopad\": \"***\"",
+        "\"wrapped_bearer_std_pad\": \"***\"",
+        "\"wrapped_bearer_std_nopad\": \"***\"",
+        "\"wrapped_bearer_url_pad\": \"***\"",
+        "\"wrapped_bearer_url_nopad\": \"***\"",
+        "\"percent_json\": \"***\"",
+        "\"escaped_json\": \"***\"",
+        "\"escaped_form\": \"***\"",
+        "\"echo_json\": \"***\"",
+        "\"echo_form\": \"***\"",
+        "\"echo_bearer\": \"***\"",
+        "\"uuid\": \"123e4567-e89b-12d3-a456-426614174000\"",
+        "\"hash\": \"deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"",
+        "\"prose\": \"ordinary response text with spaces and 1234567890\"",
+        "\"short\": \"aB3dE5fG7hI9jK1lM2nO4p\"",
+        "\"low\": \"zzzzzzzzzzzzzzzzzzzzzzz1\"",
+    ] {
+        assert!(body.contains(kept), "missing `{kept}` in {body}");
+    }
+}
+
+#[test]
+fn response_scan_redacts_entropy_and_base64_credentials_and_keeps_raw_evaluation() {
+    let dir = TestDir::new("scanentropylive");
+    let server = TestServer::start();
+    dir.write("scan.http", &scan_entropy_http(&server.base()));
+
+    let out = suzi(dir.path(), &["run", "scan.http"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    let err = stderr(&out);
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!human.contains(leak), "{human}");
+        assert!(!err.contains(leak), "{err}");
+    }
+    assert!(human.contains("FAIL  scan  200  "), "{human}");
+    assert!(human.contains("PASS  use  200  "), "{human}");
+    assert!(
+        human.contains("  jsonpath $.opaque == mismatch (actual: ***)\n"),
+        "{human}"
+    );
+    assert!(
+        human.contains("  jsonpath $.wrapped_json_std_pad == mismatch (actual: ***)\n"),
+        "{human}"
+    );
+    assert!(
+        human.contains("  jsonpath $.escaped_json == mismatch (actual: ***)\n"),
+        "{human}"
+    );
+    assert!(
+        human.contains("  jsonpath $.percent_json == mismatch (actual: ***)\n"),
+        "{human}"
+    );
+    assert!(
+        human.contains(
+            "  jsonpath $.uuid == mismatch (actual: 123e4567-e89b-12d3-a456-426614174000)\n"
+        ),
+        "{human}"
+    );
+    assert!(
+        human.contains(
+            "  jsonpath $.hash == mismatch (actual: deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567)\n"
+        ),
+        "{human}"
+    );
+    assert!(human.contains("Summary: 1 passed, 1 failed, 2 total\n"), "{human}");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1]
+            .target
+            .contains("cap=Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0"),
+        "{:?}",
+        recorded[1].target
+    );
+    assert!(
+        recorded[1]
+            .target
+            .contains("wrapped=eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0="),
+        "{:?}",
+        recorded[1].target
+    );
+    assert_eq!(
+        recorded[1].headers.get("x-custom").map(String::as_str),
+        Some("eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=")
+    );
+
+    let out = suzi(
+        dir.path(),
+        &["run", "scan.http", "--json", "--junit", "report.xml"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 4);
+    let text = stdout(&out);
+    let err = stderr(&out);
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!text.contains(leak), "{text}");
+        assert!(!err.contains(leak), "{err}");
+    }
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    let results = doc["results"].as_array().unwrap();
+    let scan = &results[0];
+    assert_eq!(scan["name"], "scan");
+    assert_eq!(scan["status"], 200);
+    let assertions = scan["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 12);
+    assert_eq!(assertions[1]["passed"], true);
+    assert_eq!(assertions[1]["actual"], "***");
+    assert_eq!(assertions[2]["passed"], false);
+    assert_eq!(assertions[2]["actual"], "***");
+    assert_eq!(assertions[3]["actual"], "***");
+    assert_eq!(assertions[4]["passed"], true);
+    assert_eq!(assertions[4]["actual"], "***");
+    assert_eq!(assertions[5]["passed"], true);
+    assert_eq!(assertions[5]["actual"], "***");
+    assert_eq!(assertions[6]["passed"], true);
+    assert_eq!(assertions[6]["actual"], "***");
+    assert_eq!(assertions[7]["passed"], false);
+    assert_eq!(assertions[7]["actual"], "***");
+    assert_eq!(assertions[8]["passed"], false);
+    assert_eq!(assertions[8]["actual"], "***");
+    assert_eq!(assertions[9]["passed"], true);
+    assert_eq!(assertions[9]["actual"], "123e4567-e89b-12d3-a456-426614174000");
+    assert_eq!(assertions[10]["actual"], "123e4567-e89b-12d3-a456-426614174000");
+    assert_eq!(
+        assertions[11]["actual"],
+        "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+    );
+    let scan_body = scan["response"]["body"].as_str().unwrap();
+    assert_scan_entropy_body(scan_body);
+
+    let use_result = &results[1];
+    assert_eq!(use_result["name"], "use");
+    assert_eq!(use_result["status"], 200);
+    let url = use_result["url"].as_str().unwrap();
+    assert!(url.contains("cap=***"), "{url}");
+    assert!(url.contains("wrapped=***"), "{url}");
+    let use_assertions = use_result["assertions"].as_array().unwrap();
+    assert_eq!(use_assertions.len(), 3);
+    assert_eq!(use_assertions[0]["passed"], true);
+    assert_eq!(use_assertions[1]["passed"], true);
+    let actual = use_assertions[1]["actual"].as_str().unwrap();
+    assert!(actual.contains("cap=***"), "{actual}");
+    assert!(actual.contains("wrapped=***"), "{actual}");
+    assert_eq!(use_assertions[2]["passed"], true);
+    assert_eq!(use_assertions[2]["actual"], "***");
+    let use_body = use_result["response"]["body"].as_str().unwrap();
+    assert!(use_body.contains("cap=***"), "{use_body}");
+    assert!(use_body.contains("wrapped=***"), "{use_body}");
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!use_body.contains(leak), "{use_body}");
+    }
+    let headers = &use_result["response"]["headers"];
+    assert_eq!(headers["x-echo-custom"], "***");
+    assert!(headers["x-echo-target"].as_str().unwrap().contains("cap=***"));
+
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!xml.contains(leak), "{xml}");
+    }
+    assert!(
+        xml.contains("assertion failed: jsonpath $.opaque == mismatch (actual: ***)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("assertion failed: jsonpath $.wrapped_json_std_pad == mismatch (actual: ***)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("assertion failed: jsonpath $.escaped_json == mismatch (actual: ***)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("assertion failed: jsonpath $.percent_json == mismatch (actual: ***)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "assertion failed: jsonpath $.uuid == mismatch (actual: 123e4567-e89b-12d3-a456-426614174000)"
+        ),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "assertion failed: jsonpath $.hash == mismatch (actual: deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567)"
+        ),
+        "{xml}"
+    );
+}
+
+#[test]
+fn record_then_replay_preserves_entropy_and_base64_response_redaction() {
+    let dir = TestDir::new("scanentropyreplay");
+    let server = TestServer::start();
+    dir.write("scan.http", &scan_entropy_http(&server.base()));
+
+    let record = suzi(
+        dir.path(),
+        &["run", "scan.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(record.status.code(), Some(1), "stderr: {}", stderr(&record));
+    assert_eq!(server.request_count(), 2);
+    let record_doc = json(&record);
+    assert_eq!(
+        record_doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!stdout(&record).contains(leak));
+        assert!(!stderr(&record).contains(leak));
+    }
+
+    let replay = suzi(
+        dir.path(),
+        &["run", "scan.http", "--replay", "fixtures", "--json"],
+    );
+    assert_eq!(replay.status.code(), Some(1), "stderr: {}", stderr(&replay));
+    assert_eq!(server.request_count(), 2);
+    let text = stdout(&replay);
+    let err = stderr(&replay);
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!text.contains(leak), "{text}");
+        assert!(!err.contains(leak), "{err}");
+    }
+    let doc = json(&replay);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let scan = &results[0];
+    assert_eq!(scan["name"], "scan");
+    assert_eq!(scan["status"], 200);
+    assert_eq!(scan["duration_ms"], 0);
+    let assertions = scan["assertions"].as_array().unwrap();
+    assert_eq!(assertions[1]["passed"], true);
+    assert_eq!(assertions[1]["actual"], "***");
+    assert_eq!(assertions[4]["passed"], true);
+    assert_eq!(assertions[4]["actual"], "***");
+    assert_eq!(assertions[9]["passed"], true);
+    assert_eq!(assertions[9]["actual"], "123e4567-e89b-12d3-a456-426614174000");
+    assert_eq!(
+        assertions[11]["actual"],
+        "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+    );
+    let scan_body = scan["response"]["body"].as_str().unwrap();
+    assert_scan_entropy_body(scan_body);
+
+    let use_result = &results[1];
+    assert_eq!(use_result["name"], "use");
+    assert_eq!(use_result["status"], 200);
+    let url = use_result["url"].as_str().unwrap();
+    assert!(url.contains("cap=***"), "{url}");
+    assert!(url.contains("wrapped=***"), "{url}");
+    let use_assertions = use_result["assertions"].as_array().unwrap();
+    assert_eq!(use_assertions.len(), 3);
+    assert_eq!(use_assertions[1]["passed"], true);
+    let actual = use_assertions[1]["actual"].as_str().unwrap();
+    assert!(actual.contains("cap=***"), "{actual}");
+    assert!(actual.contains("wrapped=***"), "{actual}");
+    assert_eq!(use_assertions[2]["passed"], true);
+    assert_eq!(use_assertions[2]["actual"], "***");
+    let use_body = use_result["response"]["body"].as_str().unwrap();
+    assert!(use_body.contains("cap=***"), "{use_body}");
+    assert!(use_body.contains("wrapped=***"), "{use_body}");
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!use_body.contains(leak), "{use_body}");
+    }
+
+    drop(server);
+    let offline = suzi(
+        dir.path(),
+        &["run", "scan.http", "--replay", "fixtures", "--json"],
+    );
+    assert_eq!(
+        offline.status.code(),
+        Some(1),
+        "offline stderr: {}",
+        stderr(&offline)
+    );
+    let offline_text = stdout(&offline);
+    for leak in SCAN_ENTROPY_LEAKS {
+        assert!(!offline_text.contains(leak), "{offline_text}");
+    }
+    let offline_doc = json(&offline);
+    assert_eq!(
+        offline_doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    assert_eq!(offline_doc["results"][0]["response"]["body"], scan_body);
+    assert_eq!(
+        offline_doc["results"][0]["assertions"][1]["actual"],
+        "***"
+    );
+    assert_eq!(
+        offline_doc["results"][1]["assertions"][2]["actual"],
+        "***"
+    );
 }
