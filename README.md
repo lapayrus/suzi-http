@@ -33,7 +33,9 @@ Example `api.http`:
 ```http
 @base = http://localhost:3000
 # @name login
-# @capture token = jsonpath $.access_token
+# @assert status == 200
+# @assert header content-type contains json
+# @capture csrf = header x-csrf-token
 POST {{base}}/auth/login
 Content-Type: application/json
 
@@ -44,10 +46,10 @@ Content-Type: application/json
 # @assert status == 200
 # @assert jsonpath $.data[0].id != ""
 GET {{base}}/api/users
-Authorization: Bearer {{token}}
+X-CSRF-Token: {{csrf}}
 ```
 
-Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment.
+Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment. If the login response sends `Set-Cookie`, the session cookie is kept in an in-memory cookie jar for the rest of that run and sent automatically to later requests (no explicit `Cookie` header needed); cookies are not persisted across separate `suzi run` invocations. Explicit `Cookie` request headers also work.
 
 ## CLI
 
@@ -70,13 +72,13 @@ suzi mcp
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`, `# @capture`, `{{name}}`, and `{{secret:NAME}}`.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `{{name}}`, and `{{secret:NAME}}`. Header lookups are case-insensitive and duplicate header values are joined with `, `.
 
 ## Secrets and redaction
 
 - Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it.
 - Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > local store > missing.
-- Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages.
+- Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages. Cookie values received via `Set-Cookie` and explicit request `Cookie` headers are also known values and are redacted everywhere, including response headers/bodies and dry-run request headers.
 - **Limit:** response bodies are not scanned for unknown credentials or sensitive content that was never resolved as a secret or captured during the run. Known values are redacted in their raw, URL-percent-encoded, and JSON-string-escaped forms only; other transformations (base64, hashing, double encoding) are not detected.
 
 ## MCP server
