@@ -2333,6 +2333,28 @@ fn directory_symlink_loop_runs_request_once() {
 }
 
 #[test]
+fn directory_symlinked_file_alias_runs_once() {
+    let dir = TestDir::new("symlinkfile");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        &format!("# @name ping\nGET {}/ping\n", server.base()),
+    );
+    symlink(dir.path().join("a.http"), dir.path().join("link.http")).unwrap();
+
+    let out = suzi(dir.path(), &["run", ".", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
 fn read_only_cwd_dry_run_and_env_secret_resolution() {
     let dir = TestDir::new("readonly");
     dir.write(
