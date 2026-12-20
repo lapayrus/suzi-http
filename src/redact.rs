@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 const MAX_MATCH_LENGTHS: usize = 8;
 const SPARSE_POPCOUNT: usize = 64;
+const ANCHOR_MIN_RAW_LEN: usize = 64;
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, skipping empty values.
@@ -24,12 +25,23 @@ impl Redactor {
         if self.matchers.is_empty() || input.is_empty() {
             return input.to_string();
         }
+        let bytes = input.as_bytes();
+        let anchors: Vec<Option<Anchor>> = self
+            .matchers
+            .iter()
+            .map(|matcher| matcher.anchor_for(bytes))
+            .collect();
         let mut out = String::with_capacity(input.len());
         let mut pos = 0;
         while pos < input.len() {
             let rest = &input[pos..];
             let mut matched = 0;
-            for matcher in &self.matchers {
+            for (index, matcher) in self.matchers.iter().enumerate() {
+                if let Some(anchor) = &anchors[index] {
+                    if !anchor.may_match(pos) {
+                        continue;
+                    }
+                }
                 matched = matched.max(matcher.match_at(rest));
             }
             if matched > 0 {
@@ -46,6 +58,22 @@ impl Redactor {
 }
 
 #[derive(Debug, Clone)]
+struct Anchor {
+    prefix_min: usize,
+    prefix_max: usize,
+    ends: Vec<usize>,
+}
+
+impl Anchor {
+    fn may_match(&self, pos: usize) -> bool {
+        let low = pos.saturating_add(self.prefix_min);
+        let high = pos.saturating_add(self.prefix_max);
+        let index = self.ends.partition_point(|&end| end < low);
+        self.ends.get(index).is_some_and(|&end| end <= high)
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ValueMatcher {
     chars: Vec<char>,
     suffix_min: Vec<usize>,
@@ -53,6 +81,43 @@ struct ValueMatcher {
 }
 
 impl ValueMatcher {
+    /// Precomputes where an encoding of the rarest (and latest) value character
+    /// can end in the whole input; any real match must hit one of those ends.
+    fn anchor_for(&self, bytes: &[u8]) -> Option<Anchor> {
+        if self.suffix_min[0] < ANCHOR_MIN_RAW_LEN || bytes.len() < self.suffix_min[0] {
+            return None;
+        }
+        let mut frequencies: HashMap<char, usize> = HashMap::new();
+        for &ch in &self.chars {
+            *frequencies.entry(ch).or_default() += 1;
+        }
+        let mut index = 0usize;
+        let mut best_frequency = usize::MAX;
+        for (candidate, &ch) in self.chars.iter().enumerate() {
+            let frequency = frequencies[&ch];
+            if frequency < best_frequency || (frequency == best_frequency && candidate > index) {
+                index = candidate;
+                best_frequency = frequency;
+            }
+        }
+        let anchor_char = self.chars[index];
+        let mut ends = Vec::new();
+        for start in 0..bytes.len() {
+            for len in matching_lengths(bytes, start, anchor_char) {
+                if len > 0 && start + len <= bytes.len() {
+                    ends.push(start + len);
+                }
+            }
+        }
+        ends.sort_unstable();
+        ends.dedup();
+        Some(Anchor {
+            prefix_min: self.suffix_min[0] - self.suffix_min[index + 1],
+            prefix_max: self.suffix_max[0] - self.suffix_max[index + 1],
+            ends,
+        })
+    }
+
     fn new(value: &str) -> Self {
         let chars: Vec<char> = value.chars().collect();
         let mut suffix_min = vec![0usize; chars.len() + 1];
@@ -481,6 +546,29 @@ mod tests {
         let elapsed = started.elapsed();
         assert_eq!(output, "{\"v\":\"***\"}");
         assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
+    }
+
+    #[test]
+    fn prefilter_rejects_long_late_mismatch_quickly() {
+        use std::time::{Duration, Instant};
+
+        let value = format!("{}x", "\\".repeat(2_000));
+        let body = "\\".repeat(40_001);
+        let r = Redactor::new(vec![value]);
+        let started = Instant::now();
+        let output = r.redact(&body);
+        let elapsed = started.elapsed();
+        assert_eq!(output, body);
+        assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
+    }
+
+    #[test]
+    fn long_value_with_rare_anchor_still_redacts() {
+        let value = format!("{}x", "\\".repeat(100));
+        let r = Redactor::new(vec![value.clone()]);
+        assert_eq!(r.redact(&format!("pre{value}post")), "pre***post");
+        let escaped = format!("{}x", "\\".repeat(200));
+        assert_eq!(r.redact(&format!("pre{escaped}post")), "pre***post");
     }
 
     #[test]
