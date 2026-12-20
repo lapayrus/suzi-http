@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use regex::Regex;
 use serde_json::Value;
 
@@ -9,7 +11,7 @@ const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
 
 /// Known-value redactor: replaces known secrets and captured values with `***`,
-/// longest value first, skipping empty values.
+/// longest value first, including standard/URL-safe Base64 forms, skipping empty values.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
     matchers: Vec<ValueMatcher>,
@@ -17,10 +19,18 @@ pub struct Redactor {
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let unique: BTreeSet<String> = values
-            .into_iter()
-            .filter(|v| !v.is_empty())
-            .collect();
+        let mut unique: BTreeSet<String> = BTreeSet::new();
+        for value in values {
+            if value.is_empty() {
+                continue;
+            }
+            let bytes = value.as_bytes();
+            unique.insert(STANDARD.encode(bytes));
+            unique.insert(STANDARD_NO_PAD.encode(bytes));
+            unique.insert(URL_SAFE.encode(bytes));
+            unique.insert(URL_SAFE_NO_PAD.encode(bytes));
+            unique.insert(value);
+        }
         let matchers = unique.iter().map(|value| ValueMatcher::new(value)).collect();
         Self { matchers }
     }
@@ -875,5 +885,73 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     fn replacement_marker_is_not_reprocessed_and_unicode_ok() {
         let r = Redactor::new(vec!["*".to_string(), "é".to_string()]);
         assert_eq!(r.redact("a*é"), "a******");
+    }
+
+    #[test]
+    fn redacts_standard_and_url_safe_base64_padded_and_unpadded() {
+        let r = Redactor::new(vec!["secret?a>bc?x".to_string()]);
+        for form in [
+            "c2VjcmV0P2E+YmM/eA==",
+            "c2VjcmV0P2E+YmM/eA",
+            "c2VjcmV0P2E-YmM_eA==",
+            "c2VjcmV0P2E-YmM_eA",
+        ] {
+            assert_eq!(r.redact(form), "***", "form {form}");
+            assert_eq!(r.redact(&format!("pre {form} post")), "pre *** post");
+        }
+
+        let padded = Redactor::new(vec!["ab".to_string()]);
+        assert_eq!(padded.redact("YWI="), "***");
+        assert_eq!(padded.redact("YWI"), "***");
+    }
+
+    #[test]
+    fn redacts_percent_and_json_escaped_base64_forms() {
+        let r = Redactor::new(vec!["secret?a>bc?x".to_string()]);
+        assert_eq!(r.redact("c2VjcmV0P2E%2BYmM%2FeA%3D%3D"), "***");
+        assert_eq!(r.redact("c2VjcmV0P2E%2bYmM%2feA%3d%3d"), "***");
+        assert_eq!(r.redact("c2VjcmV0P2E%2DYmM%5FeA%3D%3D"), "***");
+        assert_eq!(r.redact(r"c2VjcmV0P2E+YmM\/eA=="), "***");
+        assert_eq!(r.redact(r"c2VjcmV0P2E\u002BYmM\u002feA=="), "***");
+        assert_eq!(r.redact(r"c2VjcmV0P2E\u002bYmM\u002FeA=="), "***");
+        assert_eq!(
+            r.redact(r#"{"a":"c2VjcmV0P2E+YmM\/eA==","b":"c2VjcmV0P2E\u002BYmM\u002feA=="}"#),
+            r#"{"a":"***","b":"***"}"#
+        );
+    }
+
+    #[test]
+    fn redacts_short_values_base64_and_skips_empty() {
+        let short = Redactor::new(vec!["a".to_string()]);
+        assert_eq!(short.redact("YQ=="), "***");
+        assert_eq!(short.redact("YQ"), "***");
+
+        let empty = Redactor::new(vec![String::new()]);
+        assert_eq!(empty.redact("YQ== c2VjcmV0"), "YQ== c2VjcmV0");
+
+        let mixed = Redactor::new(vec![String::new(), "secret".to_string()]);
+        assert_eq!(mixed.redact("c2VjcmV0"), "***");
+        assert_eq!(mixed.redact(""), "");
+    }
+
+    #[test]
+    fn redacts_overlapping_known_values_and_base64_forms() {
+        let r = Redactor::new(vec!["tok".to_string(), "tok123".to_string()]);
+        assert_eq!(r.redact("tok123 and tok"), "*** and ***");
+        assert_eq!(r.redact("dG9rMTIz and dG9r"), "*** and ***");
+    }
+
+    #[test]
+    fn base64_expansion_is_not_recursive() {
+        let r = Redactor::new(vec!["secret".to_string()]);
+        assert_eq!(r.redact("c2VjcmV0"), "***");
+        assert_eq!(r.redact("YzJWamNtVjA="), "YzJWamNtVjA=");
+        let explicit = Redactor::new(vec!["secret".to_string(), "YzJWamNtVjA=".to_string()]);
+        assert_eq!(explicit.redact("YzJWamNtVjA="), "***");
+
+        let known_base64 = Redactor::new(vec!["c2VjcmV0".to_string()]);
+        assert_eq!(known_base64.redact("c2VjcmV0"), "***");
+        assert_eq!(known_base64.redact("YzJWamNtVjA="), "***");
+        assert_eq!(known_base64.redact("WXpKV2FtTnRWakE9"), "WXpKV2FtTnRWakE9");
     }
 }

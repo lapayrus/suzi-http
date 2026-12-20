@@ -222,6 +222,31 @@ fn route(req: &Recorded) -> Response {
             body: b"not json".to_vec(),
         },
         "/capturefail" => json_response(200, r#"{"a":"one"}"#),
+        "/capture-complex" => json_response(200, r#"{"captured":"cap?a>bc?z"}"#),
+        "/redact-base64" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: br#"{
+  "secret": {
+    "std_padded": "c2VjcmV0P2E+YmM/eA==",
+    "std_unpadded": "c2VjcmV0P2E+YmM/eA",
+    "url_padded": "c2VjcmV0P2E-YmM_eA==",
+    "url_unpadded": "c2VjcmV0P2E-YmM_eA",
+    "json_slash": "c2VjcmV0P2E+YmM\/eA==",
+    "json_unicode": "c2VjcmV0P2E\u002BYmM\u002feA==",
+    "percent": "c2VjcmV0P2E%2BYmM%2FeA%3D%3D"
+  },
+  "cap": {
+    "std_padded": "Y2FwP2E+YmM/eg==",
+    "std_unpadded": "Y2FwP2E+YmM/eg",
+    "url_padded": "Y2FwP2E-YmM_eg==",
+    "url_unpadded": "Y2FwP2E-YmM_eg",
+    "json_slash": "Y2FwP2E+YmM\/eg==",
+    "json_unicode": "Y2FwP2E\u002BYmM\u002feg=="
+  }
+}"#
+            .to_vec(),
+        },
         "/big" => Response {
             status: 200,
             headers: vec![
@@ -1363,6 +1388,106 @@ X-Custom: {{{{secret:tricky}}}}
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_no_tricky_leak(&stdout(&out), &stderr(&out), "echo run human");
+}
+
+#[test]
+fn redacts_base64_forms_in_human_json_and_junit_output() {
+    let dir = TestDir::new("b64redact");
+    let server = TestServer::start();
+    let secret = "secret?a>bc?x";
+    let captured = "cap?a>bc?z";
+    dir.write(
+        "b64.http",
+        &format!(
+            "\
+# @name capture
+# @capture cap = jsonpath $.captured
+GET {}/capture-complex
+
+###
+# @name b64
+# @assert status == 200
+# @assert jsonpath $.secret.json_slash == nope
+GET {}/redact-base64
+X-Secret: {{{{secret:it_b64}}}}
+X-Cap: {{{{cap}}}}
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let leaks = [
+        secret,
+        captured,
+        "c2VjcmV0P2E+YmM/eA==",
+        "c2VjcmV0P2E+YmM/eA",
+        "c2VjcmV0P2E-YmM_eA==",
+        "c2VjcmV0P2E-YmM_eA",
+        r"c2VjcmV0P2E+YmM\/eA==",
+        r"c2VjcmV0P2E\u002BYmM\u002feA==",
+        "c2VjcmV0P2E%2BYmM%2FeA%3D%3D",
+        "Y2FwP2E+YmM/eg==",
+        "Y2FwP2E+YmM/eg",
+        "Y2FwP2E-YmM_eg==",
+        "Y2FwP2E-YmM_eg",
+        r"Y2FwP2E+YmM\/eg==",
+        r"Y2FwP2E\u002BYmM\u002feg==",
+    ];
+    let env = [("SUZI_SECRET_IT_B64", secret)];
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "b64.http", "--json", "--junit", "report.xml"],
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let stdout_text = stdout(&out);
+    let stderr_text = stderr(&out);
+    for leak in leaks {
+        assert!(
+            !stdout_text.contains(leak) && !stderr_text.contains(leak),
+            "json output leaked {leak:?}: stdout={stdout_text:?} stderr={stderr_text:?}"
+        );
+    }
+    let value = json(&out);
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["response"]["body"], r#"{"captured":"***"}"#);
+    let body = results[1]["response"]["body"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    for section in ["secret", "cap"] {
+        for field in parsed[section].as_object().unwrap().values() {
+            assert_eq!(field, "***", "{section}: {parsed}");
+        }
+    }
+    assert_eq!(results[1]["assertions"][0]["passed"], true);
+    assert_eq!(results[1]["assertions"][1]["passed"], false);
+    assert_eq!(results[1]["assertions"][1]["actual"], "***");
+
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    for leak in leaks {
+        assert!(!xml.contains(leak), "junit leaked {leak:?}: {xml}");
+    }
+    assert!(
+        xml.contains("assertion failed: jsonpath $.secret.json_slash == nope (actual: ***)"),
+        "{xml}"
+    );
+
+    let human = suzi_with_env(dir.path(), &["run", "b64.http"], &env);
+    assert_eq!(human.status.code(), Some(1), "stderr: {}", stderr(&human));
+    let human_stdout = stdout(&human);
+    let human_stderr = stderr(&human);
+    for leak in leaks {
+        assert!(
+            !human_stdout.contains(leak) && !human_stderr.contains(leak),
+            "human output leaked {leak:?}: stdout={human_stdout:?} stderr={human_stderr:?}"
+        );
+    }
+    assert!(human_stdout.contains("(actual: ***)"), "{human_stdout}");
+    assert!(
+        human_stdout.contains("Summary: 1 passed, 1 failed, 2 total"),
+        "{human_stdout}"
+    );
+    assert_eq!(server.request_count(), 4);
 }
 
 #[test]
