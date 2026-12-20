@@ -23,6 +23,15 @@ pub struct Request {
 pub struct Directives {
     pub assertions: Vec<Assertion>,
     pub captures: Vec<Capture>,
+    pub oauth: Option<OAuthDirective>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OAuthDirective {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -351,11 +360,53 @@ fn parse_directive(
                 .ok_or_else(|| (line_no, format!("malformed @capture directive: `{}`", rest)))?;
             directives.captures.push(capture);
         }
+        "oauth" => {
+            if directives.oauth.is_some() {
+                return Err((line_no, "duplicate @oauth directive".to_string()));
+            }
+            let oauth = parse_oauth(rest)
+                .ok_or_else(|| (line_no, format!("malformed @oauth directive: `{}`", rest)))?;
+            directives.oauth = Some(oauth);
+        }
         _ => {
             return Err((line_no, format!("unknown directive: `# @{}`", keyword)));
         }
     }
     Ok(())
+}
+
+fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
+    let mut tokens = rest.split_whitespace();
+    let flow = tokens.next()?;
+    let token_url = tokens.next()?.to_string();
+    if flow != "client_credentials" {
+        return None;
+    }
+    let mut client_id: Option<String> = None;
+    let mut client_secret: Option<String> = None;
+    let mut scope: Option<String> = None;
+    for token in tokens {
+        let (key, value) = token.split_once('=')?;
+        if key.is_empty() || value.is_empty() {
+            return None;
+        }
+        let slot = match key {
+            "client_id" => &mut client_id,
+            "client_secret" => &mut client_secret,
+            "scope" => &mut scope,
+            _ => return None,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(value.to_string());
+    }
+    Some(OAuthDirective {
+        token_url,
+        client_id: client_id?,
+        client_secret: client_secret?,
+        scope,
+    })
 }
 
 fn parse_assert(rest: &str) -> Option<Assertion> {
@@ -703,6 +754,75 @@ GET https://x
             assert_eq!(err.line, 1, "{err}");
             assert!(err.to_string().starts_with("bad.http:1: malformed @"), "{err}");
         }
+    }
+
+    #[test]
+    fn oauth_directive_parses_and_reports_errors() {
+        let src = "\
+# @oauth client_credentials {{base_url}}/oauth/token client_id={{client}} client_secret={{secret:oauth_secret}} scope=read write
+# @name token
+POST https://a.example/protected
+";
+        let err = parse_str("bad.http", src).unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.to_string().starts_with("bad.http:1: malformed @oauth directive"));
+
+        let src = "\
+# @oauth client_credentials {{base_url}}/oauth/token client_id={{client}} client_secret={{secret:oauth_secret}} scope=read
+POST https://a.example/protected
+";
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "{{base_url}}/oauth/token".into(),
+                client_id: "{{client}}".into(),
+                client_secret: "{{secret:oauth_secret}}".into(),
+                scope: Some("read".into()),
+            })
+        );
+
+        let src = "\
+# @oauth client_credentials https://a.example/token client_secret=s client_id=c
+GET https://a.example/x
+";
+        let file = parse_str("oauth.http", src).unwrap();
+        let oauth = file.requests[0].directives.oauth.as_ref().unwrap();
+        assert_eq!(oauth.client_id, "c");
+        assert_eq!(oauth.client_secret, "s");
+        assert_eq!(oauth.scope, None);
+
+        let cases = [
+            "# @oauth\nGET https://x\n",
+            "# @oauth client_credentials\nGET https://x\n",
+            "# @oauth password https://a.example/token client_id=c client_secret=s\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id=c\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_secret=s\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id=c client_secret=s extra=1\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id=c client_id=d client_secret=s\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id=c client_secret=s scope=a scope=b\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id=c client_secret=s bogus\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token client_id= client_secret=s\nGET https://x\n",
+            "# @oauth client_credentials https://a.example/token =c client_secret=s\nGET https://x\n",
+        ];
+        for src in cases {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, 1, "{src}");
+            assert!(
+                err.message.starts_with("malformed @oauth directive")
+                    || err.message == "malformed directive: `# @oauth`",
+                "{src}: {err}"
+            );
+        }
+
+        let src = "\
+# @oauth client_credentials https://a.example/token client_id=c client_secret=s
+# @oauth client_credentials https://a.example/token client_id=c client_secret=s
+GET https://x
+";
+        let err = parse_str("bad.http", src).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert_eq!(err.message, "duplicate @oauth directive");
     }
 
     #[test]

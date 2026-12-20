@@ -163,6 +163,45 @@ fn route(req: &Recorded) -> Response {
                 format!(r#"{{"seen":"{auth}","data":{{"id":"u1"}}}}"#),
             )
         }
+        "/oauth/token" => json_response(
+            200,
+            r#"{"access_token":"oauth-bearer-token-7c3d","token_type":"Bearer"}"#,
+        ),
+        "/oauth/token/denied" => json_response(
+            400,
+            serde_json::json!({
+                "error": "invalid_client",
+                "echo": req.body,
+                "marker": "oauth-denied-body-marker-444",
+            })
+            .to_string(),
+        ),
+        "/oauth/token/badjson" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: b"not-json oauth-badjson-marker-555".to_vec(),
+        },
+        "/oauth/token/missing" => json_response(
+            200,
+            r#"{"token_type":"Bearer","marker":"oauth-missing-marker-666"}"#,
+        ),
+        "/oauth/token/empty" => json_response(
+            200,
+            r#"{"access_token":"","token_type":"Bearer","marker":"oauth-empty-marker-777"}"#,
+        ),
+        "/oauth/protected" => {
+            let auth = req.headers.get("authorization").cloned().unwrap_or_default();
+            Response {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("X-OAuth-Seen".into(), auth.clone()),
+                ],
+                body: serde_json::json!({"seen": auth, "data": {"id": "u1"}})
+                    .to_string()
+                    .into_bytes(),
+            }
+        }
         "/notjson" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "text/plain".into())],
@@ -460,6 +499,32 @@ fn stdout(out: &Output) -> String {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn form_pairs(body: &str) -> BTreeMap<String, String> {
+    body.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.to_string(), percent_decode(value)))
+        .collect()
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8(out).unwrap()
 }
 
 fn json(out: &Output) -> Value {
@@ -2966,5 +3031,275 @@ fn env_file_parse_and_missing_errors_exit_2_before_requests() {
     assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("failed to read env file `missing.env`"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn oauth_client_credentials_acquires_caches_and_redacts() {
+    let dir = TestDir::new("oauth");
+    let server = TestServer::start();
+    let secret = "oauth sec+ret&=/%~";
+    let token = "oauth-bearer-token-7c3d";
+    let base = server.base();
+    let src = format!(
+        "@base = {base}\n\
+@oauth_client = client id&x\n\
+@oauth_scope = read write\n\
+# @name protected-1\n\
+# @oauth client_credentials {{{{base}}}}/oauth/token client_id={{{{oauth_client}}}} client_secret={{{{secret:oauth_secret}}}} scope={{{{oauth_scope}}}}\n\
+# @assert status == 200\n\
+# @assert header x-oauth-seen contains Bearer\n\
+GET {{{{base}}}}/oauth/protected?n=1\n\
+###\n\
+# @name protected-2\n\
+# @oauth client_credentials {{{{base}}}}/oauth/token client_id={{{{oauth_client}}}} client_secret={{{{secret:oauth_secret}}}} scope={{{{oauth_scope}}}}\n\
+# @assert status == 200\n\
+GET {{{{base}}}}/oauth/protected?n=2\n"
+    );
+    dir.write("api.http", &src);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("PASS  protected-1  200"), "{human}");
+    assert!(human.contains("PASS  protected-2  200"), "{human}");
+    assert!(!human.contains(secret), "{human}");
+    assert!(!human.contains(token), "{human}");
+    assert!(!stderr(&out).contains(secret));
+    assert!(!stderr(&out).contains(token));
+
+    let requests = server.requests();
+    let token_requests: Vec<_> = requests
+        .iter()
+        .filter(|r| r.target == "/oauth/token")
+        .collect();
+    assert_eq!(token_requests.len(), 1, "expected one token call per run");
+    let token_request = token_requests[0];
+    assert_eq!(token_request.method, "POST");
+    assert!(
+        token_request
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded")),
+        "{:?}",
+        token_request.headers
+    );
+    let form = form_pairs(&token_request.body);
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("client_credentials")
+    );
+    assert_eq!(form.get("client_id").map(String::as_str), Some("client id&x"));
+    assert_eq!(form.get("client_secret").map(String::as_str), Some(secret));
+    assert_eq!(form.get("scope").map(String::as_str), Some("read write"));
+    assert_eq!(form.len(), 4, "{:?}", form);
+
+    let protected: Vec<_> = requests
+        .iter()
+        .filter(|r| r.target.starts_with("/oauth/protected"))
+        .collect();
+    assert_eq!(protected.len(), 2);
+    assert_eq!(protected[0].target, "/oauth/protected?n=1");
+    assert_eq!(protected[1].target, "/oauth/protected?n=2");
+    for req in protected {
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer oauth-bearer-token-7c3d")
+        );
+    }
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains(token), "{text}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(!err.contains(token), "{err}");
+    let token_count = server
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/oauth/token")
+        .count();
+    assert_eq!(token_count, 2, "expected one token call per run");
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target.starts_with("/oauth/protected"))
+            .count(),
+        4
+    );
+
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result["status"], 200);
+        let body = result["response"]["body"].as_str().unwrap();
+        assert!(body.contains("Bearer ***"), "{body}");
+        assert!(!body.contains(token), "{body}");
+        assert_eq!(result["response"]["headers"]["x-oauth-seen"], "Bearer ***");
+    }
+    assert_eq!(results[0]["assertions"][1]["actual"], "Bearer ***");
+}
+
+#[test]
+fn oauth_explicit_authorization_skips_token_acquisition() {
+    let dir = TestDir::new("oauth-explicit");
+    let server = TestServer::start();
+    dir.write(
+        "manual.http",
+        &format!(
+            "# @oauth client_credentials {}/oauth/token client_id=c client_secret={{{{secret:oauth_never_used}}}} scope=read\n\
+GET {}/oauth/protected?manual=1\n\
+authorization: Bearer manual-token-123\n",
+            server.base(),
+            server.base()
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "manual.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].target, "/oauth/protected?manual=1");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer manual-token-123")
+    );
+    assert!(!stdout(&out).contains("oauth-bearer-token-7c3d"));
+}
+
+#[test]
+fn oauth_token_failures_fail_request_without_sending_target() {
+    let dir = TestDir::new("oauth-fail");
+    let server = TestServer::start();
+    let secret = "oauth-failure-secret-a1b2";
+    let cases = [
+        (
+            "denied",
+            "OAuth token request failed with HTTP 400",
+            "oauth-denied-body-marker-444",
+        ),
+        (
+            "badjson",
+            "OAuth token response is not valid JSON",
+            "oauth-badjson-marker-555",
+        ),
+        (
+            "missing",
+            "OAuth token response missing `access_token`",
+            "oauth-missing-marker-666",
+        ),
+        (
+            "empty",
+            "OAuth token response has empty `access_token`",
+            "oauth-empty-marker-777",
+        ),
+    ];
+    for (mode, expected, marker) in cases {
+        dir.write(
+            &format!("fail-{mode}.http"),
+            &format!(
+                "# @name token-{mode}\n\
+# @oauth client_credentials {}/oauth/token/{mode} client_id=client-{mode} client_secret={{{{secret:oauth_fail_secret}}}}\n\
+GET {}/oauth/protected?mode={mode}\n",
+                server.base(),
+                server.base()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", &format!("fail-{mode}.http"), "--json"],
+            &[("SUZI_SECRET_OAUTH_FAIL_SECRET", secret)],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{mode}: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        let err = stderr(&out);
+        assert!(!text.contains(secret), "{mode}: {text}");
+        assert!(!text.contains(marker), "{mode}: {text}");
+        assert!(!text.contains("oauth-bearer-token-7c3d"), "{mode}: {text}");
+        assert!(!err.contains(secret), "{mode}: {err}");
+        assert!(!err.contains(marker), "{mode}: {err}");
+        let value = json(&out);
+        let result = &value["results"][0];
+        assert_eq!(result["status"], Value::Null, "{mode}");
+        assert!(result.get("response").is_none(), "{mode}");
+        assert_eq!(result["error"], expected, "{mode}");
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.target == format!("/oauth/token/{mode}"))
+                .count(),
+            1,
+            "{mode}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.target.starts_with(&format!("/oauth/protected?mode={mode}")))
+                .count(),
+            0,
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn oauth_dry_run_skips_token_acquisition_and_auto_header() {
+    let dir = TestDir::new("oauth-dry");
+    let server = TestServer::start();
+    dir.write(
+        "dry.http",
+        &format!(
+            "# @name auto\n\
+# @oauth client_credentials {}/oauth/token client_id=c client_secret={{{{secret:oauth_dry_never_set}}}}\n\
+GET {}/oauth/protected?auto=1\n\
+###\n\
+# @name manual\n\
+# @oauth client_credentials {}/oauth/token client_id=c client_secret={{{{secret:oauth_dry_never_set}}}}\n\
+GET {}/oauth/protected?manual=1\n\
+Authorization: Bearer manual-dry-token\n",
+            server.base(),
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+
+    let out = suzi_with_env(dir.path(), &["run", "dry.http", "--dry-run"], &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("DRY-RUN  auto"), "{text}");
+    assert!(text.contains("DRY-RUN  manual"), "{text}");
+    assert!(text.contains("  Authorization: Bearer manual-dry-token\n"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.trim_start().starts_with("Authorization:"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("oauth-bearer-token-7c3d"), "{text}");
     assert_eq!(server.request_count(), 0);
 }

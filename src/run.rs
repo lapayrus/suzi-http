@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use jsonpath_rust::JsonPath;
 use serde_json::Value;
 
-use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, ParseError, Request};
+use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, OAuthDirective, ParseError, Request};
 use crate::redact::collect_response_credentials;
 use crate::secrets;
 use crate::vars::Vars;
@@ -230,6 +230,7 @@ pub fn run_file_groups(
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
     let mut known_values: BTreeSet<String> = BTreeSet::new();
+    let mut token_cache: BTreeMap<(String, String, Option<String>), String> = BTreeMap::new();
     let mut results: Vec<RequestResult> = Vec::new();
     let mut stopped = false;
 
@@ -244,16 +245,33 @@ pub fn run_file_groups(
                     resolve_request(request, &vars, &mut known_values)
                 };
                 match resolved {
-                    Ok(resolved) => {
+                    Ok(mut resolved) => {
                         let client = client.as_ref().expect("client built for non-dry run");
-                        run_live_resolved(
-                            file,
-                            request,
-                            resolved,
-                            client,
-                            &mut captures,
-                            &mut known_values,
-                        )
+                        let oauth_result = if request.directives.oauth.is_some() {
+                            let vars =
+                                Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
+                            apply_oauth(
+                                request.directives.oauth.as_ref().unwrap(),
+                                &mut resolved,
+                                &vars,
+                                client,
+                                &mut token_cache,
+                                &mut known_values,
+                            )
+                        } else {
+                            Ok(())
+                        };
+                        match oauth_result {
+                            Ok(()) => run_live_resolved(
+                                file,
+                                request,
+                                resolved,
+                                client,
+                                &mut captures,
+                                &mut known_values,
+                            ),
+                            Err(err) => failure_result(&file.path, request, resolved.url, err),
+                        }
                     }
                     Err((err, url)) => failure_result(&file.path, request, url, err),
                 }
@@ -358,6 +376,121 @@ fn resolve_request(
         None => None,
     };
     Ok(ResolvedRequest { url, headers, body })
+}
+
+fn apply_oauth(
+    oauth: &OAuthDirective,
+    resolved: &mut ResolvedRequest,
+    vars: &Vars<'_>,
+    client: &reqwest::blocking::Client,
+    token_cache: &mut BTreeMap<(String, String, Option<String>), String>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if resolved
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
+        return Ok(());
+    }
+    let token_url = vars.resolve(&oauth.token_url, known_values)?;
+    let client_id = vars.resolve(&oauth.client_id, known_values)?;
+    let client_secret = vars.resolve(&oauth.client_secret, known_values)?;
+    if !client_secret.is_empty() {
+        known_values.insert(client_secret.clone());
+    }
+    let scope = match &oauth.scope {
+        Some(scope) => Some(vars.resolve(scope, known_values)?),
+        None => None,
+    };
+    let key = (token_url.clone(), client_id.clone(), scope.clone());
+    let token = match token_cache.get(&key) {
+        Some(token) => token.clone(),
+        None => {
+            let token = acquire_oauth_token(
+                &token_url,
+                &client_id,
+                &client_secret,
+                scope.as_deref(),
+                client,
+            )?;
+            if !token.is_empty() {
+                known_values.insert(token.clone());
+            }
+            token_cache.insert(key, token.clone());
+            token
+        }
+    };
+    resolved
+        .headers
+        .push(("Authorization".to_string(), format!("Bearer {token}")));
+    Ok(())
+}
+
+fn acquire_oauth_token(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    scope: Option<&str>,
+    client: &reqwest::blocking::Client,
+) -> Result<String, String> {
+    let mut body = format!(
+        "grant_type=client_credentials&client_id={}&client_secret={}",
+        form_encode(client_id),
+        form_encode(client_secret)
+    );
+    if let Some(scope) = scope {
+        body.push_str("&scope=");
+        body.push_str(&form_encode(scope));
+    }
+    let response = client
+        .post(token_url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "OAuth token request failed with HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let bytes = response
+        .bytes()
+        .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "OAuth token response is not valid JSON".to_string())?;
+    let token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "OAuth token response missing `access_token`".to_string())?;
+    if token.trim().is_empty() {
+        return Err("OAuth token response has empty `access_token`".to_string());
+    }
+    Ok(token.to_string())
+}
+
+fn form_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
 }
 
 fn failure_result(
@@ -972,5 +1105,13 @@ GET https://x/x
         assert!(!captures.contains_key("second"));
         assert!(!captures.contains_key("third"));
         assert!(known.contains("hdr-abc"));
+    }
+
+    #[test]
+    fn oauth_form_encode_escapes_reserved_bytes() {
+        assert_eq!(
+            form_encode("a b&c=d/%+~-._"),
+            "a+b%26c%3Dd%2F%25%2B~-._"
+        );
     }
 }
