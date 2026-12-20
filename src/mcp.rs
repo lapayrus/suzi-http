@@ -88,6 +88,7 @@ impl ServerHandler for SuziServer {
 fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
     let entries = glob::glob(pattern)
         .map_err(|e| format!("invalid glob pattern `{pattern}`: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| format!("failed to scan paths matching `{pattern}`: {e}"))?;
@@ -95,6 +96,10 @@ fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("http") {
+            continue;
+        }
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(key) {
             continue;
         }
         let display = run::normalize_display_path(&path);
@@ -243,6 +248,17 @@ mod tests {
         assert!(run_requests_impl(&none, dir.clone()).unwrap_err().contains("no .http files match"));
         let bad = RunRequestsArgs { pattern: Some("[".into()), dry_run: None };
         assert!(run_requests_impl(&bad, dir.clone()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_files_deduplicates_symlinked_paths() {
+        let dir = temp_dir("dedupe");
+        fs::write(dir.join("a.http"), "GET https://x/a\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("a.http"), dir.join("link.http")).unwrap();
+        let pattern = format!("{}/**/*.http", dir.display());
+        let files = matching_files(&pattern).unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
