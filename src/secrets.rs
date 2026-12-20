@@ -26,10 +26,6 @@ pub fn env_var_name(name: &str) -> String {
     format!("SUZI_SECRET_{}", name.to_ascii_uppercase())
 }
 
-pub fn env_secret(name: &str) -> Option<String> {
-    env::var(env_var_name(name)).ok()
-}
-
 fn ensure_gitignore(root: &Path) -> Result<(), String> {
     let dir = root.join(STORE_DIR);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;

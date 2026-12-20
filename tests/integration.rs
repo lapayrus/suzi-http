@@ -2355,7 +2355,7 @@ fn directory_symlinked_file_alias_runs_once() {
 }
 
 #[test]
-fn read_only_cwd_dry_run_and_env_secret_resolution() {
+fn read_only_cwd_dry_run_and_environment_secret_resolution() {
     let dir = TestDir::new("readonly");
     dir.write(
         "a.http",
