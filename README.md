@@ -50,6 +50,9 @@ suzi run api.http --replay fixtures
 
 # Persist cookies and OAuth tokens across live runs in a named session
 suzi run api.http --session dev
+
+# Print a shell completion script to stdout (also: zsh, fish, powershell, elvish)
+suzi completions bash
 ```
 
 Example `api.http`:
@@ -86,6 +89,7 @@ suzi secret rm NAME
 suzi session list
 suzi session rm NAME
 suzi skill [--stdout] [--check]
+suzi completions <SHELL>
 suzi mcp
 suzi ui [PATH] [--port <PORT>]
 ```
@@ -111,6 +115,20 @@ suzi ui [PATH] [--port <PORT>]
 - `--record <dir>`: run live requests normally and, after the run, save each completed response (including responses whose assertions or captures failed) as a JSON fixture under `<dir>`, creating the directory if needed. Fixtures are written atomically (temp file + rename); duplicate fixture keys or directory/write errors are config errors (exit 2). With `--dry-run`, no requests are sent and no fixtures are written. Conflicting flags (`--record` with `--replay`) exit `2`.
 - `--replay <dir>`: skip network calls entirely and evaluate saved fixtures from `<dir>`, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. A missing or malformed fixture is a per-request error naming the fixture path (exit `1`); other requests still run unless `--fail-fast` stops the run. Replay skips OAuth token acquisition and evaluates only saved target responses. `--replay` with `--dry-run` or `--record` exits `2`.
 - `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
+- `suzi completions <SHELL>`: prints a completion script for `bash`, `zsh`, `fish`, `powershell`, or `elvish` (exact lowercase) to stdout and exits `0`; a missing or unknown shell is a clap usage error (exit `2`). Never writes files or touches the network. Install snippets:
+
+  ```bash
+  # bash
+  suzi completions bash > ~/.local/share/bash-completion/completions/suzi
+  # or for the current shell only:
+  source <(suzi completions bash)
+
+  # zsh (ensure ~/.zfunc is in your fpath)
+  suzi completions zsh > ~/.zfunc/_suzi
+
+  # fish
+  suzi completions fish > ~/.config/fish/completions/suzi.fish
+  ```
 - Project config (`suzi.toml`): loaded from the working directory by default for runs (also for MCP `run_requests` and UI runs); `--config <path>` overrides it. A missing implicit config is fine; an explicit missing path, unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit 2) before any request or network call. Effective settings precedence: CLI flags > selected environment > `[defaults]` > built-in defaults. Relative `env_file`, `cacert`, `client_cert`, and `client_key` paths in the config resolve from the directory containing the config file; CLI paths and the secret store root stay relative to the working directory. `[secrets] backend` selects `"file"` (default) or `"keyring"`; unknown keys/values are config errors naming the config path. All keys in `[environments.<name>]` except `env_file` are plain `{{name}}` variables (valid identifiers with string values); they are never secrets and never redacted. **Never put secret values in `suzi.toml`** — use `SUZI_SECRET_<NAME>` in an env file, process environment, or `suzi secret set`.
 - `suzi secret set NAME`: stores a secret in the configured backend (file store by default, or the project-scoped OS keyring when `[secrets] backend = "keyring"` in `./suzi.toml`; hidden prompt on a TTY, one line on piped stdin). Only the name is printed; secret values and keyring failures never print values, and failures are config errors (exit 2).
 - `suzi secret list`: prints stored secret names sorted, one per line (names only). Reads only the current project's keyring index when keyring mode is selected.

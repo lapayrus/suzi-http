@@ -13023,3 +13023,41 @@ fn verbose_failed_assertions_stay_visible_and_json_ignores_verbose() {
     assert!(!stdout(&out).contains("Summary:"));
     assert!(!stdout(&out).contains("  status: 200"));
 }
+
+#[test]
+fn completions_generate_scripts_and_usage_errors() {
+    let dir = TestDir::new("completions");
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let out = suzi(dir.path(), &["completions", shell]);
+        assert_eq!(out.status.code(), Some(0), "{shell}: {}", stderr(&out));
+        assert_eq!(stderr(&out), "", "{shell}");
+        let script = stdout(&out);
+        for token in [
+            "suzi", "run", "list", "secret", "session", "skill", "mcp", "ui", "completions",
+        ] {
+            assert!(script.contains(token), "{shell} script missing {token}");
+        }
+        let flags: &[&str] = if shell == "fish" {
+            &["dry-run", "json", "fail-fast", "timeout", "cacert"]
+        } else {
+            &["--dry-run", "--json", "--fail-fast", "--timeout", "--cacert"]
+        };
+        for flag in flags {
+            assert!(script.contains(flag), "{shell} script missing {flag}");
+        }
+    }
+
+    let out = suzi(dir.path(), &["completions"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("<SHELL>"), "stderr was: {err}");
+
+    let out = suzi(dir.path(), &["completions", "tcsh"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("invalid value 'tcsh'"), "stderr was: {err}");
+
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}

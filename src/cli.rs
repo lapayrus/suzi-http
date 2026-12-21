@@ -1,6 +1,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{generate, Shell};
 
 use crate::output::BodyLimit;
 use crate::run::{self, RunOptions};
@@ -107,6 +108,12 @@ pub enum Command {
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    /// Generate shell completion scripts
+    Completions {
+        /// Shell to generate completions for (bash, zsh, fish, powershell, elvish)
+        #[arg(value_enum)]
+        shell: Shell,
     },
     /// Write the embedded agent skill
     Skill {
@@ -246,6 +253,7 @@ pub fn execute(cli: Cli) -> i32 {
             SessionCommand::Rm { name } => session_rm_command(&name),
         },
         Command::Skill { stdout, check } => skill_command(stdout, check),
+        Command::Completions { shell } => completions_command(shell),
         Command::Mcp => crate::mcp::serve(),
         Command::Ui { path, port } => crate::ui::serve(&path, port),
     }
@@ -507,6 +515,12 @@ fn session_rm_command(name: &str) -> i32 {
             2
         }
     }
+}
+
+fn completions_command(shell: Shell) -> i32 {
+    let mut cmd = Cli::command();
+    generate(shell, &mut cmd, "suzi", &mut std::io::stdout());
+    0
 }
 
 fn skill_command(stdout: bool, check: bool) -> i32 {
@@ -786,6 +800,20 @@ mod tests {
         let help = Cli::try_parse_from(["suzi", "ui", "--help"]).unwrap_err();
         assert_eq!(help.exit_code(), 0);
         assert!(help.to_string().contains("--port <PORT>"));
+        for (name, shell) in [
+            ("bash", Shell::Bash),
+            ("zsh", Shell::Zsh),
+            ("fish", Shell::Fish),
+            ("powershell", Shell::PowerShell),
+            ("elvish", Shell::Elvish),
+        ] {
+            let cli = Cli::try_parse_from(["suzi", "completions", name]).unwrap();
+            assert!(matches!(cli.command, Command::Completions { shell: s } if s == shell));
+        }
+        let err = Cli::try_parse_from(["suzi", "completions"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "completions", "tcsh"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
     }
 
     #[test]
