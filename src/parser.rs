@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use regex::Regex;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestFile {
     pub path: String,
@@ -70,7 +72,12 @@ pub struct Assertion {
 pub enum AssertTarget {
     Status { op: EqOp, code: u16 },
     Jsonpath { expr: String, op: JsonOp, literal: String },
+    JsonpathMatches { expr: String, regex: AssertRegex },
     Header { name: String, op: JsonOp, literal: String },
+    HeaderMatches { name: String, regex: AssertRegex },
+    BodyContains { literal: String },
+    BodyMatches { regex: AssertRegex },
+    Duration { op: DurationOp, ms: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +91,43 @@ pub enum JsonOp {
     Eq,
     Ne,
     Contains,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssertRegex {
+    pattern: String,
+    regex: Regex,
+}
+
+impl AssertRegex {
+    fn compile(pattern: &str) -> Result<Self, regex::Error> {
+        Ok(Self {
+            pattern: pattern.to_string(),
+            regex: Regex::new(pattern)?,
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+}
+
+impl PartialEq for AssertRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -428,8 +472,7 @@ fn parse_directive(
             }
         }
         "assert" => {
-            let assertion = parse_assert(rest)
-                .ok_or_else(|| (line_no, format!("malformed @assert directive: `{}`", rest)))?;
+            let assertion = parse_assert(rest).map_err(|message| (line_no, message))?;
             directives.assertions.push(assertion);
         }
         "capture" => {
@@ -543,74 +586,133 @@ fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
     Some(OAuthDirective { token_url, grant })
 }
 
-fn parse_assert(rest: &str) -> Option<Assertion> {
+fn parse_assert(rest: &str) -> Result<Assertion, String> {
     let expr = rest.trim();
+    let malformed = || format!("malformed @assert directive: `{}`", expr);
     if expr.is_empty() {
-        return None;
+        return Err(malformed());
     }
+    let compile = |pattern: &str| -> Result<AssertRegex, String> {
+        AssertRegex::compile(pattern).map_err(|err| {
+            format!("invalid regex in @assert directive: `{pattern}`: {err}")
+        })
+    };
     let target = if let Some(status_rest) = expr.strip_prefix("status") {
         if !status_rest.starts_with(char::is_whitespace) {
-            return None;
+            return Err(malformed());
         }
         let tokens: Vec<&str> = status_rest.split_whitespace().collect();
         if tokens.len() != 2 {
-            return None;
+            return Err(malformed());
         }
         let op = match tokens[0] {
             "==" => EqOp::Eq,
             "!=" => EqOp::Ne,
-            _ => return None,
+            _ => return Err(malformed()),
         };
-        let code: u16 = tokens[1].parse().ok()?;
+        let code: u16 = tokens[1].parse().map_err(|_| malformed())?;
         AssertTarget::Status { op, code }
+    } else if let Some(duration_rest) = expr.strip_prefix("duration") {
+        if !duration_rest.starts_with(char::is_whitespace) {
+            return Err(malformed());
+        }
+        let tokens: Vec<&str> = duration_rest.split_whitespace().collect();
+        if tokens.len() != 2 {
+            return Err(malformed());
+        }
+        let op = match tokens[0] {
+            "<" => DurationOp::Lt,
+            "<=" => DurationOp::Le,
+            ">" => DurationOp::Gt,
+            ">=" => DurationOp::Ge,
+            _ => return Err(malformed()),
+        };
+        if !tokens[1].bytes().all(|b| b.is_ascii_digit()) {
+            return Err(malformed());
+        }
+        let ms: u64 = tokens[1].parse().map_err(|_| malformed())?;
+        AssertTarget::Duration { op, ms }
+    } else if let Some(body_rest) = expr.strip_prefix("body") {
+        if !body_rest.starts_with(char::is_whitespace) {
+            return Err(malformed());
+        }
+        let body_rest = body_rest.trim_start();
+        let (op_token, arg_rest) = split_first_token(body_rest).ok_or_else(malformed)?;
+        let arg = arg_rest.trim();
+        if arg.is_empty() {
+            return Err(malformed());
+        }
+        match op_token {
+            "contains" => AssertTarget::BodyContains {
+                literal: strip_one_pair_of_quotes(arg).to_string(),
+            },
+            "matches" => AssertTarget::BodyMatches { regex: compile(arg)? },
+            _ => return Err(malformed()),
+        }
     } else if let Some(json_rest) = expr.strip_prefix("jsonpath") {
         if !json_rest.starts_with(char::is_whitespace) {
-            return None;
+            return Err(malformed());
         }
         let json_rest = json_rest.trim_start();
-        let (path_expr, after_expr) = split_first_token(json_rest)?;
+        let (path_expr, after_expr) = split_first_token(json_rest).ok_or_else(malformed)?;
         if path_expr.is_empty() {
-            return None;
+            return Err(malformed());
         }
         let after_expr = after_expr.trim_start();
-        let (op_token, literal_rest) = split_first_token(after_expr)?;
-        let op = parse_op(op_token)?;
+        let (op_token, literal_rest) =
+            split_first_token(after_expr).ok_or_else(malformed)?;
         let literal_raw = literal_rest.trim();
         if literal_raw.is_empty() {
-            return None;
+            return Err(malformed());
         }
-        let literal = strip_one_pair_of_quotes(literal_raw).to_string();
-        AssertTarget::Jsonpath {
-            expr: path_expr.to_string(),
-            op,
-            literal,
+        if op_token == "matches" {
+            AssertTarget::JsonpathMatches {
+                expr: path_expr.to_string(),
+                regex: compile(literal_raw)?,
+            }
+        } else {
+            let op = parse_op(op_token).ok_or_else(malformed)?;
+            let literal = strip_one_pair_of_quotes(literal_raw).to_string();
+            AssertTarget::Jsonpath {
+                expr: path_expr.to_string(),
+                op,
+                literal,
+            }
         }
     } else if let Some(header_rest) = expr.strip_prefix("header") {
         if !header_rest.starts_with(char::is_whitespace) {
-            return None;
+            return Err(malformed());
         }
         let header_rest = header_rest.trim_start();
-        let (name, after_name) = split_first_token(header_rest)?;
+        let (name, after_name) = split_first_token(header_rest).ok_or_else(malformed)?;
         if !is_valid_header_name(name) {
-            return None;
+            return Err(malformed());
         }
         let after_name = after_name.trim_start();
-        let (op_token, literal_rest) = split_first_token(after_name)?;
-        let op = parse_op(op_token)?;
+        let (op_token, literal_rest) =
+            split_first_token(after_name).ok_or_else(malformed)?;
         let literal_raw = literal_rest.trim();
         if literal_raw.is_empty() {
-            return None;
+            return Err(malformed());
         }
-        let literal = strip_one_pair_of_quotes(literal_raw).to_string();
-        AssertTarget::Header {
-            name: name.to_string(),
-            op,
-            literal,
+        if op_token == "matches" {
+            AssertTarget::HeaderMatches {
+                name: name.to_string(),
+                regex: compile(literal_raw)?,
+            }
+        } else {
+            let op = parse_op(op_token).ok_or_else(malformed)?;
+            let literal = strip_one_pair_of_quotes(literal_raw).to_string();
+            AssertTarget::Header {
+                name: name.to_string(),
+                op,
+                literal,
+            }
         }
     } else {
-        return None;
+        return Err(malformed());
     };
-    Some(Assertion {
+    Ok(Assertion {
         expr: expr.to_string(),
         target,
     })
@@ -870,6 +972,109 @@ GET https://x
                 },
             ]
         );
+    }
+
+    #[test]
+    fn body_duration_and_matches_assertions_parse() {
+        let src = r#"# @assert body contains "hello world"
+# @assert body contains plain text
+# @assert body matches ^ok\s+$
+# @assert jsonpath $.id matches ^u[0-9]+$
+# @assert header X-Token matches (?i)tok
+# @assert duration < 50
+# @assert duration <= 0
+# @assert duration > 10
+# @assert duration >= 20
+GET https://x
+"#;
+        let file = parse_str("asserts.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        assert_eq!(d.assertions.len(), 9);
+        assert_eq!(d.assertions[0].expr, "body contains \"hello world\"");
+        assert!(matches!(
+            &d.assertions[0].target,
+            AssertTarget::BodyContains { literal } if literal == "hello world"
+        ));
+        assert!(matches!(
+            &d.assertions[1].target,
+            AssertTarget::BodyContains { literal } if literal == "plain text"
+        ));
+        assert_eq!(d.assertions[2].expr, r"body matches ^ok\s+$");
+        assert!(matches!(
+            &d.assertions[2].target,
+            AssertTarget::BodyMatches { regex } if regex.pattern() == r"^ok\s+$"
+        ));
+        assert!(matches!(
+            &d.assertions[3].target,
+            AssertTarget::JsonpathMatches { expr, regex }
+                if expr == "$.id" && regex.pattern() == "^u[0-9]+$"
+        ));
+        assert!(matches!(
+            &d.assertions[4].target,
+            AssertTarget::HeaderMatches { name, regex }
+                if name == "X-Token" && regex.pattern() == "(?i)tok"
+        ));
+        assert!(matches!(
+            d.assertions[5].target,
+            AssertTarget::Duration { op: DurationOp::Lt, ms: 50 }
+        ));
+        assert!(matches!(
+            d.assertions[6].target,
+            AssertTarget::Duration { op: DurationOp::Le, ms: 0 }
+        ));
+        assert!(matches!(
+            d.assertions[7].target,
+            AssertTarget::Duration { op: DurationOp::Gt, ms: 10 }
+        ));
+        assert!(matches!(
+            d.assertions[8].target,
+            AssertTarget::Duration { op: DurationOp::Ge, ms: 20 }
+        ));
+    }
+
+    #[test]
+    fn malformed_body_and_duration_assertions_report_line() {
+        let cases = [
+            "# @assert body\nGET https://x\n",
+            "# @assert body contains\nGET https://x\n",
+            "# @assert body matches\nGET https://x\n",
+            "# @assert body nope x\nGET https://x\n",
+            "# @assert bodyguard contains x\nGET https://x\n",
+            "# @assert duration\nGET https://x\n",
+            "# @assert duration <\nGET https://x\n",
+            "# @assert duration < -1\nGET https://x\n",
+            "# @assert duration < +1\nGET https://x\n",
+            "# @assert duration <= 1.5\nGET https://x\n",
+            "# @assert duration = 5\nGET https://x\n",
+            "# @assert duration < 5 extra\nGET https://x\n",
+            "# @assert duration < 999999999999999999999999999999\nGET https://x\n",
+        ];
+        for src in cases {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, 1, "{src}: {err}");
+            assert!(
+                err.to_string().starts_with("bad.http:1: malformed @assert directive"),
+                "{src}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_regex_assertions_report_line() {
+        for directive in [
+            "# @assert body matches (",
+            "# @assert jsonpath $.x matches [",
+            "# @assert header X-Token matches *",
+        ] {
+            let src = format!("# comment\n{directive}\nGET https://x\n");
+            let err = parse_str("bad.http", &src).unwrap_err();
+            assert_eq!(err.line, 2, "{directive}: {err}");
+            assert!(
+                err.to_string()
+                    .starts_with("bad.http:2: invalid regex in @assert directive"),
+                "{directive}: {err}"
+            );
+        }
     }
 
     #[test]

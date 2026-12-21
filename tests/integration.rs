@@ -1179,6 +1179,250 @@ fn jsonpath_missing_and_not_json_fail_without_error() {
 }
 
 #[test]
+fn body_and_regex_assertions_pass_and_fail() {
+    let dir = TestDir::new("newasserts");
+    let server = TestServer::start();
+    dir.write(
+        "pass.http",
+        &format!(
+            "\
+# @name regex-pass
+# @assert body contains \"hdr-token-4c1e\"
+# @assert body contains dup
+# @assert body matches \"dup\":\"one, two\"
+# @assert jsonpath $.dup matches ^one, two$
+# @assert header X-Dup matches ^one, two$
+# @assert header x-token matches ^hdr-token-[0-9a-f]+$
+# @assert duration >= 0
+# @assert duration <= 60000
+GET {}/header-echo
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "pass.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(value["results"][0]["status"], 200);
+    assert!(value["results"][0]["error"].is_null());
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 8);
+    assert!(assertions.iter().all(|a| a["passed"] == true), "{value}");
+    for assertion in &assertions[..6] {
+        assert_eq!(assertion["actual"], "match", "{value}");
+    }
+    let duration = value["results"][0]["duration_ms"].as_u64().unwrap();
+    assert_eq!(assertions[6]["actual"], format!("{duration}ms"));
+    assert_eq!(assertions[7]["actual"], format!("{duration}ms"));
+
+    dir.write(
+        "fail.http",
+        &format!(
+            "\
+# @name regex-fail
+# @assert body contains absent-body-marker
+# @assert body matches ^absent-regex$
+# @assert jsonpath $.dup matches ^nope$
+# @assert header X-Dup matches ^nope$
+# @assert jsonpath $.missing matches .
+# @assert header X-Missing matches .
+# @assert duration < 0
+GET {}/header-echo
+",
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "fail.http", "--json", "--junit", "report.xml"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(value["results"][0]["status"], 200);
+    assert!(value["results"][0]["error"].is_null());
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 7);
+    assert!(assertions.iter().all(|a| a["passed"] == false), "{value}");
+    for assertion in &assertions[..4] {
+        assert_eq!(assertion["actual"], "no match", "{value}");
+    }
+    assert_eq!(assertions[4]["actual"], "<missing>");
+    assert_eq!(assertions[5]["actual"], "<missing>");
+    let duration = value["results"][0]["duration_ms"].as_u64().unwrap();
+    let duration_actual = format!("{duration}ms");
+    assert_eq!(assertions[6]["actual"], duration_actual);
+
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(xml.contains("<failure message="), "{xml}");
+    assert!(
+        xml.contains("assertion failed: body contains absent-body-marker (actual: no match)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("assertion failed: body matches ^absent-regex$ (actual: no match)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("assertion failed: header X-Dup matches ^nope$ (actual: no match)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(&format!(
+            "assertion failed: duration &lt; 0 (actual: {duration_actual})"
+        )),
+        "{xml}"
+    );
+
+    let human = suzi(dir.path(), &["run", "fail.http"]);
+    assert_eq!(human.status.code(), Some(1), "stderr: {}", stderr(&human));
+    let human_text = stdout(&human);
+    assert_eq!(human_text.matches("(actual: no match)").count(), 4, "{human_text}");
+    assert_eq!(human_text.matches("(actual: <missing>)").count(), 2, "{human_text}");
+    assert!(
+        human_text
+            .lines()
+            .any(|line| line.trim_start().starts_with("duration < 0 (actual: ")
+                && line.ends_with("ms)")),
+        "{human_text}"
+    );
+    assert!(human_text.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{human_text}");
+
+    dir.write(
+        "notjson.http",
+        &format!(
+            "\
+# @assert jsonpath $.x matches .
+# @assert body contains \"not json\"
+# @assert body matches ^not\\s+json$
+GET {}/notjson
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "notjson.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert!(value["results"][0]["error"].is_null());
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions[0]["passed"], false);
+    assert_eq!(assertions[0]["actual"], "not JSON");
+    assert_eq!(assertions[1]["passed"], true);
+    assert_eq!(assertions[1]["actual"], "match");
+    assert_eq!(assertions[2]["passed"], true);
+    assert_eq!(assertions[2]["actual"], "match");
+}
+
+#[test]
+fn invalid_regex_and_duration_directives_are_parse_errors_with_line() {
+    let dir = TestDir::new("newassertparse");
+    let server = TestServer::start();
+    let cases = [
+        ("# @assert body matches (", "invalid regex"),
+        ("# @assert jsonpath $.x matches [", "invalid regex"),
+        ("# @assert header X-Token matches *", "invalid regex"),
+        ("# @assert duration < -1", "malformed @assert"),
+        ("# @assert duration ~ 5", "malformed @assert"),
+        ("# @assert duration <= 1.5", "malformed @assert"),
+        ("# @assert body matches", "malformed @assert"),
+    ];
+    for (i, (directive, expected)) in cases.iter().enumerate() {
+        let file = format!("bad{i}.http");
+        dir.write(
+            &file,
+            &format!("# comment\n{directive}\nGET {}/status/200\n", server.base()),
+        );
+        let out = suzi(dir.path(), &["run", &file]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{directive}: stderr: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "", "{directive}");
+        let err = stderr(&out);
+        assert!(err.contains(&format!("{file}:2:")), "{directive}: {err}");
+        assert!(err.contains(expected), "{directive}: {err}");
+        assert_eq!(server.request_count(), 0, "no sends for {directive}");
+    }
+}
+
+#[test]
+fn new_assertion_failures_redact_and_junit_escape() {
+    let dir = TestDir::new("newassertredact");
+    let server = TestServer::start();
+    let secret = "assert-secret-4b2c";
+    dir.write(
+        "redact.http",
+        &format!(
+            "\
+# @name redact
+# @assert body contains absent-body-marker
+# @assert body matches ^absent<&>$
+# @assert header X-Echo-Target matches ^absent<&>$
+# @assert header X-Echo-Custom matches ^absent<&>$
+GET {}/redact-echo?token={{{{secret:it_assert}}}}
+X-Custom: <custom&secret>
+",
+            server.base()
+        ),
+    );
+    let env = [("SUZI_SECRET_IT_ASSERT", secret)];
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "redact.http", "--json", "--junit", "report.xml"],
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let stdout_text = stdout(&out);
+    let stderr_text = stderr(&out);
+    assert!(!stdout_text.contains(secret), "secret leaked: {stdout_text}");
+    assert!(!stderr_text.contains(secret));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["status"], 200);
+    assert!(value["results"][0]["error"].is_null());
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 4);
+    for assertion in assertions {
+        assert_eq!(assertion["passed"], false, "{value}");
+        assert_eq!(assertion["actual"], "no match", "{value}");
+    }
+    assert!(value["results"][0]["response"]["headers"]["x-echo-target"]
+        .as_str()
+        .unwrap()
+        .contains("***"));
+
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(!xml.contains(secret), "junit leaked secret: {xml}");
+    assert!(
+        xml.contains("assertion failed: body matches ^absent&lt;&amp;&gt;$ (actual: no match)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "assertion failed: header X-Echo-Target matches ^absent&lt;&amp;&gt;$ (actual: no match)"
+        ),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "assertion failed: header X-Echo-Custom matches ^absent&lt;&amp;&gt;$ (actual: no match)"
+        ),
+        "{xml}"
+    );
+
+    let human = suzi_with_env(dir.path(), &["run", "redact.http"], &env);
+    assert_eq!(human.status.code(), Some(1), "stderr: {}", stderr(&human));
+    let human_stdout = stdout(&human);
+    let human_stderr = stderr(&human);
+    assert!(!human_stdout.contains(secret), "human leaked secret: {human_stdout}");
+    assert!(!human_stderr.contains(secret));
+    assert_eq!(human_stdout.matches("(actual: no match)").count(), 4, "{human_stdout}");
+    assert!(human_stdout.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{human_stdout}");
+}
+
+#[test]
 fn capture_chain_and_redaction_everywhere() {
     let dir = TestDir::new("capture");
     let server = TestServer::start();
