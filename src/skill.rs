@@ -68,6 +68,7 @@ mod tests {
             "suzi secret set",
             "suzi secret rm",
             "suzi ui",
+            "suzi install",
             "SUZI_SECRET_",
             "{{secret:",
             "@capture",

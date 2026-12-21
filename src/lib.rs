@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod install;
 pub mod mcp;
 pub mod output;
 pub mod parser;

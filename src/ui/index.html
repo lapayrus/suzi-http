@@ -3,53 +3,663 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>suzi</title>
+<meta name="color-scheme" content="light dark">
+<title>suzi · HTTP requests as code</title>
 <style>
-  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-  body { margin: 0; padding: 24px; line-height: 1.45; }
-  h1 { margin: 0 0 4px; font-size: 1.5rem; }
-  h2 { margin: 20px 0 8px; font-size: 1.05rem; }
-  p { margin: 0 0 16px; }
-  label { margin-right: 6px; }
-  input, select, button { font: inherit; padding: 5px 10px; margin-right: 8px; }
-  input { min-width: 18rem; }
-  button { cursor: pointer; }
-  button:disabled { cursor: wait; opacity: 0.6; }
-  .controls { margin-bottom: 10px; }
-  #status { margin-left: 4px; opacity: 0.8; }
-  table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #8886; vertical-align: top; }
-  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  pre { padding: 12px; overflow: auto; max-height: 70vh; border: 1px solid #8886; white-space: pre-wrap; word-break: break-word; }
-  .empty { opacity: 0.75; font-style: italic; }
+  :root {
+    color-scheme: light dark;
+    --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+    --bg: #f4f2ed;
+    --surface: #fffdf9;
+    --surface-2: #eeeae1;
+    --ink: #161b18;
+    --muted: #58625c;
+    --line: #d8d2c5;
+    --line-strong: #b9b2a3;
+    --accent: #086a4f;
+    --accent-hover: #06563f;
+    --accent-ink: #ffffff;
+    --accent-soft: #dff2e9;
+    --glow: rgb(8 106 79 / 0.09);
+    --code-bg: #101714;
+    --code-ink: #d7e7df;
+    --code-muted: #8ba297;
+    --code-line: #23322b;
+    --post-bg: #f4e8cd;
+    --post-ink: #6e4602;
+    --put-bg: #e2eaf6;
+    --put-ink: #254876;
+    --del-bg: #f6dfdb;
+    --del-ink: #882b21;
+    --patch-bg: #e9e2f6;
+    --patch-ink: #4a317b;
+    --radius: 14px;
+    --shadow: 0 1px 2px rgb(22 27 24 / 0.04), 0 16px 38px -24px rgb(22 27 24 / 0.24);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #070d0c;
+      --surface: #0d1614;
+      --surface-2: #13201d;
+      --ink: #e8f2ee;
+      --muted: #93a79e;
+      --line: #1e2d28;
+      --line-strong: #2e433c;
+      --accent: #64e1b3;
+      --accent-hover: #7febc3;
+      --accent-ink: #03120d;
+      --accent-soft: #113128;
+      --glow: rgb(100 225 179 / 0.10);
+      --code-bg: #060b0a;
+      --code-ink: #d8e9e1;
+      --code-muted: #82988f;
+      --code-line: #1b2a24;
+      --post-bg: #2f2510;
+      --post-ink: #f0c57d;
+      --put-bg: #142434;
+      --put-ink: #a3cbff;
+      --del-bg: #321b17;
+      --del-ink: #ff9f92;
+      --patch-bg: #221b34;
+      --patch-ink: #cfbcff;
+      --shadow: 0 1px 2px rgb(0 0 0 / 0.35), 0 20px 44px -24px rgb(0 0 0 / 0.7);
+    }
+  }
+  body, .shell, .controls, input, select, button, pre, table {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    background: radial-gradient(860px 420px at 88% -10%, var(--glow), transparent 68%), var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .skip-link {
+    position: absolute;
+    left: 16px;
+    top: -48px;
+    z-index: 10;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    text-decoration: none;
+    font-weight: 650;
+  }
+  .skip-link:focus {
+    top: 16px;
+  }
+  .shell {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 28px 24px 48px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 42px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+  }
+  .wordmark {
+    font-size: 1.14rem;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+  }
+  .local-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    white-space: nowrap;
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .hero {
+    max-width: 760px;
+    margin-bottom: 28px;
+  }
+  .eyebrow {
+    margin: 0;
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 650;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  h1 {
+    margin: 10px 0 12px;
+    font-size: clamp(2.05rem, 4.4vw, 3.05rem);
+    line-height: 1.06;
+    letter-spacing: -0.035em;
+    font-weight: 760;
+  }
+  h1 span {
+    color: var(--accent);
+  }
+  .lede {
+    margin: 0;
+    max-width: 62ch;
+    color: var(--muted);
+    font-size: 1.02rem;
+    line-height: 1.55;
+  }
+  .lede code {
+    padding: 2px 5px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+  }
+  .card {
+    margin-bottom: 18px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+  .controls {
+    display: grid;
+    grid-template-columns: minmax(130px, 0.75fr) minmax(220px, 1.65fr) minmax(130px, 0.75fr) auto;
+    grid-template-areas:
+      "env search tag actions"
+      "status status status status";
+    gap: 12px 14px;
+    align-items: end;
+    padding: 16px;
+  }
+  .field-env { grid-area: env; }
+  .field-search { grid-area: search; }
+  .field-tag { grid-area: tag; }
+  .actions { grid-area: actions; }
+  .status-row { grid-area: status; min-height: 18px; }
+  label {
+    display: block;
+    margin-bottom: 6px;
+    color: var(--muted);
+    font-size: 0.7rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  input, select {
+    width: 100%;
+    min-height: 42px;
+    padding: 0 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.92rem;
+  }
+  input::placeholder {
+    color: var(--muted);
+    opacity: 0.85;
+  }
+  input:hover, select:hover {
+    border-color: var(--muted);
+  }
+  input:focus-visible, select:focus-visible, button:focus-visible, pre:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .actions {
+    display: flex;
+    gap: 8px;
+  }
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 42px;
+    padding: 0 18px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    font: inherit;
+    font-size: 0.9rem;
+    font-weight: 650;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease;
+  }
+  .button:not(:disabled):active {
+    transform: translateY(1px);
+  }
+  .button.primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+  .button.primary:not(:disabled):hover {
+    border-color: var(--accent-hover);
+    background: var(--accent-hover);
+  }
+  .button.ghost {
+    border-color: var(--line-strong);
+    background: transparent;
+    color: var(--ink);
+  }
+  .button.ghost:not(:disabled):hover {
+    background: var(--surface-2);
+  }
+  .button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .button.small {
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 0.76rem;
+  }
+  #status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+  #status:not(:empty)::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 17px 20px 11px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 0.95rem;
+    letter-spacing: -0.01em;
+    font-weight: 700;
+  }
+  .count, .hint {
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+  .count {
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-2);
+  }
+  .requests {
+    overflow-x: auto;
+    padding: 0 8px 8px;
+  }
+  table {
+    width: 100%;
+    min-width: 800px;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+  }
+  th {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 0.69rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-align: left;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  td {
+    padding: 13px 12px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
+    color: var(--ink);
+  }
+  tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  tbody tr {
+    transition: background-color 0.1s ease;
+  }
+  tbody tr:hover {
+    background: var(--surface-2);
+  }
+  .method {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 62px;
+    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+  .method-get {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .method-post {
+    background: var(--post-bg);
+    color: var(--post-ink);
+  }
+  .method-put {
+    background: var(--put-bg);
+    color: var(--put-ink);
+  }
+  .method-delete {
+    background: var(--del-bg);
+    color: var(--del-ink);
+  }
+  .method-patch {
+    background: var(--patch-bg);
+    color: var(--patch-ink);
+  }
+  .name {
+    font-weight: 600;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+  }
+  .url {
+    max-width: 300px;
+    overflow-wrap: anywhere;
+  }
+  .file {
+    color: var(--muted);
+  }
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .tag {
+    padding: 2px 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+  }
+  .none {
+    color: var(--muted);
+  }
+  .col-actions {
+    text-align: right;
+  }
+  .row-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  #requests .empty {
+    margin: 0;
+    padding: 28px 14px 32px;
+    color: var(--muted);
+    font-size: 0.9rem;
+    text-align: center;
+  }
+  .result-card pre {
+    min-height: 180px;
+    max-height: 60vh;
+    margin: 0 16px 16px;
+    padding: 16px 18px;
+    overflow: auto;
+    border: 1px solid var(--code-line);
+    border-radius: 10px;
+    background: var(--code-bg);
+    color: var(--code-ink);
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    tab-size: 2;
+  }
+  .result-card pre.placeholder {
+    color: var(--code-muted);
+  }
+  .footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px 18px;
+    margin-top: 34px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 0.74rem;
+  }
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--ink);
+  }
+  @media (max-width: 760px) {
+    .shell {
+      padding: 20px 16px 36px;
+    }
+    .requests {
+      overflow-x: visible;
+      padding: 0 12px 12px;
+    }
+    table {
+      display: block;
+      min-width: 0;
+    }
+    thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    tbody, tr, td {
+      display: block;
+      width: auto;
+    }
+    tbody tr {
+      margin-bottom: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--bg);
+    }
+    tbody tr:last-child {
+      margin-bottom: 0;
+    }
+    td {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 4px 0;
+      border: 0;
+      text-align: right;
+    }
+    td::before {
+      content: attr(data-label);
+      flex: 0 0 auto;
+      color: var(--muted);
+      font-size: 0.66rem;
+      font-weight: 650;
+      letter-spacing: 0.08em;
+      text-align: left;
+      text-transform: uppercase;
+    }
+    td.col-actions {
+      padding-top: 8px;
+    }
+    td.col-actions::before {
+      display: none;
+    }
+    .row-actions {
+      justify-content: flex-end;
+    }
+    .url {
+      max-width: 78%;
+    }
+    .tags {
+      justify-content: flex-end;
+    }
+    .topbar {
+      margin-bottom: 30px;
+    }
+    .controls {
+      grid-template-columns: 1fr 1fr;
+      grid-template-areas:
+        "search search"
+        "env tag"
+        "actions actions"
+        "status status";
+    }
+    .actions .button {
+      flex: 1;
+    }
+    .hero {
+      margin-bottom: 22px;
+    }
+    .card-head {
+      padding: 15px 16px 10px;
+    }
+    .result-card pre {
+      margin: 0 12px 12px;
+      padding: 14px;
+    }
+  }
+  @media (max-width: 480px) {
+    .local-badge {
+      display: none;
+    }
+    .controls {
+      grid-template-columns: 1fr;
+      grid-template-areas:
+        "search"
+        "env"
+        "tag"
+        "actions"
+        "status";
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .button, tbody tr {
+      transition: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .card, input, select, button, pre, .method, .tag, .count, .local-badge {
+      border: 1px solid CanvasText;
+    }
+  }
 </style>
 </head>
 <body>
-<h1>suzi</h1>
-<p>Requests under the configured path. Dry-run resolves variables without sending HTTP; Run sends real requests.</p>
-<div class="controls">
-  <label for="environment">Environment</label>
-  <select id="environment">
-    <option value="">Default</option>
-  </select>
+<a class="skip-link" href="#main">Skip to requests</a>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">&gt;_</span>
+      <span class="wordmark">suzi</span>
+    </div>
+    <span class="local-badge"><span class="dot" aria-hidden="true"></span>127.0.0.1 · local only</span>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="page-title">
+      <p class="eyebrow">HTTP requests as code</p>
+      <h1 id="page-title">Run <span>API requests</span> safely, right from your repo.</h1>
+      <p class="lede">Browse <code>.http</code> files, filter by name or tag, and run them with secrets redacted from output.</p>
+    </section>
+    <section class="card controls" aria-label="Run controls">
+      <div class="field field-env">
+        <label for="environment">Environment</label>
+        <select id="environment">
+          <option value="">Default</option>
+        </select>
+      </div>
+      <div class="field field-search">
+        <label for="filter-text">Filter</label>
+        <input id="filter-text" type="search" placeholder="Method, name, URL, file, or tag" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field field-tag">
+        <label for="filter-tag">Tag</label>
+        <select id="filter-tag">
+          <option value="">All tags</option>
+        </select>
+      </div>
+      <div class="actions">
+        <button id="dry-run" class="button ghost" type="button" disabled>Dry-run</button>
+        <button id="run" class="button primary" type="button" disabled>Run</button>
+      </div>
+      <div class="status-row">
+        <span id="status" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+    <section class="card list-card" aria-labelledby="requests-heading">
+      <div class="card-head">
+        <h2 id="requests-heading">Requests</h2>
+        <span id="request-count" class="count">0 requests</span>
+      </div>
+      <div id="requests"></div>
+    </section>
+    <section class="card result-card" aria-labelledby="result-heading">
+      <div class="card-head">
+        <h2 id="result-heading">Result</h2>
+        <span class="hint">JSON · redacted</span>
+      </div>
+      <pre id="result" class="placeholder" tabindex="0" aria-label="Run result">Run or dry-run requests to see JSON output here.</pre>
+    </section>
+  </main>
+  <footer class="footer">
+    <span>Loopback only · no account · no cloud</span>
+    <span class="mono">suzi ui</span>
+  </footer>
 </div>
-<div class="controls">
-  <label for="filter-text">Filter</label>
-  <input id="filter-text" type="search" placeholder="Filter by method, name, URL, file, or tag">
-  <label for="filter-tag">Tag</label>
-  <select id="filter-tag">
-    <option value="">All tags</option>
-  </select>
-</div>
-<div>
-  <button id="dry-run" type="button">Dry-run</button>
-  <button id="run" type="button">Run</button>
-  <span id="status" role="status" aria-live="polite"></span>
-</div>
-<h2>Requests</h2>
-<div id="requests"></div>
-<h2>Result</h2>
-<pre id="result"></pre>
 <script>
 (function () {
   "use strict";
@@ -61,6 +671,7 @@
   var filterText = document.getElementById("filter-text");
   var filterTag = document.getElementById("filter-tag");
   var environmentSelect = document.getElementById("environment");
+  var countEl = document.getElementById("request-count");
   var allRequests = [];
   var busy = false;
 
@@ -149,6 +760,16 @@
     }
   }
 
+  function setCount(shown, total) {
+    if (total === 0) {
+      countEl.textContent = "0 requests";
+    } else if (shown === total) {
+      countEl.textContent = total === 1 ? "1 request" : total + " requests";
+    } else {
+      countEl.textContent = shown + " of " + total + " requests";
+    }
+  }
+
   function renderRequests() {
     clear(requestsEl);
     if (allRequests.length === 0) {
@@ -156,6 +777,7 @@
       empty.className = "empty";
       empty.textContent = "No requests found.";
       requestsEl.appendChild(empty);
+      setCount(0, 0);
       updateMainButtons();
       return;
     }
@@ -165,6 +787,7 @@
       none.className = "empty";
       none.textContent = "No matching requests.";
       requestsEl.appendChild(none);
+      setCount(0, allRequests.length);
       updateMainButtons();
       return;
     }
@@ -172,21 +795,64 @@
     var head = document.createElement("thead");
     var headRow = document.createElement("tr");
     ["Method", "Name", "Tags", "URL", "File", "Actions"].forEach(function (label) {
-      headRow.appendChild(cell("th", label));
+      var th = cell("th", label);
+      th.scope = "col";
+      if (label === "Actions") {
+        th.className = "col-actions";
+      }
+      headRow.appendChild(th);
     });
     head.appendChild(headRow);
     table.appendChild(head);
     var body = document.createElement("tbody");
     items.forEach(function (item) {
       var row = document.createElement("tr");
-      row.appendChild(cell("td", item.method));
-      row.appendChild(cell("td", item.name));
-      row.appendChild(cell("td", tagsOf(item).join(", ")));
-      row.appendChild(cell("td", item.url));
-      row.appendChild(cell("td", item.file));
+      var methodCell = document.createElement("td");
+      methodCell.setAttribute("data-label", "Method");
+      var methodValue = item.method == null ? "" : String(item.method);
+      var methodBadge = document.createElement("span");
+      var methodKey = methodValue.toLowerCase().replace(/[^a-z]/g, "");
+      methodBadge.className = "method method-" + (methodKey || "other");
+      methodBadge.textContent = methodValue;
+      methodCell.appendChild(methodBadge);
+      row.appendChild(methodCell);
+      var nameCell = cell("td", item.name);
+      nameCell.className = "name";
+      nameCell.setAttribute("data-label", "Name");
+      row.appendChild(nameCell);
+      var tagsCell = document.createElement("td");
+      tagsCell.setAttribute("data-label", "Tags");
+      var tags = tagsOf(item);
+      if (tags.length === 0) {
+        var noneTag = cell("span", "—");
+        noneTag.className = "none";
+        tagsCell.appendChild(noneTag);
+      } else {
+        var tagWrap = document.createElement("div");
+        tagWrap.className = "tags";
+        tags.forEach(function (tag) {
+          var tagEl = cell("span", tag);
+          tagEl.className = "tag";
+          tagWrap.appendChild(tagEl);
+        });
+        tagsCell.appendChild(tagWrap);
+      }
+      row.appendChild(tagsCell);
+      var urlCell = cell("td", item.url);
+      urlCell.className = "mono url";
+      urlCell.setAttribute("data-label", "URL");
+      row.appendChild(urlCell);
+      var fileCell = cell("td", item.file);
+      fileCell.className = "mono file";
+      fileCell.setAttribute("data-label", "File");
+      row.appendChild(fileCell);
       var actions = document.createElement("td");
+      actions.className = "col-actions";
+      var rowActions = document.createElement("div");
+      rowActions.className = "row-actions";
       var dryButton = document.createElement("button");
       dryButton.type = "button";
+      dryButton.className = "button ghost small";
       dryButton.textContent = "Dry-run";
       dryButton.setAttribute("aria-label", "Dry-run " + item.name);
       dryButton.disabled = busy;
@@ -195,19 +861,22 @@
       });
       var runButtonForRow = document.createElement("button");
       runButtonForRow.type = "button";
+      runButtonForRow.className = "button primary small";
       runButtonForRow.textContent = "Run";
       runButtonForRow.setAttribute("aria-label", "Run " + item.name);
       runButtonForRow.disabled = busy;
       runButtonForRow.addEventListener("click", function () {
         runSingleRequest(item, false);
       });
-      actions.appendChild(dryButton);
-      actions.appendChild(runButtonForRow);
+      rowActions.appendChild(dryButton);
+      rowActions.appendChild(runButtonForRow);
+      actions.appendChild(rowActions);
       row.appendChild(actions);
       body.appendChild(row);
     });
     table.appendChild(body);
     requestsEl.appendChild(table);
+    setCount(items.length, allRequests.length);
     updateMainButtons();
   }
 
@@ -265,6 +934,7 @@
       message.className = "empty";
       message.textContent = "Could not load requests: " + err.message;
       requestsEl.appendChild(message);
+      setCount(0, 0);
       updateMainButtons();
       setStatus("Error");
     }
@@ -297,6 +967,11 @@
     return payload;
   }
 
+  function showResult(text) {
+    resultEl.classList.remove("placeholder");
+    resultEl.textContent = text;
+  }
+
   async function postRun(payload, pendingText) {
     setBusy(true);
     setStatus(pendingText);
@@ -309,13 +984,13 @@
       var text = await response.text();
       try {
         var data = JSON.parse(text);
-        resultEl.textContent = JSON.stringify(data, null, 2);
+        showResult(JSON.stringify(data, null, 2));
       } catch (err) {
-        resultEl.textContent = text;
+        showResult(text);
       }
       setStatus(response.ok ? "Done" : "Request failed");
     } catch (err) {
-      resultEl.textContent = "Error: " + err.message;
+      showResult("Error: " + err.message);
       setStatus("Error");
     } finally {
       setBusy(false);

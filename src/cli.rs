@@ -3,6 +3,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 
+use crate::install::{self, Scope};
 use crate::output::BodyLimit;
 use crate::run::{self, RunOptions};
 use crate::secrets;
@@ -131,6 +132,24 @@ pub enum Command {
     },
     /// Run the stdio MCP server
     Mcp,
+    /// Install the agent skill and/or MCP server config into agent harnesses
+    Install {
+        /// Harnesses to configure (repeatable; e.g. claude, codex, opencode, omp, pi, cursor, gemini, copilot, cline, devin)
+        #[arg(long, value_name = "NAME")]
+        harness: Vec<String>,
+        /// Install into the current project directory (default for non-interactive runs)
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+        /// Install into the home directory instead of the current project
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Install only the agent skill
+        #[arg(long)]
+        skill: bool,
+        /// Install only the MCP server config
+        #[arg(long)]
+        mcp: bool,
+    },
     /// Serve a local browser UI on 127.0.0.1 for the configured path
     Ui {
         /// File or directory to expose (default: current directory)
@@ -260,6 +279,26 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Skill { stdout, check } => skill_command(stdout, check),
         Command::Completions { shell } => completions_command(shell),
         Command::Mcp => crate::mcp::serve(),
+        Command::Install {
+            harness,
+            project,
+            global,
+            skill,
+            mcp,
+        } => {
+            let root = match current_root() {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
+            let scope = if global {
+                Some(Scope::Global)
+            } else if project {
+                Some(Scope::Project)
+            } else {
+                None
+            };
+            install::run(&harness, scope, skill, mcp, &root)
+        }
         Command::Ui { path, port } => crate::ui::serve(&path, port),
     }
 }

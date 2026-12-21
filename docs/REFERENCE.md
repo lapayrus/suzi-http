@@ -18,7 +18,7 @@ Each archive is named `suzi-<version>-<target>.tar.gz` (`.zip` for Windows) and 
 
 ```bash
 # Linux x86_64 (replace version as needed)
-version=2.0.0
+version=2.1.0
 target=x86_64-unknown-linux-gnu
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
@@ -29,7 +29,7 @@ install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
 
 ```powershell
 # Windows x86_64
-$version = "2.0.0"
+$version = "2.1.0"
 $target = "x86_64-pc-windows-msvc"
 $zip = "suzi-$version-$target.zip"
 Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
@@ -50,15 +50,15 @@ cargo build --release
 
 ### Release workflow
 
-`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.0.0`), verifies that the tag and built `--version` match the package version, creates the archives, generates `SHA256SUMS`, and publishes a GitHub Release with generated notes. Running the workflow manually (`workflow_dispatch`) builds and uploads the archives as workflow artifacts without creating a release.
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.1.0`), verifies that the tag and built `--version` match the package version, creates the archives, generates `SHA256SUMS`, and publishes a GitHub Release with generated notes. Running the workflow manually (`workflow_dispatch`) builds and uploads the archives as workflow artifacts without creating a release.
 
 Manual tag workflow check:
 
 ```bash
 gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
-git tag v2.0.0
-git push origin v2.0.0                     # build and publish the GitHub Release
-gh release view v2.0.0                     # confirm archives, LICENSE, README, SHA256SUMS
+git tag v2.1.0
+git push origin v2.1.0                     # build and publish the GitHub Release
+gh release view v2.1.0                     # confirm archives, LICENSE, README, SHA256SUMS
 ```
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
@@ -69,8 +69,11 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy
 # Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)
 suzi secret set api_token
 
-# Write the embedded agent skill to .claude/skills/suzi/SKILL.md
-suzi skill
+# Interactively install the skill and/or MCP server into your agent harnesses
+suzi install
+
+# Or target harnesses non-interactively (skill and MCP by default)
+suzi install --harness claude,codex
 
 # Run all .http files in the current directory
 suzi run .
@@ -143,6 +146,7 @@ suzi secret rm NAME
 suzi session list
 suzi session rm NAME
 suzi skill [--stdout] [--check]
+suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
 suzi completions <SHELL>
 suzi mcp
 suzi ui [PATH] [--port <PORT>]
@@ -169,6 +173,7 @@ suzi ui [PATH] [--port <PORT>]
 - `--record <dir>`: run live requests normally and, after the run, save each completed response (including responses whose assertions or captures failed) as a JSON fixture under `<dir>`, creating the directory if needed. Fixtures are written atomically (temp file + rename); duplicate fixture keys or directory/write errors are config errors (exit 2). With `--dry-run`, no requests are sent and no fixtures are written. Conflicting flags (`--record` with `--replay`) exit `2`.
 - `--replay <dir>`: skip network calls entirely and evaluate saved fixtures from `<dir>`, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. A missing or malformed fixture is a per-request error naming the fixture path (exit `1`); other requests still run unless `--fail-fast` stops the run. Replay skips OAuth token acquisition and evaluates only saved target responses. `--replay` with `--dry-run` or `--record` exits `2`.
 - `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
+- `suzi install`: agent-first installer for the embedded skill and/or stdio MCP server entry. Supported harnesses: `claude` (Claude Code), `codex` (Codex), `opencode` (OpenCode), `omp`, `pi` (Pi), `cursor` (Cursor), `gemini` (Gemini CLI), `copilot` (GitHub Copilot CLI), `cline` (Cline), and `devin` (Devin). Aliases: `claude-code`, `codex-cli`, `open-code`, `gemini-cli`, `github-copilot`, `copilot-cli`, `windsurf`. `--harness` accepts comma-separated or repeated names; without it on a TTY the command prompts for scope (project or global), harnesses (`all` or numbers), and skill/MCP/both. Non-interactive runs require `--harness`, default to the current project unless `--global` or `--project` is given, and install both components unless `--skill` or `--mcp` selects one. Existing JSON/TOML configs are merged without clobbering other servers or settings; malformed or non-object configs are left untouched and reported as errors with exit `2`. Cline MCP settings are global-only (`~/.cline/data/settings/cline_mcp_settings.json`, overridden by `CLINE_MCP_SETTINGS_PATH`); configuring Cline MCP in project scope is an error. Project paths: Claude Code `.claude/skills/suzi/SKILL.md` + `.mcp.json`; Codex `.agents/skills/suzi/SKILL.md` + `.codex/config.toml`; OpenCode `.opencode/skills/suzi/SKILL.md` + `opencode.json`; omp `.omp/skills/suzi/SKILL.md` + `.omp/mcp.json`; Pi `.pi/skills/suzi/SKILL.md` + `.pi/mcp.json`; Cursor `.cursor/skills/suzi/SKILL.md` + `.cursor/mcp.json`; Gemini `.gemini/skills/suzi/SKILL.md` + `.gemini/settings.json`; Copilot `.github/skills/suzi/SKILL.md` + `.github/mcp.json`; Cline `.cline/skills/suzi/SKILL.md` (MCP global only); Devin `.devin/skills/suzi/SKILL.md` + `.devin/mcp_config.json`. Global skill paths live under the harness's home-directory config root (e.g. `~/.claude/skills/suzi/SKILL.md`, `~/.agents/skills/suzi/SKILL.md`, `~/.omp/agent/skills/suzi/SKILL.md`). Config writes are atomic temp-file+rename and preserve existing file permissions.
 - `suzi completions <SHELL>`: prints a completion script for `bash`, `zsh`, `fish`, `powershell`, or `elvish` (exact lowercase) to stdout and exits `0`; a missing or unknown shell is a clap usage error (exit `2`). Never writes files or touches the network. Install snippets:
 
   ```bash
@@ -410,7 +415,7 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 
 ## Local browser UI
 
-`suzi ui [PATH] [--port <PORT>]` serves a minimal local browser UI for the configured `PATH` (default `.`) on `127.0.0.1` only. The port defaults to `0`, which picks an ephemeral port. On success suzi prints `http://127.0.0.1:<port>` to stdout and serves until terminated; invalid port arguments and bind/listen errors exit `2` with no URL on stdout.
+`suzi ui [PATH] [--port <PORT>]` serves a fast, minimalist local browser UI for the configured `PATH` (default `.`) on `127.0.0.1` only. The page supports light and dark color schemes, responsive controls, method/tag badges, accessible labels and table headers, and a redacted JSON result panel. The port defaults to `0`, which picks an ephemeral port. On success suzi prints `http://127.0.0.1:<port>` to stdout and serves until terminated; invalid port arguments and bind/listen errors exit `2` with no URL on stdout.
 
 The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript with no external resources or scripts, and server data is rendered as text rather than HTML. It lists each request with its tags, supports text and tag filtering, and provides Run and Dry-run buttons for the filtered selection or an individual request, plus an environment selector populated from `/api/environments`. The local JSON API is:
 

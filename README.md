@@ -17,9 +17,9 @@ _Watch the [product demo (MP4)](docs/demo.mp4): write, debug, agent MCP, and sec
 
 - **Requests live in git.** No workspace import/export, no account, no cloud sync. Your API workflows are plain `.http` files next to the code they test.
 - **Secrets do not enter your terminal history or agent context.** A request says `{{secret:api_token}}`, never the value. `suzi` resolves the value locally and replaces it with `***` in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.
-- **Built for agents.** `suzi skill` installs an embedded agent contract, `suzi mcp` exposes `list_requests` and `run_requests` over stdio, and every command has a stable `--json` output.
+- **Built for agents.** `suzi install` interactively adds the embedded agent skill and/or MCP server to the harnesses you choose — Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, and Devin — and `suzi mcp` exposes `list_requests` and `run_requests` over stdio. Every command has a stable `--json` output.
 - **Fits CI and local development.** One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.
-- **A local UI when you want one.** `suzi ui` serves a loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond `127.0.0.1`.
+- **A local UI when you want one.** `suzi ui` serves a fast, minimalist, light/dark loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond `127.0.0.1`.
 
 ### How it compares
 
@@ -38,7 +38,7 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 Prebuilt archives for Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64 are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest), along with `SHA256SUMS`. Linux x86_64:
 
 ```bash
-version=2.0.0
+version=2.1.0
 target=x86_64-unknown-linux-gnu
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
@@ -62,8 +62,11 @@ Requires stable Rust with edition 2024 support. The binary uses rustls, so OpenS
 # Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)
 suzi secret set api_token
 
-# Write the embedded agent skill to .claude/skills/suzi/SKILL.md
-suzi skill
+# Interactively install the skill and/or MCP server into your agent harnesses
+suzi install
+
+# Or target harnesses non-interactively (Claude Code + Codex, skill and MCP)
+suzi install --harness claude,codex --skill --mcp
 ```
 
 Create `api.http`:
@@ -115,7 +118,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Embedded skill (`suzi skill`, `suzi skill --check`), stdio MCP server with `list_requests`/`run_requests`, loopback-only `suzi ui` |
+| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check`), stdio MCP server with `list_requests`/`run_requests`, modern loopback-only `suzi ui` |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md).
 
@@ -152,7 +155,7 @@ Fixtures, downloaded files, and persisted session directories are intentionally 
 | `src/output.rs`, `src/redact.rs` | Human, JSON, and JUnit renderers |
 | `src/config.rs`, `src/session.rs` | `suzi.toml` loading and persisted session state |
 | `src/cli.rs` | Command parsing, reports, exit codes |
-| `src/skill.rs`, `src/skill/skill.md`, `src/mcp.rs`, `src/ui.rs` | Agent skill, MCP server, loopback UI |
+| `src/skill.rs`, `src/skill/skill.md`, `src/install.rs`, `src/mcp.rs`, `src/ui.rs` | Agent skill, harness installer, MCP server, loopback UI |
 | `tests/integration.rs` | Offline end-to-end tests using in-process loopback servers |
 
 ## Contributing
@@ -178,7 +181,7 @@ cargo test --locked
 - [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and project layout.
 - [CHANGELOG.md](CHANGELOG.md): release history.
 - [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
-- [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing syntax and workflow contract.
+- [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing syntax and workflow contract. Install it into your harnesses with `suzi install`.
 - Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags.
 
 ## License
