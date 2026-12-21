@@ -428,8 +428,38 @@ fn parse_file_var(line: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), value.trim().to_string()))
 }
 
+fn split_template_aware(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    while i < input.len() {
+        if input[i..].starts_with("{{") {
+            if let Some(close) = input[i + 2..].find("}}") {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                i += 2 + close + 2;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                parts.push(&input[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+        i += ch.len_utf8();
+    }
+    if let Some(s) = start {
+        parts.push(&input[s..]);
+    }
+    parts
+}
+
 fn parse_request_line(line: &str) -> Option<(&str, &str)> {
-    let mut parts = line.split_whitespace();
+    let mut parts = split_template_aware(line).into_iter();
     let method = parts.next()?;
     let url = parts.next()?;
     if parts.next().is_some() {
@@ -539,7 +569,7 @@ fn parse_directive(
 }
 
 fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
-    let mut tokens = rest.split_whitespace();
+    let mut tokens = split_template_aware(rest).into_iter();
     let flow = tokens.next()?;
     let token_url = tokens.next()?.to_string();
     let allowed: &[&str] = match flow {
@@ -1561,6 +1591,44 @@ query Ping { ping }
                 "bad.http:1: malformed request line: expected uppercase METHOD and URL",
                 "{src}"
             );
+        }
+    }
+
+    #[test]
+    fn template_whitespace_is_kept_in_request_url_and_oauth_tokens() {
+        let file = parse_str(
+            "t.http",
+            "GET https://x/{{$randomInt 1 10}}/{{name ?? fallback}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            file.requests[0].url_template,
+            "https://x/{{$randomInt 1 10}}/{{name ?? fallback}}"
+        );
+        let err = parse_str("bad.http", "GET https://x/{{$randomInt 1 10}} extra\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "bad.http:1: malformed request line: expected uppercase METHOD and URL"
+        );
+
+        let file = parse_str(
+            "o.http",
+            "# @oauth client_credentials https://x/oauth/{{$uuid}} client_id={{$randomInt 1 10}} client_secret=s\nPOST https://x\n",
+        )
+        .unwrap();
+        let oauth = file.requests[0].directives.oauth.as_ref().unwrap();
+        assert_eq!(oauth.token_url, "https://x/oauth/{{$uuid}}");
+        match &oauth.grant {
+            OAuthGrant::ClientCredentials {
+                client_id,
+                client_secret,
+                scope,
+            } => {
+                assert_eq!(client_id, "{{$randomInt 1 10}}");
+                assert_eq!(client_secret, "s");
+                assert_eq!(scope, &None);
+            }
+            other => panic!("unexpected grant: {other:?}"),
         }
     }
 

@@ -8,9 +8,10 @@ use std::process::{ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use regex::Regex;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use serde_json::Value;
@@ -6979,4 +6980,337 @@ GET {base}/status/201
         .as_str()
         .unwrap()
         .contains("failed to read fixture"));
+}
+
+fn assert_uuid_v4(value: &str) {
+    let bytes = value.as_bytes();
+    assert_eq!(bytes.len(), 36, "{value}");
+    assert!(
+        bytes.iter().enumerate().all(|(index, &byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        }),
+        "{value}"
+    );
+    assert_eq!(bytes[14], b'4', "{value}");
+    assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'), "{value}");
+}
+
+fn query_param<'a>(url: &'a str, key: &str) -> &'a str {
+    let query = url.split_once('?').map(|(_, query)| query).unwrap_or("");
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (pair_key, value) = pair.split_once('=')?;
+            (pair_key == key).then_some(value)
+        })
+        .unwrap_or_else(|| panic!("missing query parameter `{key}` in {url}"))
+}
+
+#[test]
+fn builtin_variables_resolve_cache_per_request_and_refresh_next_request() {
+    let dir = TestDir::new("builtins");
+    let server = TestServer::start();
+    let base = server.base();
+    let template = "\
+# @name first
+POST {BASE}/redact-echo?u={{$uuid}}&ts={{$timestamp}}&iso={{$isoTimestamp}}&r={{$randomInt 10 20}}&one={{$randomInt 3 3}}&two={{$randomInt 4 4}}
+X-Custom: {{ $uuid }}|{{$timestamp}}|{{$randomInt 10 20}}
+
+{{$uuid}}
+###
+# @name second
+POST {BASE}/redact-echo?u={{$uuid}}
+X-Custom: {{ $uuid }}
+";
+    dir.write("builtins.http", &template.replace("{BASE}", &base));
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let out = suzi(dir.path(), &["run", "builtins.http", "--json"]);
+    let after = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+
+    let r0 = &doc["results"][0];
+    let url0 = r0["url"].as_str().unwrap();
+    let uuid0 = query_param(url0, "u");
+    assert_uuid_v4(uuid0);
+    let ts0 = query_param(url0, "ts");
+    let ts0_value: u64 = ts0.parse().unwrap();
+    assert!(
+        (before..=after).contains(&ts0_value),
+        "timestamp {ts0} not in {before}..={after}"
+    );
+    let iso0 = query_param(url0, "iso");
+    assert!(
+        Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            .unwrap()
+            .is_match(iso0),
+        "{iso0}"
+    );
+    let rand0 = query_param(url0, "r");
+    let rand0_value: u64 = rand0.parse().unwrap();
+    assert!((10..=20).contains(&rand0_value), "{rand0}");
+    assert_eq!(query_param(url0, "one"), "3");
+    assert_eq!(query_param(url0, "two"), "4");
+
+    let body0 = r0["response"]["body"].as_str().unwrap();
+    assert!(!url0.contains("***"), "{url0}");
+    assert!(!body0.contains("***"), "{body0}");
+    let echo0: Value = serde_json::from_str(body0).unwrap();
+    assert_eq!(echo0["body"].as_str().unwrap(), uuid0);
+    assert_eq!(
+        echo0["custom"].as_str().unwrap(),
+        format!("{uuid0}|{ts0}|{rand0}")
+    );
+    assert!(echo0["target"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("u={uuid0}")));
+
+    let r1 = &doc["results"][1];
+    let url1 = r1["url"].as_str().unwrap();
+    let uuid1 = query_param(url1, "u");
+    assert_uuid_v4(uuid1);
+    assert_ne!(uuid0, uuid1);
+    let echo1: Value = serde_json::from_str(r1["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(echo1["custom"].as_str().unwrap(), uuid1);
+
+    assert_eq!(server.request_count(), 2);
+    let requests = server.requests();
+    assert_eq!(requests[0].body, uuid0);
+    assert!(requests[1].target.contains(&format!("u={uuid1}")));
+}
+
+#[test]
+fn builtin_variables_and_defaults_show_resolved_values_in_dry_run() {
+    let dir = TestDir::new("builtinsdry");
+    let server = TestServer::start();
+    let base = server.base();
+    let template = "\
+# @name dry
+POST {BASE}/dry?u={{$uuid}}&r={{$randomInt 1 5}}&v={{missing_var_xyz ?? fallback-val}}
+X-Custom: {{ $uuid }}|{{missing_var_xyz??header-fallback}}
+
+body={{$uuid}}
+";
+    dir.write("dry.http", &template.replace("{BASE}", &base));
+    let out = suzi(dir.path(), &["run", "dry.http", "--dry-run"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
+    let text = stdout(&out);
+    assert!(text.contains("DRY-RUN  dry\n"), "{text}");
+    assert!(!text.contains("{{"), "{text}");
+    assert!(!text.contains("missing variable"), "{text}");
+    assert!(text.contains("v=fallback-val"), "{text}");
+    let url_line = text
+        .lines()
+        .find(|line| line.contains("/dry?"))
+        .unwrap_or_else(|| panic!("no URL line in dry output: {text}"));
+    let url = url_line.trim().strip_prefix("POST ").unwrap();
+    let uuid = query_param(url, "u");
+    assert_uuid_v4(uuid);
+    let random: u64 = query_param(url, "r").parse().unwrap();
+    assert!((1..=5).contains(&random), "{random}");
+    assert!(
+        text.contains(&format!("  X-Custom: {uuid}|header-fallback\n")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("  body={uuid}\n")), "{text}");
+}
+
+#[test]
+fn builtins_resolve_in_graphql_directives_and_share_request_cache() {
+    let dir = TestDir::new("builtinsgql");
+    let server = TestServer::start();
+    let base = server.base();
+    let template = "\
+# @name gql
+# @graphql
+# @graphql-operation Op-{{$randomInt 5 5}}
+# @graphql-variables {\"id\":\"{{$uuid}}\",\"n\":{{$randomInt 5 5}}}
+POST {BASE}/graphql
+
+query Q { item(id: \"{{$uuid}}\") }
+";
+    dir.write("gql.http", &template.replace("{BASE}", &base));
+    let out = suzi(dir.path(), &["run", "gql.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let body = doc["results"][0]["response"]["body"].as_str().unwrap();
+    let echo: Value = serde_json::from_str(body).unwrap();
+    let parsed = &echo["parsed"];
+    let uuid = parsed["variables"]["id"].as_str().unwrap();
+    assert_uuid_v4(uuid);
+    assert_eq!(parsed["variables"]["n"], 5);
+    assert_eq!(parsed["operationName"].as_str().unwrap(), "Op-5");
+    assert!(parsed["query"].as_str().unwrap().contains(uuid));
+    assert!(!body.contains("***"), "{body}");
+    assert_eq!(server.request_count(), 1);
+
+    dir.write(
+        "badgql.http",
+        &"\
+# @graphql
+# @graphql-variables {\"id\":\"{{$nope}}\"}
+POST {BASE}/graphql
+
+query Q { item }
+"
+        .replace("{BASE}", &base),
+    );
+    let out = suzi(dir.path(), &["run", "badgql.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let err = doc["results"][0]["error"].as_str().unwrap();
+    assert!(err.contains("$nope"), "{err}");
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn builtin_and_default_errors_fail_before_any_http_call() {
+    let dir = TestDir::new("builtinerr");
+    let server = TestServer::start();
+    let base = server.base();
+    let template = "\
+# @name secret-default
+GET {BASE}/x
+X-Bad: {{secret:api_token ?? fallback}}
+
+###
+# @name unknown-builtin
+GET {BASE}/x
+X-Bad: {{ $bogus }}
+
+###
+# @name bounds
+GET {BASE}/x?r={{ $randomInt 5 2 }}
+
+###
+# @name malformed-builtin
+GET {BASE}/x
+X-Bad: {{ $randomInt 1 }}
+
+###
+# @name nested-default
+GET {BASE}/x
+X-Bad: {{missing ?? {{nested}}}}
+";
+    dir.write("err.http", &template.replace("{BASE}", &base));
+    let out = suzi(dir.path(), &["run", "err.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 5, "passed": 0, "failed": 5})
+    );
+    let errors: Vec<&str> = doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            assert_eq!(result["status"], Value::Null);
+            assert!(!result.as_object().unwrap().contains_key("response"));
+            result["error"].as_str().unwrap()
+        })
+        .collect();
+    assert!(errors[0].contains("secret"), "{}", errors[0]);
+    assert!(errors[0].contains("api_token"), "{}", errors[0]);
+    assert!(errors[0].contains("??"), "{}", errors[0]);
+    assert!(errors[1].contains("$bogus"), "{}", errors[1]);
+    assert!(errors[2].contains("$randomInt 5 2"), "{}", errors[2]);
+    assert!(errors[2].contains("min must be <= max"), "{}", errors[2]);
+    assert!(errors[3].contains("$randomInt 1"), "{}", errors[3]);
+    assert!(errors[4].contains("nested templates"), "{}", errors[4]);
+    assert!(errors[4].contains("missing ?? {{nested"), "{}", errors[4]);
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn plain_defaults_use_fallback_only_when_captures_file_env_envfile_missing() {
+    let dir = TestDir::new("defaults");
+    let server = TestServer::start();
+    let base = server.base();
+    let template = "\
+@base = {BASE}
+@greeting = file-value
+# @name login
+# @capture token = jsonpath $.access_token
+GET {{base}}/login
+
+###
+# @name defaults
+GET {{base}}/redact-echo?cap={{token ?? fallback}}&file={{greeting ?? fallback}}&env={{SUZI_IT_DEFAULT_ENV_68 ?? fallback}}&envfile={{SUZI_IT_DEFAULT_FILEVAR_68 ?? fallback}}&empty={{SUZI_IT_DEFAULT_EMPTY_68 ?? fallback}}&missing={{missing_xyz_68 ?? fallback-val}}
+X-Custom: {{ missing_xyz_68 ?? header-fallback }}
+";
+    dir.write("defaults.http", &template.replace("{BASE}", &base));
+    dir.write(
+        "vars.env",
+        "SUZI_IT_DEFAULT_FILEVAR_68=envfile-value\nSUZI_IT_DEFAULT_EMPTY_68=from-file\n",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "defaults.http", "--env-file", "vars.env", "--json"],
+        &[
+            ("SUZI_IT_DEFAULT_ENV_68", "process-env"),
+            ("SUZI_IT_DEFAULT_EMPTY_68", ""),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 2);
+    let requests = server.requests();
+    let target = &requests[1].target;
+    assert!(target.contains("cap=tok-secret-9f3a"), "{target}");
+    assert!(target.contains("&file=file-value"), "{target}");
+    assert!(target.contains("&env=process-env"), "{target}");
+    assert!(target.contains("&envfile=envfile-value"), "{target}");
+    assert!(target.contains("&empty=&missing=fallback-val"), "{target}");
+    assert!(!target.contains("from-file"), "{target}");
+    assert!(!target.contains("fallback-val&file"), "{target}");
+    assert_eq!(
+        requests[1].headers.get("x-custom").map(String::as_str),
+        Some("header-fallback")
+    );
+
+    let text = stdout(&out);
+    assert!(!text.contains("tok-secret-9f3a"), "{text}");
+    assert!(text.contains("fallback-val"), "{text}");
+    assert!(text.contains("file-value"), "{text}");
 }
