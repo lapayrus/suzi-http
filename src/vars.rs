@@ -98,11 +98,13 @@ pub fn parse_env_file(path: &str, content: &str) -> Result<BTreeMap<String, Stri
     Ok(vars)
 }
 
-/// Run-scoped variable resolver: captured values > file variables > process env > env-file.
+/// Run-scoped variable resolver: captured values > file variables > process env > selected
+/// environment variables > env-file.
 pub struct Vars<'a> {
     pub captures: &'a BTreeMap<String, String>,
     pub file_vars: &'a BTreeMap<String, String>,
     pub store: &'a BTreeMap<String, String>,
+    pub config_vars: Option<&'a BTreeMap<String, String>>,
     pub env_file: Option<&'a BTreeMap<String, String>>,
 }
 
@@ -116,8 +118,14 @@ impl<'a> Vars<'a> {
             captures,
             file_vars,
             store,
+            config_vars: None,
             env_file: None,
         }
+    }
+
+    pub fn with_config_vars(mut self, config_vars: &'a BTreeMap<String, String>) -> Self {
+        self.config_vars = Some(config_vars);
+        self
     }
 
     pub fn with_env_file(mut self, env_file: &'a BTreeMap<String, String>) -> Self {
@@ -150,6 +158,8 @@ impl<'a> Vars<'a> {
                 out.push_str(v);
             } else if let Ok(v) = env::var(inner) {
                 out.push_str(&v);
+            } else if let Some(v) = self.config_vars.and_then(|vars| vars.get(inner)) {
+                out.push_str(v);
             } else if let Some(v) = self.env_file.and_then(|env| env.get(inner)) {
                 out.push_str(v);
             } else {
@@ -163,7 +173,7 @@ impl<'a> Vars<'a> {
 
     fn missing_var_message(&self, name: &str) -> String {
         format!(
-            "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file; available captures: {})",
+            "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file or suzi.toml; available captures: {})",
             self.capture_names()
         )
     }
@@ -416,5 +426,64 @@ UNQUOTED=  trimmed
             no_env_file.resolve("{{secret:env_secret}}", &mut known).unwrap(),
             "store-secret"
         );
+    }
+
+    #[test]
+    fn config_variables_sit_between_process_env_and_env_file_and_are_plain() {
+        // SAFETY: unique env var names, sequential within this test.
+        unsafe { env::remove_var("SUZI_TEST_CONFIG_ENV_WINS") };
+        unsafe { env::remove_var("SUZI_SECRET_SUZI_TEST_CONFIG_SECRET") };
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::new();
+        let config_vars = BTreeMap::from([
+            ("SUZI_TEST_CONFIG_ENV_WINS".to_string(), "config".to_string()),
+            ("SUZI_TEST_CONFIG_ONLY".to_string(), "config-only".to_string()),
+            ("SUZI_TEST_CONFIG_OVER_ENVFILE".to_string(), "config".to_string()),
+            ("SUZI_TEST_CONFIG_SECRET".to_string(), "not-a-secret".to_string()),
+        ]);
+        let env_file = BTreeMap::from([
+            ("SUZI_TEST_CONFIG_ENV_WINS".to_string(), "envfile".to_string()),
+            ("SUZI_TEST_CONFIG_ONLY".to_string(), "envfile-only".to_string()),
+            ("SUZI_TEST_CONFIG_OVER_ENVFILE".to_string(), "envfile".to_string()),
+            ("SUZI_TEST_CONFIG_OVER_ENVFILE_ONLY".to_string(), "envfile-wins".to_string()),
+        ]);
+        let vars = Vars::new(&captures, &file_vars, &store)
+            .with_config_vars(&config_vars)
+            .with_env_file(&env_file);
+
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve(
+                "{{SUZI_TEST_CONFIG_OVER_ENVFILE}}/{{SUZI_TEST_CONFIG_OVER_ENVFILE_ONLY}}/{{SUZI_TEST_CONFIG_SECRET}}",
+                &mut known
+            )
+            .unwrap(),
+            "config/envfile-wins/not-a-secret"
+        );
+        assert!(known.is_empty());
+
+        unsafe { env::set_var("SUZI_TEST_CONFIG_ENV_WINS", "process") };
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known).unwrap(),
+            "process"
+        );
+        assert!(known.is_empty());
+        unsafe { env::remove_var("SUZI_TEST_CONFIG_ENV_WINS") };
+
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known).unwrap(),
+            "config"
+        );
+        assert!(known.is_empty());
+
+        let mut known = BTreeSet::new();
+        let err = vars
+            .resolve("{{secret:SUZI_TEST_CONFIG_SECRET}}", &mut known)
+            .unwrap_err();
+        assert!(err.contains("SUZI_SECRET_SUZI_TEST_CONFIG_SECRET"), "{err}");
+        assert!(known.is_empty());
     }
 }

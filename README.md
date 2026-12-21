@@ -27,6 +27,9 @@ suzi run api.http --dry-run
 # Machine-readable output for agents and scripts
 suzi run api.http --json
 
+# Select a named environment from ./suzi.toml
+suzi run api.http --env dev
+
 # Load plain variables and SUZI_SECRET_* values from a dotenv-style file
 suzi run api.http --env-file .env.local
 
@@ -59,12 +62,12 @@ GET {{base}}/api/users
 X-CSRF-Token: {{csrf}}
 ```
 
-Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment, then `--env-file` values. If the login response sends `Set-Cookie`, the session cookie is kept in an in-memory cookie jar for the rest of that run and sent automatically to later requests (no explicit `Cookie` header needed); cookies are not persisted across separate `suzi run` invocations. Explicit `Cookie` request headers also work.
+Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment, then selected environment variables from `suzi.toml`, then `--env-file` values. If the login response sends `Set-Cookie`, the session cookie is kept in an in-memory cookie jar for the rest of that run and sent automatically to later requests (no explicit `Cookie` header needed); cookies are not persisted across separate `suzi run` invocations. Explicit `Cookie` request headers also work.
 
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
@@ -77,17 +80,45 @@ suzi ui [PATH] [--port <PORT>]
 - Exit codes: `0` all passed, `1` any request/assert failed or variable missing, `2` usage/parse/config error.
 - `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
 - `--fail-fast`: stop after the first failed request.
-- `--timeout <secs>`: request timeout, default 30 seconds.
-- `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead.
-- `--env-file <path>`: load a dotenv-style file into a per-run map without modifying the process environment. Blank lines and full-line `#` comments are ignored; an optional leading `export ` is allowed; keys must match `[A-Za-z_][A-Za-z0-9_]*`; `=` is required. Single-quoted values are literal; double-quoted values support `\n`, `\r`, `\t`, `\"`, and `\\`; unquoted values are trimmed; `KEY=` is allowed; duplicate keys last wins; only trailing whitespace is allowed after a closing quote. Malformed files report `path:line: message`, missing/unreadable files report `failed to read env file`, and both are config errors (exit 2) before any request is sent. Plain-variable precedence: captures > file `@name` vars > process environment > env-file. Secret precedence: process env `SUZI_SECRET_<NAME>` > env-file `SUZI_SECRET_<NAME>` > local store. Env-file `SUZI_SECRET_<NAME>` values are treated as known secrets and redacted; other env-file values are plain variables and are not redacted.
+- `--timeout <secs>`: request timeout, default 30 seconds (or `[defaults] timeout_secs` from `suzi.toml`); the CLI flag overrides config.
+- `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead. Overrides `[defaults] cacert` in `suzi.toml`.
+- `--env-file <path>`: load a dotenv-style file into a per-run map without modifying the process environment. Blank lines and full-line `#` comments are ignored; an optional leading `export ` is allowed; keys must match `[A-Za-z_][A-Za-z0-9_]*`; `=` is required. Single-quoted values are literal; double-quoted values support `\n`, `\r`, `\t`, `\"`, and `\\`; unquoted values are trimmed; `KEY=` is allowed; duplicate keys last wins; only trailing whitespace is allowed after a closing quote. Malformed files report `path:line: message`, missing/unreadable files report `failed to read env file`, and both are config errors (exit 2) before any request is sent. Overrides the selected environment's `env_file` and `[defaults] env_file` in `suzi.toml`. Plain-variable precedence: captures > file `@name` vars > process environment > selected `suzi.toml` environment variables > env-file. Secret precedence: process env `SUZI_SECRET_<NAME>` > env-file `SUZI_SECRET_<NAME>` > local store. Env-file `SUZI_SECRET_<NAME>` values are treated as known secrets and redacted; other env-file values and `suzi.toml` environment variables are plain variables and are not redacted.
+- `--config <path>`: load project config from `<path>` instead of `./suzi.toml`. Relative paths resolve from the current directory.
+- `--env <name>`: select `[environments.<name>]` from the project config; an unknown environment is a config error (exit 2) before any request.
 - `--record <dir>`: run live requests normally and, after the run, save each completed response (including responses whose assertions or captures failed) as a JSON fixture under `<dir>`, creating the directory if needed. Fixtures are written atomically (temp file + rename); duplicate fixture keys or directory/write errors are config errors (exit 2). With `--dry-run`, no requests are sent and no fixtures are written. Conflicting flags (`--record` with `--replay`) exit `2`.
 - `--replay <dir>`: skip network calls entirely and evaluate saved fixtures from `<dir>`, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. A missing or malformed fixture is a per-request error naming the fixture path (exit `1`); other requests still run unless `--fail-fast` stops the run. Replay skips OAuth token acquisition and evaluates only saved target responses. `--replay` with `--dry-run` or `--record` exits `2`.
 - `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
+- Project config (`suzi.toml`): loaded from the working directory by default for runs (also for MCP `run_requests` and UI runs); `--config <path>` overrides it. A missing implicit config is fine; an explicit missing path, unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit 2) before any request or network call. Effective settings precedence: CLI flags > selected environment > `[defaults]` > built-in defaults. Relative `env_file` and `cacert` paths in the config resolve from the directory containing the config file; CLI paths and the secret store root stay relative to the working directory. All keys in `[environments.<name>]` except `env_file` are plain `{{name}}` variables (valid identifiers with string values); they are never secrets and never redacted. **Never put secret values in `suzi.toml`** — use `SUZI_SECRET_<NAME>` in an env file, process environment, or `suzi secret set`.
 - `suzi secret rm NAME`: removes the named secret from the local store (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`).
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
   `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`.
 - `--junit <path>`: writes a JUnit XML report to `<path>` after the run (never to stdout), with one `<testcase>` per request, testsuite pass/fail counts (`tests`, `failures`), request names/files, and durations in seconds. Failed testcases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped like all other output. Works with or without `--json`; existing stdout and exit codes are unchanged. If the file cannot be written, suzi prints a config error to stderr and exits `2` without printing normal output; parse/config errors from the run itself exit `2` and write no report.
+
+## Project config
+
+`suzi run` loads `suzi.toml` from the working directory by default; `--config <path>` overrides it and `--env <name>` selects a named environment. A missing implicit config is fine; an explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` exits `2` before any request or network call.
+
+```toml
+[defaults]
+timeout_secs = 30
+env_file = ".env.local"
+cacert = "ca.pem"
+
+[environments.dev]
+env_file = ".env.dev"
+base_url = "http://localhost:3000"
+
+[environments.prod]
+env_file = ".env.prod"
+base_url = "https://api.example.com"
+```
+
+- Allowed keys are `[defaults]` `timeout_secs`, `env_file`, `cacert`, and `[environments.<name>]` `env_file` plus arbitrary plain string variables (valid identifiers, e.g. `base_url`).
+- Effective settings precedence: CLI flags (`--timeout`, `--env-file`, `--cacert`) > selected environment (`env_file`) > `[defaults]` > built-in defaults.
+- Environment keys other than `env_file` are plain `{{name}}` variables with precedence captures > file `@name` vars > process environment > selected environment > env file. They are never secrets and never redacted. Never put secrets in `suzi.toml`; secret precedence is unchanged (process env `SUZI_SECRET_<NAME>` > env file `SUZI_SECRET_<NAME>` > local store).
+- Relative `env_file` and `cacert` paths in the config resolve from the config file's directory. CLI paths and the secret store root (`.suzi/secrets.local.toml` under the working directory) stay as before.
+- `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs load the config from the working directory and honor the resolved settings; config errors abort before any request or network call.
 
 ## Transport
 
@@ -166,8 +197,8 @@ GET {{base}}/oauth/protected
 
 ## Secrets and redaction
 
-- Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it. `suzi secret rm NAME` rewrites the store atomically without that entry (or does nothing if it is absent).
-- Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > `--env-file` `SUZI_SECRET_<NAME>` > local store > missing. Secret values from the env file are known secrets and are redacted like store/env secrets; plain env-file values are not treated as secrets.
+- Store: `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it. `suzi secret rm NAME` rewrites the store atomically without that entry (or does nothing if it is absent). The store root remains the working directory even when `--config` points elsewhere.
+- Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > effective env file `SUZI_SECRET_<NAME>` (CLI `--env-file`, selected environment `env_file`, or `[defaults] env_file`) > local store > missing. Secret values from the env file are known secrets and are redacted like store/env secrets; plain env-file values and `suzi.toml` environment variables are not treated as secrets and are not redacted.
 - Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages. Known values are matched in their raw, URL-percent-encoded, JSON-string-escaped, and standard/URL-safe Base64 (padded and unpadded) forms. Cookie values received via `Set-Cookie` and explicit request `Cookie` headers are also known values and are redacted everywhere, including response headers/bodies and dry-run request headers.
 - **Response scanning:** after every HTTP response, the response body and sensitive response headers are scanned for credential-like values and added to the run's known values before human, JSON, error, and JUnit rendering. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and remain redacted in output.
   - Sensitive headers (case-insensitive): `authorization` and `proxy-authorization` (the credential after the scheme), `set-cookie` (cookie values), `x-api-key`, and `x-auth-token`.
