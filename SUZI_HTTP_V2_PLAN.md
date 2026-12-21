@@ -47,8 +47,8 @@ All 18 tasks are planned for milestone `v2` and tracked in the existing `suzi-ht
 
 | ID | Title | Priority | Phase | Labels | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| V2-01 | `feat: add project config and named environments` | P0 | Interop | `enhancement`, `priority: p0`, `area: cli`, `area: runner`, `area: parser`, `area: documentation` | — |
-| V2-02 | `feat: add request selection, tags, and suzi list` | P0 | Interop | `enhancement`, `priority: p0`, `area: parser`, `area: cli`, `area: runner`, `area: documentation` | — |
+| V2-01 | `feat: add project config and named environments` | P0 | Interop | `enhancement`, `priority: p0`, `area: cli`, `area: runner`, `area: parser`, `documentation` | — |
+| V2-02 | `feat: add request selection, tags, and suzi list` | P0 | Interop | `enhancement`, `priority: p0`, `area: parser`, `area: cli`, `area: runner`, `documentation` | — |
 | V2-03 | `feat: add body, regex, and duration assertions` | P0 | CI | `enhancement`, `priority: p0`, `area: parser`, `area: runner`, `area: output` | — |
 | V2-04 | `feat: capture status and body regex matches` | P1 | CI | `enhancement`, `priority: p1`, `area: parser`, `area: runner` | — |
 | V2-05 | `feat: add dynamic built-in variables and defaults` | P1 | Interop | `enhancement`, `priority: p1`, `area: parser`, `area: runner`, `area: secrets` | — |
@@ -63,7 +63,7 @@ All 18 tasks are planned for milestone `v2` and tracked in the existing `suzi-ht
 | V2-14 | `feat: add request selection and environment controls to the browser UI` | P2 | Agent | `enhancement`, `priority: p2`, `area: cli`, `area: output` | V2-01, V2-02 |
 | V2-15 | `feat: add verbose human output and configurable body limits` | P2 | CI | `enhancement`, `priority: p2`, `area: cli`, `area: output` | V2-01 (config key) |
 | V2-16 | `feat: add keyring-backed secret storage` | P2 | Hardening | `enhancement`, `security`, `priority: p2`, `area: secrets`, `area: cli`, `area: runner` | V2-01 |
-| V2-17 | `feat: add shell completions subcommand` | P2 | Agent | `enhancement`, `priority: p2`, `area: cli`, `area: documentation` | — |
+| V2-17 | `feat: add shell completions subcommand` | P2 | Agent | `enhancement`, `priority: p2`, `area: cli`, `documentation` | — |
 | V2-18 | `ci: add cross-platform check and v2 release workflow` | P1 | CI | `chore`, `testing`, `priority: p1`, `area: cli`, `area: output` | — |
 
 ## Issue drafts (exact texts for GitHub approval)
