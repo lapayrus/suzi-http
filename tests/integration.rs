@@ -327,6 +327,16 @@ fn route(req: &Recorded) -> Response {
             body: "x".repeat(5000).into_bytes(),
         },
         "/unknown" => json_response(200, r#"{"cred":"raw-unknown-secret-999"}"#),
+        "/empty" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: Vec::new(),
+        },
+        "/utf8" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
+            body: "aéé".as_bytes().to_vec(),
+        },
         "/redact-alt" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
@@ -12665,4 +12675,253 @@ fn session_dry_run_and_replay_do_not_read_or_write_session_state() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(!dir.path().join(".suzi/sessions/fresh2").exists());
+}
+
+#[test]
+fn body_limit_json_default_boundaries_utf8_zero_and_full() {
+    let dir = TestDir::new("body-limit-json");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write("status.http", &format!("GET {base}/status/200\n"));
+    dir.write("empty.http", &format!("GET {base}/empty\n"));
+    dir.write("utf8.http", &format!("GET {base}/utf8\n"));
+    dir.write("big.http", &format!("GET {base}/big\n"));
+
+    let out = suzi(dir.path(), &["run", "status.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        json(&out)["results"][0]["response"],
+        serde_json::json!({
+            "status": 200,
+            "headers": {"connection": "close", "content-length": "12", "content-type": "application/json"},
+            "body": "{\"code\":200}",
+            "truncated": false
+        })
+    );
+
+    let out = suzi(
+        dir.path(),
+        &["run", "status.http", "--json", "--body-limit", "12"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"], "{\"code\":200}");
+    assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "status.http", "--json", "--body-limit", "11"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"], "{\"code\":200");
+    assert_eq!(value["results"][0]["response"]["truncated"], true);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "status.http", "--json", "--body-limit", "0"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"], "");
+    assert_eq!(value["results"][0]["response"]["truncated"], true);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "empty.http", "--json", "--body-limit", "0"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"], "");
+    assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "utf8.http", "--json", "--body-limit", "4"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"], "aé");
+    assert_eq!(value["results"][0]["response"]["truncated"], true);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "utf8.http", "--json", "--body-limit", "3"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"], "aé");
+    assert_eq!(value["results"][0]["response"]["truncated"], true);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "big.http", "--json", "--body-limit", "full"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    let body = value["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body.len(), 5000);
+    assert_eq!(value["results"][0]["response"]["truncated"], false);
+}
+
+#[test]
+fn body_limit_config_cli_override_and_invalid_values_before_send() {
+    let dir = TestDir::new("body-limit-config");
+    let server = TestServer::start();
+    dir.write("big.http", &format!("GET {}/big\n", server.base()));
+    dir.write("suzi.toml", "[defaults]\nbody_limit = 5\n");
+
+    let out = suzi(dir.path(), &["run", "big.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5);
+    assert_eq!(value["results"][0]["response"]["truncated"], true);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "big.http", "--json", "--body-limit", "8"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 8);
+    assert_eq!(value["results"][0]["response"]["truncated"], true);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "big.http", "--json", "--body-limit", "full"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5000);
+    assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+    dir.write("suzi.toml", "[defaults]\nbody_limit = \"full\"\n");
+    let out = suzi(dir.path(), &["run", "big.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5000);
+    assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+    let before = server.request_count();
+    for args in [
+        vec!["run", "big.http", "--json", "--body-limit", "nope"],
+        vec!["run", "big.http", "--json", "--body-limit=-1"],
+        vec!["run", "big.http", "--json", "--body-limit", "1.5"],
+    ] {
+        let out = suzi(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(stderr(&out).contains("invalid"), "{args:?} stderr: {}", stderr(&out));
+        assert_eq!(server.request_count(), before, "{args:?} sent a request");
+    }
+
+    for content in [
+        "[defaults]\nbody_limit = -1\n",
+        "[defaults]\nbody_limit = \"123\"\n",
+        "[defaults]\nbody_limit = [1]\n",
+    ] {
+        dir.write("suzi.toml", content);
+        let out = suzi(dir.path(), &["run", "big.http", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{content:?} stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{content:?} stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("suzi.toml") && err.contains("body_limit"), "{err}");
+        assert_eq!(server.request_count(), before, "{content:?} sent a request");
+    }
+}
+
+#[test]
+fn verbose_human_redacts_response_headers_and_body_and_honors_limit() {
+    let dir = TestDir::new("verbose-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "redact-tok-7e21";
+    dir.write(
+        "echo.http",
+        &format!(
+            "# @name echo\nGET {base}/redact-echo?token={{{{secret:api_token}}}}\nX-Custom: {{{{secret:api_token}}}}\n"
+        ),
+    );
+    let env = [("SUZI_SECRET_API_TOKEN", secret)];
+
+    let out = suzi_with_env(dir.path(), &["run", "echo.http", "--verbose"], &env);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.starts_with("PASS  echo  200  "), "{human}");
+    assert!(human.contains("  status: 200\n"), "{human}");
+    assert!(human.contains("  content-type: application/json\n"), "{human}");
+    assert!(
+        human.contains("  x-echo-target: /redact-echo?token=***\n"),
+        "{human}"
+    );
+    assert!(human.contains("  x-echo-custom: ***\n"), "{human}");
+    assert!(human.contains("\"custom\":\"***\""), "{human}");
+    assert!(human.contains("\"target\":\"/redact-echo?token=***\""), "{human}");
+    assert!(human.contains("Summary: 1 passed, 0 failed, 1 total\n"), "{human}");
+    assert!(!human.contains(secret), "{human}");
+    assert!(!stderr(&out).contains(secret));
+
+    dir.write("utf8.http", &format!("GET {base}/utf8\n"));
+    let out = suzi(
+        dir.path(),
+        &["run", "utf8.http", "--verbose", "--body-limit", "4"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("\n  aé\n"), "{human}");
+    assert!(!human.contains("aéé"), "{human}");
+
+    let plain = suzi_with_env(dir.path(), &["run", "echo.http", "--dry-run"], &env);
+    let verbose = suzi_with_env(
+        dir.path(),
+        &["run", "echo.http", "--dry-run", "--verbose"],
+        &env,
+    );
+    assert_eq!(plain.status.code(), Some(0), "stderr: {}", stderr(&plain));
+    assert_eq!(verbose.status.code(), Some(0), "stderr: {}", stderr(&verbose));
+    assert_eq!(stdout(&plain), stdout(&verbose));
+    assert!(!stdout(&verbose).contains("  status:"), "{}", stdout(&verbose));
+}
+
+#[test]
+fn verbose_failed_assertions_stay_visible_and_json_ignores_verbose() {
+    let dir = TestDir::new("verbose-fail-json");
+    let server = TestServer::start();
+    dir.write(
+        "fail.http",
+        &format!(
+            "# @name expect-fail\n# @assert status == 201\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "fail.http"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let plain = stdout(&out);
+    assert!(plain.starts_with("FAIL  expect-fail  200  "), "{plain}");
+    assert!(plain.contains("  status == 201 (actual: 200)\n"), "{plain}");
+    assert!(!plain.contains("  status: 200"), "{plain}");
+
+    let out = suzi(dir.path(), &["run", "fail.http", "--verbose"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.starts_with("FAIL  expect-fail  200  "), "{human}");
+    assert!(human.contains("  status == 201 (actual: 200)\n"), "{human}");
+    assert!(human.contains("  status: 200\n"), "{human}");
+    assert!(human.contains("  content-type: application/json\n"), "{human}");
+    assert!(human.contains("\n  {\"code\":200}\n"), "{human}");
+    assert!(human.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{human}");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "fail.http", "--verbose", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["results"][0]["status"], 200);
+    assert_eq!(value["results"][0]["assertions"][0]["passed"], false);
+    assert_eq!(value["results"][0]["response"]["body"], "{\"code\":200}");
+    assert_eq!(value["summary"]["failed"], 1);
+    assert!(!stdout(&out).contains("Summary:"));
+    assert!(!stdout(&out).contains("  status: 200"));
 }

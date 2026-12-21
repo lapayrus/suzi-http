@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::output::BodyLimit;
 use crate::parser::is_valid_ident;
 
 pub const CONFIG_FILE: &str = "suzi.toml";
@@ -12,6 +13,7 @@ pub const CONFIG_FILE: &str = "suzi.toml";
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSettings {
     pub timeout_secs: Option<u64>,
+    pub body_limit: Option<BodyLimit>,
     pub session: Option<String>,
     pub env_file: Option<PathBuf>,
     pub cacert: Option<PathBuf>,
@@ -33,6 +35,7 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
     timeout_secs: Option<u64>,
+    body_limit: Option<toml::Value>,
     session: Option<String>,
     env_file: Option<String>,
     cacert: Option<String>,
@@ -53,6 +56,32 @@ fn display_path(path: &Path, root: &Path) -> String {
     } else {
         path.to_string_lossy().into_owned()
     }
+}
+
+fn parse_raw_body_limit(
+    value: Option<&toml::Value>,
+    display: &str,
+) -> Result<Option<BodyLimit>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let limit = match value {
+        toml::Value::Integer(n) if *n >= 0 => usize::try_from(*n)
+            .map(BodyLimit::Bytes)
+            .map_err(|_| "must fit in a byte count".to_string())?,
+        toml::Value::String(s) if s == "full" => BodyLimit::Full,
+        toml::Value::Integer(_) => {
+            return Err(format!(
+                "config `{display}`: [defaults] body_limit must be a non-negative integer or \"full\""
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "config `{display}`: [defaults] body_limit must be a non-negative integer or \"full\""
+            ));
+        }
+    };
+    Ok(Some(limit))
 }
 
 fn resolve_relative(base_dir: &Path, value: &str) -> PathBuf {
@@ -95,6 +124,7 @@ fn load_raw(
             "config `{display}`: [defaults] timeout_secs must be greater than 0 seconds"
         ));
     }
+    let _ = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), &display)?;
     if let Some(session) = raw.defaults.session.as_deref() {
         if !crate::session::is_valid_name(session) {
             return Err(format!(
@@ -141,8 +171,10 @@ pub fn load(
     }
 
     let base_dir = config_path.parent().unwrap_or(root);
+    let body_limit = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), &display)?;
     let mut settings = ConfigSettings {
         timeout_secs: raw.defaults.timeout_secs,
+        body_limit,
         session: raw.defaults.session,
         env_file: raw
             .defaults
@@ -209,6 +241,7 @@ mod tests {
         let root = temp_root("missing");
         let settings = load(None, &root, None).unwrap();
         assert_eq!(settings.timeout_secs, None);
+        assert_eq!(settings.body_limit, None);
         assert_eq!(settings.env_file, None);
         assert_eq!(settings.cacert, None);
         assert!(settings.env_vars.is_empty());
@@ -248,6 +281,7 @@ base_url = "https://api.example.com"
 
         let settings = load(Some(Path::new("cfg/suzi.toml")), &root, Some("dev")).unwrap();
         assert_eq!(settings.timeout_secs, Some(12));
+        assert_eq!(settings.body_limit, None);
         assert_eq!(settings.env_file, Some(cfg_dir.join("dev.env")));
         assert_eq!(settings.cacert, Some(cfg_dir.join("default-ca.pem")));
         assert_eq!(
@@ -279,6 +313,11 @@ base_url = "https://api.example.com"
             ("bogus = true\n", "unknown field"),
             ("[defaults]\nunknown = 1\n", "unknown field"),
             ("[defaults]\ntimeout_secs = 0\n", "timeout_secs"),
+            ("[defaults]\nbody_limit = -1\n", "body_limit"),
+            ("[defaults]\nbody_limit = \"512\"\n", "body_limit"),
+            ("[defaults]\nbody_limit = \"bogus\"\n", "body_limit"),
+            ("[defaults]\nbody_limit = true\n", "body_limit"),
+            ("[defaults]\nbody_limit = [1]\n", "body_limit"),
             ("[environments.dev]\nbase_url = 5\n", "must be a string"),
             ("[environments.dev]\nbad-key = \"x\"\n", "not a valid variable name"),
             ("[defaults\n", "failed to parse config"),
@@ -288,6 +327,22 @@ base_url = "https://api.example.com"
             let err = load(None, &root, None).unwrap_err();
             assert!(err.contains(expected), "{content:?} -> {err}");
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn loads_body_limit_integer_and_full() {
+        let root = temp_root("body-limit");
+        let path = root.join("suzi.toml");
+        fs::write(&path, "[defaults]\nbody_limit = 10\n").unwrap();
+        assert_eq!(load(None, &root, None).unwrap().body_limit, Some(BodyLimit::Bytes(10)));
+        fs::write(&path, "[defaults]\nbody_limit = 0\n").unwrap();
+        assert_eq!(load(None, &root, None).unwrap().body_limit, Some(BodyLimit::Bytes(0)));
+        fs::write(&path, "[defaults]\nbody_limit = \"full\"\n").unwrap();
+        assert_eq!(load(None, &root, None).unwrap().body_limit, Some(BodyLimit::Full));
+        fs::write(&path, "[defaults]\nbody_limit = -5\n").unwrap();
+        let err = load(None, &root, None).unwrap_err();
+        assert!(err.contains("suzi.toml") && err.contains("body_limit"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
 }

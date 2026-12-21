@@ -78,7 +78,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>] [--session <NAME>] [--tag <tag>]... [--request <name>]...
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>] [--session <NAME>] [--tag <tag>]... [--request <name>]...
 suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]
 suzi secret set NAME
 suzi secret list
@@ -97,6 +97,8 @@ suzi ui [PATH] [--port <PORT>]
 - `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
 - `--no-browser`: for the browser OAuth grant, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. `--oauth-login-timeout <secs>`: seconds to wait for that callback (positive integer, default `300`; `0` or non-integers are usage errors, exit `2`). Explicit `Authorization` headers skip browser OAuth entirely, and `--dry-run`/`--replay` skip the flow without binding a listener or printing a URL.
 - `--fail-fast`: stop after the first failed request.
+- `--body-limit <BYTES|full>`: response body cap, default 4096 bytes (or `[defaults] body_limit` in `suzi.toml`; the CLI flag overrides config). A non-negative integer limits bytes; `full` disables truncation. Applies to JSON `response.body` and human `--verbose` output. Bodies are redacted, then truncated on a UTF-8 character boundary; `truncated` is `true` iff bytes were removed (`false` for `full`). Invalid values are usage/config errors (exit `2`) before any request.
+- `--verbose`: increase human output detail; accepted but ignored with `--json`, and `--dry-run` keeps its current rendering. After each completed request line (and any failed assertion details), prints indented redacted response status, lowercased headers, and body subject to `--body-limit`. Error results without a response print no response block.
 - `--timeout <secs>`: request timeout, default 30 seconds (or `[defaults] timeout_secs` from `suzi.toml`); the CLI flag overrides config. A per-request `# @timeout <secs>` directive overrides this for that request, its `@oauth` token acquisition, and OAuth refreshes.
 - `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead. Overrides `[defaults] cacert` in `suzi.toml`.
 - `--client-cert <PEM>` and `--client-key <PEM>`: present a client certificate identity for mutual TLS on every live request, including `@oauth` token requests. Both flags must be provided together; supplying only one is a config error (exit 2) even when `suzi.toml` has the other. Overrides `[defaults] client_cert`/`client_key`. Unreadable, empty, invalid-PEM, invalid-identity, or mismatched certificate/key files are config errors (exit 2) naming the affected path(s) before any request is sent (including `--dry-run`); key contents are never printed. `--replay` skips reading certificate/key files like `--cacert` (structural pairing errors still exit 2). CLI paths resolve from the working directory; config paths resolve from the config file's directory. The certificate file must contain one or more PEM `CERTIFICATE` blocks (leaf first, followed by intermediates); the private key file must contain an unencrypted PEM private key block accepted by reqwest/rustls: PKCS#1 RSA (`RSA PRIVATE KEY`), SEC1 EC (`EC PRIVATE KEY`), or PKCS#8 (`PRIVATE KEY` with an algorithm supported by the rustls provider). `Identity::from_pem` rejects other PEM section kinds, and the key must match the leaf certificate and form a valid chain. There is no TLS verification-disable option; use `--cacert` for local/self-signed servers.
@@ -113,7 +115,7 @@ suzi ui [PATH] [--port <PORT>]
 - `suzi secret rm NAME`: removes the named secret from the local store (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`).
 - `--json`: one JSON document on stdout:
   `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
-  `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to 4096 bytes with `truncated: true`. When the request has `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, and `truncated: false`, and adds `download: {path, bytes}` (display path redacted like all other output and exact raw byte count); raw downloaded bytes are never embedded in JSON or human output.
+  `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to the effective body limit (default 4096 bytes) with `truncated: true` iff bytes were removed. When the request has `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, and `truncated: false`, and adds `download: {path, bytes}` (display path redacted like all other output and exact raw byte count); raw downloaded bytes are never embedded in JSON or human output.
 - `--junit <path>`: writes a JUnit XML report to `<path>` after the run (never to stdout), with one `<testcase>` per request, testsuite pass/fail counts (`tests`, `failures`), request names/files, and durations in seconds. Failed testcases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped like all other output. Works with or without `--json`; existing stdout and exit codes are unchanged. If the file cannot be written, suzi prints a config error to stderr and exits `2` without printing normal output; parse/config errors from the run itself exit `2` and write no report.
 
 ## Project config
@@ -123,6 +125,7 @@ suzi ui [PATH] [--port <PORT>]
 ```toml
 [defaults]
 timeout_secs = 30
+body_limit = 4096
 session = "dev"
 env_file = ".env.local"
 cacert = "ca.pem"
@@ -138,8 +141,8 @@ env_file = ".env.prod"
 base_url = "https://api.example.com"
 ```
 
-- Allowed keys are `[defaults]` `timeout_secs`, `session`, `env_file`, `cacert`, `client_cert`, `client_key`, and `[environments.<name>]` `env_file` plus arbitrary plain string variables (valid identifiers, e.g. `base_url`). `client_cert` and `client_key` must be set together; a config with only one is a config error (exit 2). `[defaults] session` must match `[A-Za-z0-9_.-]+`; invalid names are config errors (exit 2).
-- Effective settings precedence: CLI flags (`--timeout`, `--env-file`, `--cacert`, `--client-cert`, `--client-key`, `--session`) > selected environment (`env_file`) > `[defaults]` > built-in defaults.
+- Allowed keys are `[defaults]` `timeout_secs`, `body_limit`, `session`, `env_file`, `cacert`, `client_cert`, `client_key`, and `[environments.<name>]` `env_file` plus arbitrary plain string variables (valid identifiers, e.g. `base_url`). `body_limit` is a non-negative integer or `"full"`; invalid values are config errors (exit 2). `client_cert` and `client_key` must be set together; a config with only one is a config error (exit 2). `[defaults] session` must match `[A-Za-z0-9_.-]+`; invalid names are config errors (exit 2).
+- Effective settings precedence: CLI flags (`--timeout`, `--body-limit`, `--env-file`, `--cacert`, `--client-cert`, `--client-key`, `--session`) > selected environment (`env_file`) > `[defaults]` > built-in defaults.
 - Environment keys other than `env_file` are plain `{{name}}` variables with precedence captures > file `@name` vars > process environment > selected environment > env file. They are never secrets and never redacted. Never put secrets in `suzi.toml`; secret precedence is unchanged (process env `SUZI_SECRET_<NAME>` > env file `SUZI_SECRET_<NAME>` > local store).
 - Relative `env_file`, `cacert`, `client_cert`, and `client_key` paths in the config resolve from the config file's directory. CLI paths and the secret store root (`.suzi/secrets.local.toml` under the working directory) stay as before.
 - `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs load the config from the working directory and honor the resolved settings; config errors abort before any request or network call.
