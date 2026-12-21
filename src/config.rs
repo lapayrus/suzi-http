@@ -64,13 +64,10 @@ fn resolve_relative(base_dir: &Path, value: &str) -> PathBuf {
     }
 }
 
-/// Load `<root>/suzi.toml` (or an explicit `--config` path) and select `[environments.<env_name>]`.
-/// A missing implicit config is empty; an explicit missing/unreadable/malformed config is an error.
-pub fn load(
+fn load_raw(
     explicit: Option<&Path>,
     root: &Path,
-    env_name: Option<&str>,
-) -> Result<ConfigSettings, String> {
+) -> Result<(RawConfig, PathBuf, String), String> {
     let (config_path, implicit) = match explicit {
         Some(path) => {
             let path = if path.is_absolute() {
@@ -106,22 +103,39 @@ pub fn load(
             ));
         }
     }
+    for (name, env) in &raw.environments {
+        for (key, value) in &env.vars {
+            if !is_valid_ident(key) {
+                return Err(format!(
+                    "config `{display}`: environment `{name}` key `{key}` is not a valid variable name (must match [A-Za-z_][A-Za-z0-9_]*)"
+                ));
+            }
+            if !matches!(value, toml::Value::String(_)) {
+                return Err(format!(
+                    "config `{display}`: environment `{name}` value for `{key}` must be a string"
+                ));
+            }
+        }
+    }
+    Ok((raw, config_path, display))
+}
+
+/// Load `<root>/suzi.toml` (or an explicit `--config` path) and select `[environments.<env_name>]`.
+/// A missing implicit config is empty; an explicit missing/unreadable/malformed config is an error.
+pub fn load(
+    explicit: Option<&Path>,
+    root: &Path,
+    env_name: Option<&str>,
+) -> Result<ConfigSettings, String> {
+    let (raw, config_path, display) = load_raw(explicit, root)?;
 
     let mut environments = BTreeMap::new();
     for (name, env) in raw.environments {
         let mut vars = BTreeMap::new();
         for (key, value) in env.vars {
-            if !is_valid_ident(&key) {
-                return Err(format!(
-                    "config `{display}`: environment `{name}` key `{key}` is not a valid variable name (must match [A-Za-z_][A-Za-z0-9_]*)"
-                ));
+            if let toml::Value::String(value) = value {
+                vars.insert(key, value);
             }
-            let toml::Value::String(value) = value else {
-                return Err(format!(
-                    "config `{display}`: environment `{name}` value for `{key}` must be a string"
-                ));
-            };
-            vars.insert(key, value);
         }
         environments.insert(name, (env.env_file, vars));
     }
@@ -164,6 +178,12 @@ pub fn load(
         settings.env_vars = vars;
     }
     Ok(settings)
+}
+
+/// Sorted `[environments.<name>]` names from the implicit project config; missing config is empty.
+pub fn environment_names(root: &Path) -> Result<Vec<String>, String> {
+    let (raw, _, _) = load_raw(None, root)?;
+    Ok(raw.environments.into_keys().collect())
 }
 
 #[cfg(test)]
