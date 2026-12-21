@@ -46,6 +46,10 @@ mod tests {
         for needle in [
             "--json",
             "--dry-run",
+            "--tag",
+            "--request",
+            "suzi list",
+            "@tag",
             "--check",
             "--junit",
             ".suzi/secrets.local.toml",

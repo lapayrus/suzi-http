@@ -11,8 +11,9 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
 
 ## Commands
 
-- `suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>]`
+- `suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>] [--tag <tag>]... [--request <name>]...`
   - `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
+  - `--tag <tag>` (repeatable) selects requests having any listed tag; `--request <name>` (repeatable) selects requests whose name equals any listed name. With both flags, a request must match at least one tag AND at least one name. Selection is applied after all files parse, so parse errors still abort before any HTTP call; no matching requests is a config error (exit `2`) naming the filters before any HTTP call. Selection does not auto-run capture dependencies: a selected request that depends on an earlier capture fails with the usual missing-variable error. With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests. Without selection flags, `run` runs everything as before.
   - Exit codes: `0` all requests passed, `1` any request failed/assertion failed/missing variable, `2` usage, parse, or config error. Parse errors report `file:line` and abort before any request is sent.
   - `--cacert <path>` trusts a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) before any request is sent (including `--dry-run`). There is no `--insecure` flag; use `--cacert` for local or self-signed servers.
   - Transport: HTTP/2 is used when the server negotiates it via ALPN over TLS (HTTP/1.1 otherwise); `Content-Encoding: gzip`, `deflate`, and `brotli` responses are decoded automatically; response bodies are decoded as lossy UTF-8 with no charset transcoding. Standard `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` environment variables are honored.
@@ -23,6 +24,7 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
   - `--record <dir>` runs live requests normally and saves each completed response (including responses with failed assertions/captures) as deterministic JSON fixtures under `<dir>` after the run, writing atomically via temp file + rename. Fixture key is `(file display path, request name)`; filenames are deterministic and safe (no path separators or `..`). Duplicate keys, directory creation errors, and write/rename errors are config errors (exit `2`). Requests failing before a completed response (missing var/secret, OAuth/transport/read error) are not saved. `--dry-run --record` sends nothing and writes no fixtures.
   - `--replay <dir>` loads fixtures by `(file display path, request name)` and evaluates assertions, captures, cookies, response credential scanning, and known-value redaction against the saved responses with NO network calls. It skips OAuth token acquisition and stores only target responses. Missing/malformed fixtures are per-request errors naming the fixture path (exit `1`), and other requests still run unless `--fail-fast`. `--replay` conflicts with `--record` and `--dry-run` (exit `2`).
   - **Fixture files contain raw responses and resolved request metadata and may hold secrets, captured tokens, cookies, or other sensitive values. Do not commit, share, or print them; treat them as sensitive material.** Normal suzi output still redacts known values during replay.
+- `suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]` — parses `.http` files (single file or directory, default `.`) and prints matching requests without resolving variables or sending HTTP. Selection semantics match `suzi run`. `--json` prints an array of `{file,name,method,url,tags}` where URLs show `{{secret:NAME}}` as `***` and keep other placeholders literal. Human output is one line per request: `<file>  <name>  <METHOD>  <url>`, followed by `  tags=<comma-joined>` when tags exist. `list` exits `0` even when no request matches; usage/parse/config errors (including an empty directory or missing path) exit `2`.
 - `suzi secret set NAME` — stores a secret locally (hidden prompt on a TTY, one line on piped stdin). Only the name is printed.
 - `suzi secret list` — prints stored secret names sorted, one per line.
 - `suzi secret rm NAME` — removes the named secret from the local store and prints only the name; removing a missing name succeeds idempotently, and an invalid name is a config error (exit 2). Never ask the human to paste the value; use this to clear a secret that is no longer needed.
@@ -36,6 +38,8 @@ You are working with `suzi`, a single-binary HTTP client where API requests are 
 ```http
 @base = http://localhost:3000
 # @name login
+# @tag smoke
+# @tag auth
 # @assert status == 200
 # @assert header content-type contains json
 # @capture csrf = header x-csrf-token
@@ -59,6 +63,7 @@ When the login response sends `Set-Cookie`, the resulting session cookie is stor
 - A request line is `METHOD URL` (uppercase RFC token method, e.g. `M-SEARCH`; required). Header lines `Name: value` follow until a blank line; the body runs from the next line until the next `###` or EOF. Header names must be valid RFC tokens and header values visible ASCII plus tab; malformed request lines, methods, or headers fail as parse errors (`file:line`, exit `2`) before any request is sent. Leading/trailing blank body lines are trimmed. A method-looking line inside a body is body text.
 - Directives are `# @...` lines before the request line:
   - `# @name <name>` — display name. Default: `<file-stem>#<n>`.
+  - `# @tag <name>` — repeatable per request; tags match `[A-Za-z0-9_.-]+`, repeated tags are deduplicated, and empty/invalid tags are parse errors (`file:line`, exit `2`). Tags are used by `--tag` selection and shown by `suzi list`.
   - `# @assert status (==|!=) <int>`
   - `# @assert jsonpath <expr> (==|!=|contains) <literal>` — literal is the rest of the line, trimmed, with one surrounding pair of double quotes stripped if present. Repeated jsonpath assertions on a non-JSON response fail with actual `"not JSON"`; a missing path fails with actual `"<missing>"`. Status assertions still work on non-JSON responses.
   - `# @assert header <name> (==|!=|contains) <literal>` — looks up a response header case-insensitively; duplicate headers are joined with `, `. Literal handling matches jsonpath assertions. A missing header fails with actual `"<missing>"`. Header assertions do not require a JSON response body.

@@ -16,6 +16,7 @@ pub struct Request {
     pub url_template: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    pub tags: Vec<String>,
     pub directives: Directives,
 }
 
@@ -121,6 +122,13 @@ pub fn is_valid_ident(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn is_valid_tag(s: &str) -> bool {
+    !s.is_empty()
+        && s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 fn is_valid_header_name(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -203,6 +211,7 @@ fn parse_segment(
     requests: &mut Vec<Request>,
 ) -> Result<(), (usize, String)> {
     let mut name_directive: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
     let mut directives = Directives::default();
     let mut directive_lines = DirectiveLines::default();
     let mut idx = 0;
@@ -223,6 +232,7 @@ fn parse_segment(
                 rest.trim(),
                 line_no,
                 &mut name_directive,
+                &mut tags,
                 &mut directives,
                 &mut directive_lines,
             )?;
@@ -347,6 +357,7 @@ fn parse_segment(
         url_template: url.to_string(),
         headers,
         body,
+        tags,
         directives,
     });
     Ok(())
@@ -390,6 +401,7 @@ fn parse_directive(
     body: &str,
     line_no: usize,
     name_directive: &mut Option<String>,
+    tags: &mut Vec<String>,
     directives: &mut Directives,
     directive_lines: &mut DirectiveLines,
 ) -> Result<(), (usize, String)> {
@@ -403,6 +415,17 @@ fn parse_directive(
                 return Err((line_no, "malformed @name directive: expected a name".to_string()));
             }
             *name_directive = Some(rest.to_string());
+        }
+        "tag" => {
+            if rest.is_empty() {
+                return Err((line_no, "malformed @tag directive: expected a tag name".to_string()));
+            }
+            if !is_valid_tag(rest) {
+                return Err((line_no, format!("invalid @tag directive: `{rest}`")));
+            }
+            if !tags.iter().any(|tag| tag == rest) {
+                tags.push(rest.to_string());
+            }
         }
         "assert" => {
             let assertion = parse_assert(rest)
@@ -1368,5 +1391,44 @@ POST {{base}}/two
         let err = parse_str("bad.http", "@base\nGET https://x\n").unwrap_err();
         assert_eq!(err.line, 1);
         assert!(err.message.contains("malformed file variable"), "{}", err);
+    }
+
+    #[test]
+    fn tags_parse_repeatable_and_deduplicate() {
+        let src = "\
+# @tag smoke
+# @tag auth_v2
+# @tag smoke
+# @tag A.b-c_9
+GET https://x/one
+
+###
+# @tag second
+GET https://x/two
+
+###
+GET https://x/three
+";
+        let file = parse_str("tags.http", src).unwrap();
+        assert_eq!(file.requests[0].tags, vec!["smoke", "auth_v2", "A.b-c_9"]);
+        assert_eq!(file.requests[1].tags, vec!["second"]);
+        assert!(file.requests[2].tags.is_empty());
+    }
+
+    #[test]
+    fn invalid_or_empty_tag_is_a_parse_error_with_line() {
+        for (src, line) in [
+            ("# @tag\nGET https://x\n", 1),
+            ("# @tag   \nGET https://x\n", 1),
+            ("# @tag bad tag\nGET https://x\n", 1),
+            ("# @tag bad/tag\nGET https://x\n", 1),
+            ("# @tag ok\n# @tag bad!\nGET https://x\n", 2),
+            ("GET https://x\n###\n# @tag bad!\nGET https://x\n", 3),
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, line, "{src:?} -> {err}");
+            assert!(err.message.contains("@tag"), "{src:?} -> {err}");
+            assert!(err.to_string().starts_with(&format!("bad.http:{line}: ")), "{err}");
+        }
     }
 }
