@@ -346,11 +346,11 @@ mod tests {
         let dir = temp_dir("run");
         fs::write(
             dir.join("a.http"),
-            "# @name ping\nGET https://x/ping?t={{secret:mcp_test_tok}}\n",
+            "# @name ping\nGET https://x/ping?t={{secret:mcp_run_tok}}\n",
         )
         .unwrap();
         // SAFETY: unique env var name for this test.
-        unsafe { std::env::set_var("SUZI_SECRET_MCP_TEST_TOK", "secret-val-xyz") };
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_RUN_TOK", "secret-val-xyz") };
         let args = RunRequestsArgs {
             pattern: Some(format!("{}/**/*.http", dir.display())),
             dry_run: Some(true),
@@ -370,7 +370,7 @@ mod tests {
         );
         assert!(value.to_string().contains("***"));
         assert!(!value.to_string().contains("secret-val-xyz"));
-        unsafe { std::env::remove_var("SUZI_SECRET_MCP_TEST_TOK") };
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_RUN_TOK") };
 
         let none = RunRequestsArgs {
             pattern: Some(format!("{}/**/*.none", dir.display())),
@@ -467,11 +467,11 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("a.http"),
-            "# @name first\n# @tag smoke\nGET {{base_url}}/one?t={{secret:mcp_test_tok}}\n\
+            "# @name first\n# @tag smoke\nGET {{base_url}}/one?t={{secret:mcp_env_tok}}\n\
              ###\n# @name second\n# @tag other\nGET {{base_url}}/two\n",
         )
         .unwrap();
-        unsafe { std::env::set_var("SUZI_SECRET_MCP_TEST_TOK", "secret-val-xyz") };
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_ENV_TOK", "secret-val-xyz") };
         let pattern = format!("{}/**/*.http", dir.display());
 
         let args = RunRequestsArgs {
@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(value["results"][0]["name"], "first");
         assert_eq!(value["results"][0]["url"], "https://dev.example/one?t=***");
         assert!(!value.to_string().contains("secret-val-xyz"));
-        unsafe { std::env::remove_var("SUZI_SECRET_MCP_TEST_TOK") };
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_ENV_TOK") };
 
         let missing_config = RunRequestsArgs {
             pattern: Some(pattern.clone()),
