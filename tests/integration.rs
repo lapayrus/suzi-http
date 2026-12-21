@@ -6991,6 +6991,104 @@ fn config_errors_exit_2_before_any_request_and_unknown_env() {
 }
 
 #[test]
+fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
+    let dir = TestDir::new("secret-backend-keyring");
+    let server = TestServer::start();
+    let base = server.base();
+
+    let run_dir = dir.path().join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(run_dir.join("suzi.toml"), "[secrets]\nbackend = \"keyring\"\n").unwrap();
+    fs::write(run_dir.join("good.http"), "GET https://example.invalid/plain\n").unwrap();
+    let out = suzi(&run_dir, &["run", "good.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["summary"]["passed"], 1);
+    assert!(!run_dir.join(".suzi").exists(), "keyring mode created .suzi");
+
+    fs::write(
+        run_dir.join("env.http"),
+        format!("GET {base}/redact-echo?token={{{{secret:keyring_env_token}}}}\n"),
+    )
+    .unwrap();
+    let secret = "env-keyring-secret-884";
+    let out = suzi_with_env(
+        &run_dir,
+        &["run", "env.http", "--json"],
+        &[("SUZI_SECRET_KEYRING_ENV_TOKEN", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
+    assert!(json(&out)["results"][0]["url"].as_str().unwrap().contains("token=***"));
+    let last = server.requests().last().cloned().unwrap();
+    assert!(last.target.contains(&format!("token={secret}")));
+    assert!(!run_dir.join(".suzi").exists(), "keyring env run created .suzi");
+
+    fs::write(
+        run_dir.join("file.http"),
+        format!("GET {base}/redact-echo?token={{{{secret:keyring_file_token}}}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("secrets.env"),
+        "SUZI_SECRET_KEYRING_FILE_TOKEN=envfile-keyring-secret-773\n",
+    )
+    .unwrap();
+    let out = suzi(
+        &run_dir,
+        &["run", "file.http", "--env-file", "secrets.env", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains("envfile-keyring-secret-773"), "{}", stdout(&out));
+    let last = server.requests().last().cloned().unwrap();
+    assert!(last.target.contains("token=envfile-keyring-secret-773"));
+    assert!(!run_dir.join(".suzi").exists(), "keyring env-file run created .suzi");
+
+    for (label, config, expected) in [
+        (
+            "unknown-backend",
+            "[secrets]\nbackend = \"vault\"\n",
+            "[secrets] backend must be \"file\" or \"keyring\"",
+        ),
+        (
+            "invalid-type",
+            "[secrets]\nbackend = 1\n",
+            "[secrets] backend must be \"file\" or \"keyring\"",
+        ),
+        ("unknown-key", "[secrets]\nother = \"x\"\n", "unknown field"),
+        ("malformed", "[secrets\n", "failed to parse config"),
+    ] {
+        let case_dir = dir.path().join(format!("bad-{label}"));
+        fs::create_dir_all(&case_dir).unwrap();
+        fs::write(case_dir.join("suzi.toml"), config).unwrap();
+        fs::write(case_dir.join("good.http"), "GET https://example.invalid/plain\n").unwrap();
+        let before = server.request_count();
+        let out = suzi(&case_dir, &["run", "good.http", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{label} stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label} stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("error:"), "{label} stderr: {err}");
+        assert!(err.contains("suzi.toml"), "{label} stderr: {err}");
+        assert!(err.contains(expected), "{label} stderr: {err}");
+        assert_eq!(server.request_count(), before, "{label} sent a request");
+
+        let out = suzi(&case_dir, &["secret", "list"]);
+        assert_eq!(out.status.code(), Some(2), "{label} list stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label} list stdout: {}", stdout(&out));
+
+        let out = suzi_piped(&case_dir, &["secret", "set", "api_token"], "never-store-value-555\n");
+        assert_eq!(out.status.code(), Some(2), "{label} set stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label} set stdout: {}", stdout(&out));
+        assert!(!stdout(&out).contains("never-store-value-555"));
+        assert!(!stderr(&out).contains("never-store-value-555"));
+
+        let out = suzi(&case_dir, &["secret", "rm", "api_token"]);
+        assert_eq!(out.status.code(), Some(2), "{label} rm stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label} rm stdout: {}", stdout(&out));
+        assert!(!case_dir.join(".suzi").exists(), "{label} created .suzi");
+    }
+}
+
+#[test]
 fn config_applies_to_record_and_replay_without_network() {
     let dir = TestDir::new("config-replay");
     let server = TestServer::start();

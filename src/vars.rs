@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,7 +110,9 @@ pub struct Vars<'a> {
     pub store: &'a BTreeMap<String, String>,
     pub config_vars: Option<&'a BTreeMap<String, String>>,
     pub env_file: Option<&'a BTreeMap<String, String>>,
+    pub keyring_root: Option<&'a Path>,
     builtins: RefCell<BTreeMap<String, String>>,
+    fatal_error: RefCell<Option<String>>,
 }
 
 impl<'a> Vars<'a> {
@@ -124,7 +127,9 @@ impl<'a> Vars<'a> {
             store,
             config_vars: None,
             env_file: None,
+            keyring_root: None,
             builtins: RefCell::new(BTreeMap::new()),
+            fatal_error: RefCell::new(None),
         }
     }
 
@@ -136,6 +141,17 @@ impl<'a> Vars<'a> {
     pub fn with_env_file(mut self, env_file: &'a BTreeMap<String, String>) -> Self {
         self.env_file = Some(env_file);
         self
+    }
+
+    /// Select the keyring backend scoped to `root` instead of the file store map.
+    pub fn with_keyring_root(mut self, root: &'a Path) -> Self {
+        self.keyring_root = Some(root);
+        self
+    }
+
+    /// Keyring backend failures are config errors (exit 2), not per-request failures.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.fatal_error.borrow().clone()
     }
 
     /// Resolve every `{{...}}` placeholder in `input`. Records resolved secret values in `known`.
@@ -153,13 +169,30 @@ impl<'a> Vars<'a> {
                     ));
                 }
                 let name = secret_rest.trim();
-                let value = secrets::resolve_secret_with_env(name, self.store, self.env_file, known).map_err(|e| {
-                    if e.starts_with("missing secret") {
-                        format!("{e}; available captures: {}", self.capture_names())
-                    } else {
-                        e
+                let value = match secrets::resolve_secret_with_backend(
+                    name,
+                    self.store,
+                    self.env_file,
+                    self.keyring_root,
+                    known,
+                ) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        if err.is_config() {
+                            let message = err.into_message();
+                            self.fatal_error.borrow_mut().replace(message.clone());
+                            return Err(message);
+                        }
+                        let message = err.into_message();
+                        if message.starts_with("missing secret") {
+                            return Err(format!(
+                                "{message}; available captures: {}",
+                                self.capture_names()
+                            ));
+                        }
+                        return Err(message);
                     }
-                })?;
+                };
                 out.push_str(&value);
             } else if inner.is_empty() {
                 return Err("empty variable reference `{{}}`".to_string());

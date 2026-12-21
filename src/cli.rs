@@ -348,11 +348,28 @@ fn list_command(path: &str, tags: &[String], requests: &[String], json: bool) ->
     }
 }
 
+fn secret_backend(root: &std::path::Path) -> Result<crate::config::SecretBackend, i32> {
+    crate::config::load(None, root, None)
+        .map(|settings| settings.secret_backend)
+        .map_err(|err| {
+            eprintln!("error: {err}");
+            2
+        })
+}
+
 fn secret_set_command(name: &str) -> i32 {
     if !secrets::is_valid_name(name) {
         eprintln!("error: invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)");
         return 2;
     }
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let backend = match secret_backend(&root) {
+        Ok(backend) => backend,
+        Err(code) => return code,
+    };
     let value = if std::io::stdin().is_terminal() {
         match rpassword::prompt_password(format!("Value for {name}: ")) {
             Ok(value) => value,
@@ -372,11 +389,7 @@ fn secret_set_command(name: &str) -> i32 {
             }
         }
     };
-    let root = match current_root() {
-        Ok(root) => root,
-        Err(code) => return code,
-    };
-    match secrets::set_secret(&root, name, &value) {
+    match secrets::set_secret_for_backend(&root, backend, name, &value) {
         Ok(()) => {
             println!("{name}");
             0
@@ -407,11 +420,19 @@ pub fn read_piped_secret<R: BufRead>(reader: &mut R) -> Result<String, String> {
 }
 
 fn secret_rm_command(name: &str) -> i32 {
+    if !secrets::is_valid_name(name) {
+        eprintln!("error: invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)");
+        return 2;
+    }
     let root = match current_root() {
         Ok(root) => root,
         Err(code) => return code,
     };
-    match secrets::remove_secret(&root, name) {
+    let backend = match secret_backend(&root) {
+        Ok(backend) => backend,
+        Err(code) => return code,
+    };
+    match secrets::remove_secret_for_backend(&root, backend, name) {
         Ok(()) => {
             println!("{name}");
             0
@@ -428,7 +449,11 @@ fn secret_list_command() -> i32 {
         Ok(root) => root,
         Err(code) => return code,
     };
-    match secrets::list_secret_names(&root) {
+    let backend = match secret_backend(&root) {
+        Ok(backend) => backend,
+        Err(code) => return code,
+    };
+    match secrets::list_secret_names_for_backend(&root, backend) {
         Ok(names) => {
             let mut stdout = std::io::stdout();
             for name in names {
