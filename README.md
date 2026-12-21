@@ -11,7 +11,7 @@
 
 [![Watch the demo](docs/demo-poster.png)](docs/demo.mp4)
 
-_Preview: [watch the 60-second demo (MP4)](docs/demo.mp4)._
+_Watch the [product demo (MP4)](docs/demo.mp4): write, debug, agent MCP, and secret redaction in one 80-second run._
 
 ## Why suzi
 
@@ -177,7 +177,7 @@ cargo test --locked
 - [docs/REFERENCE.md](docs/REFERENCE.md): complete CLI, config, file format, transport, secrets/redaction, MCP, and UI reference.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and project layout.
 - [CHANGELOG.md](CHANGELOG.md): release history.
-- [docs/demo.mp4](docs/demo.mp4): product demo video.
+- [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
 - [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing syntax and workflow contract.
 - Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags.
 
