@@ -65,6 +65,12 @@ pub enum Command {
         /// Only run requests matching any of these names (repeatable)
         #[arg(long, value_name = "NAME")]
         request: Vec<String>,
+        /// Print OAuth authorization URLs without opening a browser
+        #[arg(long)]
+        no_browser: bool,
+        /// Seconds to wait for the OAuth browser callback (default: 300)
+        #[arg(long, value_name = "SECS", value_parser = parse_oauth_login_timeout)]
+        oauth_login_timeout: Option<u64>,
     },
     /// List matching requests without resolving variables or sending HTTP
     List {
@@ -118,6 +124,16 @@ pub enum SecretCommand {
     Rm { name: String },
 }
 
+fn parse_oauth_login_timeout(value: &str) -> Result<u64, String> {
+    let secs: u64 = value.parse().map_err(|_| {
+        format!("invalid oauth login timeout: `{value}` (expected a positive integer)")
+    })?;
+    if secs == 0 {
+        return Err("oauth login timeout must be greater than 0 seconds".to_string());
+    }
+    Ok(secs)
+}
+
 fn parse_timeout(value: &str) -> Result<u64, String> {
     let secs: u64 = value
         .parse()
@@ -158,6 +174,8 @@ pub fn execute(cli: Cli) -> i32 {
             env,
             tag,
             request,
+            no_browser,
+            oauth_login_timeout,
         } => run_command(
             &path,
             dry_run,
@@ -175,6 +193,8 @@ pub fn execute(cli: Cli) -> i32 {
             env,
             tag,
             request,
+            no_browser,
+            oauth_login_timeout,
         ),
         Command::List {
             path,
@@ -218,6 +238,8 @@ fn run_command(
     env: Option<String>,
     tag: Vec<String>,
     request: Vec<String>,
+    no_browser: bool,
+    oauth_login_timeout: Option<u64>,
 ) -> i32 {
     let root = match current_root() {
         Ok(root) => root,
@@ -237,6 +259,9 @@ fn run_command(
     options.env = env;
     options.tags = tag;
     options.request_names = request;
+    options.no_browser = no_browser;
+    options.oauth_login_timeout_secs =
+        oauth_login_timeout.unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
     match run::run_path(std::path::Path::new(path), &options) {
         Ok(output) => {
             if let Some(junit_path) = junit {
@@ -434,6 +459,11 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "run", "--timeout", "abc"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "0"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err =
+            Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "abc"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "bogus"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "--help"]).unwrap_err();
@@ -458,6 +488,8 @@ mod tests {
                 env,
                 tag,
                 request,
+                no_browser,
+                oauth_login_timeout,
             } => {
                 assert_eq!(path, ".");
                 assert!(!dry_run);
@@ -475,6 +507,8 @@ mod tests {
                 assert_eq!(env, None);
                 assert!(tag.is_empty());
                 assert!(request.is_empty());
+                assert!(!no_browser);
+                assert_eq!(oauth_login_timeout, None);
             }
             _ => panic!("expected run"),
         }
@@ -484,6 +518,7 @@ mod tests {
             "--junit", "report.xml", "--env-file", "vars.env",
             "--record", "fixtures", "--config", "suzi.toml", "--env", "dev",
             "--tag", "smoke", "--tag", "auth", "--request", "login", "--request", "me",
+            "--no-browser", "--oauth-login-timeout", "45",
         ])
         .unwrap();
         match cli.command {
@@ -504,6 +539,8 @@ mod tests {
                 env,
                 tag,
                 request,
+                no_browser,
+                oauth_login_timeout,
             } => {
                 assert_eq!(path, "dir");
                 assert!(dry_run);
@@ -521,6 +558,8 @@ mod tests {
                 assert_eq!(env.as_deref(), Some("dev"));
                 assert_eq!(tag, vec!["smoke", "auth"]);
                 assert_eq!(request, vec!["login", "me"]);
+                assert!(no_browser);
+                assert_eq!(oauth_login_timeout, Some(45));
             }
             _ => panic!("expected run"),
         }

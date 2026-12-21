@@ -89,6 +89,12 @@ pub enum OAuthGrant {
         code_verifier: Option<String>,
         scope: Option<String>,
     },
+    Browser {
+        authorize_url: String,
+        client_id: String,
+        client_secret: Option<String>,
+        scope: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -836,6 +842,7 @@ fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
             "code_verifier",
             "scope",
         ],
+        "browser" => &["authorize_url", "client_id", "client_secret", "scope"],
         _ => return None,
     };
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
@@ -869,9 +876,77 @@ fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
             code_verifier: take("code_verifier"),
             scope: take("scope"),
         },
+        "browser" => {
+            let authorize_url = take("authorize_url")?;
+            if !is_valid_oauth_url(&token_url) || !is_valid_oauth_url(&authorize_url) {
+                return None;
+            }
+            OAuthGrant::Browser {
+                authorize_url,
+                client_id: take("client_id")?,
+                client_secret: take("client_secret"),
+                scope: take("scope"),
+            }
+        }
         _ => return None,
     };
     Some(OAuthDirective { token_url, grant })
+}
+
+/// Validate an OAuth URL token: literal URLs must be absolute http(s) with a host;
+/// templated URLs are accepted when the fixed structure stays sensible.
+fn is_valid_oauth_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let Some(candidate) = template_safe_url(raw) else {
+            return false;
+        };
+        let Ok(url) = url::Url::parse(&candidate) else {
+            return false;
+        };
+        return matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| !host.is_empty());
+    }
+    if raw.starts_with("{{") {
+        let Some(close) = raw.find("}}") else {
+            return false;
+        };
+        if raw[2..close].trim().is_empty() || template_safe_url(raw).is_none() {
+            return false;
+        }
+        let rest = &raw[close + 2..];
+        return rest.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#');
+    }
+    false
+}
+
+fn template_safe_url(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find("}}")?;
+        if after[..end].trim().is_empty() {
+            return None;
+        }
+        out.push('1');
+        rest = &after[end + 2..];
+    }
+    if rest.contains("}}") {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 fn parse_assert(rest: &str) -> Result<Assertion, String> {
@@ -1467,7 +1542,51 @@ GET https://x
     }
 
     #[test]
-    fn oauth_directive_parses_all_flows_and_reports_errors() {
+    fn oauth_directive_browser_flow_validates_urls_and_options() {
+    let src = "\
+# @oauth browser {{base}}/oauth/token authorize_url=https://id.example/authorize?foo=bar client_id={{client}} client_secret={{secret:s}} scope=read\n\
+GET https://x\n";
+    let file = parse_str("oauth.http", src).unwrap();
+    assert_eq!(
+        file.requests[0].directives.oauth,
+        Some(OAuthDirective {
+            token_url: "{{base}}/oauth/token".into(),
+            grant: OAuthGrant::Browser {
+                authorize_url: "https://id.example/authorize?foo=bar".into(),
+                client_id: "{{client}}".into(),
+                client_secret: Some("{{secret:s}}".into()),
+                scope: Some("read".into()),
+            },
+        })
+    );
+    let src = "\
+# @oauth browser https://{{host}}/oauth/token authorize_url={{base}}/authorize client_id=c\n\
+GET https://x\n";
+    let file = parse_str("oauth.http", src).unwrap();
+    assert_eq!(
+        file.requests[0].directives.oauth,
+        Some(OAuthDirective {
+            token_url: "https://{{host}}/oauth/token".into(),
+            grant: OAuthGrant::Browser {
+                authorize_url: "{{base}}/authorize".into(),
+                client_id: "c".into(),
+                client_secret: None,
+                scope: None,
+            },
+        })
+    );
+    let src = "\
+# @oauth browser http://127.0.0.1:{{port}}/oauth/token authorize_url=http://127.0.0.1:{{port}}/authorize client_id=c\n\
+GET https://x\n";
+    let file = parse_str("oauth.http", src).unwrap();
+    assert_eq!(
+        file.requests[0].directives.oauth.as_ref().map(|oauth| oauth.token_url.as_str()),
+        Some("http://127.0.0.1:{{port}}/oauth/token")
+    );
+}
+
+#[test]
+fn oauth_directive_parses_all_flows_and_reports_errors() {
         let src = "\
 # @oauth client_credentials {{base_url}}/oauth/token client_id={{client}} client_secret={{secret:oauth_secret}} scope=read write
 # @name token
@@ -1620,6 +1739,17 @@ GET https://a.example/x
             "# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u client_secret=a client_secret=b\nGET https://x\n",
             "# @oauth authorization_code https://a.example/token client_id=c code= redirect_uri=u\nGET https://x\n",
             "# @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u scope=\nGET https://x\n",
+            "# @oauth browser https://a.example/token client_id=c\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=https://a.example/auth\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=https://a.example/auth authorize_url=https://b.example/auth client_id=c\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=https://a.example/auth client_id=c extra=1\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=https://a.example/auth client_id=c scope=\nGET https://x\n",
+            "# @oauth browser /token authorize_url=https://a.example/auth client_id=c\nGET https://x\n",
+            "# @oauth browser ftp://a.example/token authorize_url=https://a.example/auth client_id=c\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=/auth client_id=c\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=ftp://a.example/auth client_id=c\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url=https:// client_id=c\nGET https://x\n",
+            "# @oauth browser https://a.example/token authorize_url={{base}}auth client_id=c\nGET https://x\n",
         ];
         for src in cases {
             let err = parse_str("bad.http", src).unwrap_err();
@@ -1655,6 +1785,15 @@ GET https://x
         let src = "\
 # @oauth refresh_token https://a.example/token client_id=c refresh_token=r
 # @oauth authorization_code https://a.example/token client_id=c code=x redirect_uri=u
+GET https://x
+";
+        let err = parse_str("bad.http", src).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert_eq!(err.message, "duplicate @oauth directive");
+
+        let src = "\
+# @oauth browser https://a.example/token authorize_url=https://a.example/auth client_id=c
+# @oauth client_credentials https://a.example/token client_id=c client_secret=s
 GET https://x
 ";
         let err = parse_str("bad.http", src).unwrap_err();

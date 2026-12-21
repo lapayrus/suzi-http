@@ -10,12 +10,16 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use regex::Regex;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -208,6 +212,27 @@ fn route(req: &Recorded) -> Response {
                 body: serde_json::json!({"seen": auth, "data": {"id": "u1"}})
                     .to_string()
                     .into_bytes(),
+            }
+        }
+        "/oauth/browser/token" => json_response(
+            200,
+            r#"{"access_token":"oauth-browser-access-token-8a7b","refresh_token":"oauth-browser-refresh-token-9a8b","token_type":"Bearer"}"#,
+        ),
+        "/oauth/browser/protected" => {
+            let auth = req.headers.get("authorization").cloned().unwrap_or_default();
+            Response {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("X-OAuth-Seen".into(), auth.clone()),
+                ],
+                body: serde_json::json!({
+                    "seen": auth,
+                    "refresh": "oauth-browser-refresh-token-9a8b",
+                    "data": {"id": "u1"},
+                })
+                .to_string()
+                .into_bytes(),
             }
         }
         "/graphql" => {
@@ -10140,4 +10165,929 @@ fn invalid_or_duplicate_redirect_directives_exit_2_before_http() {
         assert!(err.contains(needle), "{directives:?}: {err}");
         assert_eq!(server.request_count(), 0, "directives {directives:?}");
     }
+}
+
+struct OAuthProcess {
+    child: std::process::Child,
+    stdout: Option<std::process::ChildStdout>,
+    stderr_lines: mpsc::Receiver<String>,
+    stderr_all: Arc<Mutex<String>>,
+    stderr_handle: Option<JoinHandle<()>>,
+    finished: bool,
+}
+
+impl OAuthProcess {
+    fn start(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        cmd.current_dir(dir)
+            .args(args)
+            .env_remove("SUZI_SECRET_API_TOKEN")
+            .env_remove("SUZI_SECRET_DRY_TOK")
+            .env_remove("BASE_URL")
+            .env_remove("SUZI_IT_ENV_PLAIN")
+            .env_remove("SUZI_IT_ENV_PREC");
+        for key in [
+            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
+            "ALL_PROXY", "all_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take().unwrap();
+        let stderr_all = Arc::new(Mutex::new(String::new()));
+        let collected = Arc::clone(&stderr_all);
+        let (line_tx, stderr_lines) = mpsc::channel();
+        let stderr_handle = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        collected.lock().unwrap().push_str(&line);
+                        let _ = line_tx.send(line);
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdout,
+            stderr_lines,
+            stderr_all,
+            stderr_handle: Some(stderr_handle),
+            finished: false,
+        }
+    }
+
+    fn read_authorize_url(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.stderr_lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        return trimmed.to_string();
+                    }
+                }
+                Err(_) => panic!(
+                    "suzi did not print an OAuth authorization URL; stderr: {}",
+                    self.stderr_all.lock().unwrap()
+                ),
+            }
+        }
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    fn finish(mut self) -> (Option<i32>, String, String) {
+        let stdout_handle = self.stdout.take().map(|mut stdout| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            match self.child.try_wait().unwrap() {
+                Some(status) => break status,
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        self.finished = true;
+                        panic!(
+                            "suzi did not exit; stderr: {}",
+                            self.stderr_all.lock().unwrap()
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        self.finished = true;
+        let stdout_bytes = stdout_handle
+            .map(|handle| handle.join().unwrap())
+            .unwrap_or_default();
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+        let stderr_text = self.stderr_all.lock().unwrap().clone();
+        (
+            status.code(),
+            String::from_utf8_lossy(&stdout_bytes).to_string(),
+            stderr_text,
+        )
+    }
+}
+
+impl Drop for OAuthProcess {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct AuthorizeInspect {
+    params: BTreeMap<String, String>,
+    redirect_uri: String,
+    callback_addr: String,
+}
+
+fn inspect_authorize_url(url: &str) -> AuthorizeInspect {
+    let query = url
+        .split_once('?')
+        .map(|(_, rest)| rest.split('#').next().unwrap_or(""))
+        .unwrap_or("");
+    let mut params = BTreeMap::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key);
+        let value = percent_decode(value);
+        assert!(
+            params.insert(key.clone(), value).is_none(),
+            "duplicate authorize parameter `{key}` in {url}"
+        );
+    }
+    let redirect_uri = params
+        .get("redirect_uri")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing redirect_uri in {url}"));
+    let rest = redirect_uri
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("unexpected redirect_uri: {redirect_uri}"));
+    let (port, path) = rest.split_once('/').expect("redirect_uri path");
+    assert_eq!(path, "callback");
+    assert_ne!(port, "0");
+    let _: u16 = port.parse().unwrap();
+    let callback_addr = format!("127.0.0.1:{port}");
+    AuthorizeInspect {
+        params,
+        redirect_uri,
+        callback_addr,
+    }
+}
+
+fn callback_request(addr: &str, target: &str) -> (u16, BTreeMap<String, String>, String) {
+    http_call(
+        addr,
+        &format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn assert_listener_closed(addr: &str, label: &str) {
+    let parsed: SocketAddr = addr.parse().unwrap();
+    assert!(
+        TcpStream::connect_timeout(&parsed, Duration::from_millis(200)).is_err(),
+        "{label}: callback listener is still accepting connections"
+    );
+}
+
+#[test]
+fn oauth_browser_pkce_login_success_exchanges_code_and_redacts() {
+    let dir = TestDir::new("oauth-browser-ok");
+    let server = TestServer::start();
+    let base = server.base();
+    let client_secret = "browser-client-secret-3f9a";
+    let access_token = "oauth-browser-access-token-8a7b";
+    let refresh_token = "oauth-browser-refresh-token-9a8b";
+    let code = "browser-auth-code-5c2d";
+    dir.write(
+        "login.http",
+        &format!(
+            "\
+@base = {base}
+@auth_base = {base}
+@client = browser-client-id
+# @name browser-login
+# @assert status == 200
+# @oauth browser {{{{base}}}}/oauth/browser/token authorize_url={{{{auth_base}}}}/authorize?existing=1&x=a%20b&leak={{{{secret:browser_secret}}}} client_id={{{{client}}}} client_secret={{{{secret:browser_secret}}}} scope=openid
+GET {{{{base}}}}/oauth/browser/protected
+"
+        ),
+    );
+    let proc = OAuthProcess::start(
+        dir.path(),
+        &["run", "login.http", "--no-browser", "--json", "--junit", "report.xml"],
+        &[("SUZI_SECRET_BROWSER_SECRET", client_secret)],
+    );
+    let authorize_url = proc.read_authorize_url();
+    assert!(
+        authorize_url.starts_with(&format!("{base}/authorize?")),
+        "{authorize_url}"
+    );
+    assert!(!authorize_url.contains(client_secret), "{authorize_url}");
+    assert!(authorize_url.contains("leak=***"), "{authorize_url}");
+    let authorize = inspect_authorize_url(&authorize_url);
+    assert_eq!(authorize.params.get("existing").map(String::as_str), Some("1"));
+    assert_eq!(authorize.params.get("x").map(String::as_str), Some("a b"));
+    assert_eq!(authorize.params.get("leak").map(String::as_str), Some("***"));
+    assert_eq!(
+        authorize.params.get("response_type").map(String::as_str),
+        Some("code")
+    );
+    assert_eq!(
+        authorize.params.get("client_id").map(String::as_str),
+        Some("browser-client-id")
+    );
+    assert_eq!(
+        authorize.params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    assert_eq!(
+        authorize.params.get("scope").map(String::as_str),
+        Some("openid")
+    );
+    let state = authorize.params.get("state").cloned().expect("state");
+    let challenge = authorize
+        .params
+        .get("code_challenge")
+        .cloned()
+        .expect("code_challenge");
+    assert!(state.len() >= 22, "state too short: {state}");
+    assert!(
+        state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "{state}"
+    );
+    assert_eq!(challenge.len(), 43, "{challenge}");
+
+    let (status, headers, body) = callback_request(
+        &authorize.callback_addr,
+        &format!("/callback?code={code}&state={state}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8")
+    );
+    assert!(body.contains("complete"), "{body}");
+    assert!(
+        !body.contains("http://") && !body.contains("https://"),
+        "callback page must not reference external resources: {body}"
+    );
+    assert!(
+        !body.contains(code) && !body.contains(&state) && !body.contains(client_secret),
+        "{body}"
+    );
+
+    let (exit, out, err) = proc.finish();
+    assert_eq!(exit, Some(0), "stdout: {out}\nstderr: {err}");
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        vec![authorize_url.as_str()],
+        "stderr should contain only the authorization URL: {err:?}"
+    );
+    let requests = server.requests();
+    let token_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.target == "/oauth/browser/token")
+        .collect();
+    assert_eq!(token_requests.len(), 1, "{requests:?}");
+    let form = form_pairs(&token_requests[0].body);
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(form.get("client_id").map(String::as_str), Some("browser-client-id"));
+    assert_eq!(form.get("code").map(String::as_str), Some(code));
+    assert_eq!(
+        form.get("redirect_uri").map(String::as_str),
+        Some(authorize.redirect_uri.as_str())
+    );
+    assert_eq!(form.get("client_secret").map(String::as_str), Some(client_secret));
+    assert_eq!(form.get("scope").map(String::as_str), Some("openid"));
+    let verifier = form.get("code_verifier").cloned().expect("code_verifier");
+    assert_eq!(verifier.len(), 43, "{verifier}");
+    assert!(
+        verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "{verifier}"
+    );
+    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    assert_eq!(computed, challenge, "PKCE S256 mismatch");
+
+    let target_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.target == "/oauth/browser/protected")
+        .collect();
+    assert_eq!(target_requests.len(), 1, "{requests:?}");
+    let expected_auth = format!("Bearer {access_token}");
+    assert_eq!(
+        target_requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some(expected_auth.as_str())
+    );
+
+    let doc: Value = serde_json::from_str(&out)
+        .unwrap_or_else(|err| panic!("stdout was not JSON ({err}): {out:?}, stderr: {err:?}"));
+    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200);
+    assert_eq!(result["response"]["headers"]["x-oauth-seen"], "Bearer ***");
+    let response_body = result["response"]["body"].as_str().unwrap();
+    assert!(response_body.contains("\"seen\":\"Bearer ***\""), "{response_body}");
+    assert!(response_body.contains("\"refresh\":\"***\""), "{response_body}");
+
+    let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    let rest_err = err.replace(&authorize_url, "");
+    for forbidden in [
+        client_secret,
+        access_token,
+        refresh_token,
+        code,
+        verifier.as_str(),
+        state.as_str(),
+    ] {
+        assert!(!out.contains(forbidden), "stdout leaked {forbidden}: {out}");
+        assert!(
+            !rest_err.contains(forbidden),
+            "stderr leaked {forbidden}: {rest_err}"
+        );
+        assert!(!junit.contains(forbidden), "junit leaked {forbidden}: {junit}");
+    }
+    assert_listener_closed(&authorize.callback_addr, "success");
+}
+
+#[test]
+fn oauth_browser_callback_failures_fail_without_sending_target() {
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            "error",
+            "error=access_denied&error_description=user%20denied%20login&state={state}",
+            "access_denied",
+        ),
+        (
+            "wrong-state",
+            "code=callback-code&state=wrong-state-value",
+            "state mismatch",
+        ),
+        ("missing-code", "state={state}", "missing `code`"),
+        ("missing-state", "code=callback-code", "missing `state`"),
+        ("duplicate-code", "code=one&code=two&state={state}", "duplicate"),
+    ];
+    for (label, template, needle) in cases {
+        let dir = TestDir::new(&format!("oauth-browser-fail-{label}"));
+        let server = TestServer::start();
+        let base = server.base();
+        let client_secret = "browser-fail-secret-7d1e";
+        dir.write(
+            "login.http",
+            &format!(
+                "\
+@base = {base}
+# @name browser-login
+# @oauth browser {{{{base}}}}/oauth/browser/token authorize_url={{{{base}}}}/authorize?x=1 client_id=c client_secret={{{{secret:browser_fail_secret}}}}
+GET {{{{base}}}}/oauth/browser/protected
+"
+            ),
+        );
+        let proc = OAuthProcess::start(
+            dir.path(),
+            &["run", "login.http", "--no-browser", "--json"],
+            &[("SUZI_SECRET_BROWSER_FAIL_SECRET", client_secret)],
+        );
+        let authorize_url = proc.read_authorize_url();
+        let authorize = inspect_authorize_url(&authorize_url);
+        let state = authorize.params.get("state").cloned().unwrap();
+        let query = template.replace("{state}", &state);
+        let (status, headers, body) = callback_request(
+            &authorize.callback_addr,
+            &format!("/callback?{query}"),
+        );
+        assert_eq!(status, 400, "{label}: {body}");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("text/plain; charset=utf-8"),
+            "{label}"
+        );
+        assert!(body.contains("failed"), "{label}: {body}");
+        assert!(
+            !body.contains("http://")
+                && !body.contains("https://")
+                && !body.contains(&state)
+                && !body.contains("callback-code")
+                && !body.contains(client_secret),
+            "{label}: {body}"
+        );
+
+        let (exit, out, err) = proc.finish();
+        assert_eq!(exit, Some(1), "{label}: stdout {out}\nstderr {err}");
+        assert_eq!(server.request_count(), 0, "{label}: {:?}", server.requests());
+        assert!(out.contains(needle), "{label}: {out}");
+        assert!(!out.contains("callback-code"), "{label}: {out}");
+        assert!(!out.contains(client_secret), "{label}: {out}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["results"][0]["status"], Value::Null, "{label}");
+        assert!(doc["results"][0].get("response").is_none(), "{label}");
+        let rest_err = err.replace(&authorize_url, "");
+        assert!(!rest_err.contains(&state), "{label}: {rest_err}");
+        assert!(!rest_err.contains(client_secret), "{label}: {rest_err}");
+        assert_listener_closed(&authorize.callback_addr, label);
+    }
+}
+
+#[test]
+fn oauth_browser_callback_timeout_and_non_callback_requests() {
+    let dir = TestDir::new("oauth-browser-timeout");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "login.http",
+        &format!(
+            "\
+@base = {base}
+# @name browser-login
+# @oauth browser {{{{base}}}}/oauth/browser/token authorize_url={{{{base}}}}/authorize?x=1 client_id=c
+GET {{{{base}}}}/oauth/browser/protected
+"
+        ),
+    );
+    let started = Instant::now();
+    let mut proc = OAuthProcess::start(
+        dir.path(),
+        &[
+            "run",
+            "login.http",
+            "--no-browser",
+            "--json",
+            "--oauth-login-timeout",
+            "1",
+        ],
+        &[],
+    );
+    let authorize_url = proc.read_authorize_url();
+    let authorize = inspect_authorize_url(&authorize_url);
+    let state = authorize.params.get("state").cloned().unwrap();
+
+    let (status, headers, body) =
+        callback_request(&authorize.callback_addr, "/not-callback");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8")
+    );
+    assert!(proc.is_running(), "404 callback should not stop the listener");
+    let (status, _headers, body) = http_call(
+        &authorize.callback_addr,
+        &format!(
+            "POST /callback?code=x&state={state} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            authorize.callback_addr
+        ),
+    );
+    assert_eq!(status, 405, "{body}");
+    assert!(proc.is_running(), "405 callback should not stop the listener");
+
+    let (exit, out, err) = proc.finish();
+    assert_eq!(exit, Some(1), "stdout: {out}\nstderr: {err}");
+    assert!(out.contains("timed out"), "{out}");
+    assert_eq!(server.request_count(), 0, "{:?}", server.requests());
+    assert!(!out.contains(&state), "state leaked: {out}");
+    assert!(!err.replace(&authorize_url, "").contains(&state), "{err}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(10),
+        "{elapsed:?}"
+    );
+    assert_listener_closed(&authorize.callback_addr, "timeout");
+}
+
+#[test]
+fn oauth_browser_token_failures_do_not_leak_response_bodies() {
+    let cases = [
+        (
+            "denied",
+            "OAuth token request failed with HTTP 400",
+            "oauth-denied-body-marker-444",
+        ),
+        (
+            "badjson",
+            "OAuth token response is not valid JSON",
+            "oauth-badjson-marker-555",
+        ),
+        (
+            "missing",
+            "OAuth token response missing `access_token`",
+            "oauth-missing-marker-666",
+        ),
+    ];
+    for (mode, expected, marker) in cases {
+        let dir = TestDir::new(&format!("oauth-browser-token-{mode}"));
+        let server = TestServer::start();
+        let base = server.base();
+        let code = format!("browser-code-{mode}");
+        dir.write(
+            "login.http",
+            &format!(
+                "\
+@base = {base}
+# @name browser-login
+# @oauth browser {{{{base}}}}/oauth/token/{mode} authorize_url={{{{base}}}}/authorize?x=1 client_id=c
+GET {{{{base}}}}/oauth/protected
+"
+            ),
+        );
+        let proc = OAuthProcess::start(
+            dir.path(),
+            &["run", "login.http", "--no-browser", "--json"],
+            &[],
+        );
+        let authorize_url = proc.read_authorize_url();
+        let authorize = inspect_authorize_url(&authorize_url);
+        let state = authorize.params.get("state").cloned().unwrap();
+        let (status, _, callback_body) = callback_request(
+            &authorize.callback_addr,
+            &format!("/callback?code={code}&state={state}"),
+        );
+        assert_eq!(status, 200, "{mode}: {callback_body}");
+        let (exit, out, err) = proc.finish();
+        assert_eq!(exit, Some(1), "{mode}: stdout {out}\nstderr {err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["results"][0]["error"], expected, "{mode}");
+        assert!(doc["results"][0].get("response").is_none(), "{mode}");
+        let rest_err = err.replace(&authorize_url, "");
+        for leak in [marker, code.as_str(), state.as_str()] {
+            assert!(!out.contains(leak), "{mode}: stdout leaked {leak}: {out}");
+            assert!(
+                !rest_err.contains(leak),
+                "{mode}: stderr leaked {leak}: {rest_err}"
+            );
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{mode}: {requests:?}");
+        assert_eq!(requests[0].target, format!("/oauth/token/{mode}"), "{mode}");
+        let form = form_pairs(&requests[0].body);
+        assert_eq!(form.get("code").map(String::as_str), Some(code.as_str()));
+        assert!(form.get("code_verifier").is_some(), "{mode}");
+        assert_eq!(
+            form.get("redirect_uri").map(String::as_str),
+            Some(authorize.redirect_uri.as_str())
+        );
+        assert_listener_closed(&authorize.callback_addr, mode);
+    }
+}
+
+#[test]
+fn oauth_browser_omits_optional_client_secret_and_scope() {
+    let dir = TestDir::new("oauth-browser-optional");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "login.http",
+        &format!(
+            "\
+@base = {base}
+# @name browser-login
+# @oauth browser {{{{base}}}}/oauth/token authorize_url={{{{base}}}}/authorize client_id=c
+GET {{{{base}}}}/oauth/protected
+"
+        ),
+    );
+    let proc = OAuthProcess::start(dir.path(), &["run", "login.http", "--no-browser"], &[]);
+    let authorize_url = proc.read_authorize_url();
+    let authorize = inspect_authorize_url(&authorize_url);
+    assert!(authorize.params.get("scope").is_none(), "{authorize_url}");
+    assert!(authorize.params.get("client_secret").is_none(), "{authorize_url}");
+    let state = authorize.params.get("state").cloned().unwrap();
+    let (status, _, body) = callback_request(
+        &authorize.callback_addr,
+        &format!("/callback?code=opt-code&state={state}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (exit, out, err) = proc.finish();
+    assert_eq!(exit, Some(0), "stdout: {out}\nstderr: {err}");
+    let requests = server.requests();
+    let token_request = requests
+        .iter()
+        .find(|request| request.target == "/oauth/token")
+        .unwrap_or_else(|| panic!("missing token request: {requests:?}"));
+    let form = form_pairs(&token_request.body);
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(form.get("code").map(String::as_str), Some("opt-code"));
+    assert!(form.get("client_secret").is_none(), "{form:?}");
+    assert!(form.get("scope").is_none(), "{form:?}");
+    let target = requests
+        .iter()
+        .find(|request| request.target == "/oauth/protected")
+        .expect("target request");
+    assert_eq!(
+        target.headers.get("authorization").map(String::as_str),
+        Some("Bearer oauth-bearer-token-7c3d")
+    );
+    assert!(!out.contains("oauth-bearer-token-7c3d"), "{out}");
+    assert!(!err.contains("oauth-bearer-token-7c3d"), "{err}");
+}
+
+#[test]
+fn oauth_browser_explicit_authorization_skips_flow_and_listener() {
+    let dir = TestDir::new("oauth-browser-explicit");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "skip.http",
+        &format!(
+            "\
+# @name explicit
+# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize?x=1 client_id=c client_secret={{{{secret:browsernever_7f3a}}}}
+GET {base}/oauth/browser/protected
+Authorization: Bearer explicit-manual-token
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "skip.http", "--no-browser", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].target, "/oauth/browser/protected");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer explicit-manual-token")
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+}
+
+#[test]
+fn oauth_browser_dry_run_skips_flow_and_listener() {
+    let dir = TestDir::new("oauth-browser-dry");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "dry.http",
+        &format!(
+            "\
+# @name browser-dry
+# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize?x=1 client_id=c client_secret={{{{secret:oauth_browser_dry_never_set}}}}
+GET {base}/oauth/browser/protected?auto=1
+"
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "dry.http", "--dry-run", "--no-browser", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+    let text = stdout(&out);
+    assert!(!text.contains("Bearer"), "{text}");
+    assert!(!text.contains("oauth_browser_dry_never_set"), "{text}");
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert!(doc["results"][0].get("response").is_none());
+    assert_eq!(
+        doc["results"][0]["url"],
+        format!("{base}/oauth/browser/protected?auto=1")
+    );
+}
+
+#[test]
+fn oauth_browser_replay_skips_flow_and_records_only_target_response() {
+    let dir = TestDir::new("oauth-browser-replay");
+    let server = TestServer::start();
+    let base = server.base();
+    let client_secret = "browser-replay-secret-6e2f";
+    let access_token = "oauth-browser-access-token-8a7b";
+    let refresh_token = "oauth-browser-refresh-token-9a8b";
+    dir.write(
+        "login.http",
+        &format!(
+            "\
+@base = {base}
+# @name browser-login
+# @assert status == 200
+# @oauth browser {{{{base}}}}/oauth/browser/token authorize_url={{{{base}}}}/authorize?x=1 client_id=c client_secret={{{{secret:browser_replay_secret}}}}
+GET {{{{base}}}}/oauth/protected
+"
+        ),
+    );
+    let proc = OAuthProcess::start(
+        dir.path(),
+        &[
+            "run",
+            "login.http",
+            "--no-browser",
+            "--json",
+            "--record",
+            "fixtures",
+        ],
+        &[("SUZI_SECRET_BROWSER_REPLAY_SECRET", client_secret)],
+    );
+    let authorize_url = proc.read_authorize_url();
+    let authorize = inspect_authorize_url(&authorize_url);
+    let state = authorize.params.get("state").cloned().unwrap();
+    let (status, _, body) = callback_request(
+        &authorize.callback_addr,
+        &format!("/callback?code=record-code&state={state}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (exit, out, err) = proc.finish();
+    assert_eq!(exit, Some(0), "stdout: {out}\nstderr: {err}");
+    assert!(!out.contains(access_token), "{out}");
+    assert!(!out.contains(refresh_token), "{out}");
+    assert!(!out.contains(client_secret), "{out}");
+
+    let fixture_dir = dir.path().join("fixtures");
+    let fixtures: Vec<_> = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(fixtures.len(), 1, "expected only target fixture: {fixtures:?}");
+    let fixture: Value =
+        serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    assert_eq!(fixture["name"], "browser-login");
+    assert_eq!(fixture["method"], "GET");
+    assert_eq!(fixture["status"], 200);
+    assert_eq!(fixture["url"], format!("{base}/oauth/protected"));
+    let requests = server.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.target == "/oauth/browser/token")
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.target == "/oauth/protected")
+            .count(),
+        1
+    );
+    let recorded = server.request_count();
+
+    let out = suzi(dir.path(), &["run", "login.http", "--replay", "fixtures", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).is_empty(),
+        "replay must skip the OAuth flow: {}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), recorded, "replay must not send requests");
+    let text = stdout(&out);
+    assert!(!text.contains(access_token), "{text}");
+    assert!(!text.contains(refresh_token), "{text}");
+    assert!(!text.contains(client_secret), "{text}");
+    assert!(!text.contains(&state), "{text}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["headers"]["x-oauth-seen"],
+        "Bearer ***"
+    );
+    let response_body = doc["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(response_body.contains("\"seen\":\"Bearer ***\""), "{response_body}");
+}
+
+#[test]
+fn oauth_browser_parse_errors_and_cli_timeout_validation_exit_2() {
+    let dir = TestDir::new("oauth-browser-parse");
+    let server = TestServer::start();
+    let base = server.base();
+    let cases = [
+        (
+            format!("# @oauth browser {base}/oauth/browser/token client_id=c\nGET {base}/oauth/browser/protected\n"),
+            "malformed @oauth",
+        ),
+        (
+            format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c extra=1\nGET {base}/oauth/browser/protected\n"),
+            "malformed @oauth",
+        ),
+        (
+            format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize authorize_url={base}/auth client_id=c\nGET {base}/oauth/browser/protected\n"),
+            "malformed @oauth",
+        ),
+        (
+            format!("# @oauth browser {base}/oauth/browser/token authorize_url=/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            "malformed @oauth",
+        ),
+        (
+            format!("# @oauth browser {base}/oauth/browser/token authorize_url=ftp://id.example/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            "malformed @oauth",
+        ),
+        (
+            format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\n# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            "duplicate @oauth directive",
+        ),
+        (
+            format!("# @oauth browser /token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            "malformed @oauth",
+        ),
+    ];
+    for (index, (source, needle)) in cases.iter().enumerate() {
+        dir.write("bad.http", source);
+        let out = suzi(dir.path(), &["run", "bad.http", "--no-browser", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "case {index}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "case {index}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("bad.http:") && err.contains(needle),
+            "case {index}: {err}"
+        );
+        assert_eq!(server.request_count(), 0, "case {index}");
+    }
+
+    dir.write(
+        "ok.http",
+        &format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+    );
+    for value in ["0", "abc"] {
+        let out = suzi(
+            dir.path(),
+            &[
+                "run",
+                "ok.http",
+                "--no-browser",
+                "--oauth-login-timeout",
+                value,
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "timeout {value}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("oauth"), "timeout {value}: {}", stderr(&out));
+        assert_eq!(server.request_count(), 0, "timeout {value}");
+    }
+
+    dir.write(
+        "resolved.http",
+        &format!(
+            "\
+@base = {base}
+@bad_auth = /not-a-url
+# @oauth browser {{{{base}}}}/oauth/browser/token authorize_url={{{{bad_auth}}}} client_id=c
+GET {{{{base}}}}/oauth/browser/protected
+"
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "resolved.http", "--no-browser", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stderr(&out).is_empty(), "no URL should be printed: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert!(
+        doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("OAuth authorization URL"),
+        "{doc}"
+    );
+    assert_eq!(server.request_count(), 0);
 }

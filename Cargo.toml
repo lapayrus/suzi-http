@@ -21,8 +21,10 @@ rmcp = { version = "3.16", features = ["macros", "server", "transport-io"] }
 rpassword = "7.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
 toml = "1.2"
+url = "2.5"
 
 [dev-dependencies]
 bytes = "1"
