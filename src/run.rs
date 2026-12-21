@@ -430,6 +430,7 @@ pub fn run_file_groups(
                                     &mut resolved,
                                     &vars,
                                     client,
+                                    request.directives.timeout.map(Duration::from_secs),
                                     &mut token_cache,
                                     &mut known_values,
                                 ),
@@ -797,6 +798,7 @@ fn apply_oauth(
     resolved: &mut ResolvedRequest,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
+    timeout: Option<Duration>,
     token_cache: &mut BTreeMap<(String, String), String>,
     known_values: &mut BTreeSet<String>,
 ) -> Result<(), String> {
@@ -814,7 +816,7 @@ fn apply_oauth(
     let token = match token_cache.get(&key) {
         Some(token) => token.clone(),
         None => {
-            let token = acquire_oauth_token(&key.0, &key.1, client)?;
+            let token = acquire_oauth_token(&key.0, &key.1, client, timeout)?;
             if !token.is_empty() {
                 known_values.insert(token.clone());
             }
@@ -997,14 +999,19 @@ fn acquire_oauth_token(
     token_url: &str,
     form_body: &str,
     client: &reqwest::blocking::Client,
+    timeout: Option<Duration>,
 ) -> Result<String, String> {
-    let response = client
+    let mut builder = client
         .post(token_url)
         .header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
         )
-        .body(form_body.to_string())
+        .body(form_body.to_string());
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    let response = builder
         .send()
         .map_err(|err| format!("OAuth token request failed: {err}"))?;
     let status = response.status();
@@ -1115,6 +1122,7 @@ fn run_live_resolved(
         dry_run_request: None,
     };
 
+    let request_timeout = request.directives.timeout.map(Duration::from_secs);
     let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|e| format!("invalid method `{}`: {e}", request.method))?;
@@ -1129,79 +1137,126 @@ fn run_live_resolved(
         if let Some(body) = &resolved.body {
             builder = builder.body(body.clone());
         }
+        if let Some(timeout) = request_timeout {
+            builder = builder.timeout(timeout);
+        }
         Ok(builder)
     };
 
-    let builder = match make_request() {
-        Ok(builder) => builder,
-        Err(err) => return failure_result(&file.path, request, resolved.url, err),
-    };
-
+    let retry = request.directives.retry.as_ref();
+    let attempts = retry.map_or(1, |r| r.attempts);
     let start = Instant::now();
-    let response = match builder.send() {
-        Ok(response) => response,
-        Err(err) => {
-            let mut result = base(resolved.url);
-            result.duration_ms = start.elapsed().as_millis() as u64;
-            result.error = Some(format!("request failed: {err}"));
-            return result;
-        }
-    };
+    let mut last_error: Option<(Option<u16>, String)> = None;
 
-    for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
-        if let Ok(text) = value.to_str() {
-            add_set_cookie_value(text, known_values);
+    for attempt in 1..=attempts {
+        if attempt > 1 {
+            let delay_ms = retry.map_or(0, |r| retry_delay_ms(r.delay_ms, r.backoff, attempt));
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
         }
+        let builder = match make_request() {
+            Ok(builder) => builder,
+            Err(err) => return failure_result(&file.path, request, resolved.url, err),
+        };
+        let response = match builder.send() {
+            Ok(response) => response,
+            Err(err) => {
+                last_error = Some((None, format!("request failed: {err}")));
+                continue;
+            }
+        };
+        let status = response.status().as_u16();
+        if attempt < attempts && is_retryable_status(status) {
+            continue;
+        }
+
+        for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(text) = value.to_str() {
+                add_set_cookie_value(text, known_values);
+            }
+        }
+
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in response.headers() {
+            let name = name.as_str().to_ascii_lowercase();
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            headers
+                .entry(name)
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(&value);
+                })
+                .or_insert(value);
+        }
+
+        let bytes = match response.bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                last_error = Some((
+                    Some(status),
+                    format!("failed to read response body: {err}"),
+                ));
+                continue;
+            }
+        };
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+
+        let (assertions, capture_error) = evaluate_response(
+            status,
+            &body,
+            &headers,
+            duration_ms,
+            &request.directives,
+            captures,
+            known_values,
+        );
+
+        let mut result = base(resolved.url);
+        result.status = Some(status);
+        result.duration_ms = duration_ms;
+        result.assertions = assertions;
+        result.error = capture_error;
+        result.response = Some(ResponseResult {
+            status,
+            headers,
+            body,
+        });
+        return result;
     }
 
-    let status = response.status().as_u16();
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    for (name, value) in response.headers() {
-        let name = name.as_str().to_ascii_lowercase();
-        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-        headers
-            .entry(name)
-            .and_modify(|existing| {
-                existing.push_str(", ");
-                existing.push_str(&value);
-            })
-            .or_insert(value);
-    }
-
-    let bytes = match response.bytes() {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let mut result = base(resolved.url);
-            result.status = Some(status);
-            result.duration_ms = start.elapsed().as_millis() as u64;
-            result.error = Some(format!("failed to read response body: {err}"));
-            return result;
-        }
-    };
     let duration_ms = start.elapsed().as_millis() as u64;
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-
-    let (assertions, capture_error) = evaluate_response(
-        status,
-        &body,
-        &headers,
-        duration_ms,
-        &request.directives,
-        captures,
-        known_values,
-    );
-
+    let Some((status, error)) = last_error else {
+        unreachable!("retry loop exits only after recording an error");
+    };
+    let error = if attempts > 1 {
+        format!("{error} (after {attempts} attempts)")
+    } else {
+        error
+    };
     let mut result = base(resolved.url);
-    result.status = Some(status);
+    result.status = status;
     result.duration_ms = duration_ms;
-    result.assertions = assertions;
-    result.error = capture_error;
-    result.response = Some(ResponseResult {
-        status,
-        headers,
-        body,
-    });
+    result.error = Some(error);
     result
+}
+
+const MAX_RETRY_DELAY_MS: u64 = 60_000;
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// Delay before attempt `attempt` (>= 2): `base * factor^(attempt - 2)`, capped at 60s.
+fn retry_delay_ms(base_ms: u64, factor: u32, attempt: u32) -> u64 {
+    let mut delay = base_ms.min(MAX_RETRY_DELAY_MS);
+    for _ in 0..attempt.saturating_sub(2) {
+        delay = delay
+            .saturating_mul(u64::from(factor))
+            .min(MAX_RETRY_DELAY_MS);
+    }
+    delay
 }
 
 /// Evaluate assertions in order, then captures regardless of assertion outcomes.
@@ -2025,5 +2080,26 @@ GET https://x/x
             oauth_form_body(&code_required_only),
             "grant_type=authorization_code&client_id=c&code=x&redirect_uri=u"
         );
+    }
+
+    #[test]
+    fn retry_delay_applies_backoff_and_caps_at_60s() {
+        assert_eq!(retry_delay_ms(250, 1, 2), 250);
+        assert_eq!(retry_delay_ms(250, 2, 2), 250);
+        assert_eq!(retry_delay_ms(250, 2, 3), 500);
+        assert_eq!(retry_delay_ms(250, 2, 4), 1000);
+        assert_eq!(retry_delay_ms(500, 10, 5), 60_000);
+        assert_eq!(retry_delay_ms(120_000, 1, 2), 60_000);
+        assert_eq!(retry_delay_ms(u64::MAX, 10, 10), 60_000);
+    }
+
+    #[test]
+    fn retryable_statuses_are_exactly_the_five_contract_codes() {
+        for status in [429, 500, 502, 503, 504] {
+            assert!(is_retryable_status(status), "{status}");
+        }
+        for status in [200, 204, 400, 401, 404, 408, 501, 505] {
+            assert!(!is_retryable_status(status), "{status}");
+        }
     }
 }

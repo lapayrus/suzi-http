@@ -30,6 +30,20 @@ pub struct Directives {
     pub graphql: bool,
     pub graphql_variables: Option<String>,
     pub graphql_operation: Option<String>,
+    /// Per-request timeout override in seconds (`# @timeout`).
+    pub timeout: Option<u64>,
+    /// Retry policy (`# @retry`).
+    pub retry: Option<RetryDirective>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryDirective {
+    /// Total attempts including the first, 2..=10.
+    pub attempts: u32,
+    /// Base delay before the second attempt; later delays multiply by `backoff`.
+    pub delay_ms: u64,
+    /// Backoff factor, 1..=10.
+    pub backoff: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -523,6 +537,20 @@ fn parse_directive(
                 .ok_or_else(|| (line_no, format!("malformed @oauth directive: `{}`", rest)))?;
             directives.oauth = Some(oauth);
         }
+        "timeout" => {
+            if directives.timeout.is_some() {
+                return Err((line_no, "duplicate @timeout directive".to_string()));
+            }
+            let timeout = parse_timeout(rest).map_err(|message| (line_no, message))?;
+            directives.timeout = Some(timeout);
+        }
+        "retry" => {
+            if directives.retry.is_some() {
+                return Err((line_no, "duplicate @retry directive".to_string()));
+            }
+            let retry = parse_retry(rest).map_err(|message| (line_no, message))?;
+            directives.retry = Some(retry);
+        }
         "graphql" => {
             if directives.graphql {
                 return Err((line_no, "duplicate @graphql directive".to_string()));
@@ -566,6 +594,78 @@ fn parse_directive(
         }
     }
     Ok(())
+}
+
+fn parse_timeout(rest: &str) -> Result<u64, String> {
+    let malformed = || format!("malformed @timeout directive: `{rest}`");
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() != 1 || !tokens[0].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let secs: u64 = tokens[0].parse().map_err(|_| malformed())?;
+    if secs == 0 {
+        return Err(malformed());
+    }
+    Ok(secs)
+}
+
+fn parse_retry(rest: &str) -> Result<RetryDirective, String> {
+    let malformed = || format!("malformed @retry directive: `{rest}`");
+    let mut tokens = rest.split_whitespace();
+    let attempts_token = tokens.next().ok_or_else(malformed)?;
+    if !attempts_token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let attempts: u32 = attempts_token.parse().map_err(|_| malformed())?;
+    if !(2..=10).contains(&attempts) {
+        return Err(malformed());
+    }
+    let mut delay_ms: Option<u64> = None;
+    let mut backoff: Option<u32> = None;
+    for token in tokens {
+        let (key, value) = token.split_once('=').ok_or_else(malformed)?;
+        match key {
+            "delay" => {
+                if delay_ms.is_some() {
+                    return Err(malformed());
+                }
+                delay_ms = Some(parse_retry_delay(value).ok_or_else(malformed)?);
+            }
+            "backoff" => {
+                if backoff.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(malformed());
+                }
+                let factor: u32 = value.parse().map_err(|_| malformed())?;
+                if !(1..=10).contains(&factor) {
+                    return Err(malformed());
+                }
+                backoff = Some(factor);
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    Ok(RetryDirective {
+        attempts,
+        delay_ms: delay_ms.unwrap_or(250),
+        backoff: backoff.unwrap_or(1),
+    })
+}
+
+fn parse_retry_delay(value: &str) -> Option<u64> {
+    if let Some(number) = value.strip_suffix("ms") {
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ms: u64 = number.parse().ok()?;
+        return (ms > 0).then_some(ms);
+    }
+    let number = value.strip_suffix('s')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = number.parse().ok()?;
+    let ms = secs.checked_mul(1000)?;
+    (ms > 0).then_some(ms)
 }
 
 fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
@@ -1790,6 +1890,104 @@ GET https://x/three
             assert_eq!(err.line, line, "{src:?} -> {err}");
             assert!(err.message.contains("@tag"), "{src:?} -> {err}");
             assert!(err.to_string().starts_with(&format!("bad.http:{line}: ")), "{err}");
+        }
+    }
+
+    #[test]
+    fn timeout_and_retry_directives_parse() {
+        let src = "\
+# @timeout 7
+# @retry 3 delay=250ms backoff=2
+GET https://x/one
+
+###
+# @retry 2
+# @timeout 1
+GET https://x/two
+
+###
+GET https://x/three
+";
+        let file = parse_str("directives.http", src).unwrap();
+        assert_eq!(file.requests[0].directives.timeout, Some(7));
+        assert_eq!(
+            file.requests[0].directives.retry,
+            Some(RetryDirective {
+                attempts: 3,
+                delay_ms: 250,
+                backoff: 2,
+            })
+        );
+        assert_eq!(file.requests[1].directives.timeout, Some(1));
+        assert_eq!(
+            file.requests[1].directives.retry,
+            Some(RetryDirective {
+                attempts: 2,
+                delay_ms: 250,
+                backoff: 1,
+            })
+        );
+        assert_eq!(file.requests[2].directives.timeout, None);
+        assert_eq!(file.requests[2].directives.retry, None);
+    }
+
+    #[test]
+    fn retry_delay_units_and_option_order_parse() {
+        for (directive, delay_ms, backoff) in [
+            ("# @retry 2 delay=1s", 1000, 1),
+            ("# @retry 2 delay=2s backoff=10", 2000, 10),
+            ("# @retry 2 backoff=3 delay=1500ms", 1500, 3),
+            ("# @retry 10 delay=999999999ms", 999999999, 1),
+        ] {
+            let src = format!("{directive}\nGET https://x\n");
+            let file = parse_str("ok.http", &src).unwrap();
+            let retry = file.requests[0].directives.retry.as_ref().unwrap();
+            assert_eq!(
+                (retry.delay_ms, retry.backoff),
+                (delay_ms, backoff),
+                "{directive}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_timeout_and_retry_directives_are_parse_errors() {
+        for (src, line, needle) in [
+            ("# @timeout\nGET https://x\n", 1, "@timeout"),
+            ("# @timeout 0\nGET https://x\n", 1, "@timeout"),
+            ("# @timeout -1\nGET https://x\n", 1, "@timeout"),
+            ("# @timeout 5s\nGET https://x\n", 1, "@timeout"),
+            ("# @timeout 5 extra\nGET https://x\n", 1, "@timeout"),
+            ("# @timeout 18446744073709551616\nGET https://x\n", 1, "@timeout"),
+            ("# @timeout 5\n# @timeout 6\nGET https://x\n", 2, "duplicate @timeout"),
+            ("# @retry\nGET https://x\n", 1, "@retry"),
+            ("# @retry 1\nGET https://x\n", 1, "@retry"),
+            ("# @retry 11\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=0ms\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=0s\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=ms\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=2\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=-1s\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=1m\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=9223372036854775808s\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 backoff=0\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 backoff=11\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 backoff=x\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 delay=10ms delay=20ms\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 backoff=2 backoff=3\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 bogus=1\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2 extra\nGET https://x\n", 1, "@retry"),
+            ("# @retry 2\n# @retry 3\nGET https://x\n", 2, "duplicate @retry"),
+            ("GET https://x\n###\n# @retry 0\nGET https://x\n", 3, "@retry"),
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, line, "{src:?} -> {err}");
+            assert!(err.message.contains(needle), "{src:?} -> {err}");
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("bad.http:{line}: ")),
+                "{err}"
+            );
         }
     }
 }
