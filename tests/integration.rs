@@ -60,6 +60,7 @@ struct Recorded {
     target: String,
     headers: BTreeMap<String, String>,
     body: String,
+    body_bytes: Vec<u8>,
 }
 
 struct TestServer {
@@ -953,12 +954,14 @@ fn read_request<R: Read>(stream: &mut R) -> Option<Recorded> {
         .unwrap_or(0);
     let body_start = he;
     let body_end = (body_start + content_length).min(buf.len());
-    let body = String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
+    let body_bytes = buf[body_start..body_end].to_vec();
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
     Some(Recorded {
         method,
         target,
         headers,
         body,
+        body_bytes,
     })
 }
 
@@ -8265,4 +8268,632 @@ fn invalid_retry_and_timeout_directives_exit_2_with_zero_requests() {
         );
     }
     assert_eq!(server.connection_count(), 0);
+}
+
+#[test]
+fn body_file_sends_raw_binary_bytes_relative_to_request_file() {
+    let dir = TestDir::new("body-file-binary");
+    let server = TestServer::start();
+    let base = server.base();
+    let payload: Vec<u8> = b"prefix\x00\xff\xfe\r\nsuffix".to_vec();
+    dir.write(
+        "nested/request.http",
+        &format!(
+            "# @name raw-binary\n# @body-file payload.bin\nPOST {base}/raw\n"
+        ),
+    );
+    fs::write(dir.path().join("nested/payload.bin"), &payload).unwrap();
+
+    let out = suzi(dir.path(), &["run", "nested/request.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(!text.contains("prefix"), "{text}");
+    assert!(!text.contains("suffix"), "{text}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0}),
+        "{doc}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, "/raw");
+    assert_eq!(requests[0].body_bytes, payload);
+    assert_eq!(
+        requests[0].headers.get("content-type").map(String::as_str),
+        Some("application/octet-stream")
+    );
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn multipart_form_sends_fields_files_order_filename_and_boundary() {
+    fn parse_parts(body: &[u8], boundary: &str) -> Vec<(String, Vec<u8>)> {
+        let prefix = format!("--{boundary}\r\n");
+        let closing = format!("--{boundary}--\r\n");
+        assert!(
+            body.starts_with(prefix.as_bytes()),
+            "missing opening boundary: {:?}",
+            String::from_utf8_lossy(body)
+        );
+        assert!(
+            body.ends_with(closing.as_bytes()),
+            "missing closing boundary: {:?}",
+            String::from_utf8_lossy(body)
+        );
+        let mut rest = &body[prefix.len()..body.len() - closing.len()];
+        let separator = format!("\r\n--{boundary}");
+        let mut parts = Vec::new();
+        loop {
+            assert!(rest.len() >= 4, "truncated part");
+            let header_end = rest
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("part header terminator");
+            let headers = String::from_utf8(rest[..header_end].to_vec()).unwrap();
+            rest = &rest[header_end + 4..];
+            if let Some(content_end) = rest
+                .windows(separator.len())
+                .position(|window| window == separator.as_bytes())
+            {
+                parts.push((headers, rest[..content_end].to_vec()));
+                rest = &rest[content_end + separator.len()..];
+                assert!(rest.starts_with(b"\r\n"), "missing CRLF after boundary");
+                rest = &rest[2..];
+            } else {
+                assert!(rest.ends_with(b"\r\n"), "missing final CRLF");
+                parts.push((headers, rest[..rest.len() - 2].to_vec()));
+                break;
+            }
+        }
+        parts
+    }
+
+    let dir = TestDir::new("multipart-form");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "multipart-secret-value-xyz";
+    let file_bytes = b"file-bytes\x00\xff\r\nmultipart-file-marker".to_vec();
+    let file_path = dir.write("assets/report 2026@final?.pdf", "");
+    fs::write(file_path, &file_bytes).unwrap();
+    dir.write(
+        "form.http",
+        &format!(
+            "# @name multipart\n\
+# @form-field token={{{{secret:FORM_TOKEN}}}}\n\
+# @form-file upload=assets/report 2026@final?.pdf\n\
+# @form-field alpha=one\n\
+# @form-field alpha=two\n\
+# @form-field note=first=second\n\
+# @form-field greeting={{{{GREETING_MISSING_987 ?? hi}}}}\n\
+POST {base}/multi\n\
+content-type: text/plain\n"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "form.http", "--json"],
+        &[("SUZI_SECRET_FORM_TOKEN", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(!text.contains("multipart-file-marker"), "{text}");
+    assert!(!err.contains("multipart-file-marker"), "{err}");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let content_type = requests[0]
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .expect("content-type header");
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap_or_else(|| panic!("unexpected content-type: {content_type}"));
+    assert!(boundary.starts_with("suzi-"), "{boundary}");
+    assert!(!content_type.contains("text/plain"), "{content_type}");
+    assert!(!String::from_utf8_lossy(&requests[0].body_bytes)
+        .contains("report 2026@final?.pdf"));
+
+    let parts = parse_parts(&requests[0].body_bytes, boundary);
+    let expected = vec![
+        (
+            r#"Content-Disposition: form-data; name="token""#.to_string(),
+            secret.as_bytes().to_vec(),
+        ),
+        (
+            r#"Content-Disposition: form-data; name="upload"; filename="report_2026_final_.pdf""#
+                .to_string(),
+            file_bytes.clone(),
+        ),
+        (
+            r#"Content-Disposition: form-data; name="alpha""#.to_string(),
+            b"one".to_vec(),
+        ),
+        (
+            r#"Content-Disposition: form-data; name="alpha""#.to_string(),
+            b"two".to_vec(),
+        ),
+        (
+            r#"Content-Disposition: form-data; name="note""#.to_string(),
+            b"first=second".to_vec(),
+        ),
+        (
+            r#"Content-Disposition: form-data; name="greeting""#.to_string(),
+            b"hi".to_vec(),
+        ),
+    ];
+    assert_eq!(parts, expected);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn body_file_errors_fail_before_http_and_zero_requests() {
+    let dir = TestDir::new("body-file-errors");
+    let server = TestServer::start();
+    let base = server.base();
+    fs::create_dir_all(dir.path().join("folder")).unwrap();
+    let cases = [
+        (
+            "missing-body.http",
+            format!("# @name missing-body\n# @body-file missing.bin\nPOST {base}/x\n"),
+            "missing.bin",
+        ),
+        (
+            "directory-body.http",
+            format!("# @name directory-body\n# @body-file folder\nPOST {base}/x\n"),
+            "folder",
+        ),
+        (
+            "missing-form.http",
+            format!(
+                "# @name missing-form\n# @form-file upload=missing-upload.bin\nPOST {base}/x\n"
+            ),
+            "missing-upload.bin",
+        ),
+        (
+            "directory-form.http",
+            format!("# @name directory-form\n# @form-file upload=folder\nPOST {base}/x\n"),
+            "folder",
+        ),
+    ];
+    for (file, source, path) in cases {
+        dir.write(file, &source);
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        assert_eq!(doc["summary"]["failed"], 1, "{file}: {doc}");
+        let result = &doc["results"][0];
+        assert!(
+            result["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(path)),
+            "{file}: {doc}"
+        );
+        assert!(result.get("response").is_none(), "{file}: {doc}");
+    }
+
+    dir.write("outside.bin", "outside-body-secret-marker");
+    dir.write(
+        "nested/escape.http",
+        &format!("# @name symlink-body\n# @body-file link.bin\nPOST {base}/x\n"),
+    );
+    symlink("../outside.bin", dir.path().join("nested/link.bin")).unwrap();
+    let out = suzi(dir.path(), &["run", "nested/escape.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("link.bin"),
+        "stdout {text} stderr {}",
+        stderr(&out)
+    );
+    assert!(!text.contains("outside-body-secret-marker"), "{text}");
+    assert!(!stderr(&out).contains("outside-body-secret-marker"));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn invalid_body_and_form_directives_exit_2_with_zero_requests() {
+    let dir = TestDir::new("invalid-body-form");
+    let server = TestServer::start();
+    let base = server.base();
+    let cases: Vec<(&str, String, usize, &str)> = vec![
+        (
+            "duplicate-body-file",
+            format!("# @body-file a.bin\n# @body-file b.bin\nPOST {base}/x\n"),
+            2,
+            "duplicate @body-file directive",
+        ),
+        (
+            "body-file-literal",
+            format!("# @body-file a.bin\nPOST {base}/x\n\nhello\n"),
+            1,
+            "@body-file cannot be combined with a literal request body",
+        ),
+        (
+            "form-literal",
+            format!("# @form-field a=b\nPOST {base}/x\n\nhello\n"),
+            1,
+            "form directives cannot be combined with a literal request body",
+        ),
+        (
+            "body-file-after-form",
+            format!("# @form-field a=b\n# @body-file a.bin\nPOST {base}/x\n"),
+            2,
+            "@body-file cannot be combined with form directives",
+        ),
+        (
+            "form-field-after-body-file",
+            format!("# @body-file a.bin\n# @form-field a=b\nPOST {base}/x\n"),
+            2,
+            "@form-field cannot be combined with @body-file",
+        ),
+        (
+            "form-file-after-body-file",
+            format!("# @body-file a.bin\n# @form-file upload=a.bin\nPOST {base}/x\n"),
+            2,
+            "@form-file cannot be combined with @body-file",
+        ),
+        (
+            "absolute-body-file",
+            format!("# @body-file /etc/passwd\nPOST {base}/x\n"),
+            1,
+            "@body-file path must be relative",
+        ),
+        (
+            "empty-body-file",
+            format!("# @body-file\nPOST {base}/x\n"),
+            1,
+            "malformed @body-file directive: expected a path",
+        ),
+        (
+            "escape-body-file",
+            format!("# @body-file ../outside.bin\nPOST {base}/x\n"),
+            1,
+            "@body-file path escapes the request directory",
+        ),
+        (
+            "absolute-form-file",
+            format!("# @form-file upload=/etc/passwd\nPOST {base}/x\n"),
+            1,
+            "@form-file path must be relative",
+        ),
+        (
+            "empty-form-file",
+            format!("# @form-file upload=\nPOST {base}/x\n"),
+            1,
+            "malformed @form-file directive: expected a path",
+        ),
+        (
+            "escape-form-file",
+            format!("# @form-file upload=../outside.bin\nPOST {base}/x\n"),
+            1,
+            "@form-file path escapes the request directory",
+        ),
+        (
+            "invalid-form-field-name",
+            format!("# @form-field bad name=value\nPOST {base}/x\n"),
+            1,
+            "invalid @form-field name",
+        ),
+        (
+            "empty-form-field-name",
+            format!("# @form-field =value\nPOST {base}/x\n"),
+            1,
+            "invalid @form-field name",
+        ),
+        (
+            "malformed-form-field",
+            format!("# @form-field noequals\nPOST {base}/x\n"),
+            1,
+            "malformed @form-field directive",
+        ),
+        (
+            "invalid-form-file-name",
+            format!("# @form-file bad name=file.bin\nPOST {base}/x\n"),
+            1,
+            "invalid @form-file name",
+        ),
+        (
+            "malformed-form-file",
+            format!("# @form-file upload\nPOST {base}/x\n"),
+            1,
+            "malformed @form-file directive: expected `name=path`",
+        ),
+    ];
+    for (name, source, line, fragment) in cases {
+        dir.write("bad.http", &source);
+        let out = suzi(dir.path(), &["run", "bad.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{name}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "{name}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("bad.http:{line}:")),
+            "{name}: {err}"
+        );
+        assert!(err.contains(fragment), "{name}: {err}");
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn dry_run_body_and_form_placeholders_and_missing_file() {
+    let dir = TestDir::new("dry-run-body-form");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "dry-secret-abc-987";
+    let payload = b"dry-body-file-marker\x00\xff".to_vec();
+    let upload = b"dry-form-file-marker\x00tail".to_vec();
+    dir.write("payload.bin", "");
+    fs::write(dir.path().join("payload.bin"), &payload).unwrap();
+    dir.write("files/upload.bin", "");
+    fs::write(dir.path().join("files/upload.bin"), &upload).unwrap();
+    dir.write(
+        "dry_valid.http",
+        &format!(
+            "# @name dry-body\n\
+# @body-file payload.bin\n\
+POST {base}/body\n\
+\n\
+###\n\
+# @name dry-form\n\
+# @form-field label=visible\n\
+# @form-field token={{{{secret:DRY_TOKEN}}}}\n\
+# @form-field fallback={{{{DRY_MISSING_987 ?? fallback-val}}}}\n\
+# @form-file upload=files/upload.bin\n\
+POST {base}/form\n\
+content-type: text/plain\n"
+        ),
+    );
+
+    let envs = [("SUZI_SECRET_DRY_TOKEN", secret)];
+    let out = suzi_with_env(dir.path(), &["run", "dry_valid.http", "--dry-run"], &envs);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    let err = stderr(&out);
+    assert!(text.contains("DRY-RUN  dry-body"), "{text}");
+    assert!(text.contains("DRY-RUN  dry-form"), "{text}");
+    assert!(
+        text.contains(&format!("@body-file payload.bin ({} bytes)", payload.len())),
+        "{text}"
+    );
+    assert!(
+        text.contains("Content-Type: application/octet-stream"),
+        "{text}"
+    );
+    assert!(text.contains("@form-field label=visible"), "{text}");
+    assert!(text.contains("@form-field token=***"), "{text}");
+    assert!(text.contains("@form-field fallback=fallback-val"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "@form-file upload=files/upload.bin ({} bytes)",
+            upload.len()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("Content-Type: multipart/form-data; boundary=suzi-"),
+        "{text}"
+    );
+    assert!(!text.contains(secret), "{text}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(!text.contains("dry-body-file-marker"), "{text}");
+    assert!(!text.contains("dry-form-file-marker"), "{text}");
+
+    let out_json = suzi_with_env(
+        dir.path(),
+        &["run", "dry_valid.http", "--dry-run", "--json"],
+        &envs,
+    );
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out_json),
+        stderr(&out_json)
+    );
+    let json_text = stdout(&out_json);
+    let doc = json(&out_json);
+    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}), "{doc}");
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    for result in results {
+        assert!(result.get("response").is_none(), "{doc}");
+        assert!(result.get("dry_run_request").is_none(), "{doc}");
+        assert!(result.get("body").is_none(), "{doc}");
+    }
+    assert!(!json_text.contains(secret), "{json_text}");
+    assert!(!json_text.contains("payload.bin"), "{json_text}");
+    assert!(!json_text.contains("files/upload.bin"), "{json_text}");
+    assert!(!json_text.contains("label=visible"), "{json_text}");
+    assert!(!json_text.contains("fallback-val"), "{json_text}");
+    assert!(!json_text.contains("dry-body-file-marker"), "{json_text}");
+    assert!(!json_text.contains("dry-form-file-marker"), "{json_text}");
+
+    dir.write(
+        "dry_missing.http",
+        &format!("# @name dry-missing\n# @body-file absent-dry.bin\nPOST {base}/missing\n"),
+    );
+    let missing = suzi(dir.path(), &["run", "dry_missing.http", "--dry-run"]);
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&missing),
+        stderr(&missing)
+    );
+    let missing_text = stdout(&missing);
+    assert!(missing_text.contains("FAIL  dry-missing"), "{missing_text}");
+    assert!(missing_text.contains("absent-dry.bin"), "{missing_text}");
+
+    let missing_json = suzi(dir.path(), &["run", "dry_missing.http", "--dry-run", "--json"]);
+    assert_eq!(missing_json.status.code(), Some(1));
+    let missing_doc = json(&missing_json);
+    let missing_result = &missing_doc["results"][0];
+    assert!(
+        missing_result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("absent-dry.bin")),
+        "{missing_doc}"
+    );
+    assert!(missing_result.get("response").is_none(), "{missing_doc}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn replay_skips_body_file_reads_but_redacts_resolved_form_secrets() {
+    let dir = TestDir::new("replay-body-form");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "replay-secret-value-abc123";
+    let envs = [("SUZI_SECRET_REPLAY_TOKEN", secret)];
+    let payload = b"replay-body-file-marker\x00bytes".to_vec();
+    let asset = b"replay-form-file-marker\x00\xff".to_vec();
+    dir.write("payload.bin", "");
+    fs::write(dir.path().join("payload.bin"), &payload).unwrap();
+    dir.write("asset.bin", "");
+    fs::write(dir.path().join("asset.bin"), &asset).unwrap();
+    dir.write(
+        "replay.http",
+        &format!(
+            "# @name replay-body\n\
+# @body-file payload.bin\n\
+POST {base}/status/200\n\
+\n\
+###\n\
+# @name replay-form\n\
+# @form-field label=hello\n\
+# @form-field token={{{{secret:REPLAY_TOKEN}}}}\n\
+# @form-file upload=asset.bin\n\
+POST {base}/status/200\n\
+\n\
+###\n\
+# @name replay-echo\n\
+# @form-field token={{{{secret:REPLAY_TOKEN}}}}\n\
+POST {base}/redact-echo?token={{{{secret:REPLAY_TOKEN}}}}\n"
+        ),
+    );
+
+    let record = suzi_with_env(
+        dir.path(),
+        &["run", "replay.http", "--record", "fixtures", "--json"],
+        &envs,
+    );
+    assert_eq!(
+        record.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&record),
+        stderr(&record)
+    );
+    let record_text = stdout(&record);
+    assert!(!record_text.contains(secret), "{record_text}");
+    assert!(!stderr(&record).contains(secret));
+    assert!(!record_text.contains("replay-body-file-marker"), "{record_text}");
+    assert!(!record_text.contains("replay-form-file-marker"), "{record_text}");
+    let record_doc = json(&record);
+    assert_eq!(
+        record_doc["summary"],
+        serde_json::json!({"total": 3, "passed": 3, "failed": 0}),
+        "{record_doc}"
+    );
+    assert_eq!(server.request_count(), 3);
+    assert_eq!(server.requests()[0].body_bytes, payload);
+
+    let fixtures_dir = dir.path().join("fixtures");
+    let mut fixture_text = String::new();
+    let mut fixture_count = 0;
+    for entry in fs::read_dir(&fixtures_dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(path.is_file(), "{path:?}");
+        fixture_count += 1;
+        fixture_text.push_str(&fs::read_to_string(&path).unwrap());
+    }
+    assert_eq!(fixture_count, 3);
+    assert!(
+        fixture_text.contains(secret),
+        "fixture retains raw response body for replay redaction"
+    );
+
+    fs::remove_file(dir.path().join("payload.bin")).unwrap();
+    fs::remove_file(dir.path().join("asset.bin")).unwrap();
+    let before = server.request_count();
+    let replay = suzi_with_env(
+        dir.path(),
+        &["run", "replay.http", "--replay", "fixtures", "--json"],
+        &envs,
+    );
+    assert_eq!(
+        replay.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&replay),
+        stderr(&replay)
+    );
+    assert_eq!(server.request_count(), before);
+    let replay_text = stdout(&replay);
+    assert!(!replay_text.contains(secret), "{replay_text}");
+    assert!(!stderr(&replay).contains(secret));
+    assert!(!replay_text.contains("replay-body-file-marker"), "{replay_text}");
+    assert!(!replay_text.contains("replay-form-file-marker"), "{replay_text}");
+    let replay_doc = json(&replay);
+    assert_eq!(
+        replay_doc["summary"],
+        serde_json::json!({"total": 3, "passed": 3, "failed": 0}),
+        "{replay_doc}"
+    );
+    let results = replay_doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{replay_doc}");
+    for result in results {
+        assert_eq!(result["error"], Value::Null, "{replay_doc}");
+    }
+    let echo = &results[2];
+    assert!(
+        echo["url"].as_str().is_some_and(|url| url.contains("***") && !url.contains(secret)),
+        "{replay_doc}"
+    );
+    let echo_body = echo["response"]["body"].as_str().unwrap();
+    assert!(echo_body.contains("***"), "{echo_body}");
+    assert!(!echo_body.contains(secret), "{echo_body}");
 }

@@ -181,6 +181,35 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 - Existing assertions and captures operate on the response normally. Resolved secrets used in the query, variables, or operation name stay known values and are redacted (`***`) from output, including JSON-escaped forms in response bodies; explicit `Content-Type` does not affect the JSON body transformation.
 - `--dry-run` shows the transformed JSON body and headers, with secrets redacted, and sends no HTTP.
 
+## Body files and multipart forms
+
+Send raw file bytes with `# @body-file <path>` before the request line:
+
+```http
+# @body-file payload.bin
+POST {{base}}/upload
+```
+
+- `<path>` is relative to the `.http` file's directory, independent of the process working directory. Empty paths, absolute paths, and paths escaping above the request directory are parse errors (`file:line`, exit `2`). `@body-file` cannot be combined with a literal request body or form directives, and duplicate `@body-file` directives are parse errors.
+- The file is sent as exact raw bytes (binary and NUL-safe). If the request has no explicit `Content-Type` header (case-insensitive), suzi adds `Content-Type: application/octet-stream`.
+- A missing, unreadable, non-file, or escaping path is a per-request failure before any HTTP call (exit `1`), and the error names the path. File contents are never printed in output or errors.
+
+Build a standards-compliant `multipart/form-data` body with repeatable directives before the request line:
+
+```http
+# @form-field title=report
+# @form-field token={{secret:api_token}}
+# @form-file upload=assets/chart.png
+POST {{base}}/upload
+```
+
+- `# @form-field <name>=<value>` sends a UTF-8 text field. The first `=` splits name and value; values support `{{name}}`, `{{secret:NAME}}`, defaults, and built-ins. `# @form-file <name>=<path>` follows the same relative/confined path rules as `@body-file` and sends the file's raw bytes with `filename` set to its basename sanitized to `[A-Za-z0-9._-]` (fallback `file`).
+- Field names must be valid header-token tokens; duplicate field names are allowed, and directive order is preserved across fields and files. `@body-file` is mutually exclusive with form directives, form directives cannot be combined with a literal body, and at least one form directive is required.
+- Multipart output uses CRLF line endings, per-part `Content-Disposition: form-data; name="..."` (plus `filename="..."` for files), raw bytes, and a closing `--BOUNDARY--\r\n`. Suzi generates a random boundary with `getrandom` and regenerates it if it collides with any part content or header value. Suzi sets or overrides `Content-Type` (case-insensitively) to `multipart/form-data; boundary=<boundary>`.
+- Missing, unreadable, non-file, or escaping form files are per-request failures before HTTP (exit `1`), naming the path; file contents never appear in output or errors.
+- `--dry-run` reads files to validate them and prints placeholders: `@body-file <path> (<N> bytes)`, resolved/redacted `@form-field <name>=<value>` values, and `@form-file <name>=<path> (<N> bytes)`, along with the resolved headers. JSON output does not include request bodies.
+- Live requests send the raw bytes; secrets resolved in form field values are known values and are redacted everywhere as usual. `--replay` never reads body or form files (saved fixtures still replay after files are deleted), but still resolves URLs, headers, and form field values so resolved secrets remain known and redacted.
+
 ## OAuth
 
 Requests that need a bearer token can declare an OAuth grant before the request line:

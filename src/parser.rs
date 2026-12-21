@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestFile {
     pub path: String,
+    /// Directory containing the `.http` file; relative file directives resolve from here.
+    pub base_dir: PathBuf,
     pub file_vars: BTreeMap<String, String>,
     pub requests: Vec<Request>,
 }
@@ -34,6 +36,16 @@ pub struct Directives {
     pub timeout: Option<u64>,
     /// Retry policy (`# @retry`).
     pub retry: Option<RetryDirective>,
+    /// Raw request body file (`# @body-file`), relative to the `.http` file.
+    pub body_file: Option<String>,
+    /// Ordered multipart directives (`# @form-field` / `# @form-file`).
+    pub form: Vec<FormPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormPart {
+    Field { name: String, value: String },
+    File { name: String, path: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +212,18 @@ fn is_valid_header_name(s: &str) -> bool {
 }
 
 /// Parse an `.http` file. `path` is used for display, file stem defaults, and errors.
+/// Relative file directives resolve from the display path's parent.
 pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
+    let base_dir = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    parse_str_at(path, &base_dir, content)
+}
+
+/// Parse an `.http` file with an explicit filesystem base directory for relative file directives.
+pub fn parse_str_at(path: &str, base_dir: &Path, content: &str) -> Result<RequestFile, ParseError> {
     let stem = Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -262,6 +285,7 @@ pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
 
     Ok(RequestFile {
         path: path.to_string(),
+        base_dir: base_dir.to_path_buf(),
         file_vars,
         requests,
     })
@@ -415,6 +439,15 @@ fn parse_segment(
         return Err((req_line_no, "empty @graphql query body".to_string()));
     }
 
+    if body.is_some() {
+        if let Some(line_no) = directive_lines.body_file {
+            return Err((line_no, "@body-file cannot be combined with a literal request body".to_string()));
+        }
+        if let Some(line_no) = directive_lines.form {
+            return Err((line_no, "form directives cannot be combined with a literal request body".to_string()));
+        }
+    }
+
     requests.push(Request {
         name,
         method: method.to_string(),
@@ -489,6 +522,8 @@ fn parse_request_line(line: &str) -> Option<(&str, &str)> {
 struct DirectiveLines {
     graphql_variables: Option<usize>,
     graphql_operation: Option<usize>,
+    body_file: Option<usize>,
+    form: Option<usize>,
 }
 
 fn parse_directive(
@@ -589,8 +624,90 @@ fn parse_directive(
             directives.graphql_operation = Some(rest.to_string());
             directive_lines.graphql_operation = Some(line_no);
         }
+        "body-file" => {
+            if directives.body_file.is_some() {
+                return Err((line_no, "duplicate @body-file directive".to_string()));
+            }
+            if !directives.form.is_empty() {
+                return Err((line_no, "@body-file cannot be combined with form directives".to_string()));
+            }
+            if rest.is_empty() {
+                return Err((line_no, "malformed @body-file directive: expected a path".to_string()));
+            }
+            validate_relative_path(rest, "@body-file").map_err(|message| (line_no, message))?;
+            directives.body_file = Some(rest.to_string());
+            directive_lines.body_file = Some(line_no);
+        }
+        "form-field" => {
+            if directives.body_file.is_some() {
+                return Err((line_no, "@form-field cannot be combined with @body-file".to_string()));
+            }
+            let Some((name, value)) = rest.split_once('=') else {
+                return Err((
+                    line_no,
+                    format!("malformed @form-field directive: expected `name=value`, got `{rest}`"),
+                ));
+            };
+            if !is_valid_header_name(name) {
+                return Err((line_no, format!("invalid @form-field name `{name}`")));
+            }
+            directives.form.push(FormPart::Field {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+            directive_lines.form.get_or_insert(line_no);
+        }
+        "form-file" => {
+            if directives.body_file.is_some() {
+                return Err((line_no, "@form-file cannot be combined with @body-file".to_string()));
+            }
+            let Some((name, path)) = rest.split_once('=') else {
+                return Err((
+                    line_no,
+                    format!("malformed @form-file directive: expected `name=path`, got `{rest}`"),
+                ));
+            };
+            if !is_valid_header_name(name) {
+                return Err((line_no, format!("invalid @form-file name `{name}`")));
+            }
+            if path.is_empty() {
+                return Err((line_no, "malformed @form-file directive: expected a path".to_string()));
+            }
+            validate_relative_path(path, "@form-file").map_err(|message| (line_no, message))?;
+            directives.form.push(FormPart::File {
+                name: name.to_string(),
+                path: path.to_string(),
+            });
+            directive_lines.form.get_or_insert(line_no);
+        }
         _ => {
             return Err((line_no, format!("unknown directive: `# @{}`", keyword)));
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &str, directive: &str) -> Result<(), String> {
+    if path.contains('\0') {
+        return Err(format!("invalid {directive} path `{path}`"));
+    }
+    if Path::new(path).is_absolute() {
+        return Err(format!("{directive} path must be relative: `{path}`"));
+    }
+    let mut depth = 0usize;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(format!("{directive} path escapes the request directory: `{path}`"));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("{directive} path must be relative: `{path}`"));
+            }
         }
     }
     Ok(())
