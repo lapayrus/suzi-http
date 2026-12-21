@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,10 +31,17 @@ pub struct AssertionResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadResult {
+    pub path: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseResult {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+    pub download: Option<DownloadResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +52,10 @@ struct Fixture {
     url: String,
     status: u16,
     headers: BTreeMap<String, String>,
+    #[serde(default)]
     body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,7 +410,7 @@ pub fn run_file_groups(
 
     for file in &parsed_files {
         for request in &file.requests {
-            let result = if let Some(replay_dir) = replay_dir {
+            let (result, raw_body) = if let Some(replay_dir) = replay_dir {
                 let resolved = {
                     let vars = Vars::new(&captures, &file.file_vars, &store)
                         .with_config_vars(&config_vars)
@@ -406,21 +418,24 @@ pub fn run_file_groups(
                     resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Replay)
                 };
                 match resolved {
-                    Ok(resolved) => replay_response(
-                        file,
-                        request,
-                        resolved,
-                        replay_dir,
-                        &mut captures,
-                        &mut known_values,
+                    Ok(resolved) => (
+                        replay_response(
+                            file,
+                            request,
+                            resolved,
+                            replay_dir,
+                            &mut captures,
+                            &mut known_values,
+                        ),
+                        None,
                     ),
-                    Err((err, url)) => failure_result(&file.path, request, url, err),
+                    Err((err, url)) => (failure_result(&file.path, request, url, err), None),
                 }
             } else if options.dry_run {
                 let vars = Vars::new(&captures, &file.file_vars, &store)
                     .with_config_vars(&config_vars)
                     .with_env_file(&env_file);
-                run_dry(file, request, &vars, &mut known_values)
+                (run_dry(file, request, &vars, &mut known_values), None)
             } else {
                 let prepared = {
                     let vars = Vars::new(&captures, &file.file_vars, &store)
@@ -459,13 +474,23 @@ pub fn run_file_groups(
                             client,
                             &mut captures,
                             &mut known_values,
+                            &options.root,
+                            options.record.is_some(),
                         )
                     }
-                    Err((err, url)) => failure_result(&file.path, request, url, err),
+                    Err((err, url)) => (failure_result(&file.path, request, url, err), None),
                 }
             };
             if options.record.is_some() && !options.dry_run && replay_dir.is_none() {
                 if let Some(response) = &result.response {
+                    let raw = raw_body.as_deref().unwrap_or(response.body.as_bytes());
+                    let needs_base64 = request.directives.download.is_some()
+                        || std::str::from_utf8(raw).is_err();
+                    let (body, body_base64) = if needs_base64 {
+                        (String::new(), Some(STANDARD.encode(raw)))
+                    } else {
+                        (response.body.clone(), None)
+                    };
                     fixtures.push(Fixture {
                         file: result.file.clone(),
                         name: result.name.clone(),
@@ -473,7 +498,8 @@ pub fn run_file_groups(
                         url: result.url.clone(),
                         status: response.status,
                         headers: response.headers.clone(),
-                        body: response.body.clone(),
+                        body,
+                        body_base64,
                     });
                 }
             }
@@ -653,6 +679,23 @@ fn replay_response(
             ),
         );
     }
+    let raw_body = match fixture.body_base64.as_deref() {
+        Some(encoded) => match STANDARD.decode(encoded) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return failure_result(
+                    &file.path,
+                    request,
+                    resolved.url,
+                    format!(
+                        "failed to parse fixture `{display}`: invalid body_base64: {err}"
+                    ),
+                )
+            }
+        },
+        None => fixture.body.as_bytes().to_vec(),
+    };
+    let lossy_body = String::from_utf8_lossy(&raw_body).into_owned();
     for (name, value) in &fixture.headers {
         if name.eq_ignore_ascii_case("set-cookie") {
             add_set_cookie_value(value, known_values);
@@ -660,13 +703,22 @@ fn replay_response(
     }
     let (assertions, capture_error) = evaluate_response(
         fixture.status,
-        &fixture.body,
+        &lossy_body,
         &fixture.headers,
         0,
         &request.directives,
         captures,
         known_values,
     );
+    let download = request.directives.download.as_deref().map(|path| DownloadResult {
+        path: normalize_display_path(Path::new(path)),
+        bytes: raw_body.len(),
+    });
+    let body = if download.is_some() {
+        String::new()
+    } else {
+        lossy_body
+    };
     RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
@@ -679,7 +731,8 @@ fn replay_response(
         response: Some(ResponseResult {
             status: fixture.status,
             headers: fixture.headers,
-            body: fixture.body,
+            body,
+            download,
         }),
         dry_run_request: None,
     }
@@ -1392,7 +1445,9 @@ fn run_live_resolved(
     client: &reqwest::blocking::Client,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
-) -> RequestResult {
+    root: &Path,
+    record: bool,
+) -> (RequestResult, Option<Vec<u8>>) {
     let base = |url: String| RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
@@ -1441,7 +1496,7 @@ fn run_live_resolved(
         }
         let builder = match make_request() {
             Ok(builder) => builder,
-            Err(err) => return failure_result(&file.path, request, resolved.url, err),
+            Err(err) => return (failure_result(&file.path, request, resolved.url, err), None),
         };
         let response = match builder.send() {
             Ok(response) => response,
@@ -1497,17 +1552,39 @@ fn run_live_resolved(
             known_values,
         );
 
+        let mut download = None;
+        let mut download_error = None;
+        if let Some(raw_path) = request.directives.download.as_deref() {
+            download = Some(DownloadResult {
+                path: normalize_display_path(Path::new(raw_path)),
+                bytes: bytes.len(),
+            });
+            if let Err(err) = save_download(root, raw_path, &bytes) {
+                download_error = Some(err);
+            }
+        }
+        let error = match (capture_error, download_error) {
+            (Some(capture), Some(download)) => Some(format!("{capture}; {download}")),
+            (capture, download) => capture.or(download),
+        };
+        let response_body = if download.is_some() {
+            String::new()
+        } else {
+            body
+        };
+
         let mut result = base(resolved.url);
         result.status = Some(status);
         result.duration_ms = duration_ms;
         result.assertions = assertions;
-        result.error = capture_error;
+        result.error = error;
         result.response = Some(ResponseResult {
             status,
             headers,
-            body,
+            body: response_body,
+            download,
         });
-        return result;
+        return (result, record.then(|| bytes.to_vec()));
     }
 
     let duration_ms = start.elapsed().as_millis() as u64;
@@ -1523,7 +1600,54 @@ fn run_live_resolved(
     result.status = status;
     result.duration_ms = duration_ms;
     result.error = Some(error);
-    result
+    (result, None)
+}
+
+fn save_download(root: &Path, raw_path: &str, bytes: &[u8]) -> Result<(), String> {
+    let display = normalize_display_path(Path::new(raw_path));
+    let destination = {
+        let path = Path::new(raw_path);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        }
+    };
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&parent).map_err(|err| {
+        format!("failed to create directory for download `{display}`: {err}")
+    })?;
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download");
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|err| {
+        format!("failed to name temporary file for download `{display}`: {err}")
+    })?;
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temp = parent.join(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("failed to write download `{display}`: {err}"));
+    }
+    if let Err(err) = fs::rename(&temp, &destination) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("failed to replace download `{display}`: {err}"));
+    }
+    Ok(())
 }
 
 const MAX_RETRY_DELAY_MS: u64 = 60_000;
