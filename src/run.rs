@@ -333,6 +333,7 @@ pub fn run_file_groups(
         options.env.as_deref(),
     )
     .map_err(RunFailure::Config)?;
+    let secret_backend = config.secret_backend;
     let body_limit = options
         .body_limit_override
         .or(config.body_limit)
@@ -445,7 +446,16 @@ pub fn run_file_groups(
         }
     }
 
-    let store = secrets::load_store(&options.root).map_err(RunFailure::Config)?;
+    let file_store = match secret_backend {
+        crate::config::SecretBackend::File => {
+            Some(secrets::load_store(&options.root).map_err(RunFailure::Config)?)
+        }
+        crate::config::SecretBackend::Keyring => None,
+    };
+    let empty_store = BTreeMap::new();
+    let store = file_store.as_ref().unwrap_or(&empty_store);
+    let keyring_root = (secret_backend == crate::config::SecretBackend::Keyring)
+        .then_some(options.root.as_path());
     let replay_dir = options.replay.as_deref();
     let loaded_session = match (&session_name, live_session) {
         (Some(name), true) => Some(
@@ -538,12 +548,21 @@ pub fn run_file_groups(
     for file in &parsed_files {
         for request in &file.requests {
             let (result, raw_body) = if let Some(replay_dir) = replay_dir {
-                let resolved = {
-                    let vars = Vars::new(&captures, &file.file_vars, &store)
+                let (resolved, fatal) = {
+                    let vars = Vars::new(&captures, &file.file_vars, store)
                         .with_config_vars(&config_vars)
                         .with_env_file(&env_file);
-                    resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Replay)
+                    let vars = match keyring_root {
+                        Some(root) => vars.with_keyring_root(root),
+                        None => vars,
+                    };
+                    let resolved =
+                        resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Replay);
+                    (resolved, vars.fatal_error())
                 };
+                if let Some(message) = fatal {
+                    return Err(RunFailure::Config(message));
+                }
                 match resolved {
                     Ok(resolved) => (
                         replay_response(
@@ -559,16 +578,31 @@ pub fn run_file_groups(
                     Err((err, url)) => (failure_result(&file.path, request, url, err), None),
                 }
             } else if options.dry_run {
-                let vars = Vars::new(&captures, &file.file_vars, &store)
-                    .with_config_vars(&config_vars)
-                    .with_env_file(&env_file);
-                (run_dry(file, request, &vars, &mut known_values), None)
-            } else {
-                let prepared = {
-                    let vars = Vars::new(&captures, &file.file_vars, &store)
+                let (result, fatal) = {
+                    let vars = Vars::new(&captures, &file.file_vars, store)
                         .with_config_vars(&config_vars)
                         .with_env_file(&env_file);
-                    match resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Live) {
+                    let vars = match keyring_root {
+                        Some(root) => vars.with_keyring_root(root),
+                        None => vars,
+                    };
+                    let result = run_dry(file, request, &vars, &mut known_values);
+                    (result, vars.fatal_error())
+                };
+                if let Some(message) = fatal {
+                    return Err(RunFailure::Config(message));
+                }
+                (result, None)
+            } else {
+                let (prepared, fatal) = {
+                    let vars = Vars::new(&captures, &file.file_vars, store)
+                        .with_config_vars(&config_vars)
+                        .with_env_file(&env_file);
+                    let vars = match keyring_root {
+                        Some(root) => vars.with_keyring_root(root),
+                        None => vars,
+                    };
+                    let prepared = match resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Live) {
                         Ok(mut resolved) => {
                             let oauth_client = clients
                                 .as_ref()
@@ -595,8 +629,12 @@ pub fn run_file_groups(
                             }
                         }
                         Err(err) => Err(err),
-                    }
+                    };
+                    (prepared, vars.fatal_error())
                 };
+                if let Some(message) = fatal {
+                    return Err(RunFailure::Config(message));
+                }
                 match prepared {
                     Ok((resolved, oauth)) => {
                         let redirect_limit =
@@ -3585,5 +3623,86 @@ GET https://x/x
         for status in [200, 204, 400, 401, 404, 408, 501, 505] {
             assert!(!is_retryable_status(status), "{status}");
         }
+    }
+
+    #[test]
+    fn keyring_backend_is_lazy_and_unavailable_is_a_config_error() {
+        use crate::secrets::keyring_test_support::{self, TestFailure};
+        let _guard = keyring_test_support::install();
+        let root = std::env::temp_dir().join(format!(
+            "suzi-run-keyring-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("suzi.toml"), "[secrets]\nbackend = \"keyring\"\n").unwrap();
+        keyring_test_support::set_failure(TestFailure::BuildPlatform);
+        let mut options = RunOptions::new(root.clone());
+        options.dry_run = true;
+
+        // No secret references: keyring availability is not required and no plaintext store is created.
+        fs::write(root.join("plain.http"), "GET https://x/plain\n").unwrap();
+        let out = run_path(&root.join("plain.http"), &options).unwrap();
+        assert_eq!(out.summary.total, 1);
+        assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
+        assert!(!root.join(".suzi").exists());
+
+        // Env-satisfied secret reference: keyring is never consulted.
+        unsafe { std::env::set_var("SUZI_SECRET_KEYRING_LAZY_ENV", "env-value-778") };
+        fs::write(
+            root.join("env.http"),
+            "GET https://x/env?t={{secret:keyring_lazy_env}}\n",
+        )
+        .unwrap();
+        let out = run_path(&root.join("env.http"), &options).unwrap();
+        assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
+        assert!(out.known_values.contains("env-value-778"));
+        unsafe { std::env::remove_var("SUZI_SECRET_KEYRING_LAZY_ENV") };
+
+        // Keyring lookup resolves when env/env-file do not supply the secret.
+        keyring_test_support::set_failure(TestFailure::None);
+        secrets::keyring_set_secret(&root, "keyring_live", "keyring-value-991").unwrap();
+        fs::write(
+            root.join("kr.http"),
+            "GET https://x/kr?t={{secret:keyring_live}}\n",
+        )
+        .unwrap();
+        let out = run_path(&root.join("kr.http"), &options).unwrap();
+        assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
+        assert!(out.results[0].url.contains("keyring-value-991"));
+        assert!(out.known_values.contains("keyring-value-991"));
+
+        // Missing keyring entry stays an ordinary per-request failure.
+        fs::write(
+            root.join("missing.http"),
+            "GET https://x/m?t={{secret:keyring_absent_name}}\n",
+        )
+        .unwrap();
+        let out = run_path(&root.join("missing.http"), &options).unwrap();
+        assert_eq!(out.summary.failed, 1);
+        let err = out.results[0].error.as_deref().unwrap();
+        assert!(err.contains("missing secret `keyring_absent_name`"), "{err}");
+
+        // Unavailable keyring surfaces as a config error with a redacted message.
+        keyring_test_support::set_failure(TestFailure::BuildPlatform);
+        fs::write(
+            root.join("unavailable.http"),
+            "GET https://x/u?t={{secret:keyring_live}}\n",
+        )
+        .unwrap();
+        let err = run_path(&root.join("unavailable.http"), &options).unwrap_err();
+        match err {
+            RunFailure::Config(message) => {
+                assert!(
+                    message.contains("failed to access keyring secret store for project"),
+                    "{message}"
+                );
+                assert!(!message.contains("keyring-value-991"), "{message}");
+            }
+            other => panic!("expected config error, got {other:?}"),
+        }
+        assert!(!root.join(".suzi/secrets.local.toml").exists());
+        assert!(!root.join(".suzi").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

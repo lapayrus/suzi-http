@@ -9,6 +9,29 @@ use crate::parser::is_valid_ident;
 
 pub const CONFIG_FILE: &str = "suzi.toml";
 
+/// Secret storage backend selected by `[secrets] backend` (default: file).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SecretBackend {
+    #[default]
+    File,
+    Keyring,
+}
+
+impl SecretBackend {
+    fn parse(value: &toml::Value, display: &str) -> Result<Self, String> {
+        match value {
+            toml::Value::String(s) if s == "file" => Ok(Self::File),
+            toml::Value::String(s) if s == "keyring" => Ok(Self::Keyring),
+            toml::Value::String(s) => Err(format!(
+                "config `{display}`: [secrets] backend must be \"file\" or \"keyring\" (got \"{s}\")"
+            )),
+            _ => Err(format!(
+                "config `{display}`: [secrets] backend must be \"file\" or \"keyring\""
+            )),
+        }
+    }
+}
+
 /// Effective settings resolved from a project config and `--env` selection.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSettings {
@@ -20,6 +43,7 @@ pub struct ConfigSettings {
     pub client_cert: Option<PathBuf>,
     pub client_key: Option<PathBuf>,
     pub env_vars: BTreeMap<String, String>,
+    pub secret_backend: SecretBackend,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -29,6 +53,14 @@ struct RawConfig {
     defaults: RawDefaults,
     #[serde(default)]
     environments: BTreeMap<String, RawEnvironment>,
+    #[serde(default)]
+    secrets: RawSecrets,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecrets {
+    backend: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -125,6 +157,9 @@ fn load_raw(
         ));
     }
     let _ = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), &display)?;
+    if let Some(backend) = raw.secrets.backend.as_ref() {
+        SecretBackend::parse(backend, &display)?;
+    }
     if let Some(session) = raw.defaults.session.as_deref() {
         if !crate::session::is_valid_name(session) {
             return Err(format!(
@@ -172,6 +207,10 @@ pub fn load(
 
     let base_dir = config_path.parent().unwrap_or(root);
     let body_limit = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), &display)?;
+    let secret_backend = match raw.secrets.backend.as_ref() {
+        Some(value) => SecretBackend::parse(value, &display)?,
+        None => SecretBackend::default(),
+    };
     let mut settings = ConfigSettings {
         timeout_secs: raw.defaults.timeout_secs,
         body_limit,
@@ -197,6 +236,7 @@ pub fn load(
             .as_deref()
             .map(|value| resolve_relative(base_dir, value)),
         env_vars: BTreeMap::new(),
+        secret_backend,
     };
     if let Some(name) = env_name {
         let Some((env_file, vars)) = environments.remove(name) else {
@@ -343,6 +383,34 @@ base_url = "https://api.example.com"
         fs::write(&path, "[defaults]\nbody_limit = -5\n").unwrap();
         let err = load(None, &root, None).unwrap_err();
         assert!(err.contains("suzi.toml") && err.contains("body_limit"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn secret_backend_defaults_to_file_and_validates_values() {
+        let root = temp_root("secret-backend");
+        let path = root.join("suzi.toml");
+        assert_eq!(load(None, &root, None).unwrap().secret_backend, SecretBackend::File);
+
+        fs::write(&path, "[secrets]\nbackend = \"keyring\"\n").unwrap();
+        let settings = load(None, &root, None).unwrap();
+        assert_eq!(settings.secret_backend, SecretBackend::Keyring);
+
+        fs::write(&path, "[secrets]\nbackend = \"file\"\n").unwrap();
+        assert_eq!(load(None, &root, None).unwrap().secret_backend, SecretBackend::File);
+
+        for (content, expected) in [
+            ("[secrets]\nbackend = \"vault\"\n", "must be \"file\" or \"keyring\""),
+            ("[secrets]\nbackend = 1\n", "must be \"file\" or \"keyring\""),
+            ("[secrets]\nbackend = true\n", "must be \"file\" or \"keyring\""),
+            ("[secrets]\nunknown = \"x\"\n", "unknown field"),
+            ("[secrets\n", "failed to parse config"),
+        ] {
+            fs::write(&path, content).unwrap();
+            let err = load(None, &root, None).unwrap_err();
+            assert!(err.contains("suzi.toml"), "{content:?} -> {err}");
+            assert!(err.contains(expected), "{content:?} -> {err}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }

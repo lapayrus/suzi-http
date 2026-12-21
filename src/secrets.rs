@@ -7,10 +7,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::SecretBackend;
 
 pub const STORE_DIR: &str = ".suzi";
 pub const STORE_FILE: &str = "secrets.local.toml";
 pub const GITIGNORE_FILE: &str = ".gitignore";
+pub const KEYRING_SERVICE: &str = "suzi-http";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StoreDoc {
@@ -135,6 +139,48 @@ pub fn remove_secret(root: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolution failure: ordinary request errors (exit 1) versus keyring config errors (exit 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretResolveError {
+    Request(String),
+    Config(String),
+}
+
+impl SecretResolveError {
+    pub fn is_config(&self) -> bool {
+        matches!(self, Self::Config(_))
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Request(msg) | Self::Config(msg) => msg,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Request(msg) | Self::Config(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for SecretResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+fn missing_secret_message(name: &str) -> String {
+    let env_key = env_var_name(name);
+    format!(
+        "missing secret `{name}` (set environment variable `{env_key}` or run `suzi secret set {name}`)"
+    )
+}
+
+fn invalid_name_error(name: &str) -> String {
+    format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)")
+}
+
 /// Resolve a named secret with precedence env `SUZI_SECRET_<NAME>` > store > missing.
 /// Records resolved values in `known` for redaction.
 pub fn resolve_secret(
@@ -153,8 +199,22 @@ pub fn resolve_secret_with_env(
     env_file: Option<&BTreeMap<String, String>>,
     known: &mut BTreeSet<String>,
 ) -> Result<String, String> {
+    resolve_secret_with_backend(name, store, env_file, None, known)
+        .map_err(SecretResolveError::into_message)
+}
+
+/// Resolve with process env > env-file > configured backend. `keyring_root` selects the
+/// keyring backend (scoped to that project root) and ignores `store`; the keyring is only
+/// touched when env and env-file do not supply the value.
+pub fn resolve_secret_with_backend(
+    name: &str,
+    store: &BTreeMap<String, String>,
+    env_file: Option<&BTreeMap<String, String>>,
+    keyring_root: Option<&Path>,
+    known: &mut BTreeSet<String>,
+) -> Result<String, SecretResolveError> {
     if !is_valid_name(name) {
-        return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
+        return Err(SecretResolveError::Request(invalid_name_error(name)));
     }
     let env_key = env_var_name(name);
     if let Ok(value) = env::var(&env_key) {
@@ -165,13 +225,307 @@ pub fn resolve_secret_with_env(
         known.insert(value.clone());
         return Ok(value.clone());
     }
+    if let Some(root) = keyring_root {
+        return match keyring_get_secret(root, name) {
+            Ok(Some(value)) => {
+                known.insert(value.clone());
+                Ok(value)
+            }
+            Ok(None) => Err(SecretResolveError::Request(missing_secret_message(name))),
+            Err(err) => Err(SecretResolveError::Config(err)),
+        };
+    }
     if let Some(value) = store.get(name) {
         known.insert(value.clone());
         return Ok(value.clone());
     }
-    Err(format!(
-        "missing secret `{name}` (set environment variable `{env_key}` or run `suzi secret set {name}`)"
-    ))
+    Err(SecretResolveError::Request(missing_secret_message(name)))
+}
+
+fn project_root_id(root: &Path) -> String {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn keyring_account(root: &Path, kind: &str, name: Option<&str>) -> String {
+    let project = project_root_id(root);
+    match name {
+        Some(name) => format!("{project}:{kind}:{name}"),
+        None => format!("{project}:{kind}"),
+    }
+}
+
+fn keyring_access_error(context: &str, err: impl std::fmt::Display) -> String {
+    format!("{context}: {err}")
+}
+
+fn keyring_entry(account: &str, context: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, account).map_err(|err| keyring_access_error(context, err))
+}
+
+fn keyring_read_index(root: &Path) -> Result<BTreeSet<String>, String> {
+    let context = "failed to access keyring secret store for project";
+    let entry = keyring_entry(&keyring_account(root, "index", None), context)?;
+    match entry.get_password() {
+        Ok(content) => Ok(content
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()),
+        Err(keyring::Error::NoEntry) => Ok(BTreeSet::new()),
+        Err(err) => Err(keyring_access_error(context, err)),
+    }
+}
+
+fn keyring_write_index(root: &Path, names: &BTreeSet<String>) -> Result<(), String> {
+    let entry = keyring_entry(
+        &keyring_account(root, "index", None),
+        "failed to access keyring secret store for project",
+    )?;
+    if names.is_empty() {
+        return match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(keyring_access_error(
+                "failed to update keyring secret index",
+                err,
+            )),
+        };
+    }
+    let content = names.iter().cloned().collect::<Vec<_>>().join("\n");
+    entry.set_password(&content).map_err(|err| {
+        keyring_access_error("failed to update keyring secret index", err)
+    })
+}
+
+fn keyring_get_secret(root: &Path, name: &str) -> Result<Option<String>, String> {
+    let context = "failed to access keyring secret store for project";
+    let entry = keyring_entry(&keyring_account(root, "secret", Some(name)), context)?;
+    match entry.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(keyring_access_error(context, err)),
+    }
+}
+
+/// Store a secret in the OS keyring under the project-scoped account and update the name index.
+pub fn keyring_set_secret(root: &Path, name: &str, value: &str) -> Result<(), String> {
+    if !is_valid_name(name) {
+        return Err(invalid_name_error(name));
+    }
+    let mut names = keyring_read_index(root)?;
+    let entry = keyring_entry(
+        &keyring_account(root, "secret", Some(name)),
+        "failed to access keyring secret store for project",
+    )?;
+    entry.set_password(value).map_err(|err| {
+        keyring_access_error(&format!("failed to store secret `{name}` in keyring"), err)
+    })?;
+    names.insert(name.to_string());
+    keyring_write_index(root, &names)
+}
+
+/// List project-scoped secret names from the keyring index, sorted; never scans other credentials.
+pub fn keyring_list_secret_names(root: &Path) -> Result<Vec<String>, String> {
+    Ok(keyring_read_index(root)?.into_iter().collect())
+}
+
+/// Remove a project-scoped secret from the keyring; missing entries are idempotent.
+pub fn keyring_remove_secret(root: &Path, name: &str) -> Result<(), String> {
+    if !is_valid_name(name) {
+        return Err(invalid_name_error(name));
+    }
+    let mut names = keyring_read_index(root)?;
+    let context = "failed to access keyring secret store for project";
+    let entry = keyring_entry(&keyring_account(root, "secret", Some(name)), context)?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(err) => {
+            return Err(keyring_access_error(
+                &format!("failed to remove secret `{name}` from keyring"),
+                err,
+            ));
+        }
+    }
+    if names.remove(name) {
+        keyring_write_index(root, &names)?;
+    }
+    Ok(())
+}
+
+pub fn set_secret_for_backend(
+    root: &Path,
+    backend: SecretBackend,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    match backend {
+        SecretBackend::File => set_secret(root, name, value),
+        SecretBackend::Keyring => keyring_set_secret(root, name, value),
+    }
+}
+
+pub fn list_secret_names_for_backend(
+    root: &Path,
+    backend: SecretBackend,
+) -> Result<Vec<String>, String> {
+    match backend {
+        SecretBackend::File => list_secret_names(root),
+        SecretBackend::Keyring => keyring_list_secret_names(root),
+    }
+}
+
+pub fn remove_secret_for_backend(
+    root: &Path,
+    backend: SecretBackend,
+    name: &str,
+) -> Result<(), String> {
+    match backend {
+        SecretBackend::File => remove_secret(root, name),
+        SecretBackend::Keyring => keyring_remove_secret(root, name),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod keyring_test_support {
+    use std::any::Any;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, MutexGuard};
+
+    use keyring::credential::{
+        Credential, CredentialApi, CredentialBuilderApi, CredentialPersistence,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TestFailure {
+        None,
+        BuildPlatform,
+        GetNoStorageAccess,
+        SetPlatform,
+        DeletePlatform,
+    }
+
+    struct TestCredential {
+        service: String,
+        user: String,
+    }
+
+    static STORE: LazyLock<Mutex<HashMap<(String, String), Vec<u8>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static FAILURE: LazyLock<Mutex<TestFailure>> = LazyLock::new(|| Mutex::new(TestFailure::None));
+    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    fn platform_error() -> keyring::Error {
+        keyring::Error::PlatformFailure(Box::new(std::io::Error::other(
+            "test keyring unavailable",
+        )))
+    }
+
+    fn no_access_error() -> keyring::Error {
+        keyring::Error::NoStorageAccess(Box::new(std::io::Error::other(
+            "test keyring inaccessible",
+        )))
+    }
+
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Install the isolated in-memory credential builder and clear its state.
+    /// Callers hold the returned guard for the duration of the test.
+    pub(crate) fn install() -> MutexGuard<'static, ()> {
+        let guard = lock();
+        STORE.lock().unwrap().clear();
+        *FAILURE.lock().unwrap() = TestFailure::None;
+        keyring::set_default_credential_builder(Box::new(TestBuilder));
+        guard
+    }
+
+    pub(crate) fn set_failure(failure: TestFailure) {
+        *FAILURE.lock().unwrap() = failure;
+    }
+
+    struct TestBuilder;
+
+    impl CredentialBuilderApi for TestBuilder {
+        fn build(
+            &self,
+            _target: Option<&str>,
+            service: &str,
+            user: &str,
+        ) -> keyring::Result<Box<Credential>> {
+            if *FAILURE.lock().unwrap() == TestFailure::BuildPlatform {
+                return Err(platform_error());
+            }
+            Ok(Box::new(TestCredential {
+                service: service.to_string(),
+                user: user.to_string(),
+            }))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn persistence(&self) -> CredentialPersistence {
+            CredentialPersistence::ProcessOnly
+        }
+    }
+
+    impl CredentialApi for TestCredential {
+        fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            if *FAILURE.lock().unwrap() == TestFailure::SetPlatform {
+                return Err(platform_error());
+            }
+            STORE.lock().unwrap().insert(
+                (self.service.clone(), self.user.clone()),
+                secret.to_vec(),
+            );
+            Ok(())
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            if *FAILURE.lock().unwrap() == TestFailure::GetNoStorageAccess {
+                return Err(no_access_error());
+            }
+            STORE
+                .lock()
+                .unwrap()
+                .get(&(self.service.clone(), self.user.clone()))
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            if *FAILURE.lock().unwrap() == TestFailure::DeletePlatform {
+                return Err(platform_error());
+            }
+            match STORE
+                .lock()
+                .unwrap()
+                .remove(&(self.service.clone(), self.user.clone()))
+            {
+                Some(_) => Ok(()),
+                None => Err(keyring::Error::NoEntry),
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TestCredential")
+                .field("service", &self.service)
+                .field("user", &self.user)
+                .finish()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -381,5 +735,191 @@ mod tests {
             resolve_secret_with_env("file_secret", &store, Some(&empty), &mut known).unwrap();
         assert_eq!(value, "store-value");
         assert!(known.contains("store-value"));
+    }
+
+    #[test]
+    fn keyring_roundtrip_sorted_rm_idempotent_and_no_plaintext_files() {
+        use super::keyring_test_support::install;
+        let _guard = install();
+        let root = temp_root("keyring-roundtrip");
+        assert!(keyring_list_secret_names(&root).unwrap().is_empty());
+        keyring_set_secret(&root, "zeta", "z-secret").unwrap();
+        keyring_set_secret(&root, "alpha", "a-secret").unwrap();
+        assert_eq!(
+            keyring_list_secret_names(&root).unwrap(),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
+        let store = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let value =
+            resolve_secret_with_backend("alpha", &store, None, Some(&root), &mut known).unwrap();
+        assert_eq!(value, "a-secret");
+        assert!(known.contains("a-secret"));
+
+        keyring_set_secret(&root, "alpha", "a-updated").unwrap();
+        assert_eq!(
+            resolve_secret_with_backend("alpha", &store, None, Some(&root), &mut known).unwrap(),
+            "a-updated"
+        );
+        keyring_remove_secret(&root, "zeta").unwrap();
+        keyring_remove_secret(&root, "zeta").unwrap();
+        keyring_remove_secret(&root, "never_set").unwrap();
+        assert_eq!(keyring_list_secret_names(&root).unwrap(), vec!["alpha".to_string()]);
+        assert!(!root.join(STORE_DIR).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn keyring_projects_isolated_and_list_ignores_unrelated_entries() {
+        use super::keyring_test_support::install;
+        let _guard = install();
+        let root_a = temp_root("keyring-project-a");
+        let root_b = temp_root("keyring-project-b");
+        keyring_set_secret(&root_a, "shared", "value-a").unwrap();
+        keyring_set_secret(&root_a, "only_a", "secret-a").unwrap();
+        keyring_set_secret(&root_b, "shared", "value-b").unwrap();
+        let unrelated = keyring::Entry::new(KEYRING_SERVICE, "unrelated-account").unwrap();
+        unrelated.set_password("unrelated-value").unwrap();
+
+        assert_eq!(
+            keyring_list_secret_names(&root_a).unwrap(),
+            vec!["only_a".to_string(), "shared".to_string()]
+        );
+        assert_eq!(keyring_list_secret_names(&root_b).unwrap(), vec!["shared".to_string()]);
+        let store = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            resolve_secret_with_backend("shared", &store, None, Some(&root_a), &mut known).unwrap(),
+            "value-a"
+        );
+        assert_eq!(
+            resolve_secret_with_backend("shared", &store, None, Some(&root_b), &mut known).unwrap(),
+            "value-b"
+        );
+        keyring_remove_secret(&root_a, "shared").unwrap();
+        assert_eq!(keyring_list_secret_names(&root_a).unwrap(), vec!["only_a".to_string()]);
+        assert_eq!(keyring_list_secret_names(&root_b).unwrap(), vec!["shared".to_string()]);
+        assert_eq!(
+            resolve_secret_with_backend("shared", &store, None, Some(&root_b), &mut known).unwrap(),
+            "value-b"
+        );
+
+        fs::remove_dir_all(&root_a).unwrap();
+        fs::remove_dir_all(&root_b).unwrap();
+    }
+
+    #[test]
+    fn keyring_invalid_names_rejected_before_access() {
+        use super::keyring_test_support::{TestFailure, install, set_failure};
+        let _guard = install();
+        let root = temp_root("keyring-invalid");
+        set_failure(TestFailure::BuildPlatform);
+        let store = BTreeMap::new();
+        for bad in ["1bad", "bad-name", ""] {
+            let err = keyring_set_secret(&root, bad, "value").unwrap_err();
+            assert!(err.contains("invalid secret name"), "{err}");
+            let err = keyring_remove_secret(&root, bad).unwrap_err();
+            assert!(err.contains("invalid secret name"), "{err}");
+            let mut known = BTreeSet::new();
+            let err =
+                resolve_secret_with_backend(bad, &store, None, Some(&root), &mut known).unwrap_err();
+            assert!(!err.is_config(), "{err}");
+            assert!(err.message().contains("invalid secret name"), "{err}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn keyring_unavailable_errors_are_config_errors_and_never_include_values() {
+        use super::keyring_test_support::{TestFailure, install, set_failure};
+        let _guard = install();
+        let root = temp_root("keyring-unavailable");
+        let value = "super-secret-value-931";
+        set_failure(TestFailure::BuildPlatform);
+        let err = keyring_set_secret(&root, "api", value).unwrap_err();
+        assert!(err.contains("failed to access keyring secret store for project"), "{err}");
+        assert!(!err.contains(value), "{err}");
+        let err = keyring_list_secret_names(&root).unwrap_err();
+        assert!(err.contains("failed to access keyring secret store for project"), "{err}");
+        let err = keyring_remove_secret(&root, "api").unwrap_err();
+        assert!(err.contains("failed to access keyring secret store for project"), "{err}");
+        assert!(!err.contains(value), "{err}");
+
+        set_failure(TestFailure::None);
+        keyring_set_secret(&root, "api", value).unwrap();
+        set_failure(TestFailure::SetPlatform);
+        let err = keyring_set_secret(&root, "api", "new-secret-value-444").unwrap_err();
+        assert!(err.contains("failed to store secret `api` in keyring"), "{err}");
+        assert!(!err.contains("new-secret-value-444"), "{err}");
+        assert!(!err.contains(value), "{err}");
+
+        set_failure(TestFailure::DeletePlatform);
+        let err = keyring_remove_secret(&root, "api").unwrap_err();
+        assert!(err.contains("failed to remove secret `api` from keyring"), "{err}");
+        assert!(!err.contains(value), "{err}");
+
+        set_failure(TestFailure::GetNoStorageAccess);
+        let store = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let err =
+            resolve_secret_with_backend("api", &store, None, Some(&root), &mut known).unwrap_err();
+        assert!(err.is_config(), "{err}");
+        assert!(err.message().contains("failed to access keyring secret store for project"), "{err}");
+        assert!(!err.message().contains(value), "{err}");
+
+        set_failure(TestFailure::None);
+        keyring_remove_secret(&root, "api").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn keyring_precedence_env_then_env_file_bypass_unavailable_keyring() {
+        use super::keyring_test_support::{TestFailure, install, set_failure};
+        let _guard = install();
+        let root = temp_root("keyring-precedence");
+        unsafe { env::remove_var("SUZI_SECRET_KEYRING_PREC") };
+        keyring_set_secret(&root, "keyring_prec", "keyring-value").unwrap();
+        set_failure(TestFailure::BuildPlatform);
+        let store = BTreeMap::new();
+        let env_file = BTreeMap::from([(
+            "SUZI_SECRET_KEYRING_PREC".to_string(),
+            "env-file-value".to_string(),
+        )]);
+        let mut known = BTreeSet::new();
+        let value = resolve_secret_with_backend(
+            "keyring_prec",
+            &store,
+            Some(&env_file),
+            Some(&root),
+            &mut known,
+        )
+        .unwrap();
+        assert_eq!(value, "env-file-value");
+        assert!(known.contains("env-file-value"));
+        assert!(!known.contains("keyring-value"));
+
+        unsafe { env::set_var("SUZI_SECRET_KEYRING_PREC", "process-value") };
+        let mut known = BTreeSet::new();
+        let value = resolve_secret_with_backend(
+            "keyring_prec",
+            &store,
+            Some(&env_file),
+            Some(&root),
+            &mut known,
+        )
+        .unwrap();
+        assert_eq!(value, "process-value");
+        assert!(known.contains("process-value"));
+        assert!(!known.contains("env-file-value"));
+        unsafe { env::remove_var("SUZI_SECRET_KEYRING_PREC") };
+
+        let mut known = BTreeSet::new();
+        let err =
+            resolve_secret_with_backend("keyring_prec", &store, None, Some(&root), &mut known)
+                .unwrap_err();
+        assert!(err.is_config(), "{err}");
+
+        set_failure(TestFailure::None);
+        fs::remove_dir_all(&root).unwrap();
     }
 }
