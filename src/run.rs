@@ -1226,7 +1226,7 @@ pub fn evaluate_response(
 
     let mut capture_error = None;
     for capture in &directives.captures {
-        match evaluate_capture(&json, headers, capture) {
+        match evaluate_capture(status, body, &json, headers, capture) {
             Ok(value) => {
                 if !value.is_empty() {
                     known_values.insert(value.clone());
@@ -1360,11 +1360,29 @@ pub fn evaluate_assertions(
 }
 
 fn evaluate_capture(
+    status: u16,
+    body: &str,
     json: &Result<Value, serde_json::Error>,
     headers: &BTreeMap<String, String>,
     capture: &Capture,
 ) -> Result<String, String> {
     match &capture.source {
+        CaptureSource::Status => Ok(status.to_string()),
+        CaptureSource::BodyRegex(regex) => {
+            let caps = regex.regex().captures(body).ok_or_else(|| {
+                format!("body regex `{}` matched nothing", regex.pattern())
+            })?;
+            if regex.regex().captures_len() > 1 {
+                caps.get(1).map(|m| m.as_str().to_string()).ok_or_else(|| {
+                    format!(
+                        "body regex `{}` capture group 1 did not participate",
+                        regex.pattern()
+                    )
+                })
+            } else {
+                Ok(caps[0].to_string())
+            }
+        }
         CaptureSource::Jsonpath(expr) => {
             let json = json
                 .as_ref()
@@ -1720,6 +1738,98 @@ GET https://x/x
         assert!(!captures.contains_key("second"));
         assert!(!captures.contains_key("third"));
         assert!(known.contains("hdr-abc"));
+    }
+
+    #[test]
+    fn status_and_body_regex_captures_work_without_json() {
+        let src = "\
+# @capture code = status
+# @capture full = body regex token=[^;]+
+# @capture group = body regex token=([^;]+)
+# @capture first = body regex (token)=([^;]+)
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let (assertions, err) = evaluate_response(
+            201,
+            "token=abc-123; other=zzz",
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
+        assert!(assertions.is_empty());
+        assert_eq!(err, None);
+        assert_eq!(captures.get("code").unwrap(), "201");
+        assert_eq!(captures.get("full").unwrap(), "token=abc-123");
+        assert_eq!(captures.get("group").unwrap(), "abc-123");
+        assert_eq!(captures.get("first").unwrap(), "token");
+        for value in ["201", "token=abc-123", "abc-123", "token"] {
+            assert!(known.contains(value), "missing known value {value}");
+        }
+    }
+
+    #[test]
+    fn body_regex_capture_errors_stop_later_captures_without_body_leak() {
+        let src = "\
+# @capture first = status
+# @capture second = body regex ^absent$
+# @capture third = status
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let body = "other=SECRET_BODY_1234";
+        let (_, err) = evaluate_response(
+            200,
+            body,
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
+        let err = err.unwrap();
+        assert!(err.contains("capture `second` failed"), "{err}");
+        assert!(err.contains("matched nothing"), "{err}");
+        assert!(!err.contains("SECRET_BODY_1234"), "{err}");
+        assert_eq!(captures.get("first").unwrap(), "200");
+        assert!(!captures.contains_key("second"));
+        assert!(!captures.contains_key("third"));
+
+        let src = "\
+# @capture first = status
+# @capture second = body regex (never)|line
+# @capture third = status
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let body = "line=SECRET_BODY_5678";
+        let (_, err) = evaluate_response(
+            200,
+            body,
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
+        let err = err.unwrap();
+        assert!(err.contains("capture `second` failed"), "{err}");
+        assert!(err.contains("capture group 1 did not participate"), "{err}");
+        assert!(!err.contains("SECRET_BODY_5678"), "{err}");
+        assert_eq!(captures.get("first").unwrap(), "200");
+        assert!(!captures.contains_key("second"));
+        assert!(!captures.contains_key("third"));
     }
 
     #[test]
