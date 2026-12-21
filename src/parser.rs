@@ -40,6 +40,8 @@ pub struct Directives {
     pub body_file: Option<String>,
     /// Ordered multipart directives (`# @form-field` / `# @form-file`).
     pub form: Vec<FormPart>,
+    /// Response download path (`# @download`), literal relative to the working directory or absolute.
+    pub download: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,6 +639,18 @@ fn parse_directive(
             validate_relative_path(rest, "@body-file").map_err(|message| (line_no, message))?;
             directives.body_file = Some(rest.to_string());
             directive_lines.body_file = Some(line_no);
+        }
+        "download" => {
+            if directives.download.is_some() {
+                return Err((line_no, "duplicate @download directive".to_string()));
+            }
+            if rest.is_empty() {
+                return Err((line_no, "malformed @download directive: expected a path".to_string()));
+            }
+            if rest.contains('\0') {
+                return Err((line_no, format!("invalid @download path `{rest}`")));
+            }
+            directives.download = Some(rest.to_string());
         }
         "form-field" => {
             if directives.body_file.is_some() {

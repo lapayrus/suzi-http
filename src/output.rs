@@ -88,6 +88,22 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
         status_or_error,
         result.duration_ms
     ));
+    if let Some(download) = result
+        .response
+        .as_ref()
+        .and_then(|response| response.download.as_ref())
+    {
+        lines.push(format!(
+            "  download: {} ({} bytes)",
+            redactor.redact(&download.path),
+            download.bytes
+        ));
+        if result.status.is_some() {
+            if let Some(error) = &result.error {
+                lines.push(format!("  error: {}", redactor.redact(error)));
+            }
+        }
+    }
     for assertion in &result.assertions {
         if !assertion.passed {
             lines.push(format!(
@@ -146,17 +162,29 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                         (name.clone(), json!(redactor.redact(value)))
                     })
                     .collect();
-                let redacted_body = redactor.redact(&response.body);
-                let (body, truncated) = truncate_body(&redacted_body);
-                obj.insert(
-                    "response".into(),
-                    json!({
-                        "status": response.status,
-                        "headers": headers,
-                        "body": body,
-                        "truncated": truncated,
-                    }),
-                );
+                let (body, truncated, download) = if let Some(download) = &response.download {
+                    (
+                        String::new(),
+                        false,
+                        Some(json!({
+                            "path": redactor.redact(&download.path),
+                            "bytes": download.bytes,
+                        })),
+                    )
+                } else {
+                    let redacted_body = redactor.redact(&response.body);
+                    let (body, truncated) = truncate_body(&redacted_body);
+                    (body, truncated, None)
+                };
+                let mut response_obj = serde_json::Map::new();
+                response_obj.insert("status".into(), json!(response.status));
+                response_obj.insert("headers".into(), Value::Object(headers));
+                response_obj.insert("body".into(), json!(body));
+                response_obj.insert("truncated".into(), json!(truncated));
+                if let Some(download) = download {
+                    response_obj.insert("download".into(), download);
+                }
+                obj.insert("response".into(), Value::Object(response_obj));
             }
             Value::Object(obj)
         })
@@ -284,6 +312,7 @@ mod tests {
             status: 200,
             headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
             body: body.into(),
+            download: None,
         }
     }
 
@@ -310,6 +339,7 @@ mod tests {
             status: 500,
             headers: BTreeMap::new(),
             body: "boom".into(),
+            download: None,
         });
         let output = RunOutput {
             results: vec![ok, bad],
@@ -433,6 +463,7 @@ Summary: 1 passed, 1 failed, 2 total
                 ("x-multi".into(), "a, b".into()),
             ]),
             body: "{\"x\":\"z\"}".into(),
+            download: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -476,6 +507,7 @@ Summary: 1 passed, 1 failed, 2 total
             status: 200,
             headers: BTreeMap::from([("x-auth".into(), "s3cr3t cap123".into())]),
             body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
+            download: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -512,6 +544,7 @@ Summary: 1 passed, 1 failed, 2 total
             status: 200,
             headers: BTreeMap::new(),
             body: raw_body,
+            download: None,
         });
         let output = RunOutput {
             results: vec![result],
