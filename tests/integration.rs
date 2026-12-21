@@ -15,7 +15,10 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
 use regex::Regex;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
@@ -3920,9 +3923,12 @@ fn generate_tls_config(alpn: Vec<Vec<u8>>) -> (String, Arc<ServerConfig>) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let server_key = KeyPair::generate().unwrap();
-    let server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server_cert = server_params
         .signed_by(&server_key, &Issuer::from_params(&ca_params, &ca_key))
         .unwrap();
@@ -3944,15 +3950,19 @@ fn generate_mtls_config(alpn: Vec<Vec<u8>>) -> (String, String, String, Arc<Serv
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let server_key = KeyPair::generate().unwrap();
-    let server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server_cert = server_params
         .signed_by(&server_key, &Issuer::from_params(&ca_params, &ca_key))
         .unwrap();
     let client_key = KeyPair::generate().unwrap();
     let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let client_cert = client_params
         .signed_by(&client_key, &Issuer::from_params(&ca_params, &ca_key))
         .unwrap();
@@ -4646,7 +4656,7 @@ fn mcp_stdio_protocol_and_tools() {
     assert_eq!(
         listed,
         serde_json::json!([{
-            "file": request_file.display().to_string(),
+            "file": request_file.display().to_string().replace('\\', "/"),
             "name": "ping",
             "method": "GET",
             "url": "{{base}}/ping?t=***&q={{plain}}",
@@ -4732,7 +4742,7 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
     let listed: Value =
         serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
     let expected = serde_json::json!([{
-        "file": request_file.display().to_string(),
+        "file": request_file.display().to_string().replace('\\', "/"),
         "name": "ping",
         "method": "GET",
         "url": "{{base}}/ping?t=***",
@@ -4844,7 +4854,7 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
              ###\n# @name second\n# @assert status == 200\nGET {base}/status/200\n"
         ),
     );
-    let a_pattern = a_file.display().to_string();
+    let a_pattern = a_file.display().to_string().replace('\\', "/");
     let env_pattern = env_file.display().to_string();
     let ff_pattern = ff_file.display().to_string();
     let secrets = [("SUZI_SECRET_TOK", "mcp-ext-secret-9c2d")];
@@ -9703,14 +9713,14 @@ fn multipart_form_sends_fields_files_order_filename_and_boundary() {
     let base = server.base();
     let secret = "multipart-secret-value-xyz";
     let file_bytes = b"file-bytes\x00\xff\r\nmultipart-file-marker".to_vec();
-    let file_path = dir.write("assets/report 2026@final?.pdf", "");
+    let file_path = dir.write("assets/report 2026@final#1.pdf", "");
     fs::write(file_path, &file_bytes).unwrap();
     dir.write(
         "form.http",
         &format!(
             "# @name multipart\n\
 # @form-field token={{{{secret:FORM_TOKEN}}}}\n\
-# @form-file upload=assets/report 2026@final?.pdf\n\
+# @form-file upload=assets/report 2026@final#1.pdf\n\
 # @form-field alpha=one\n\
 # @form-field alpha=two\n\
 # @form-field note=first=second\n\
@@ -9751,7 +9761,7 @@ content-type: text/plain\n"
         .unwrap_or_else(|| panic!("unexpected content-type: {content_type}"));
     assert!(boundary.starts_with("suzi-"), "{boundary}");
     assert!(!content_type.contains("text/plain"), "{content_type}");
-    assert!(!String::from_utf8_lossy(&requests[0].body_bytes).contains("report 2026@final?.pdf"));
+    assert!(!String::from_utf8_lossy(&requests[0].body_bytes).contains("report 2026@final#1.pdf"));
 
     let parts = parse_parts(&requests[0].body_bytes, boundary);
     let expected = vec![
@@ -9760,7 +9770,7 @@ content-type: text/plain\n"
             secret.as_bytes().to_vec(),
         ),
         (
-            r#"Content-Disposition: form-data; name="upload"; filename="report_2026_final_.pdf""#
+            r#"Content-Disposition: form-data; name="upload"; filename="report_2026_final_1.pdf""#
                 .to_string(),
             file_bytes.clone(),
         ),
