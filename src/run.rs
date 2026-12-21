@@ -7,7 +7,7 @@ use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
+use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, FormPart, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
 use crate::redact::collect_response_credentials;
 use crate::secrets;
 use crate::vars::Vars;
@@ -349,7 +349,12 @@ pub fn run_file_groups(
         let content = fs::read_to_string(&path).map_err(|e| {
             RunFailure::Config(format!("failed to read `{display}`: {e}"))
         })?;
-        let file = crate::parser::parse_str(&display, &content)?;
+        let base_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let file = crate::parser::parse_str_at(&display, &base_dir, &content)?;
         parsed_files.push(file);
     }
 
@@ -398,7 +403,7 @@ pub fn run_file_groups(
                     let vars = Vars::new(&captures, &file.file_vars, &store)
                         .with_config_vars(&config_vars)
                         .with_env_file(&env_file);
-                    resolve_request(request, &vars, &mut known_values)
+                    resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Replay)
                 };
                 match resolved {
                     Ok(resolved) => replay_response(
@@ -421,7 +426,7 @@ pub fn run_file_groups(
                     let vars = Vars::new(&captures, &file.file_vars, &store)
                         .with_config_vars(&config_vars)
                         .with_env_file(&env_file);
-                    match resolve_request(request, &vars, &mut known_values) {
+                    match resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Live) {
                         Ok(mut resolved) => {
                             let client = client.as_ref().expect("client built for non-dry run");
                             let oauth_result = match request.directives.oauth.as_ref() {
@@ -719,13 +724,179 @@ fn build_client(
 struct ResolvedRequest {
     url: String,
     headers: Vec<(String, String)>,
-    body: Option<String>,
+    body: Option<Vec<u8>>,
+    dry_body: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyMode {
+    Live,
+    DryRun,
+    Replay,
+}
+
+enum ResolvedFormPart {
+    Field {
+        name: String,
+        value: String,
+    },
+    File {
+        name: String,
+        path: String,
+        filename: String,
+        bytes: Option<Vec<u8>>,
+    },
+}
+
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(header, _)| header.eq_ignore_ascii_case(name))
+}
+
+fn set_content_type(headers: &mut Vec<(String, String)>, value: String) {
+    let mut replaced = false;
+    headers.retain_mut(|(name, current)| {
+        if name.eq_ignore_ascii_case("content-type") {
+            if replaced {
+                return false;
+            }
+            *name = "Content-Type".to_string();
+            *current = value.clone();
+            replaced = true;
+            true
+        } else {
+            true
+        }
+    });
+    if !replaced {
+        headers.push(("Content-Type".to_string(), value));
+    }
+}
+
+fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Vec<u8>, String> {
+    let base = fs::canonicalize(base_dir)
+        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
+    let joined = base_dir.join(relative);
+    let target = fs::canonicalize(&joined)
+        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
+    if !target.starts_with(&base) {
+        return Err(format!("{label} `{relative}` escapes the request directory"));
+    }
+    let metadata = fs::metadata(&target)
+        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{label} `{relative}` is not a regular file"));
+    }
+    fs::read(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
+}
+
+fn sanitize_form_filename(path: &str) -> String {
+    let base = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut out = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "file".to_string()
+    } else {
+        out
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn generate_boundary(parts: &[ResolvedFormPart]) -> Result<String, String> {
+    for _ in 0..64 {
+        let mut bytes = [0u8; 24];
+        getrandom::fill(&mut bytes)
+            .map_err(|err| format!("failed to generate multipart boundary: {err}"))?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut boundary = String::with_capacity(5 + bytes.len() * 2);
+        boundary.push_str("suzi-");
+        for byte in bytes {
+            boundary.push(HEX[(byte >> 4) as usize] as char);
+            boundary.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        let needle = boundary.as_bytes();
+        let collision = parts.iter().any(|part| match part {
+            ResolvedFormPart::Field { name, value } => {
+                contains_bytes(name.as_bytes(), needle) || contains_bytes(value.as_bytes(), needle)
+            }
+            ResolvedFormPart::File {
+                name,
+                filename,
+                bytes,
+                ..
+            } => {
+                contains_bytes(name.as_bytes(), needle)
+                    || contains_bytes(filename.as_bytes(), needle)
+                    || bytes
+                        .as_deref()
+                        .is_some_and(|content| contains_bytes(content, needle))
+            }
+        });
+        if !collision {
+            return Ok(boundary);
+        }
+    }
+    Err("failed to generate a non-colliding multipart boundary".to_string())
+}
+
+fn build_multipart(boundary: &str, parts: &[ResolvedFormPart]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        match part {
+            ResolvedFormPart::Field { name, value } => {
+                out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                );
+                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            ResolvedFormPart::File {
+                name,
+                filename,
+                bytes,
+                ..
+            } => {
+                out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                if let Some(content) = bytes {
+                    out.extend_from_slice(content);
+                }
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+    out
 }
 
 fn resolve_request(
     request: &Request,
+    base_dir: &Path,
     vars: &Vars<'_>,
     known: &mut BTreeSet<String>,
+    mode: BodyMode,
 ) -> Result<ResolvedRequest, (String, String)> {
     // On error, carry the best URL available for the result (raw template if URL failed).
     let url = match vars.resolve(&request.url_template, known) {
@@ -744,7 +915,110 @@ fn resolve_request(
             Err(err) => return Err((err, url)),
         }
     }
-    let mut body = match &request.body {
+
+    if let Some(path) = &request.directives.body_file {
+        if !has_header(&headers, "content-type") {
+            headers.push((
+                "Content-Type".to_string(),
+                "application/octet-stream".to_string(),
+            ));
+        }
+        let mut body = None;
+        let mut dry_body = None;
+        match mode {
+            BodyMode::Live => {
+                let bytes = read_confined_file(base_dir, path, "body file")
+                    .map_err(|err| (err, url.clone()))?;
+                body = Some(bytes);
+            }
+            BodyMode::DryRun => {
+                let bytes = read_confined_file(base_dir, path, "body file")
+                    .map_err(|err| (err, url.clone()))?;
+                dry_body = Some(format!("@body-file {path} ({} bytes)", bytes.len()));
+            }
+            BodyMode::Replay => {}
+        }
+        return Ok(ResolvedRequest {
+            url,
+            headers,
+            body,
+            dry_body,
+        });
+    }
+
+    if !request.directives.form.is_empty() {
+        let mut parts = Vec::with_capacity(request.directives.form.len());
+        for directive in &request.directives.form {
+            match directive {
+                FormPart::Field { name, value } => {
+                    let resolved = vars
+                        .resolve(value, known)
+                        .map_err(|err| (err, url.clone()))?;
+                    parts.push(ResolvedFormPart::Field {
+                        name: name.clone(),
+                        value: resolved,
+                    });
+                }
+                FormPart::File { name, path } => {
+                    let filename = sanitize_form_filename(path);
+                    let bytes = match mode {
+                        BodyMode::Replay => None,
+                        BodyMode::Live | BodyMode::DryRun => Some(
+                            read_confined_file(base_dir, path, "form file")
+                                .map_err(|err| (err, url.clone()))?,
+                        ),
+                    };
+                    parts.push(ResolvedFormPart::File {
+                        name: name.clone(),
+                        path: path.clone(),
+                        filename,
+                        bytes,
+                    });
+                }
+            }
+        }
+        let boundary = generate_boundary(&parts).map_err(|err| (err, url.clone()))?;
+        set_content_type(
+            &mut headers,
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        let mut body = None;
+        let mut dry_body = None;
+        match mode {
+            BodyMode::Live => {
+                body = Some(build_multipart(&boundary, &parts));
+            }
+            BodyMode::DryRun => {
+                let mut lines = Vec::with_capacity(parts.len());
+                for part in &parts {
+                    match part {
+                        ResolvedFormPart::Field { name, value } => {
+                            lines.push(format!("@form-field {name}={value}"));
+                        }
+                        ResolvedFormPart::File {
+                            name,
+                            path,
+                            bytes,
+                            ..
+                        } => {
+                            let size = bytes.as_ref().map_or(0, Vec::len);
+                            lines.push(format!("@form-file {name}={path} ({size} bytes)"));
+                        }
+                    }
+                }
+                dry_body = Some(lines.join("\n"));
+            }
+            BodyMode::Replay => {}
+        }
+        return Ok(ResolvedRequest {
+            url,
+            headers,
+            body,
+            dry_body,
+        });
+    }
+
+    let mut text_body = match &request.body {
         Some(body) => match vars.resolve(body, known) {
             Ok(resolved) => Some(resolved),
             Err(err) => return Err((err, url)),
@@ -752,7 +1026,7 @@ fn resolve_request(
         None => None,
     };
     if request.directives.graphql {
-        let query = body.as_deref().unwrap_or("").trim();
+        let query = text_body.as_deref().unwrap_or("").trim();
         if query.is_empty() {
             return Err(("empty @graphql query body".to_string(), url));
         }
@@ -782,15 +1056,25 @@ fn resolve_request(
             json.push_str(&Value::String(operation).to_string());
         }
         json.push('}');
-        body = Some(json);
-        if !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        {
+        text_body = Some(json);
+        if !has_header(&headers, "content-type") {
             headers.push(("Content-Type".to_string(), "application/json".to_string()));
         }
     }
-    Ok(ResolvedRequest { url, headers, body })
+
+    let mut body = None;
+    let mut dry_body = None;
+    match mode {
+        BodyMode::Live => body = text_body.map(String::into_bytes),
+        BodyMode::DryRun => dry_body = text_body,
+        BodyMode::Replay => {}
+    }
+    Ok(ResolvedRequest {
+        url,
+        headers,
+        body,
+        dry_body,
+    })
 }
 
 fn apply_oauth(
@@ -1081,7 +1365,7 @@ fn run_dry(
     vars: &Vars<'_>,
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
-    match resolve_request(request, vars, known) {
+    match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
         Ok(resolved) => RequestResult {
             file: file.path.clone(),
             name: request.name.clone(),
@@ -1094,7 +1378,7 @@ fn run_dry(
             response: None,
             dry_run_request: Some(DryRunRequest {
                 headers: resolved.headers,
-                body: resolved.body,
+                body: resolved.dry_body,
             }),
         },
         Err((err, url)) => failure_result(&file.path, request, url, err),
