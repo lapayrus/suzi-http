@@ -122,6 +122,10 @@ impl AssertRegex {
     pub fn is_match(&self, text: &str) -> bool {
         self.regex.is_match(text)
     }
+
+    pub fn regex(&self) -> &Regex {
+        &self.regex
+    }
 }
 
 impl PartialEq for AssertRegex {
@@ -138,6 +142,8 @@ pub struct Capture {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureSource {
+    Status,
+    BodyRegex(AssertRegex),
     Jsonpath(String),
     Header(String),
 }
@@ -476,8 +482,7 @@ fn parse_directive(
             directives.assertions.push(assertion);
         }
         "capture" => {
-            let capture = parse_capture(rest)
-                .ok_or_else(|| (line_no, format!("malformed @capture directive: `{}`", rest)))?;
+            let capture = parse_capture(rest).map_err(|message| (line_no, message))?;
             directives.captures.push(capture);
         }
         "oauth" => {
@@ -718,36 +723,55 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
     })
 }
 
-fn parse_capture(rest: &str) -> Option<Capture> {
-    let (name, after_name) = split_first_token(rest.trim())?;
+fn parse_capture(rest: &str) -> Result<Capture, String> {
+    let malformed = || format!("malformed @capture directive: `{}`", rest.trim());
+    let (name, after_name) = split_first_token(rest.trim()).ok_or_else(malformed)?;
     if !is_valid_ident(name) {
-        return None;
+        return Err(malformed());
     }
     let after_name = after_name.trim_start();
-    let after_eq = after_name.strip_prefix('=')?;
+    let after_eq = after_name.strip_prefix('=').ok_or_else(malformed)?;
     let after_eq = after_eq.trim_start();
-    let source = if let Some(header_rest) = after_eq.strip_prefix("header") {
+    let source = if after_eq == "status" {
+        CaptureSource::Status
+    } else if let Some(header_rest) = after_eq.strip_prefix("header") {
         if !header_rest.starts_with(char::is_whitespace) {
-            return None;
+            return Err(malformed());
         }
         let header_name = header_rest.trim();
         if !is_valid_header_name(header_name) {
-            return None;
+            return Err(malformed());
         }
         CaptureSource::Header(header_name.to_string())
     } else if let Some(jsonpath_rest) = after_eq.strip_prefix("jsonpath") {
         if !jsonpath_rest.starts_with(char::is_whitespace) {
-            return None;
+            return Err(malformed());
         }
         let expr = jsonpath_rest.trim();
         if expr.is_empty() {
-            return None;
+            return Err(malformed());
         }
         CaptureSource::Jsonpath(expr.to_string())
+    } else if let Some(body_rest) = after_eq.strip_prefix("body") {
+        if !body_rest.starts_with(char::is_whitespace) {
+            return Err(malformed());
+        }
+        let (op, pattern_rest) = split_first_token(body_rest).ok_or_else(malformed)?;
+        if op != "regex" {
+            return Err(malformed());
+        }
+        let pattern = pattern_rest.trim();
+        if pattern.is_empty() {
+            return Err(malformed());
+        }
+        let regex = AssertRegex::compile(pattern).map_err(|err| {
+            format!("invalid regex in @capture directive: `{pattern}`: {err}")
+        })?;
+        CaptureSource::BodyRegex(regex)
     } else {
-        return None;
+        return Err(malformed());
     };
-    Some(Capture {
+    Ok(Capture {
         name: name.to_string(),
         source,
     })
@@ -972,6 +996,70 @@ GET https://x
                 },
             ]
         );
+    }
+
+    #[test]
+    fn status_and_body_regex_captures_parse() {
+        let src = "\
+# @capture code = status
+# @capture token = body regex token=([^;]+)
+# @capture phrase = body regex hello\\s+world
+GET https://x
+";
+        let file = parse_str("captures.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        assert_eq!(d.captures.len(), 3);
+        assert_eq!(
+            d.captures[0],
+            Capture {
+                name: "code".into(),
+                source: CaptureSource::Status,
+            }
+        );
+        assert!(matches!(
+            &d.captures[1].source,
+            CaptureSource::BodyRegex(regex) if regex.pattern() == "token=([^;]+)"
+        ));
+        assert!(matches!(
+            &d.captures[2].source,
+            CaptureSource::BodyRegex(regex) if regex.pattern() == r"hello\s+world"
+        ));
+    }
+
+    #[test]
+    fn invalid_regex_captures_report_line() {
+        for directive in [
+            "# @capture tok = body regex (",
+            "# @capture tok = body regex [",
+        ] {
+            let src = format!("# comment\n{directive}\nGET https://x\n");
+            let err = parse_str("bad.http", &src).unwrap_err();
+            assert_eq!(err.line, 2, "{directive}: {err}");
+            assert!(
+                err.to_string()
+                    .starts_with("bad.http:2: invalid regex in @capture directive"),
+                "{directive}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_status_and_body_regex_captures_report_line() {
+        for directive in [
+            "# @capture tok = status extra",
+            "# @capture tok = body regex",
+            "# @capture tok = body nope x",
+            "# @capture tok = bodyregex x",
+        ] {
+            let src = format!("# comment\n{directive}\nGET https://x\n");
+            let err = parse_str("bad.http", &src).unwrap_err();
+            assert_eq!(err.line, 2, "{directive}: {err}");
+            assert!(
+                err.to_string()
+                    .starts_with("bad.http:2: malformed @capture directive"),
+                "{directive}: {err}"
+            );
+        }
     }
 
     #[test]

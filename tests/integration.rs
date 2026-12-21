@@ -223,6 +223,11 @@ fn route(req: &Recorded) -> Response {
         },
         "/capturefail" => json_response(200, r#"{"a":"one"}"#),
         "/capture-complex" => json_response(200, r#"{"captured":"cap?a>bc?z"}"#),
+        "/text-capture" => Response {
+            status: 201,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: br#"tag=alpha-7f3a; id=cap?a>bc?z; tricky=pa ss"q\w-9f3a; marker=body-marker-91"#.to_vec(),
+        },
         "/redact-base64" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
@@ -1326,6 +1331,9 @@ fn invalid_regex_and_duration_directives_are_parse_errors_with_line() {
         ("# @assert duration ~ 5", "malformed @assert"),
         ("# @assert duration <= 1.5", "malformed @assert"),
         ("# @assert body matches", "malformed @assert"),
+        ("# @capture tok = body regex (", "invalid regex in @capture directive"),
+        ("# @capture tok = body regex", "malformed @capture directive"),
+        ("# @capture tok = status extra", "malformed @capture directive"),
     ];
     for (i, (directive, expected)) in cases.iter().enumerate() {
         let file = format!("bad{i}.http");
@@ -2457,6 +2465,195 @@ fn non_2xx_without_assert_passes() {
     assert_eq!(value["results"][0]["status"], 503);
     assert!(value["results"][0]["error"].is_null());
     assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+}
+
+#[test]
+fn status_and_body_regex_capture_chain_and_redaction() {
+    let dir = TestDir::new("regexcapture");
+    let server = TestServer::start();
+    dir.write(
+        "captures.http",
+        &format!(
+            "\
+# @name source
+# @capture code = status
+# @capture cap = body regex id=([^;]+)
+# @capture full = body regex id=[^;]+
+# @capture group = body regex (alpha-[0-9a-f]+).*; id=([^;]+)
+# @capture tricky = body regex tricky=([^;]+)
+# @capture ctype = header content-type
+GET {}/text-capture
+
+###
+# @name use
+# @assert status == 200
+GET {}/redact-echo?cap={{{{cap}}}}&tricky={{{{tricky}}}}&code={{{{code}}}}
+X-Custom: {{{{tricky}}}}
+X-Cap: {{{{cap}}}}
+X-Full: {{{{full}}}}
+
+###
+# @name b64
+# @assert status == 200
+GET {}/redact-base64?cap={{{{cap}}}}&code={{{{code}}}}
+X-Cap: {{{{cap}}}}
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "captures.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let stdout_text = stdout(&out);
+    let stderr_text = stderr(&out);
+    let leaks = [
+        "cap?a>bc?z",
+        "id=cap?a>bc?z",
+        "alpha-7f3a",
+        TRICKY_SECRET,
+        "Y2FwP2E+YmM/eg==",
+        "Y2FwP2E+YmM/eg",
+        "Y2FwP2E-YmM_eg==",
+        "Y2FwP2E-YmM_eg",
+        r"Y2FwP2E+YmM\/eg==",
+        r"Y2FwP2E\u002BYmM\u002feg==",
+        "Y2FwP2E%2BYmM%2Feg%3D%3D",
+    ];
+    for leak in leaks {
+        assert!(
+            !stdout_text.contains(leak),
+            "json output leaked {leak:?}: {stdout_text}"
+        );
+        assert!(
+            !stderr_text.contains(leak),
+            "stderr leaked {leak:?}: {stderr_text}"
+        );
+    }
+    assert_no_tricky_leak(&stdout_text, &stderr_text, "regex capture run");
+
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 3, "passed": 3, "failed": 0})
+    );
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], 201);
+    assert_eq!(results[1]["status"], 200);
+    assert_eq!(results[1]["url"].as_str().unwrap(), format!("{}/redact-echo?cap=***&tricky=***&code=***", server.base()));
+    let body = results[1]["response"]["body"].as_str().unwrap();
+    assert!(body.contains("***"), "{body}");
+    let echoed: Value = serde_json::from_str(body).unwrap();
+    assert!(echoed["custom"].as_str().unwrap().contains("***"));
+    for field in ["target", "custom"] {
+        let text = echoed[field].as_str().unwrap();
+        for leak in leaks {
+            assert!(!text.contains(leak), "{field} leaked {leak:?}: {text}");
+        }
+    }
+    let base64_body = results[2]["response"]["body"].as_str().unwrap();
+    let base64_parsed: Value = serde_json::from_str(base64_body).unwrap();
+    for field in base64_parsed["cap"].as_object().unwrap().values() {
+        assert_eq!(field, "***", "{base64_parsed}");
+    }
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(recorded[0].target, "/text-capture");
+    assert!(
+        recorded[1].target.contains("code=201"),
+        "target: {:?}",
+        recorded[1].target
+    );
+    assert_eq!(
+        recorded[1].headers.get("x-custom").map(String::as_str),
+        Some(TRICKY_SECRET)
+    );
+    assert_eq!(
+        recorded[1].headers.get("x-cap").map(String::as_str),
+        Some("cap?a>bc?z")
+    );
+    assert_eq!(
+        recorded[1].headers.get("x-full").map(String::as_str),
+        Some("id=cap?a>bc?z")
+    );
+    assert!(
+        recorded[2].target.contains("code=201"),
+        "target: {:?}",
+        recorded[2].target
+    );
+    assert_eq!(
+        recorded[2].headers.get("x-cap").map(String::as_str),
+        Some("cap?a>bc?z")
+    );
+}
+
+#[test]
+fn body_regex_capture_missing_match_and_group_fail_without_body_leak() {
+    let dir = TestDir::new("regexcapturefail");
+    let server = TestServer::start();
+    dir.write(
+        "failures.http",
+        &format!(
+            "\
+# @name missing
+# @capture first = status
+# @capture bad = body regex ^nope$
+# @capture later = status
+GET {}/text-capture
+
+###
+# @name group
+# @capture first = status
+# @capture bad = body regex (never)|id=([^;]+)
+# @capture later = status
+GET {}/text-capture
+
+###
+# @name use-first
+# @assert status == 200
+GET {}/redact-echo?code={{{{first}}}}
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "failures.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 3, "passed": 1, "failed": 2})
+    );
+    let results = value["results"].as_array().unwrap();
+    let missing_err = results[0]["error"].as_str().unwrap();
+    assert!(missing_err.contains("capture `bad` failed"), "{missing_err}");
+    assert!(missing_err.contains("matched nothing"), "{missing_err}");
+    assert!(
+        !missing_err.contains("body-marker-91") && !missing_err.contains("cap?a>bc?z"),
+        "capture error echoed response body: {missing_err}"
+    );
+    let group_err = results[1]["error"].as_str().unwrap();
+    assert!(group_err.contains("capture `bad` failed"), "{group_err}");
+    assert!(
+        group_err.contains("capture group 1 did not participate"),
+        "{group_err}"
+    );
+    assert!(
+        !group_err.contains("body-marker-91") && !group_err.contains("cap?a>bc?z"),
+        "capture error echoed response body: {group_err}"
+    );
+    assert!(results[2]["error"].is_null());
+    assert_eq!(results[2]["assertions"][0]["passed"], true);
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    assert!(
+        recorded[2].target.contains("code=201"),
+        "target: {:?}",
+        recorded[2].target
+    );
 }
 
 #[test]
