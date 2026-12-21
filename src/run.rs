@@ -130,6 +130,10 @@ pub struct RunOptions {
     pub env_file_override: Option<PathBuf>,
     /// CLI cacert override; precedes config and `cacert`.
     pub cacert_override: Option<PathBuf>,
+    /// Only run requests matching any of these tags; empty means no tag filter.
+    pub tags: Vec<String>,
+    /// Only run requests matching any of these names; empty means no name filter.
+    pub request_names: Vec<String>,
 }
 
 impl RunOptions {
@@ -148,8 +152,65 @@ impl RunOptions {
             timeout_override: None,
             env_file_override: None,
             cacert_override: None,
+            tags: Vec::new(),
+            request_names: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRequest {
+    pub file: String,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub tags: Vec<String>,
+}
+
+/// A request matches when it satisfies every supplied filter; within each filter list, any match works.
+pub fn selection_matches(request: &Request, tags: &[String], request_names: &[String]) -> bool {
+    let tag_ok = tags.is_empty() || request.tags.iter().any(|tag| tags.contains(tag));
+    let name_ok = request_names.is_empty() || request_names.contains(&request.name);
+    tag_ok && name_ok
+}
+
+fn selection_description(tags: &[String], request_names: &[String]) -> String {
+    let mut parts: Vec<String> = tags.iter().map(|tag| format!("--tag `{tag}`")).collect();
+    parts.extend(
+        request_names
+            .iter()
+            .map(|name| format!("--request `{name}`")),
+    );
+    parts.join(", ")
+}
+
+/// List matching requests without resolving variables or sending HTTP.
+pub fn list_path(
+    path: &Path,
+    tags: &[String],
+    request_names: &[String],
+) -> Result<Vec<ListedRequest>, RunFailure> {
+    let paths = collect_http_files(path)?;
+    let mut out = Vec::new();
+    for path in paths {
+        let display = normalize_display_path(&path);
+        let content = fs::read_to_string(&path)
+            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
+        let file = crate::parser::parse_str(&display, &content)?;
+        for request in file.requests {
+            if !selection_matches(&request, tags, request_names) {
+                continue;
+            }
+            out.push(ListedRequest {
+                file: display.clone(),
+                name: request.name,
+                method: request.method,
+                url: crate::vars::mask_secret_refs(&request.url_template),
+                tags: request.tags,
+            });
+        }
+    }
+    Ok(out)
 }
 
 pub fn normalize_display_path(path: &Path) -> String {
@@ -290,6 +351,20 @@ pub fn run_file_groups(
         })?;
         let file = crate::parser::parse_str(&display, &content)?;
         parsed_files.push(file);
+    }
+
+    if !options.tags.is_empty() || !options.request_names.is_empty() {
+        for file in &mut parsed_files {
+            file.requests.retain(|request| {
+                selection_matches(request, &options.tags, &options.request_names)
+            });
+        }
+        if parsed_files.iter().map(|file| file.requests.len()).sum::<usize>() == 0 {
+            return Err(RunFailure::Config(format!(
+                "no requests match selection: {}",
+                selection_description(&options.tags, &options.request_names)
+            )));
+        }
     }
 
     if options.record.is_some() || options.replay.is_some() {

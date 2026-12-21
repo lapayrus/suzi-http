@@ -53,6 +53,27 @@ pub enum Command {
         /// Select [environments.<NAME>] from the project config
         #[arg(long, value_name = "NAME")]
         env: Option<String>,
+        /// Only run requests matching any of these tags (repeatable)
+        #[arg(long, value_name = "TAG")]
+        tag: Vec<String>,
+        /// Only run requests matching any of these names (repeatable)
+        #[arg(long, value_name = "NAME")]
+        request: Vec<String>,
+    },
+    /// List matching requests without resolving variables or sending HTTP
+    List {
+        /// File or directory to list (default: current directory)
+        #[arg(default_value = ".")]
+        path: String,
+        /// Only list requests matching any of these tags (repeatable)
+        #[arg(long, value_name = "TAG")]
+        tag: Vec<String>,
+        /// Only list requests matching any of these names (repeatable)
+        #[arg(long, value_name = "NAME")]
+        request: Vec<String>,
+        /// Print matching requests as a JSON array
+        #[arg(long)]
+        json: bool,
     },
     /// Manage locally stored secrets
     Secret {
@@ -127,6 +148,8 @@ pub fn execute(cli: Cli) -> i32 {
             replay,
             config,
             env,
+            tag,
+            request,
         } => run_command(
             &path,
             dry_run,
@@ -140,7 +163,15 @@ pub fn execute(cli: Cli) -> i32 {
             replay,
             config,
             env,
+            tag,
+            request,
         ),
+        Command::List {
+            path,
+            tag,
+            request,
+            json,
+        } => list_command(&path, &tag, &request, json),
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
@@ -173,6 +204,8 @@ fn run_command(
     replay: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
     env: Option<String>,
+    tag: Vec<String>,
+    request: Vec<String>,
 ) -> i32 {
     let root = match current_root() {
         Ok(root) => root,
@@ -188,6 +221,8 @@ fn run_command(
     options.replay = replay;
     options.config = config;
     options.env = env;
+    options.tags = tag;
+    options.request_names = request;
     match run::run_path(std::path::Path::new(path), &options) {
         Ok(output) => {
             if let Some(junit_path) = junit {
@@ -206,6 +241,23 @@ fn run_command(
                 print!("{}", crate::output::render_human(&output));
             }
             if output.summary.failed > 0 { 1 } else { 0 }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+fn list_command(path: &str, tags: &[String], requests: &[String], json: bool) -> i32 {
+    match run::list_path(std::path::Path::new(path), tags, requests) {
+        Ok(entries) => {
+            if json {
+                println!("{}", crate::output::render_list_json(&entries));
+            } else {
+                print!("{}", crate::output::render_list_human(&entries));
+            }
+            0
         }
         Err(err) => {
             eprintln!("error: {err}");
@@ -388,6 +440,8 @@ mod tests {
                 replay,
                 config,
                 env,
+                tag,
+                request,
             } => {
                 assert_eq!(path, ".");
                 assert!(!dry_run);
@@ -401,6 +455,8 @@ mod tests {
                 assert_eq!(replay, None);
                 assert_eq!(config, None);
                 assert_eq!(env, None);
+                assert!(tag.is_empty());
+                assert!(request.is_empty());
             }
             _ => panic!("expected run"),
         }
@@ -408,6 +464,7 @@ mod tests {
             "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
             "--cacert", "ca.pem", "--junit", "report.xml", "--env-file", "vars.env",
             "--record", "fixtures", "--config", "suzi.toml", "--env", "dev",
+            "--tag", "smoke", "--tag", "auth", "--request", "login", "--request", "me",
         ])
         .unwrap();
         match cli.command {
@@ -424,6 +481,8 @@ mod tests {
                 replay,
                 config,
                 env,
+                tag,
+                request,
             } => {
                 assert_eq!(path, "dir");
                 assert!(dry_run);
@@ -437,6 +496,8 @@ mod tests {
                 assert_eq!(replay, None);
                 assert_eq!(config, Some(std::path::PathBuf::from("suzi.toml")));
                 assert_eq!(env.as_deref(), Some("dev"));
+                assert_eq!(tag, vec!["smoke", "auth"]);
+                assert_eq!(request, vec!["login", "me"]);
             }
             _ => panic!("expected run"),
         }
@@ -472,6 +533,32 @@ mod tests {
         assert_eq!(help.exit_code(), 0);
         assert!(help.to_string().contains("--cacert"));
         assert!(!help.to_string().contains("--insecure"));
+        assert!(help.to_string().contains("--tag <TAG>"));
+        assert!(help.to_string().contains("--request <NAME>"));
+        let cli = Cli::try_parse_from(["suzi", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::List { path, tag, request, json }
+                if path == "." && tag.is_empty() && request.is_empty() && !json
+        ));
+        let cli = Cli::try_parse_from([
+            "suzi", "list", "dir", "--tag", "smoke", "--tag", "auth",
+            "--request", "login", "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::List { path, tag, request, json }
+                if path == "dir"
+                    && tag == vec!["smoke", "auth"]
+                    && request == vec!["login"]
+                    && json
+        ));
+        let help = Cli::try_parse_from(["suzi", "list", "--help"]).unwrap_err();
+        assert_eq!(help.exit_code(), 0);
+        assert!(help.to_string().contains("--tag <TAG>"));
+        assert!(help.to_string().contains("--request <NAME>"));
+        assert!(help.to_string().contains("--json"));
         let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();
         assert!(matches!(cli.command, Command::Skill { stdout: true, check: false }));
         let cli = Cli::try_parse_from(["suzi", "skill", "--check"]).unwrap();

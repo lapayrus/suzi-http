@@ -6125,3 +6125,417 @@ SUZI_IT_REPLAY_VALUE = "cfg-replay-value"
     assert!(stdout(&bad).is_empty(), "{}", stdout(&bad));
     assert_eq!(server.request_count(), 1);
 }
+
+#[test]
+fn selection_filters_by_tags_and_requests_and_no_match_is_config_error() {
+    let dir = TestDir::new("selection");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "suite.http",
+        &format!(
+            "\
+# @name login
+# @tag smoke
+# @tag auth
+GET {base}/status/200
+
+###
+# @name users
+# @tag smoke
+GET {base}/status/200
+
+###
+# @name admin
+# @tag auth
+GET {base}/status/200
+
+###
+# @name health
+GET {base}/status/200
+"
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "suite.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 4, "passed": 4, "failed": 0})
+    );
+    assert_eq!(server.request_count(), 4);
+
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["--tag", "smoke"], &["login", "users"]),
+        (
+            &["--tag", "smoke", "--tag", "auth"],
+            &["login", "users", "admin"],
+        ),
+        (
+            &["--request", "login", "--request", "admin"],
+            &["login", "admin"],
+        ),
+        (
+            &["--tag", "smoke", "--request", "login", "--request", "admin"],
+            &["login"],
+        ),
+    ];
+    let mut expected_hits = 4;
+    for (flags, expected) in cases.iter().copied() {
+        let mut args = vec!["run", "suite.http", "--json"];
+        args.extend_from_slice(flags);
+        let out = suzi(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{flags:?} stderr: {}",
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let names: Vec<&str> = doc["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.as_slice(), expected, "{flags:?}");
+        expected_hits += expected.len();
+        assert_eq!(server.request_count(), expected_hits, "{flags:?}");
+    }
+
+    let before = server.request_count();
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "suite.http",
+            "--tag",
+            "smoke",
+            "--request",
+            "admin",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("--tag `smoke`"), "{err}");
+    assert!(err.contains("--request `admin`"), "{err}");
+    assert_eq!(server.request_count(), before);
+
+    let out = suzi(dir.path(), &["run", "suite.http", "--tag", "missing"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("--tag `missing`"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), before);
+}
+
+#[test]
+fn selection_parse_errors_abort_before_network_and_list_errors() {
+    let dir = TestDir::new("selectionparse");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "good.http",
+        &format!("# @tag ok\nGET {base}/status/200\n"),
+    );
+    dir.write(
+        "bad.http",
+        &format!("# @tag bad tag\nGET {base}/status/200\n"),
+    );
+
+    let out = suzi(dir.path(), &["run", ".", "--tag", "ok", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("bad.http:1:"), "{err}");
+    assert!(err.contains("@tag"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(dir.path(), &["list", ".", "--tag", "ok", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("bad.http:1:"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn selection_does_not_autorun_capture_dependencies() {
+    let dir = TestDir::new("selectioncapture");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "chain.http",
+        &format!(
+            "\
+# @name login
+# @capture token = jsonpath $.access_token
+POST {base}/login
+
+{{}}
+###
+# @name me
+GET {base}/me?token={{{{token}}}}
+"
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "chain.http", "--request", "me", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
+    assert_eq!(doc["results"][0]["name"], "me");
+    let err = doc["results"][0]["error"].as_str().unwrap();
+    assert!(err.contains("missing variable `token`"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn list_json_human_masking_filters_and_no_match() {
+    let dir = TestDir::new("listcmd");
+    dir.write(
+        "api.http",
+        "\
+@base = http://localhost:3000
+# @name login
+# @tag smoke
+# @tag auth
+POST {{base}}/login?token={{secret:api_token}}&other={{not_secret}}
+X-Token: {{secret: api_token }}
+Content-Type: application/json
+
+{\"user\":\"me\"}
+
+###
+# @name health
+GET {{base}}/health
+",
+    );
+
+    let out = suzi(dir.path(), &["list", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let items = doc.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].as_object().unwrap().len(), 5);
+    assert_eq!(items[0]["file"], "api.http");
+    assert_eq!(items[0]["name"], "login");
+    assert_eq!(items[0]["method"], "POST");
+    assert_eq!(
+        items[0]["url"],
+        "{{base}}/login?token=***&other={{not_secret}}"
+    );
+    assert_eq!(items[0]["tags"], serde_json::json!(["smoke", "auth"]));
+    assert_eq!(items[1]["file"], "api.http");
+    assert_eq!(items[1]["name"], "health");
+    assert_eq!(items[1]["method"], "GET");
+    assert_eq!(items[1]["url"], "{{base}}/health");
+    assert_eq!(items[1]["tags"], serde_json::json!([]));
+    assert!(!stdout(&out).contains("api_token"));
+
+    let out = suzi(dir.path(), &["list", "api.http"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "api.http  login  POST  {{base}}/login?token=***&other={{not_secret}}  tags=smoke,auth\napi.http  health  GET  {{base}}/health\n"
+    );
+
+    let out = suzi(dir.path(), &["list", "--tag", "smoke", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let items = doc.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "login");
+
+    let out = suzi(dir.path(), &["list", "api.http", "--request", "health"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "api.http  health  GET  {{base}}/health\n");
+
+    let out = suzi(dir.path(), &["list", "api.http", "--tag", "nope", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "[]");
+
+    let out = suzi(
+        dir.path(),
+        &["list", "api.http", "--tag", "auth", "--request", "health"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+
+    let out = suzi(dir.path(), &["list", "missing.http", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("path not found"), "{}", stderr(&out));
+
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    let out = suzi(dir.path(), &["list", "empty"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("no .http files"), "{}", stderr(&out));
+}
+
+#[test]
+fn fixture_record_replay_and_duplicate_validation_follow_selection() {
+    let dir = TestDir::new("fixture-selection");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "suite.http",
+        &format!(
+            "\
+# @name one
+# @tag keep
+GET {base}/status/200
+
+###
+# @name two
+# @tag skip
+GET {base}/status/201
+"
+        ),
+    );
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "suite.http",
+            "--tag",
+            "keep",
+            "--record",
+            "fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(doc["results"][0]["name"], "one");
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), 1);
+    let fixtures: Vec<PathBuf> = fs::read_dir(dir.path().join("fixtures"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(fixtures.len(), 1);
+    let fixture: Value =
+        serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    assert_eq!(fixture["name"], "one");
+    assert_eq!(fixture["status"], 200);
+
+    dir.write(
+        "dup.http",
+        &format!(
+            "\
+# @name dup
+# @tag a
+GET {base}/status/200
+
+###
+# @name dup
+# @tag b
+GET {base}/status/201
+"
+        ),
+    );
+    let before = server.request_count();
+    let out = suzi(dir.path(), &["run", "dup.http", "--record", "dup-fixtures"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("duplicate fixture key"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), before);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "dup.http",
+            "--tag",
+            "a",
+            "--record",
+            "dup-fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(doc["results"][0]["name"], "dup");
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), before + 1);
+    assert_eq!(
+        fs::read_dir(dir.path().join("dup-fixtures")).unwrap().count(),
+        1
+    );
+
+    drop(server);
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "suite.http",
+            "--tag",
+            "keep",
+            "--replay",
+            "fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(doc["results"][0]["name"], "one");
+    assert_eq!(doc["results"][0]["status"], 200);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "dup.http",
+            "--tag",
+            "a",
+            "--replay",
+            "dup-fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["summary"]["passed"], 1);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "suite.http",
+            "--tag",
+            "skip",
+            "--replay",
+            "fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
+    assert_eq!(doc["results"][0]["name"], "two");
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert!(doc["results"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("failed to read fixture"));
+}

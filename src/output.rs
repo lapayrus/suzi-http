@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::redact::Redactor;
-use crate::run::{RequestResult, RunOutput};
+use crate::run::{ListedRequest, RequestResult, RunOutput};
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
 
@@ -39,6 +39,39 @@ pub fn render_human(output: &RunOutput) -> String {
     ));
     let mut rendered = lines.join("\n");
     rendered.push('\n');
+    rendered
+}
+
+/// Render matching requests as a JSON array of `{file,name,method,url,tags}`.
+pub fn render_list_json(entries: &[ListedRequest]) -> String {
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "file": entry.file,
+                "name": entry.name,
+                "method": entry.method,
+                "url": entry.url,
+                "tags": entry.tags,
+            })
+        })
+        .collect();
+    Value::Array(items).to_string()
+}
+
+/// Render matching requests as one line each, with `tags=` appended when present.
+pub fn render_list_human(entries: &[ListedRequest]) -> String {
+    let mut rendered = String::new();
+    for entry in entries {
+        rendered.push_str(&format!(
+            "{}  {}  {}  {}",
+            entry.file, entry.name, entry.method, entry.url
+        ));
+        if !entry.tags.is_empty() {
+            rendered.push_str(&format!("  tags={}", entry.tags.join(",")));
+        }
+        rendered.push('\n');
+    }
     rendered
 }
 

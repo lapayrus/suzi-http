@@ -27,6 +27,14 @@ suzi run api.http --dry-run
 # Machine-readable output for agents and scripts
 suzi run api.http --json
 
+# Run only requests tagged smoke, or selected by name
+suzi run api.http --tag smoke
+suzi run api.http --request login --request get-users
+
+# List matching requests without resolving variables or sending HTTP
+suzi list api.http --tag smoke
+suzi list api.http --json
+
 # Select a named environment from ./suzi.toml
 suzi run api.http --env dev
 
@@ -67,7 +75,8 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--cacert <path>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>] [--tag <tag>]... [--request <name>]...
+suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
@@ -77,6 +86,8 @@ suzi ui [PATH] [--port <PORT>]
 ```
 
 - `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
+- `--tag <tag>` (repeatable) selects requests having any listed tag; `--request <name>` (repeatable) selects requests whose name equals any listed name. With both flags, a request must match at least one tag AND at least one name. Selection is applied after all files parse (parse errors still abort before any HTTP call); if no requests match, suzi exits `2` naming the filters before any HTTP call. Selection does not auto-run capture dependencies: running a later request without its earlier capture fails like any missing variable. With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests. Without selection flags, `run` keeps its existing all-requests behavior.
+- `list` parses `.http` files and prints matching requests without resolving variables or sending HTTP. `--json` prints an array of `{file,name,method,url,tags}`; URLs mask `{{secret:NAME}}` as `***` and keep plain placeholders literal. Human output is one line per request: `<file>  <name>  <METHOD>  <url>`, followed by `  tags=<comma-joined>` when tags exist. `list` exits `0` even when no request matches; parse/config errors exit `2`.
 - Exit codes: `0` all passed, `1` any request/assert failed or variable missing, `2` usage/parse/config error.
 - `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
 - `--fail-fast`: stop after the first failed request.
@@ -130,7 +141,7 @@ base_url = "https://api.example.com"
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials|refresh_token|authorization_code ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @tag <name>` (repeatable, `[A-Za-z0-9_.-]+`, duplicates deduplicated, invalid/empty values are parse errors), `# @assert status`/`jsonpath`/`header`, `# @capture ... = jsonpath`/`header`, `# @oauth client_credentials|refresh_token|authorization_code ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
 
 ## GraphQL
 
