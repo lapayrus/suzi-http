@@ -11091,3 +11091,814 @@ GET {{{{base}}}}/oauth/browser/protected
     );
     assert_eq!(server.request_count(), 0);
 }
+
+#[test]
+fn oauth_expiry_prerefreshes_client_credentials_and_reuses_renewed_token() {
+    let dir = TestDir::new("oauth-expiry-prerefresh");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"cc-access-1","expires_in":1,"token_only":"cc-token-only-1"}"#,
+        ),
+        script_response(200, r#"{"step":1}"#),
+        script_response(
+            200,
+            r#"{"access_token":"cc-access-2","expires_in":3600,"token_only":"cc-token-only-2"}"#,
+        ),
+        script_response(200, r#"{"step":2}"#),
+        script_response(200, r#"{"step":3}"#),
+    ]);
+    let base = server.base();
+    let secret = "cc-client-secret-4a7e";
+    dir.write(
+        "three.http",
+        &format!(
+            "\
+# @name expiry-first
+# @oauth client_credentials {base}/token client_id=cc-client client_secret={{{{secret:oauth_cc_secret}}}}
+# @assert status == 200
+GET {base}/protected?n=1
+###
+# @name expiry-second
+# @oauth client_credentials {base}/token client_id=cc-client client_secret={{{{secret:oauth_cc_secret}}}}
+# @assert status == 200
+GET {base}/protected?n=2
+###
+# @name expiry-third
+# @oauth client_credentials {base}/token client_id=cc-client client_secret={{{{secret:oauth_cc_secret}}}}
+# @assert status == 200
+GET {base}/protected?n=3
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "three.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_CC_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    for index in [0usize, 2] {
+        assert_eq!(requests[index].method, "POST");
+        assert_eq!(requests[index].target, "/token");
+        let form = form_pairs(&requests[index].body);
+        assert_eq!(
+            form.get("grant_type").map(String::as_str),
+            Some("client_credentials")
+        );
+        assert_eq!(form.get("client_id").map(String::as_str), Some("cc-client"));
+        assert_eq!(
+            form.get("client_secret").map(String::as_str),
+            Some(secret)
+        );
+        assert!(!form.contains_key("refresh_token"), "{form:?}");
+    }
+    assert_eq!(requests[1].target, "/protected?n=1");
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer cc-access-1")
+    );
+    assert_eq!(requests[3].target, "/protected?n=2");
+    assert_eq!(
+        requests[3]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer cc-access-2")
+    );
+    assert_eq!(requests[4].target, "/protected?n=3");
+    assert_eq!(
+        requests[4]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer cc-access-2")
+    );
+
+    let doc = json(&out);
+    assert_eq!(doc["summary"]["total"], 3);
+    assert_eq!(doc["summary"]["passed"], 3);
+    assert_eq!(doc["summary"]["failed"], 0);
+    for result in doc["results"].as_array().unwrap() {
+        assert_eq!(result["status"], 200);
+    }
+    assert_no_leaks(
+        &out,
+        &[
+            secret,
+            "cc-access-1",
+            "cc-access-2",
+            "cc-token-only-1",
+            "cc-token-only-2",
+        ],
+        "expiry pre-refresh",
+    );
+}
+
+#[test]
+fn oauth_401_refreshes_once_and_retries_with_rotated_refresh_token_and_body() {
+    let dir = TestDir::new("oauth-401-rotate-record");
+    let payload: Vec<u8> = b"\x00refresh-retry-body\xff".to_vec();
+    fs::write(dir.path().join("payload.bin"), &payload).unwrap();
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"rt-access-1","refresh_token":"rt-refresh-1","expires_in":3600,"token_only":"rt-token-only-1"}"#,
+        ),
+        script_response(401, r#"{"intermediate":"rt-intermediate-1"}"#),
+        script_response(
+            200,
+            r#"{"access_token":"rt-access-2","refresh_token":"rt-refresh-2","expires_in":3600,"token_only":"rt-token-only-2"}"#,
+        ),
+        script_response(
+            200,
+            r#"{"final":"final-one","echo":"rt-access-2"}"#,
+        ),
+        script_response(401, r#"{"intermediate":"rt-intermediate-2"}"#),
+        script_response(
+            200,
+            r#"{"access_token":"rt-access-3","refresh_token":"rt-refresh-3","expires_in":3600,"token_only":"rt-token-only-3"}"#,
+        ),
+        script_response(
+            200,
+            r#"{"final":"final-two","echo":"rt-access-3"}"#,
+        ),
+    ]);
+    let base = server.base();
+    let secret = "rt-client-secret-9c2f";
+    let original_refresh = "rt-original-refresh-5b1e";
+    dir.write(
+        "rotate.http",
+        &format!(
+            "\
+@scope = read write
+# @name rotate-post
+# @body-file payload.bin
+# @oauth refresh_token {base}/token client_id=rt-client client_secret={{{{secret:oauth_rt_secret}}}} refresh_token={{{{secret:oauth_rt_refresh}}}} scope={{{{scope}}}}
+# @assert status == 200
+# @assert jsonpath $.final == final-one
+POST {base}/protected?step=1
+###
+# @name rotate-get
+# @oauth refresh_token {base}/token client_id=rt-client client_secret={{{{secret:oauth_rt_secret}}}} refresh_token={{{{secret:oauth_rt_refresh}}}} scope={{{{scope}}}}
+# @assert status == 200
+# @assert jsonpath $.final == final-two
+GET {base}/protected?step=2
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "rotate.http", "--record", "fixtures", "--json"],
+        &[
+            ("SUZI_SECRET_OAUTH_RT_SECRET", secret),
+            ("SUZI_SECRET_OAUTH_RT_REFRESH", original_refresh),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 7);
+    for (index, expected_refresh) in [
+        (0usize, original_refresh),
+        (2usize, "rt-refresh-1"),
+        (5usize, "rt-refresh-2"),
+    ] {
+        assert_eq!(requests[index].method, "POST");
+        assert_eq!(requests[index].target, "/token");
+        let form = form_pairs(&requests[index].body);
+        assert_eq!(
+            form.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(form.get("client_id").map(String::as_str), Some("rt-client"));
+        assert_eq!(
+            form.get("client_secret").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(
+            form.get("refresh_token").map(String::as_str),
+            Some(expected_refresh)
+        );
+        assert_eq!(form.get("scope").map(String::as_str), Some("read write"));
+    }
+    for index in [1usize, 3] {
+        assert_eq!(requests[index].method, "POST");
+        assert_eq!(requests[index].target, "/protected?step=1");
+        assert_eq!(requests[index].body_bytes, payload);
+    }
+    assert_eq!(requests[4].method, "GET");
+    assert_eq!(requests[4].target, "/protected?step=2");
+    assert_eq!(requests[6].method, "GET");
+    assert_eq!(requests[6].target, "/protected?step=2");
+    for (index, expected) in [
+        (1usize, "Bearer rt-access-1"),
+        (3usize, "Bearer rt-access-2"),
+        (4usize, "Bearer rt-access-2"),
+        (6usize, "Bearer rt-access-3"),
+    ] {
+        assert_eq!(
+            requests[index]
+                .headers
+                .get("authorization")
+                .map(String::as_str),
+            Some(expected)
+        );
+    }
+
+    let doc = json(&out);
+    assert_eq!(doc["summary"]["total"], 2);
+    assert_eq!(doc["summary"]["passed"], 2);
+    assert_eq!(doc["summary"]["failed"], 0);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(doc["results"][1]["status"], 200);
+    let first_body = doc["results"][0]["response"]["body"]
+        .as_str()
+        .unwrap();
+    assert!(first_body.contains("final-one"), "{first_body}");
+    assert!(first_body.contains("***"), "{first_body}");
+    assert!(!first_body.contains("rt-intermediate-1"), "{first_body}");
+    let second_body = doc["results"][1]["response"]["body"]
+        .as_str()
+        .unwrap();
+    assert!(second_body.contains("final-two"), "{second_body}");
+    assert!(second_body.contains("***"), "{second_body}");
+    assert!(!second_body.contains("rt-intermediate-2"), "{second_body}");
+
+    let fixture_dir = dir.path().join("fixtures");
+    let fixtures: Vec<Value> = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .map(|entry| {
+            serde_json::from_str(&fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(fixtures.len(), 2);
+    for (name, final_marker, intermediate_marker) in [
+        ("rotate-post", "final-one", "rt-intermediate-1"),
+        ("rotate-get", "final-two", "rt-intermediate-2"),
+    ] {
+        let fixture = fixtures
+            .iter()
+            .find(|fixture| fixture["name"] == name)
+            .unwrap_or_else(|| panic!("missing fixture {name}"));
+        assert_eq!(fixture["status"], 200, "{fixture}");
+        let body = fixture["body"].as_str().unwrap();
+        assert!(body.contains(final_marker), "{fixture}");
+        assert!(!body.contains(intermediate_marker), "{fixture}");
+    }
+
+    assert_no_leaks(
+        &out,
+        &[
+            secret,
+            original_refresh,
+            "rt-access-1",
+            "rt-access-2",
+            "rt-access-3",
+            "rt-refresh-1",
+            "rt-refresh-2",
+            "rt-refresh-3",
+            "rt-token-only-1",
+            "rt-token-only-2",
+            "rt-token-only-3",
+            "rt-intermediate-1",
+            "rt-intermediate-2",
+        ],
+        "401 rotate record",
+    );
+}
+
+#[test]
+fn oauth_retried_401_is_returned_for_assertions_without_another_retry() {
+    let dir = TestDir::new("oauth-401-still-401");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"retry-access-1","expires_in":3600,"token_only":"retry-token-only-1"}"#,
+        ),
+        script_response(401, r#"{"phase":"first-401"}"#),
+        script_response(
+            200,
+            r#"{"access_token":"retry-access-2","expires_in":3600,"token_only":"retry-token-only-2"}"#,
+        ),
+        script_response(401, r#"{"phase":"final-401"}"#),
+    ]);
+    let base = server.base();
+    let secret = "retry-client-secret-8e3b";
+    dir.write(
+        "still401.http",
+        &format!(
+            "\
+# @oauth client_credentials {base}/token client_id=retry-client client_secret={{{{secret:oauth_retry_secret}}}}
+# @assert status == 401
+# @assert jsonpath $.phase == final-401
+GET {base}/protected
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "still401.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_RETRY_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].target, "/token");
+    assert_eq!(requests[1].target, "/protected");
+    assert_eq!(requests[2].target, "/token");
+    assert_eq!(requests[3].target, "/protected");
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer retry-access-1")
+    );
+    assert_eq!(
+        requests[3]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer retry-access-2")
+    );
+    let refresh_form = form_pairs(&requests[2].body);
+    assert_eq!(
+        refresh_form.get("grant_type").map(String::as_str),
+        Some("client_credentials")
+    );
+
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 401);
+    assert_eq!(doc["results"][0]["assertions"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["results"][0]["assertions"][0]["passed"], true);
+    assert_eq!(doc["results"][0]["assertions"][1]["passed"], true);
+    let body = doc["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(body.contains("final-401"), "{body}");
+    assert!(!body.contains("first-401"), "{body}");
+    assert_no_leaks(
+        &out,
+        &[
+            secret,
+            "retry-access-1",
+            "retry-access-2",
+            "retry-token-only-1",
+            "retry-token-only-2",
+            "first-401",
+        ],
+        "still 401",
+    );
+}
+
+#[test]
+fn oauth_explicit_authorization_and_flow_without_refresh_token_do_not_retry_401() {
+    let explicit_dir = TestDir::new("oauth-no-retry-explicit");
+    let explicit_server =
+        ScriptServer::start(vec![script_response(401, r#"{"phase":"manual-401"}"#)]);
+    let explicit_base = explicit_server.base();
+    explicit_dir.write(
+        "manual.http",
+        &format!(
+            "\
+# @oauth client_credentials {explicit_base}/token client_id=manual-client client_secret={{{{secret:oauth_manual_never_set}}}}
+# @assert status == 401
+GET {explicit_base}/protected
+Authorization: Bearer manual-token
+"
+        ),
+    );
+    let out = suzi(explicit_dir.path(), &["run", "manual.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let requests = explicit_server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, "/protected");
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer manual-token")
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 401);
+    assert!(doc["results"][0]["response"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("manual-401"));
+    assert_no_leaks(&out, &["oauth_manual_never_set"], "explicit auth no retry");
+
+    let no_refresh_dir = TestDir::new("oauth-no-retry-no-refresh");
+    let no_refresh_server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"norefresh-access","expires_in":3600,"token_only":"norefresh-token-only"}"#,
+        ),
+        script_response(401, r#"{"phase":"no-refresh-401"}"#),
+    ]);
+    let no_refresh_base = no_refresh_server.base();
+    no_refresh_dir.write(
+        "authcode.http",
+        &format!(
+            "\
+# @oauth authorization_code {no_refresh_base}/token client_id=norefresh-client code=norefresh-code redirect_uri=http://127.0.0.1/callback
+# @assert status == 401
+# @assert jsonpath $.phase == \"no-refresh-401\"
+GET {no_refresh_base}/protected
+"
+        ),
+    );
+    let out = suzi(
+        no_refresh_dir.path(),
+        &["run", "authcode.http", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let requests = no_refresh_server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].target, "/token");
+    let form = form_pairs(&requests[0].body);
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(
+        form.get("code").map(String::as_str),
+        Some("norefresh-code")
+    );
+    assert_eq!(
+        form.get("redirect_uri").map(String::as_str),
+        Some("http://127.0.0.1/callback")
+    );
+    assert_eq!(requests[1].target, "/protected");
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer norefresh-access")
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 401);
+    assert_eq!(doc["results"][0]["assertions"][0]["passed"], true);
+    assert_eq!(doc["results"][0]["assertions"][1]["passed"], true);
+    assert_no_leaks(
+        &out,
+        &["norefresh-access", "norefresh-token-only"],
+        "no refresh token no retry",
+    );
+}
+
+#[test]
+fn oauth_expired_token_without_refresh_path_fails_before_target_send() {
+    let dir = TestDir::new("oauth-expired-no-refresh");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"exp-access","expires_in":1,"token_only":"exp-token-only"}"#,
+        ),
+        script_response(200, r#"{"step":1}"#),
+    ]);
+    let base = server.base();
+    let secret = "exp-client-secret-6d4a";
+    dir.write(
+        "expired.http",
+        &format!(
+            "\
+# @name expired-first
+# @oauth authorization_code {base}/token client_id=exp-client client_secret={{{{secret:oauth_exp_secret}}}} code=exp-code redirect_uri=http://127.0.0.1/callback
+# @assert status == 200
+GET {base}/protected?n=1
+###
+# @name expired-second
+# @oauth authorization_code {base}/token client_id=exp-client client_secret={{{{secret:oauth_exp_secret}}}} code=exp-code redirect_uri=http://127.0.0.1/callback
+# @assert status == 200
+GET {base}/protected?n=2
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "expired.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_EXP_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].target, "/token");
+    assert_eq!(requests[1].target, "/protected?n=1");
+
+    let doc = json(&out);
+    assert_eq!(doc["summary"]["total"], 2);
+    assert_eq!(doc["summary"]["passed"], 1);
+    assert_eq!(doc["summary"]["failed"], 1);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(doc["results"][1]["status"], Value::Null);
+    let error = doc["results"][1]["error"].as_str().unwrap();
+    assert!(error.contains("OAuth token expired and cannot be refreshed"), "{error}");
+    assert!(doc["results"][1].get("response").is_none(), "{doc}");
+    assert_no_leaks(
+        &out,
+        &[secret, "exp-access", "exp-token-only"],
+        "expired no refresh",
+    );
+}
+
+#[test]
+fn oauth_refresh_without_new_refresh_token_keeps_original_for_later_refresh() {
+    let dir = TestDir::new("oauth-refresh-keep-old");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"keep-access-1","expires_in":1,"token_only":"keep-token-only-1"}"#,
+        ),
+        script_response(200, r#"{"step":1}"#),
+        script_response(
+            200,
+            r#"{"access_token":"keep-access-2","expires_in":1,"token_only":"keep-token-only-2"}"#,
+        ),
+        script_response(200, r#"{"step":2}"#),
+        script_response(
+            200,
+            r#"{"access_token":"keep-access-3","expires_in":3600,"token_only":"keep-token-only-3"}"#,
+        ),
+        script_response(200, r#"{"step":3}"#),
+    ]);
+    let base = server.base();
+    let secret = "keep-client-secret-1f9c";
+    let original_refresh = "keep-original-refresh-7b2d";
+    dir.write(
+        "keep.http",
+        &format!(
+            "\
+# @oauth refresh_token {base}/token client_id=keep-client client_secret={{{{secret:oauth_keep_secret}}}} refresh_token={{{{secret:oauth_keep_refresh}}}}
+# @assert status == 200
+GET {base}/protected?n=1
+###
+# @oauth refresh_token {base}/token client_id=keep-client client_secret={{{{secret:oauth_keep_secret}}}} refresh_token={{{{secret:oauth_keep_refresh}}}}
+# @assert status == 200
+GET {base}/protected?n=2
+###
+# @oauth refresh_token {base}/token client_id=keep-client client_secret={{{{secret:oauth_keep_secret}}}} refresh_token={{{{secret:oauth_keep_refresh}}}}
+# @assert status == 200
+GET {base}/protected?n=3
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "keep.http", "--json"],
+        &[
+            ("SUZI_SECRET_OAUTH_KEEP_SECRET", secret),
+            ("SUZI_SECRET_OAUTH_KEEP_REFRESH", original_refresh),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    for index in [0usize, 2, 4] {
+        assert_eq!(requests[index].target, "/token");
+        let form = form_pairs(&requests[index].body);
+        assert_eq!(
+            form.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            form.get("refresh_token").map(String::as_str),
+            Some(original_refresh)
+        );
+    }
+    for (index, expected) in [
+        (1usize, "Bearer keep-access-1"),
+        (3usize, "Bearer keep-access-2"),
+        (5usize, "Bearer keep-access-3"),
+    ] {
+        assert_eq!(
+            requests[index]
+                .headers
+                .get("authorization")
+                .map(String::as_str),
+            Some(expected)
+        );
+    }
+    assert_no_leaks(
+        &out,
+        &[
+            secret,
+            original_refresh,
+            "keep-access-1",
+            "keep-access-2",
+            "keep-access-3",
+            "keep-token-only-1",
+            "keep-token-only-2",
+            "keep-token-only-3",
+        ],
+        "refresh keep old",
+    );
+}
+
+#[test]
+fn oauth_prerefresh_failure_marks_failed_and_redacts_body() {
+    let dir = TestDir::new("oauth-prerefresh-fail");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"presend-access","expires_in":1,"token_only":"presend-token-only"}"#,
+        ),
+        script_response(200, r#"{"step":1}"#),
+        script_response(400, r#"{"error":"presend-refresh-marker"}"#),
+    ]);
+    let base = server.base();
+    let secret = "presend-client-secret-3e7b";
+    let original_refresh = "presend-original-refresh-4c8a";
+    dir.write(
+        "presend.http",
+        &format!(
+            "\
+@scope = read write
+# @oauth refresh_token {base}/token client_id=presend-client client_secret={{{{secret:oauth_presend_secret}}}} refresh_token={{{{secret:oauth_presend_refresh}}}} scope={{{{scope}}}}
+# @assert status == 200
+GET {base}/protected?n=1
+###
+# @oauth refresh_token {base}/token client_id=presend-client client_secret={{{{secret:oauth_presend_secret}}}} refresh_token={{{{secret:oauth_presend_refresh}}}} scope={{{{scope}}}}
+# @assert status == 200
+GET {base}/protected?n=2
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "presend.http", "--json"],
+        &[
+            ("SUZI_SECRET_OAUTH_PRESEND_SECRET", secret),
+            ("SUZI_SECRET_OAUTH_PRESEND_REFRESH", original_refresh),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].target, "/token");
+    assert_eq!(requests[1].target, "/protected?n=1");
+    assert_eq!(requests[2].target, "/token");
+    let form = form_pairs(&requests[2].body);
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(
+        form.get("refresh_token").map(String::as_str),
+        Some(original_refresh)
+    );
+    assert_eq!(form.get("scope").map(String::as_str), Some("read write"));
+
+    let doc = json(&out);
+    assert_eq!(doc["summary"]["total"], 2);
+    assert_eq!(doc["summary"]["passed"], 1);
+    assert_eq!(doc["summary"]["failed"], 1);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(doc["results"][1]["status"], Value::Null);
+    let error = doc["results"][1]["error"].as_str().unwrap();
+    assert!(error.contains("HTTP 400"), "{error}");
+    assert!(doc["results"][1].get("response").is_none(), "{doc}");
+    assert_no_leaks(
+        &out,
+        &[
+            secret,
+            original_refresh,
+            "presend-access",
+            "presend-token-only",
+            "presend-refresh-marker",
+        ],
+        "prerefresh failure",
+    );
+}
+
+#[test]
+fn oauth_401_refresh_failure_marks_failed_and_redacts_body() {
+    let dir = TestDir::new("oauth-401-refresh-fail");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"fail401-access","expires_in":3600,"token_only":"fail401-token-only"}"#,
+        ),
+        script_response(401, r#"{"intermediate":"fail401-intermediate"}"#),
+        script_response(400, r#"{"error":"fail401-refresh-marker"}"#),
+    ]);
+    let base = server.base();
+    let secret = "fail401-client-secret-2b6d";
+    dir.write(
+        "fail401.http",
+        &format!(
+            "\
+# @oauth client_credentials {base}/token client_id=fail401-client client_secret={{{{secret:oauth_fail401_secret}}}}
+# @assert status == 200
+GET {base}/protected
+"
+        ),
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "fail401.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_FAIL401_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].target, "/token");
+    assert_eq!(requests[1].target, "/protected");
+    assert_eq!(requests[2].target, "/token");
+    let form = form_pairs(&requests[2].body);
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("client_credentials")
+    );
+
+    let doc = json(&out);
+    assert_eq!(doc["summary"]["total"], 1);
+    assert_eq!(doc["summary"]["passed"], 0);
+    assert_eq!(doc["summary"]["failed"], 1);
+    let error = doc["results"][0]["error"].as_str().unwrap();
+    assert!(error.contains("HTTP 400"), "{error}");
+    assert!(doc["results"][0].get("response").is_none(), "{doc}");
+    assert!(doc["results"][0]["assertions"].as_array().unwrap().is_empty());
+    assert_no_leaks(
+        &out,
+        &[
+            secret,
+            "fail401-access",
+            "fail401-token-only",
+            "fail401-refresh-marker",
+            "fail401-intermediate",
+        ],
+        "401 refresh failure",
+    );
+}

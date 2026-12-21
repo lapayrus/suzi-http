@@ -455,7 +455,7 @@ pub fn run_file_groups(
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
     let mut known_values: BTreeSet<String> = BTreeSet::new();
-    let mut token_cache: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut token_cache: BTreeMap<(String, String), CachedOAuthToken> = BTreeMap::new();
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
@@ -512,10 +512,10 @@ pub fn run_file_groups(
                                     options.no_browser,
                                     options.oauth_login_timeout_secs,
                                 ),
-                                None => Ok(()),
+                                None => Ok(None),
                             };
                             match oauth_result {
-                                Ok(()) => Ok(resolved),
+                                Ok(oauth) => Ok((resolved, oauth)),
                                 Err(err) => Err((err, resolved.url)),
                             }
                         }
@@ -523,7 +523,7 @@ pub fn run_file_groups(
                     }
                 };
                 match prepared {
-                    Ok(resolved) => {
+                    Ok((resolved, oauth)) => {
                         let redirect_limit =
                             request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                         let all_clients =
@@ -541,11 +541,17 @@ pub fn run_file_groups(
                         let target_client = all_clients
                             .get(&redirect_limit)
                             .expect("redirect client built");
+                        let oauth_client = all_clients
+                            .get(&DEFAULT_REDIRECTS)
+                            .expect("default redirect client built");
                         run_live_resolved(
                             file,
                             request,
                             resolved,
                             target_client,
+                            oauth_client,
+                            oauth,
+                            &mut token_cache,
                             &mut captures,
                             &mut known_values,
                             &options.root,
@@ -1323,26 +1329,70 @@ fn resolve_request(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OAuthSession {
+    cache_key: (String, String),
+}
+
+#[derive(Debug, Clone)]
+struct CachedOAuthToken {
+    access_token: String,
+    expires_at: Option<Instant>,
+    refresh_token: Option<String>,
+    token_url: String,
+    grant: CachedOAuthGrant,
+}
+
+#[derive(Debug, Clone)]
+enum CachedOAuthGrant {
+    ClientCredentials {
+        client_id: String,
+        client_secret: String,
+        scope: Option<String>,
+    },
+    Refreshable {
+        client_id: String,
+        client_secret: Option<String>,
+        scope: Option<String>,
+    },
+}
+
+impl CachedOAuthToken {
+    fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|expires_at| Instant::now() >= expires_at)
+    }
+
+    fn can_refresh(&self) -> bool {
+        match &self.grant {
+            CachedOAuthGrant::ClientCredentials { .. } => true,
+            CachedOAuthGrant::Refreshable { .. } => self
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty()),
+        }
+    }
+}
+
 fn apply_oauth(
     oauth: &OAuthDirective,
     resolved: &mut ResolvedRequest,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), String>,
+    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
-) -> Result<(), String> {
+) -> Result<Option<OAuthSession>, String> {
     if resolved
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
     {
-        return Ok(());
+        return Ok(None);
     }
     let token_url = vars.resolve(&oauth.token_url, known_values)?;
-    let token = match &oauth.grant {
+    let (token, cache_key) = match &oauth.grant {
         OAuthGrant::Browser {
             authorize_url,
             client_id,
@@ -1377,7 +1427,7 @@ fn apply_oauth(
     resolved
         .headers
         .push(("Authorization".to_string(), format!("Bearer {token}")));
-    Ok(())
+    Ok(Some(OAuthSession { cache_key }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1390,11 +1440,11 @@ fn acquire_browser_oauth_token(
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), String>,
+    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
-) -> Result<String, String> {
+) -> Result<(String, (String, String)), String> {
     let authorize_url_raw = vars.resolve(authorize_url, known_values)?;
     let client_id = vars.resolve(client_id, known_values)?;
     let client_secret = resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
@@ -1718,30 +1768,179 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+fn cached_oauth_grant(grant: &OAuthGrant) -> Result<CachedOAuthGrant, String> {
+    match grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => Ok(CachedOAuthGrant::ClientCredentials {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        }),
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            scope,
+            ..
+        }
+        | OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            scope,
+            ..
+        } => Ok(CachedOAuthGrant::Refreshable {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        }),
+        OAuthGrant::Browser { .. } => {
+            Err("browser OAuth flow requires the interactive login path".to_string())
+        }
+    }
+}
+
+fn register_oauth_token_values(
+    response: &OAuthTokenResponse,
+    known_values: &mut BTreeSet<String>,
+) {
+    if !response.access_token.is_empty() {
+        known_values.insert(response.access_token.clone());
+    }
+    if let Some(refresh_token) = &response.refresh_token {
+        if !refresh_token.is_empty() {
+            known_values.insert(refresh_token.clone());
+        }
+    }
+}
+
+fn request_refreshed_oauth_token(
+    token_url: &str,
+    grant: &CachedOAuthGrant,
+    refresh_token: Option<&str>,
+    client: &reqwest::blocking::Client,
+    timeout: Option<Duration>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<OAuthTokenResponse, String> {
+    let form_grant = match grant {
+        CachedOAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => OAuthGrant::ClientCredentials {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        },
+        CachedOAuthGrant::Refreshable {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            let refresh_token = refresh_token
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| "OAuth token expired and cannot be refreshed".to_string())?;
+            OAuthGrant::RefreshToken {
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                refresh_token: refresh_token.to_string(),
+                scope: scope.clone(),
+            }
+        }
+    };
+    let form = oauth_form_body(&form_grant);
+    let response = acquire_oauth_token(token_url, &form, client, timeout)?;
+    register_oauth_token_values(&response, known_values);
+    Ok(response)
+}
+
+fn apply_refreshed_oauth_token(entry: &mut CachedOAuthToken, response: OAuthTokenResponse) {
+    entry.access_token = response.access_token;
+    entry.expires_at = response.expires_at;
+    if let Some(refresh_token) = response.refresh_token {
+        entry.refresh_token = Some(refresh_token);
+    }
+}
+
+fn refresh_cached_oauth_token(
+    key: &(String, String),
+    client: &reqwest::blocking::Client,
+    timeout: Option<Duration>,
+    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let (token_url, grant, refresh_token) = {
+        let entry = token_cache
+            .get(key)
+            .ok_or_else(|| "OAuth token cache entry is missing".to_string())?;
+        (
+            entry.token_url.clone(),
+            entry.grant.clone(),
+            entry.refresh_token.clone(),
+        )
+    };
+    let response = request_refreshed_oauth_token(
+        &token_url,
+        &grant,
+        refresh_token.as_deref(),
+        client,
+        timeout,
+        known_values,
+    )?;
+    let entry = token_cache
+        .get_mut(key)
+        .ok_or_else(|| "OAuth token cache entry is missing".to_string())?;
+    apply_refreshed_oauth_token(entry, response);
+    Ok(entry.access_token.clone())
+}
+
 fn acquire_cached_oauth_token(
     token_url: &str,
     grant: &OAuthGrant,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), String>,
+    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
-) -> Result<String, String> {
+) -> Result<(String, (String, String)), String> {
     let form = oauth_form_body(grant);
     let key = (token_url.to_string(), form);
-    if let Some(token) = token_cache.get(&key) {
-        return Ok(token.clone());
-    }
-    let acquired = acquire_oauth_token(&key.0, &key.1, client, timeout)?;
-    if !acquired.access_token.is_empty() {
-        known_values.insert(acquired.access_token.clone());
-    }
-    if let Some(refresh_token) = acquired.refresh_token {
-        if !refresh_token.is_empty() {
-            known_values.insert(refresh_token);
+    if let Some(entry) = token_cache.get(&key) {
+        if !entry.is_expired() {
+            return Ok((entry.access_token.clone(), key));
         }
+        if !entry.can_refresh() {
+            return Err("OAuth token expired and cannot be refreshed".to_string());
+        }
+        let token = refresh_cached_oauth_token(
+            &key,
+            client,
+            timeout,
+            token_cache,
+            known_values,
+        )?;
+        return Ok((token, key));
     }
-    token_cache.insert(key, acquired.access_token.clone());
-    Ok(acquired.access_token)
+    let cached_grant = cached_oauth_grant(grant)?;
+    let initial_refresh_token = match grant {
+        OAuthGrant::RefreshToken { refresh_token, .. } => Some(refresh_token.clone()),
+        _ => None,
+    };
+    let acquired = acquire_oauth_token(&key.0, &key.1, client, timeout)?;
+    register_oauth_token_values(&acquired, known_values);
+    let access_token = acquired.access_token.clone();
+    let refresh_token = acquired.refresh_token.or(initial_refresh_token);
+    token_cache.insert(
+        key.clone(),
+        CachedOAuthToken {
+            access_token: access_token.clone(),
+            expires_at: acquired.expires_at,
+            refresh_token,
+            token_url: token_url.to_string(),
+            grant: cached_grant,
+        },
+    );
+    Ok((access_token, key))
 }
 
 fn resolve_oauth_optional(
@@ -1916,6 +2115,20 @@ fn oauth_form_body(grant: &OAuthGrant) -> String {
 struct OAuthTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
+    expires_at: Option<Instant>,
+}
+
+fn oauth_expires_at(value: &Value) -> Option<Instant> {
+    let seconds = value.get("expires_in")?.as_f64()?;
+    if !seconds.is_finite() {
+        return None;
+    }
+    let remaining = seconds - 30.0;
+    if remaining <= 0.0 {
+        return Some(Instant::now());
+    }
+    const MAX_AGE_SECS: f64 = 100.0 * 365.0 * 24.0 * 60.0 * 60.0;
+    Some(Instant::now() + Duration::from_secs_f64(remaining.min(MAX_AGE_SECS)))
 }
 
 fn acquire_oauth_token(
@@ -1961,9 +2174,11 @@ fn acquire_oauth_token(
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .map(str::to_string);
+    let expires_at = oauth_expires_at(&value);
     Ok(OAuthTokenResponse {
         access_token: token.to_string(),
         refresh_token,
+        expires_at,
     })
 }
 
@@ -2032,30 +2247,27 @@ fn run_dry(
     }
 }
 
-fn run_live_resolved(
-    file: &crate::parser::RequestFile,
-    request: &Request,
-    resolved: ResolvedRequest,
-    client: &reqwest::blocking::Client,
-    captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
-    root: &Path,
-    record: bool,
-) -> (RequestResult, Option<Vec<u8>>) {
-    let base = |url: String| RequestResult {
-        file: file.path.clone(),
-        name: request.name.clone(),
-        method: request.method.clone(),
-        url,
-        status: None,
-        duration_ms: 0,
-        assertions: Vec::new(),
-        error: None,
-        response: None,
-        dry_run_request: None,
-    };
+struct TargetResponse {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    set_cookies: Vec<String>,
+    bytes: Vec<u8>,
+}
 
-    let request_timeout = request.directives.timeout.map(Duration::from_secs);
+enum TargetSendError {
+    Build(String),
+    Final {
+        status: Option<u16>,
+        message: String,
+    },
+}
+
+fn send_target_request(
+    request: &Request,
+    resolved: &ResolvedRequest,
+    client: &reqwest::blocking::Client,
+    request_timeout: Option<Duration>,
+) -> Result<TargetResponse, TargetSendError> {
     let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|e| format!("invalid method `{}`: {e}", request.method))?;
@@ -2078,7 +2290,6 @@ fn run_live_resolved(
 
     let retry = request.directives.retry.as_ref();
     let attempts = retry.map_or(1, |r| r.attempts);
-    let start = Instant::now();
     let mut last_error: Option<(Option<u16>, String)> = None;
 
     for attempt in 1..=attempts {
@@ -2088,10 +2299,7 @@ fn run_live_resolved(
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
-        let builder = match make_request() {
-            Ok(builder) => builder,
-            Err(err) => return (failure_result(&file.path, request, resolved.url, err), None),
-        };
+        let builder = make_request().map_err(TargetSendError::Build)?;
         let response = match builder.send() {
             Ok(response) => response,
             Err(err) => {
@@ -2104,9 +2312,10 @@ fn run_live_resolved(
             continue;
         }
 
+        let mut set_cookies = Vec::new();
         for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
             if let Ok(text) = value.to_str() {
-                add_set_cookie_value(text, known_values);
+                set_cookies.push(text.to_string());
             }
         }
 
@@ -2124,7 +2333,7 @@ fn run_live_resolved(
         }
 
         let bytes = match response.bytes() {
-            Ok(bytes) => bytes,
+            Ok(bytes) => bytes.to_vec(),
             Err(err) => {
                 last_error = Some((
                     Some(status),
@@ -2133,13 +2342,128 @@ fn run_live_resolved(
                 continue;
             }
         };
-        let duration_ms = start.elapsed().as_millis() as u64;
-        let body = String::from_utf8_lossy(&bytes).into_owned();
+        return Ok(TargetResponse {
+            status,
+            headers,
+            set_cookies,
+            bytes,
+        });
+    }
+
+    let Some((status, error)) = last_error else {
+        unreachable!("retry loop exits only after recording an error");
+    };
+    let message = if attempts > 1 {
+        format!("{error} (after {attempts} attempts)")
+    } else {
+        error
+    };
+    Err(TargetSendError::Final { status, message })
+}
+
+fn set_authorization_header(resolved: &mut ResolvedRequest, token: &str) {
+    let value = format!("Bearer {token}");
+    if let Some((_, existing)) = resolved
+        .headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
+        *existing = value;
+    } else {
+        resolved
+            .headers
+            .push(("Authorization".to_string(), value));
+    }
+}
+
+fn run_live_resolved(
+    file: &crate::parser::RequestFile,
+    request: &Request,
+    mut resolved: ResolvedRequest,
+    client: &reqwest::blocking::Client,
+    oauth_client: &reqwest::blocking::Client,
+    oauth: Option<OAuthSession>,
+    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut BTreeSet<String>,
+    root: &Path,
+    record: bool,
+) -> (RequestResult, Option<Vec<u8>>) {
+    let base = |url: String| RequestResult {
+        file: file.path.clone(),
+        name: request.name.clone(),
+        method: request.method.clone(),
+        url,
+        status: None,
+        duration_ms: 0,
+        assertions: Vec::new(),
+        error: None,
+        response: None,
+        dry_run_request: None,
+    };
+
+    let request_timeout = request.directives.timeout.map(Duration::from_secs);
+    let mut elapsed = Duration::ZERO;
+    let mut retried_after_401 = false;
+
+    loop {
+        let pass_start = Instant::now();
+        let sent = send_target_request(request, &resolved, client, request_timeout);
+        elapsed += pass_start.elapsed();
+
+        let response = match sent {
+            Ok(response) => response,
+            Err(TargetSendError::Build(err)) => {
+                return (failure_result(&file.path, request, resolved.url, err), None);
+            }
+            Err(TargetSendError::Final { status, message }) => {
+                let mut result = base(resolved.url);
+                result.status = status;
+                result.duration_ms = elapsed.as_millis() as u64;
+                result.error = Some(message);
+                return (result, None);
+            }
+        };
+
+        if response.status == 401 && !retried_after_401 {
+            if let Some(session) = oauth.as_ref() {
+                let can_refresh = token_cache
+                    .get(&session.cache_key)
+                    .is_some_and(CachedOAuthToken::can_refresh);
+                if can_refresh {
+                    retried_after_401 = true;
+                    match refresh_cached_oauth_token(
+                        &session.cache_key,
+                        oauth_client,
+                        request_timeout,
+                        token_cache,
+                        known_values,
+                    ) {
+                        Ok(token) => {
+                            set_authorization_header(&mut resolved, &token);
+                            continue;
+                        }
+                        Err(err) => {
+                            return (
+                                failure_result(&file.path, request, resolved.url, err),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for value in &response.set_cookies {
+            add_set_cookie_value(value, known_values);
+        }
+        let duration_ms = elapsed.as_millis() as u64;
+        let body = String::from_utf8_lossy(&response.bytes).into_owned();
 
         let (assertions, capture_error) = evaluate_response(
-            status,
+            response.status,
             &body,
-            &headers,
+            &response.headers,
             duration_ms,
             &request.directives,
             captures,
@@ -2151,9 +2475,9 @@ fn run_live_resolved(
         if let Some(raw_path) = request.directives.download.as_deref() {
             download = Some(DownloadResult {
                 path: normalize_display_path(Path::new(raw_path)),
-                bytes: bytes.len(),
+                bytes: response.bytes.len(),
             });
-            if let Err(err) = save_download(root, raw_path, &bytes) {
+            if let Err(err) = save_download(root, raw_path, &response.bytes) {
                 download_error = Some(err);
             }
         }
@@ -2168,33 +2492,18 @@ fn run_live_resolved(
         };
 
         let mut result = base(resolved.url);
-        result.status = Some(status);
+        result.status = Some(response.status);
         result.duration_ms = duration_ms;
         result.assertions = assertions;
         result.error = error;
         result.response = Some(ResponseResult {
-            status,
-            headers,
+            status: response.status,
+            headers: response.headers,
             body: response_body,
             download,
         });
-        return (result, record.then(|| bytes.to_vec()));
+        return (result, record.then_some(response.bytes));
     }
-
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let Some((status, error)) = last_error else {
-        unreachable!("retry loop exits only after recording an error");
-    };
-    let error = if attempts > 1 {
-        format!("{error} (after {attempts} attempts)")
-    } else {
-        error
-    };
-    let mut result = base(resolved.url);
-    result.status = status;
-    result.duration_ms = duration_ms;
-    result.error = Some(error);
-    (result, None)
 }
 
 fn save_download(root: &Path, raw_path: &str, bytes: &[u8]) -> Result<(), String> {
