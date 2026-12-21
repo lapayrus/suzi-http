@@ -13552,6 +13552,7 @@ fn session_corrupt_invalid_and_symlinked_names_are_config_errors_before_requests
     )
     .unwrap();
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases = vec![
         (vec!["run", "ok.http", "--session", "corrupt"], "corrupt"),
         (
