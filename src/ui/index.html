@@ -10,8 +10,12 @@
   h1 { margin: 0 0 4px; font-size: 1.5rem; }
   h2 { margin: 20px 0 8px; font-size: 1.05rem; }
   p { margin: 0 0 16px; }
-  button { font: inherit; padding: 6px 14px; margin-right: 8px; cursor: pointer; }
+  label { margin-right: 6px; }
+  input, select, button { font: inherit; padding: 5px 10px; margin-right: 8px; }
+  input { min-width: 18rem; }
+  button { cursor: pointer; }
   button:disabled { cursor: wait; opacity: 0.6; }
+  .controls { margin-bottom: 10px; }
   #status { margin-left: 4px; opacity: 0.8; }
   table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #8886; vertical-align: top; }
@@ -23,6 +27,20 @@
 <body>
 <h1>suzi</h1>
 <p>Requests under the configured path. Dry-run resolves variables without sending HTTP; Run sends real requests.</p>
+<div class="controls">
+  <label for="environment">Environment</label>
+  <select id="environment">
+    <option value="">Default</option>
+  </select>
+</div>
+<div class="controls">
+  <label for="filter-text">Filter</label>
+  <input id="filter-text" type="search" placeholder="Filter by method, name, URL, file, or tag">
+  <label for="filter-tag">Tag</label>
+  <select id="filter-tag">
+    <option value="">All tags</option>
+  </select>
+</div>
 <div>
   <button id="dry-run" type="button">Dry-run</button>
   <button id="run" type="button">Run</button>
@@ -40,6 +58,11 @@
   var statusEl = document.getElementById("status");
   var dryRunButton = document.getElementById("dry-run");
   var runButton = document.getElementById("run");
+  var filterText = document.getElementById("filter-text");
+  var filterTag = document.getElementById("filter-tag");
+  var environmentSelect = document.getElementById("environment");
+  var allRequests = [];
+  var busy = false;
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -57,19 +80,98 @@
     return node;
   }
 
-  function renderRequests(items) {
+  function tagsOf(item) {
+    return item && Array.isArray(item.tags) ? item.tags : [];
+  }
+
+  function matchesText(item, query) {
+    if (!query) {
+      return true;
+    }
+    var fields = [item.method, item.name, item.url, item.file].concat(tagsOf(item));
+    for (var i = 0; i < fields.length; i++) {
+      var value = fields[i] == null ? "" : String(fields[i]);
+      if (value.toLowerCase().indexOf(query) !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function visibleRequests() {
+    var tag = filterTag.value;
+    var query = filterText.value.trim().toLowerCase();
+    return allRequests.filter(function (item) {
+      var tagOk = !tag || tagsOf(item).indexOf(tag) !== -1;
+      return tagOk && matchesText(item, query);
+    });
+  }
+
+  function updateTagOptions() {
+    var selected = filterTag.value;
+    var tags = [];
+    allRequests.forEach(function (item) {
+      tagsOf(item).forEach(function (tag) {
+        if (tags.indexOf(tag) === -1) {
+          tags.push(tag);
+        }
+      });
+    });
+    tags.sort();
+    clear(filterTag);
+    var allOption = document.createElement("option");
+    allOption.value = "";
+    allOption.textContent = "All tags";
+    filterTag.appendChild(allOption);
+    tags.forEach(function (tag) {
+      var option = document.createElement("option");
+      option.value = String(tag);
+      option.textContent = String(tag);
+      filterTag.appendChild(option);
+    });
+    if (selected && tags.indexOf(selected) !== -1) {
+      filterTag.value = selected;
+    }
+  }
+
+  function updateMainButtons() {
+    var empty = visibleRequests().length === 0;
+    dryRunButton.disabled = busy || empty;
+    runButton.disabled = busy || empty;
+  }
+
+  function setBusy(value) {
+    busy = value;
+    updateMainButtons();
+    var buttons = requestsEl.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].disabled = value;
+    }
+  }
+
+  function renderRequests() {
     clear(requestsEl);
-    if (!Array.isArray(items) || items.length === 0) {
+    if (allRequests.length === 0) {
       var empty = document.createElement("p");
       empty.className = "empty";
       empty.textContent = "No requests found.";
       requestsEl.appendChild(empty);
+      updateMainButtons();
+      return;
+    }
+    var items = visibleRequests();
+    if (items.length === 0) {
+      var none = document.createElement("p");
+      none.className = "empty";
+      none.textContent = "No matching requests.";
+      requestsEl.appendChild(none);
+      updateMainButtons();
       return;
     }
     var table = document.createElement("table");
     var head = document.createElement("thead");
     var headRow = document.createElement("tr");
-    ["Method", "Name", "URL", "File"].forEach(function (label) {
+    ["Method", "Name", "Tags", "URL", "File", "Actions"].forEach(function (label) {
       headRow.appendChild(cell("th", label));
     });
     head.appendChild(headRow);
@@ -79,12 +181,63 @@
       var row = document.createElement("tr");
       row.appendChild(cell("td", item.method));
       row.appendChild(cell("td", item.name));
+      row.appendChild(cell("td", tagsOf(item).join(", ")));
       row.appendChild(cell("td", item.url));
       row.appendChild(cell("td", item.file));
+      var actions = document.createElement("td");
+      var dryButton = document.createElement("button");
+      dryButton.type = "button";
+      dryButton.textContent = "Dry-run";
+      dryButton.setAttribute("aria-label", "Dry-run " + item.name);
+      dryButton.disabled = busy;
+      dryButton.addEventListener("click", function () {
+        runSingleRequest(item, true);
+      });
+      var runButtonForRow = document.createElement("button");
+      runButtonForRow.type = "button";
+      runButtonForRow.textContent = "Run";
+      runButtonForRow.setAttribute("aria-label", "Run " + item.name);
+      runButtonForRow.disabled = busy;
+      runButtonForRow.addEventListener("click", function () {
+        runSingleRequest(item, false);
+      });
+      actions.appendChild(dryButton);
+      actions.appendChild(runButtonForRow);
+      row.appendChild(actions);
       body.appendChild(row);
     });
     table.appendChild(body);
     requestsEl.appendChild(table);
+    updateMainButtons();
+  }
+
+  async function loadEnvironments() {
+    try {
+      var response = await fetch("/api/environments");
+      var text = await response.text();
+      var data = JSON.parse(text);
+      if (!response.ok) {
+        throw new Error(data && data.error ? data.error : "failed to load environments");
+      }
+      var names = data && Array.isArray(data.environments) ? data.environments : [];
+      var selected = environmentSelect.value;
+      clear(environmentSelect);
+      var defaultOption = document.createElement("option");
+      defaultOption.value = "";
+      defaultOption.textContent = "Default";
+      environmentSelect.appendChild(defaultOption);
+      names.forEach(function (name) {
+        var option = document.createElement("option");
+        option.value = String(name);
+        option.textContent = String(name);
+        environmentSelect.appendChild(option);
+      });
+      if (selected && names.indexOf(selected) !== -1) {
+        environmentSelect.value = selected;
+      }
+    } catch (err) {
+      setStatus("Could not load environments: " + err.message);
+    }
   }
 
   async function loadRequests() {
@@ -101,31 +254,57 @@
       if (!response.ok) {
         throw new Error(data && data.error ? data.error : "failed to load requests");
       }
-      renderRequests(data);
+      allRequests = Array.isArray(data) ? data : [];
+      updateTagOptions();
+      renderRequests();
       setStatus("");
     } catch (err) {
+      allRequests = [];
       clear(requestsEl);
       var message = document.createElement("p");
       message.className = "empty";
       message.textContent = "Could not load requests: " + err.message;
       requestsEl.appendChild(message);
+      updateMainButtons();
       setStatus("Error");
     }
   }
 
-  function setBusy(busy) {
-    dryRunButton.disabled = busy;
-    runButton.disabled = busy;
+  function basePayload(dryRun) {
+    var payload = { dry_run: dryRun };
+    if (environmentSelect.value !== "") {
+      payload.env = environmentSelect.value;
+    }
+    return payload;
   }
 
-  async function runRequests(dryRun) {
+  function filteredPayload(dryRun) {
+    var payload = basePayload(dryRun);
+    var tag = filterTag.value;
+    var query = filterText.value.trim();
+    if (tag) {
+      payload.tags = [tag];
+    }
+    if (query) {
+      var names = [];
+      visibleRequests().forEach(function (item) {
+        if (item && typeof item.name === "string" && names.indexOf(item.name) === -1) {
+          names.push(item.name);
+        }
+      });
+      payload.request = names;
+    }
+    return payload;
+  }
+
+  async function postRun(payload, pendingText) {
     setBusy(true);
-    setStatus(dryRun ? "Running dry-run..." : "Running requests...");
+    setStatus(pendingText);
     try {
       var response = await fetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: dryRun })
+        body: JSON.stringify(payload)
       });
       var text = await response.text();
       try {
@@ -143,12 +322,32 @@
     }
   }
 
+  function runFiltered(dryRun) {
+    if (visibleRequests().length === 0) {
+      setStatus("No matching requests");
+      return;
+    }
+    postRun(
+      filteredPayload(dryRun),
+      dryRun ? "Running dry-run..." : "Running requests..."
+    );
+  }
+
+  function runSingleRequest(item, dryRun) {
+    var payload = basePayload(dryRun);
+    payload.request = [item.name];
+    postRun(payload, dryRun ? "Running dry-run..." : "Running requests...");
+  }
+
   dryRunButton.addEventListener("click", function () {
-    runRequests(true);
+    runFiltered(true);
   });
   runButton.addEventListener("click", function () {
-    runRequests(false);
+    runFiltered(false);
   });
+  filterText.addEventListener("input", renderRequests);
+  filterTag.addEventListener("change", renderRequests);
+  loadEnvironments();
   loadRequests();
 })();
 </script>

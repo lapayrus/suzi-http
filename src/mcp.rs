@@ -220,6 +220,7 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
                 "name": request.name,
                 "method": request.method,
                 "url": vars::mask_secret_refs(&request.url_template),
+                "tags": request.tags,
             })
         })
         .collect();

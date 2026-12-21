@@ -565,6 +565,7 @@ impl UiChild {
         cmd.current_dir(dir)
             .args(args)
             .env_remove("SUZI_SECRET_UI_TOK")
+            .env_remove("SUZI_SECRET_UI_SEL_TOK")
             .env_remove("plain")
             .env_remove("SUZI_SECRET_API_TOKEN")
             .env_remove("SUZI_SECRET_DRY_TOK")
@@ -644,7 +645,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
     dir.write(
         "a.http",
         &format!(
-            "# @name ping\n# @assert status == 200\nGET {base}/login?t={{{{secret:ui_tok}}}}&q={{{{plain}}}}\n"
+            "# @name ping\n# @tag smoke\n# @assert status == 200\nGET {base}/login?t={{{{secret:ui_tok}}}}&q={{{{plain}}}}\n"
         ),
     );
     let envs = [("SUZI_SECRET_UI_TOK", secret), ("plain", "alice")];
@@ -672,7 +673,17 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         Some("nosniff")
     );
     assert_no_cors(&headers);
-    for needle in ["Dry-run", "Run", "/api/requests", "/api/run"] {
+    for needle in [
+        "Dry-run",
+        "Run",
+        "Tags",
+        "id=\"filter-text\"",
+        "id=\"filter-tag\"",
+        "id=\"environment\"",
+        "/api/requests",
+        "/api/environments",
+        "/api/run",
+    ] {
         assert!(html.contains(needle), "HTML missing `{needle}`: {html}");
     }
     for forbidden in ["http://", "https://", "<link", "<script src", "src="] {
@@ -693,7 +704,8 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
             "file": "a.http",
             "name": "ping",
             "method": "GET",
-            "url": format!("{base}/login?t=***&q={{{{plain}}}}")
+            "url": format!("{base}/login?t=***&q={{{{plain}}}}"),
+            "tags": ["smoke"]
         }])
     );
     assert!(!body.contains(secret));
@@ -792,6 +804,177 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
     assert_eq!(headers.get("allow").map(String::as_str), Some("POST"));
     assert_no_cors(&headers);
     assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+
+    let (_, stderr_text) = ui.stop();
+    assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
+    assert!(!stderr_text.contains(secret));
+    assert!(!ui.url.contains(secret));
+}
+
+#[test]
+fn local_browser_ui_selection_environments_tags_and_redaction() {
+    let dir = TestDir::new("uisel");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "ui-selection-secret-7b3d";
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[environments.prod]\nenv_base = \"{base}/prod\"\n\n[environments.dev]\nenv_base = \"{base}/dev\"\n"
+        ),
+    );
+    dir.write(
+        "a.http",
+        &format!(
+            "# @name ping\n# @tag smoke\nGET {base}/one\n###\n# @name login\n# @tag auth\n# @assert status == 200\nGET {base}/login\n###\n# @name echo\n# @tag auth\nGET {{{{env_base}}}}/redact-echo?t={{{{secret:ui_sel_tok}}}}\n###\n# @name fail\n# @assert status == 500\nGET {base}/fail\n"
+        ),
+    );
+    let envs = [("SUZI_SECRET_UI_SEL_TOK", secret)];
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &envs);
+    let addr = ui.addr.clone();
+    let hits_before = server.request_count();
+
+    let (status, _, html) = http_get(&addr, "/");
+    assert_eq!(status, 200);
+    for needle in [
+        "Tags",
+        "id=\"filter-text\"",
+        "id=\"filter-tag\"",
+        "id=\"environment\"",
+        "/api/environments",
+        "textContent",
+    ] {
+        assert!(html.contains(needle), "HTML missing `{needle}`: {html}");
+    }
+    for forbidden in ["http://", "https://", "<link", "<script src", "src=", "innerHTML"] {
+        assert!(!html.contains(forbidden), "HTML contains external/unsafe `{forbidden}`");
+    }
+
+    let (status, _, body) = http_get(&addr, "/api/requests");
+    assert_eq!(status, 200, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let items = listed.as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["tags"], serde_json::json!(["smoke"]));
+    assert_eq!(items[1]["tags"], serde_json::json!(["auth"]));
+    assert_eq!(items[2]["tags"], serde_json::json!(["auth"]));
+    assert_eq!(items[2]["url"], "{{env_base}}/redact-echo?t=***");
+    assert_eq!(items[3]["tags"], serde_json::json!([]));
+    assert!(!body.contains(secret));
+
+    let (status, _, body) = http_get(&addr, "/api/environments");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        serde_json::json!({"environments": ["dev", "prod"]})
+    );
+
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"tags":["smoke"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(doc["results"][0]["name"], "ping");
+
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"request":["login"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"]["total"], 1);
+    assert_eq!(doc["results"][0]["name"], "login");
+
+    let (status, _, body) = http_post(
+        &addr,
+        "/api/run",
+        r#"{"dry_run":true,"tags":["auth"],"request":["echo"],"env":"dev"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"]["total"], 1);
+    assert_eq!(doc["results"][0]["name"], "echo");
+    assert_eq!(
+        doc["results"][0]["url"],
+        format!("{base}/dev/redact-echo?t=***")
+    );
+    assert!(!body.contains(secret));
+
+    let (status, _, body) = http_post(
+        &addr,
+        "/api/run",
+        r#"{"dry_run":true,"tags":["auth"],"env":"prod","unknown":123}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"]["total"], 2);
+    assert_eq!(doc["results"][0]["name"], "login");
+    assert_eq!(doc["results"][1]["name"], "echo");
+    assert_eq!(
+        doc["results"][1]["url"],
+        format!("{base}/prod/redact-echo?t=***")
+    );
+    assert!(!body.contains(secret));
+
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"tags":[],"request":[]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"]["total"], 4);
+    assert_eq!(doc["summary"]["failed"], 1);
+
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"request":["echo"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(server.request_count(), hits_before, "dry-runs must not send HTTP");
+
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"request":["echo"],"env":"prod"}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        doc["results"][0]["url"],
+        format!("{base}/prod/redact-echo?t=***")
+    );
+    assert!(!body.contains(secret), "run response leaked secret: {body}");
+    assert_eq!(server.request_count(), hits_before + 1);
+    let recorded = server.requests();
+    assert!(recorded
+        .last()
+        .unwrap()
+        .target
+        .contains(&format!("/prod/redact-echo?t={secret}")));
+
+    let hits_after_live = server.request_count();
+    for body in [
+        r#"{"request":["login"],"env":"missing"}"#,
+        r#"{"tags":["nope"]}"#,
+        r#"{"request":["nope"]}"#,
+        r#"{"dry_run":"yes"}"#,
+        r#"{"dry_run":null}"#,
+        r#"{"tags":"smoke"}"#,
+        r#"{"tags":[1]}"#,
+        r#"{"request":"login"}"#,
+        r#"{"request":[null]}"#,
+        r#"{"env":5}"#,
+        r#"{"env":null}"#,
+    ] {
+        let (status, headers, body) = http_post(&addr, "/api/run", body);
+        assert_eq!(status, 400, "{body} -> {body}");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["error"].is_string(), "{body}");
+        assert!(!body.contains(secret));
+    }
+    assert_eq!(
+        server.request_count(),
+        hits_after_live,
+        "rejected or selection-only requests must not send HTTP"
+    );
+
+    let (status, _, body) = http_post(&addr, "/api/run", r#"{"request":["fail"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
 
     let (_, stderr_text) = ui.stop();
     assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");

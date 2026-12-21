@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::config;
 use crate::mcp;
 use crate::output;
 use crate::run::{self, RunFailure, RunOptions};
@@ -288,22 +289,68 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_run_body(body: &[u8]) -> Result<bool, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunBody {
+    dry_run: bool,
+    tags: Vec<String>,
+    request_names: Vec<String>,
+    env: Option<String>,
+}
+
+fn parse_string_array(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    match object.get(field) {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(text) => out.push(text.clone()),
+                    _ => return Err(format!("`{field}` must be an array of strings")),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("`{field}` must be an array of strings")),
+    }
+}
+
+fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
     let text = std::str::from_utf8(body)
         .map_err(|_| "request body must be valid UTF-8 JSON".to_string())?;
     if text.trim().is_empty() {
-        return Ok(false);
+        return Ok(RunBody {
+            dry_run: false,
+            tags: Vec::new(),
+            request_names: Vec::new(),
+            env: None,
+        });
     }
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|err| format!("request body must be valid JSON: {err}"))?;
     let object = value
         .as_object()
         .ok_or_else(|| "request body must be a JSON object".to_string())?;
-    match object.get("dry_run") {
-        None => Ok(false),
-        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
-        Some(_) => Err("`dry_run` must be a boolean".to_string()),
-    }
+    let dry_run = match object.get("dry_run") {
+        None => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => return Err("`dry_run` must be a boolean".to_string()),
+    };
+    let tags = parse_string_array(object, "tags")?;
+    let request_names = parse_string_array(object, "request")?;
+    let env = match object.get("env") {
+        None => None,
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err("`env` must be a string".to_string()),
+    };
+    Ok(RunBody {
+        dry_run,
+        tags,
+        request_names,
+        env,
+    })
 }
 
 fn route_request(
@@ -332,6 +379,17 @@ fn route_request(
                 Err(err) => HttpResponse::error(path_error_status(&err), err),
             }
         }
+        "/api/environments" => {
+            if method != "GET" {
+                return HttpResponse::method_not_allowed("GET");
+            }
+            match config::environment_names(root) {
+                Ok(environments) => {
+                    HttpResponse::json(200, json!({ "environments": environments }).to_string())
+                }
+                Err(err) => HttpResponse::error(400, err),
+            }
+        }
         "/api/run" => {
             if method != "POST" {
                 return HttpResponse::method_not_allowed("POST");
@@ -340,12 +398,15 @@ fn route_request(
             if !is_json_content_type(content_type) {
                 return HttpResponse::error(415, "content type must be application/json");
             }
-            let dry_run = match parse_run_body(body) {
-                Ok(dry_run) => dry_run,
+            let body = match parse_run_body(body) {
+                Ok(body) => body,
                 Err(err) => return HttpResponse::error(400, err),
             };
             let mut options = RunOptions::new(root.to_path_buf());
-            options.dry_run = dry_run;
+            options.dry_run = body.dry_run;
+            options.tags = body.tags;
+            options.request_names = body.request_names;
+            options.env = body.env;
             match run::run_path(path, &options) {
                 Ok(output) => HttpResponse::json(200, output::render_json(&output)),
                 Err(RunFailure::Parse(err)) => HttpResponse::error(400, err.to_string()),
@@ -442,16 +503,57 @@ mod tests {
     }
 
     #[test]
-    fn parse_run_body_defaults_and_validates_dry_run() {
-        assert_eq!(parse_run_body(b"").unwrap(), false);
-        assert_eq!(parse_run_body(b" \n\t").unwrap(), false);
-        assert_eq!(parse_run_body(b"{}").unwrap(), false);
-        assert_eq!(parse_run_body(br#"{"dry_run": true}"#).unwrap(), true);
-        assert_eq!(parse_run_body(br#"{"dry_run": false}"#).unwrap(), false);
-        assert!(parse_run_body(b"[]").is_err());
-        assert!(parse_run_body(br#"{"dry_run": "true"}"#).is_err());
-        assert!(parse_run_body(br#"{"dry_run": null}"#).is_err());
-        assert!(parse_run_body(b"{bad").is_err());
+    fn parse_run_body_defaults_and_validates_fields() {
+        let default = |dry_run| RunBody {
+            dry_run,
+            tags: Vec::new(),
+            request_names: Vec::new(),
+            env: None,
+        };
+        assert_eq!(parse_run_body(b"").unwrap(), default(false));
+        assert_eq!(parse_run_body(b" \n\t").unwrap(), default(false));
+        assert_eq!(parse_run_body(b"{}").unwrap(), default(false));
+        assert_eq!(
+            parse_run_body(br#"{"dry_run": true}"#).unwrap(),
+            default(true)
+        );
+        assert_eq!(
+            parse_run_body(br#"{"dry_run": false}"#).unwrap(),
+            default(false)
+        );
+        assert_eq!(
+            parse_run_body(br#"{"tags": []}"#).unwrap(),
+            default(false)
+        );
+        assert_eq!(
+            parse_run_body(
+                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "env": "dev", "unknown": 1}"#
+            )
+            .unwrap(),
+            RunBody {
+                dry_run: true,
+                tags: vec!["smoke".to_string(), "auth".to_string()],
+                request_names: vec!["login".to_string()],
+                env: Some("dev".to_string()),
+            }
+        );
+        for bad in [
+            "[]",
+            r#"{"dry_run": "true"}"#,
+            r#"{"dry_run": null}"#,
+            r#"{"tags": "smoke"}"#,
+            r#"{"tags": null}"#,
+            r#"{"tags": [1]}"#,
+            r#"{"tags": ["ok", 2]}"#,
+            r#"{"request": "login"}"#,
+            r#"{"request": [null]}"#,
+            r#"{"env": 5}"#,
+            r#"{"env": null}"#,
+            r#"{"env": ["dev"]}"#,
+            "{bad",
+        ] {
+            assert!(parse_run_body(bad.as_bytes()).is_err(), "should reject {bad}");
+        }
         assert!(parse_run_body(&[0xff]).is_err());
     }
 
@@ -564,9 +666,14 @@ mod tests {
         for needle in [
             "id=\"dry-run\"",
             "id=\"run\"",
+            "id=\"filter-text\"",
+            "id=\"filter-tag\"",
+            "id=\"environment\"",
             "Dry-run",
             "Run",
+            "Tags",
             "/api/requests",
+            "/api/environments",
             "/api/run",
             "textContent",
         ] {
@@ -633,7 +740,7 @@ mod tests {
         let dir = temp_dir("routes");
         std::fs::write(
             dir.join("a.http"),
-            "# @name ping\nGET https://example.invalid/ping\n###\n# @name secret\nGET https://example.invalid/secret?t={{secret:tok}}\n",
+            "# @name ping\n# @tag smoke\nGET https://example.invalid/ping\n###\n# @name secret\n# @tag auth\n# @tag smoke\nGET https://example.invalid/secret?t={{secret:tok}}\n",
         )
         .unwrap();
 
@@ -644,8 +751,10 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["name"], "ping");
         assert_eq!(items[0]["url"], "https://example.invalid/ping");
+        assert_eq!(items[0]["tags"], json!(["smoke"]));
         assert_eq!(items[1]["name"], "secret");
         assert_eq!(items[1]["url"], "https://example.invalid/secret?t=***");
+        assert_eq!(items[1]["tags"], json!(["auth", "smoke"]));
 
         let response = route_request("POST", "/api/run", &json_headers(), br#"{"dry_run":true}"#, &dir, &dir);
         assert_eq!(response.status, 200);
@@ -656,6 +765,120 @@ mod tests {
         assert!(run["results"][0]["url"].as_str().unwrap().contains("example.invalid/ping"));
         assert!(run["results"][1]["error"].as_str().unwrap().contains("tok"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_lists_environments_and_validates_config() {
+        let dir = temp_dir("environments");
+        let headers = BTreeMap::new();
+        let response = route_request("GET", "/api/environments", &headers, b"", &dir, &dir);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.body).unwrap(),
+            json!({"environments": []})
+        );
+
+        std::fs::write(
+            dir.join("suzi.toml"),
+            "[environments.prod]\nbase_url = \"https://prod.invalid\"\n\n[environments.dev]\nbase_url = \"https://dev.invalid\"\n",
+        )
+        .unwrap();
+        let response = route_request("GET", "/api/environments", &headers, b"", &dir, &dir);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.body).unwrap(),
+            json!({"environments": ["dev", "prod"]})
+        );
+
+        let response = route_request("POST", "/api/environments", &headers, b"", &dir, &dir);
+        assert_eq!(response.status, 405);
+        assert_eq!(response.allow, Some("GET"));
+
+        std::fs::write(dir.join("suzi.toml"), "[environments.dev]\nbase_url = 5\n").unwrap();
+        std::fs::write(dir.join("a.http"), "GET https://example.invalid/one\n").unwrap();
+        let response = route_request("GET", "/api/environments", &headers, b"", &dir, &dir);
+        assert_eq!(response.status, 400);
+        assert_eq!(response.content_type, "application/json");
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(parsed["error"].as_str().unwrap().contains("must be a string"));
+        let response = route_request("POST", "/api/run", &json_headers(), br#"{"env":"dev"}"#, &dir, &dir);
+        assert_eq!(response.status, 400);
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(parsed["error"].as_str().unwrap().contains("must be a string"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_runs_filtered_selection_with_env_and_validates() {
+        let dir = temp_dir("selection");
+        std::fs::write(
+            dir.join("suzi.toml"),
+            "[environments.dev]\nenv_base = \"https://dev.invalid\"\n\n[environments.prod]\nenv_base = \"https://prod.invalid\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a.http"),
+            "# @name ping\n# @tag smoke\nGET https://example.invalid/one\n###\n# @name login\n# @tag auth\nGET https://example.invalid/login\n###\n# @name env\n# @tag auth\nGET {{env_base}}/env\n",
+        )
+        .unwrap();
+
+        let run = |body: &str| {
+            route_request("POST", "/api/run", &json_headers(), body.as_bytes(), &dir, &dir)
+        };
+
+        let response = run(r#"{"dry_run":true,"tags":["smoke"]}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(doc["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
+        assert_eq!(doc["results"][0]["name"], "ping");
+
+        let response = run(r#"{"dry_run":true,"request":["login"]}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(doc["summary"]["total"], 1);
+        assert_eq!(doc["results"][0]["name"], "login");
+
+        let response = run(r#"{"dry_run":true,"tags":["auth"],"request":["env"],"env":"dev"}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(doc["summary"]["total"], 1);
+        assert_eq!(doc["results"][0]["name"], "env");
+        assert_eq!(doc["results"][0]["url"], "https://dev.invalid/env");
+
+        let response = run(r#"{"dry_run":true,"tags":["auth"],"env":"prod"}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(doc["summary"]["total"], 2);
+        assert_eq!(doc["results"][0]["name"], "login");
+        assert_eq!(doc["results"][1]["name"], "env");
+        assert_eq!(doc["results"][1]["url"], "https://prod.invalid/env");
+
+        let response = run(r#"{"dry_run":true,"tags":[],"request":[],"unknown":42}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(doc["summary"]["total"], 3);
+        assert_eq!(doc["summary"]["failed"], 1);
+
+        let response = run(r#"{"dry_run":true,"request":["env"]}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(doc["summary"], json!({"total": 1, "passed": 0, "failed": 1}));
+
+        for body in [
+            r#"{"dry_run":true,"env":"missing"}"#,
+            r#"{"dry_run":true,"tags":["nope"]}"#,
+            r#"{"dry_run":true,"request":["nope"]}"#,
+            r#"{"dry_run":true,"tags":"smoke"}"#,
+            r#"{"dry_run":true,"request":[1]}"#,
+            r#"{"dry_run":true,"env":5}"#,
+        ] {
+            let response = run(body);
+            assert_eq!(response.status, 400, "{body} -> {}", response.body);
+            assert_eq!(response.content_type, "application/json");
+            let parsed: Value = serde_json::from_str(&response.body).unwrap();
+            assert!(parsed["error"].is_string(), "{body} -> {}", response.body);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
