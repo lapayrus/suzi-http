@@ -4,6 +4,10 @@ version = "2.0.0"
 edition = "2024"
 description = "Single-binary HTTP client for .http files with secret redaction, agent skill, and MCP server"
 license = "MIT"
+repository = "https://github.com/lapayrus/suzi-http"
+readme = "README.md"
+keywords = ["http", "cli", "api", "testing", "mcp"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "suzi"

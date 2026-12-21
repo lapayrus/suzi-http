@@ -1,0 +1,80 @@
+# Contributing to suzi
+
+Thanks for helping improve `suzi`. This project values small, reviewable changes, deterministic tests, and a simple repo-native workflow.
+
+All participants must follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report security vulnerabilities according to [SECURITY.md](SECURITY.md), not in public issues.
+
+## Before you start
+
+- Open an issue for a larger feature, grammar change, new CLI flag, or redaction rule change so the behavior can be discussed before implementation.
+- Small bug fixes, documentation improvements, and tests can go straight to a pull request.
+- Never commit real secrets, production `.http` files, fixtures, downloads, or session files. Use dummy values in tests and examples.
+
+## Development setup
+
+You need a stable Rust toolchain (edition 2024) and git.
+
+```bash
+cargo build --locked
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+The test suite is offline. Integration tests start loopback HTTP/TLS servers on ephemeral ports and exercise the built binary end to end. CI runs the same checks on Linux, macOS, and Windows for every push and pull request.
+
+To exercise the binary directly:
+
+```bash
+cargo run -- run api.http
+cargo run -- --help
+```
+
+## Project layout
+
+| Path | Responsibility |
+|---|---|
+| `src/parser.rs` | `.http` parsing, directives, request model |
+| `src/vars.rs` | Template scanning and variable resolution |
+| `src/secrets.rs` | File/keyring secret backends and precedence |
+| `src/redact.rs` | Known-value redaction and response credential scanning |
+| `src/run.rs` | Execution pipeline: HTTP, OAuth, retries, cookies, assertions, captures, sessions, replay |
+| `src/output.rs` | Human, JSON, and JUnit output |
+| `src/config.rs` | `suzi.toml` loading and environment merge |
+| `src/session.rs` | Persisted cookie/OAuth session storage |
+| `src/cli.rs` | CLI commands, exit codes, and report wiring |
+| `src/skill.rs`, `src/skill/skill.md` | Embedded agent skill |
+| `src/mcp.rs` | Stdio MCP server |
+| `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
+| `tests/integration.rs` | End-to-end tests against in-process loopback servers |
+| `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
+
+Module-level unit tests live next to their implementations under `#[cfg(test)]`.
+
+## Change checklist
+
+1. Keep the shared pipeline shared. The CLI, MCP server, and UI should call the same parser/run/output code rather than duplicating behavior.
+2. Add or update tests for observable behavior, edge cases, and error paths. Prefer a narrow unit test for parser/resolver/redaction logic and an integration test for flags, output, and wire behavior.
+3. Redaction changes must preserve the core promise: no resolved secret or captured value in rendered output. Check raw, URL-encoded, JSON-escaped, and Base64 forms where relevant, and keep the documented limits in sync.
+4. Update documentation when user-visible behavior changes:
+   - `docs/REFERENCE.md` for CLI flags, config, directives, transport, output, and redaction details.
+   - `src/skill/skill.md` for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by `suzi skill` and checked with `suzi skill --check`.
+   - `README.md` for high-level positioning and examples.
+   - `CHANGELOG.md` when preparing a release.
+5. Run formatting, clippy, and tests locally before opening a pull request.
+6. Keep commits focused and write an imperative subject line. Conventional prefixes such as `feat:`, `fix:`, `test:`, `docs:`, and `chore:` are used in history.
+
+## Pull requests
+
+Use the pull request template. Include:
+
+- what changed and why;
+- user-visible behavior or breaking changes;
+- tests run and their result;
+- any documentation updated.
+
+CI must be green before merge. Small, well-tested pull requests are easier to review and ship.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE), the same license as the project.

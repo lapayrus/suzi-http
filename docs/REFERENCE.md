@@ -1,0 +1,423 @@
+# suzi-http reference
+
+Full CLI, config, file format, transport, secrets/redaction, MCP, and UI reference. New here? Start with the [README](../README.md).
+
+Single-binary Rust CLI for API requests stored as plain `.http` files in your repo. Requests are authored and edited like code (by humans or coding agents), reviewed in git diffs, and run locally. Secrets are referenced by name only, resolved at run time, and redacted from everything suzi prints.
+
+## Install
+
+### Prebuilt binaries
+
+Every GitHub Release publishes prebuilt binaries (built with rustls, so no OpenSSL is required):
+
+- Linux x86_64 (`x86_64-unknown-linux-gnu`)
+- macOS x86_64 (`x86_64-apple-darwin`) and Apple Silicon (`aarch64-apple-darwin`)
+- Windows x86_64 (`x86_64-pc-windows-msvc`)
+
+Each archive is named `suzi-<version>-<target>.tar.gz` (`.zip` for Windows) and contains the `suzi` binary, `README.md`, and `LICENSE`. The release also carries `SHA256SUMS`. Verify the archive before installing.
+
+```bash
+# Linux x86_64 (replace version as needed)
+version=2.0.0
+target=x86_64-unknown-linux-gnu
+curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
+curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf "suzi-${version}-${target}.tar.gz"
+install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
+```
+
+```powershell
+# Windows x86_64
+$version = "2.0.0"
+$target = "x86_64-pc-windows-msvc"
+$zip = "suzi-$version-$target.zip"
+Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
+Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS" -OutFile SHA256SUMS
+# Verify (Get-FileHash $zip -Algorithm SHA256).Hash against the zip's line in SHA256SUMS.
+Expand-Archive $zip -DestinationPath .
+# Move suzi-$version-$target\suzi.exe into a directory on PATH.
+```
+
+On macOS, verify with `shasum -a 256` against the matching line of `SHA256SUMS` instead of `sha256sum`.
+
+### Build from source
+
+```bash
+cargo build --release
+# binary at target/release/suzi (target\release\suzi.exe on Windows)
+```
+
+### Release workflow
+
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.0.0`), verifies that the tag and built `--version` match the package version, creates the archives, generates `SHA256SUMS`, and publishes a GitHub Release with generated notes. Running the workflow manually (`workflow_dispatch`) builds and uploads the archives as workflow artifacts without creating a release.
+
+Manual tag workflow check:
+
+```bash
+gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
+git tag v2.0.0
+git push origin v2.0.0                     # build and publish the GitHub Release
+gh release view v2.0.0                     # confirm archives, LICENSE, README, SHA256SUMS
+```
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
+
+## Quick start
+
+```bash
+# Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)
+suzi secret set api_token
+
+# Write the embedded agent skill to .claude/skills/suzi/SKILL.md
+suzi skill
+
+# Run all .http files in the current directory
+suzi run .
+
+# Dry-run one file: resolves variables, prints requests, sends nothing
+suzi run api.http --dry-run
+
+# Machine-readable output for agents and scripts
+suzi run api.http --json
+
+# Run only requests tagged smoke, or selected by name
+suzi run api.http --tag smoke
+suzi run api.http --request login --request get-users
+
+# List matching requests without resolving variables or sending HTTP
+suzi list api.http --tag smoke
+suzi list api.http --json
+
+# Select a named environment from ./suzi.toml
+suzi run api.http --env dev
+
+# Load plain variables and SUZI_SECRET_* values from a dotenv-style file
+suzi run api.http --env-file .env.local
+
+# Trust a custom PEM CA bundle for HTTPS (e.g. a local dev server)
+suzi run api.http --cacert ca.pem
+
+# Record completed responses as fixtures, then replay offline
+suzi run api.http --record fixtures
+suzi run api.http --replay fixtures
+
+# Persist cookies and OAuth tokens across live runs in a named session
+suzi run api.http --session dev
+
+# Print a shell completion script to stdout (also: zsh, fish, powershell, elvish)
+suzi completions bash
+```
+
+Example `api.http`:
+
+```http
+@base = http://localhost:3000
+# @name login
+# @assert status == 200
+# @assert header content-type contains json
+# @capture csrf = header x-csrf-token
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{"user": "me"}
+
+###
+# @name get-users
+# @assert status == 200
+# @assert jsonpath $.data[0].id != ""
+GET {{base}}/api/users
+X-CSRF-Token: {{csrf}}
+```
+
+Run with `suzi run api.http`; `@base` resolves from the file header. Plain variables resolve from earlier captures first, then file-level `@name = value` variables, then the process environment, then selected environment variables from `suzi.toml`, then `--env-file` values. Built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`) and `{{name ?? fallback}}` defaults work wherever `{{name}}` does (see File format). If the login response sends `Set-Cookie`, the cookie is kept using standard matching/expiry rules for the rest of that run and sent automatically to matching later requests (no explicit `Cookie` header needed). Without a session, cookies are in-memory only and not persisted across runs. With `--session <NAME>` (or `[defaults] session`), accepted cookies and the OAuth token cache persist across live runs (including refresh tokens where present) under `.suzi/sessions/<NAME>/`. Explicit `Cookie` request headers also work.
+
+## CLI
+
+```
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>] [--session <NAME>] [--tag <tag>]... [--request <name>]...
+suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]
+suzi secret set NAME
+suzi secret list
+suzi secret rm NAME
+suzi session list
+suzi session rm NAME
+suzi skill [--stdout] [--check]
+suzi completions <SHELL>
+suzi mcp
+suzi ui [PATH] [--port <PORT>]
+```
+
+- `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
+- `--tag <tag>` (repeatable) selects requests having any listed tag; `--request <name>` (repeatable) selects requests whose name equals any listed name. With both flags, a request must match at least one tag AND at least one name. Selection is applied after all files parse (parse errors still abort before any HTTP call); if no requests match, suzi exits `2` naming the filters before any HTTP call. Selection does not auto-run capture dependencies: running a later request without its earlier capture fails like any missing variable. With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests. Without selection flags, `run` keeps its existing all-requests behavior.
+- `list` parses `.http` files and prints matching requests without resolving variables or sending HTTP. `--json` prints an array of `{file,name,method,url,tags}`; URLs mask `{{secret:NAME}}` as `***` and keep plain placeholders literal. Human output is one line per request: `<file>  <name>  <METHOD>  <url>`, followed by `  tags=<comma-joined>` when tags exist. `list` exits `0` even when no request matches; parse/config errors exit `2`.
+- Exit codes: `0` all passed, `1` any request/assert failed or variable missing, `2` usage/parse/config error.
+- `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
+- `--no-browser`: for the browser OAuth grant, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. `--oauth-login-timeout <secs>`: seconds to wait for that callback (positive integer, default `300`; `0` or non-integers are usage errors, exit `2`). Explicit `Authorization` headers skip browser OAuth entirely, and `--dry-run`/`--replay` skip the flow without binding a listener or printing a URL.
+- `--fail-fast`: stop after the first failed request.
+- `--body-limit <BYTES|full>`: response body cap, default 4096 bytes (or `[defaults] body_limit` in `suzi.toml`; the CLI flag overrides config). A non-negative integer limits bytes; `full` disables truncation. Applies to JSON `response.body` and human `--verbose` output. Bodies are redacted, then truncated on a UTF-8 character boundary; `truncated` is `true` iff bytes were removed (`false` for `full`). Invalid values are usage/config errors (exit `2`) before any request.
+- `--verbose`: increase human output detail; accepted but ignored with `--json`, and `--dry-run` keeps its current rendering. After each completed request line (and any failed assertion details), prints indented redacted response status, lowercased headers, and body subject to `--body-limit`. Error results without a response print no response block.
+- `--timeout <secs>`: request timeout, default 30 seconds (or `[defaults] timeout_secs` from `suzi.toml`); the CLI flag overrides config. A per-request `# @timeout <secs>` directive overrides this for that request, its `@oauth` token acquisition, and OAuth refreshes.
+- `--cacert <path>`: trust a custom PEM CA certificate bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit 2) reported before any request is sent. There is no `--insecure` flag; use `--cacert` with a local CA instead. Overrides `[defaults] cacert` in `suzi.toml`.
+- `--client-cert <PEM>` and `--client-key <PEM>`: present a client certificate identity for mutual TLS on every live request, including `@oauth` token requests. Both flags must be provided together; supplying only one is a config error (exit 2) even when `suzi.toml` has the other. Overrides `[defaults] client_cert`/`client_key`. Unreadable, empty, invalid-PEM, invalid-identity, or mismatched certificate/key files are config errors (exit 2) naming the affected path(s) before any request is sent (including `--dry-run`); key contents are never printed. `--replay` skips reading certificate/key files like `--cacert` (structural pairing errors still exit 2). CLI paths resolve from the working directory; config paths resolve from the config file's directory. The certificate file must contain one or more PEM `CERTIFICATE` blocks (leaf first, followed by intermediates); the private key file must contain an unencrypted PEM private key block accepted by reqwest/rustls: PKCS#1 RSA (`RSA PRIVATE KEY`), SEC1 EC (`EC PRIVATE KEY`), or PKCS#8 (`PRIVATE KEY` with an algorithm supported by the rustls provider). `Identity::from_pem` rejects other PEM section kinds, and the key must match the leaf certificate and form a valid chain. There is no TLS verification-disable option; use `--cacert` for local/self-signed servers.
+- `--env-file <path>`: load a dotenv-style file into a per-run map without modifying the process environment. Blank lines and full-line `#` comments are ignored; an optional leading `export ` is allowed; keys must match `[A-Za-z_][A-Za-z0-9_]*`; `=` is required. Single-quoted values are literal; double-quoted values support `\n`, `\r`, `\t`, `\"`, and `\\`; unquoted values are trimmed; `KEY=` is allowed; duplicate keys last wins; only trailing whitespace is allowed after a closing quote. Malformed files report `path:line: message`, missing/unreadable files report `failed to read env file`, and both are config errors (exit 2) before any request is sent. Overrides the selected environment's `env_file` and `[defaults] env_file` in `suzi.toml`. Plain-variable precedence: captures > file `@name` vars > process environment > selected `suzi.toml` environment variables > env-file. Secret precedence: process env `SUZI_SECRET_<NAME>` > env-file `SUZI_SECRET_<NAME>` > local store. Env-file `SUZI_SECRET_<NAME>` values are treated as known secrets and redacted; other env-file values and `suzi.toml` environment variables are plain variables and are not redacted.
+- `--config <path>`: load project config from `<path>` instead of `./suzi.toml`. Relative paths resolve from the current directory.
+- `--env <name>`: select `[environments.<name>]` from the project config; an unknown environment is a config error (exit 2) before any request.
+- `--session <NAME>`: opt into persisted cookies and OAuth tokens across live runs (also `[defaults] session` in `suzi.toml`; CLI overrides config). Names must match `[A-Za-z0-9_.-]+`; invalid names are config errors (exit 2). State lives under `.suzi/sessions/<NAME>/` (directories mode 0700, files mode 0600 on Unix; `.suzi/.gitignore` is updated to ignore `sessions/`). Live runs load state before any request (a missing session is empty; malformed/corrupt state is a config error, exit 2, before any request), reuse valid OAuth tokens and matching cookies, can refresh expired tokens with persisted refresh tokens, and save updated state after the run even when requests/assertions fail or `--fail-fast` stops early; save failures are config errors (exit 2). `--dry-run` and `--replay` never read or write session state. **Session files contain raw tokens and cookies and are sensitive, local-only material: never commit, print, or share `.suzi/sessions/**`; loaded cookie/token values remain redacted from output.**
+- `suzi session list`: prints persisted session names sorted, one per line (names only; never reads or prints session contents). A missing sessions directory prints nothing and exits 0.
+- `suzi session rm NAME`: removes the named session directory and prints only the name; removing a missing session is idempotent (exit 0), and an invalid name is a config error (exit 2). Never prints session contents.
+- `--record <dir>`: run live requests normally and, after the run, save each completed response (including responses whose assertions or captures failed) as a JSON fixture under `<dir>`, creating the directory if needed. Fixtures are written atomically (temp file + rename); duplicate fixture keys or directory/write errors are config errors (exit 2). With `--dry-run`, no requests are sent and no fixtures are written. Conflicting flags (`--record` with `--replay`) exit `2`.
+- `--replay <dir>`: skip network calls entirely and evaluate saved fixtures from `<dir>`, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. A missing or malformed fixture is a per-request error naming the fixture path (exit `1`); other requests still run unless `--fail-fast` stops the run. Replay skips OAuth token acquisition and evaluates only saved target responses. `--replay` with `--dry-run` or `--record` exits `2`.
+- `suzi skill`: writes the embedded skill to `.claude/skills/suzi/SKILL.md` (overwriting any stale copy); `--stdout` prints it instead. `--check` compares the installed file with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and says to run `suzi skill`), `2` for usage errors such as combining `--stdout --check` or read/config errors such as an unreadable or non-file installed path. Use `suzi skill --check` in CI to detect a stale installed skill.
+- `suzi completions <SHELL>`: prints a completion script for `bash`, `zsh`, `fish`, `powershell`, or `elvish` (exact lowercase) to stdout and exits `0`; a missing or unknown shell is a clap usage error (exit `2`). Never writes files or touches the network. Install snippets:
+
+  ```bash
+  # bash
+  suzi completions bash > ~/.local/share/bash-completion/completions/suzi
+  # or for the current shell only:
+  source <(suzi completions bash)
+
+  # zsh (ensure ~/.zfunc is in your fpath)
+  suzi completions zsh > ~/.zfunc/_suzi
+
+  # fish
+  suzi completions fish > ~/.config/fish/completions/suzi.fish
+  ```
+- Project config (`suzi.toml`): loaded from the working directory by default for runs (also for MCP `run_requests` and UI runs); `--config <path>` overrides it. A missing implicit config is fine; an explicit missing path, unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit 2) before any request or network call. Effective settings precedence: CLI flags > selected environment > `[defaults]` > built-in defaults. Relative `env_file`, `cacert`, `client_cert`, and `client_key` paths in the config resolve from the directory containing the config file; CLI paths and the secret store root stay relative to the working directory. `[secrets] backend` selects `"file"` (default) or `"keyring"`; unknown keys/values are config errors naming the config path. All keys in `[environments.<name>]` except `env_file` are plain `{{name}}` variables (valid identifiers with string values); they are never secrets and never redacted. **Never put secret values in `suzi.toml`** — use `SUZI_SECRET_<NAME>` in an env file, process environment, or `suzi secret set`.
+- `suzi secret set NAME`: stores a secret in the configured backend (file store by default, or the project-scoped OS keyring when `[secrets] backend = "keyring"` in `./suzi.toml`; hidden prompt on a TTY, one line on piped stdin). Only the name is printed; secret values and keyring failures never print values, and failures are config errors (exit 2).
+- `suzi secret list`: prints stored secret names sorted, one per line (names only). Reads only the current project's keyring index when keyring mode is selected.
+- `suzi secret rm NAME`: removes the named secret from the configured backend (printing only the name); removing a missing name is idempotent and exits `0`; an invalid name is a config error (exit `2`). Secret commands load `./suzi.toml` from the working directory to choose the backend (there is no `--config` flag on `secret`).
+- `--json`: one JSON document on stdout:
+  `{"results":[{file,name,method,url,status,duration_ms,assertions:[{expr,passed,actual}],error,response:{status,headers,body,truncated}}],"summary":{total,passed,failed}}`.
+  `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to the effective body limit (default 4096 bytes) with `truncated: true` iff bytes were removed. When the request has `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, and `truncated: false`, and adds `download: {path, bytes}` (display path redacted like all other output and exact raw byte count); raw downloaded bytes are never embedded in JSON or human output.
+- `--junit <path>`: writes a JUnit XML report to `<path>` after the run (never to stdout), with one `<testcase>` per request, testsuite pass/fail counts (`tests`, `failures`), request names/files, and durations in seconds. Failed testcases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped like all other output. Works with or without `--json`; existing stdout and exit codes are unchanged. If the file cannot be written, suzi prints a config error to stderr and exits `2` without printing normal output; parse/config errors from the run itself exit `2` and write no report.
+
+## Project config
+
+`suzi run` loads `suzi.toml` from the working directory by default; `--config <path>` overrides it and `--env <name>` selects a named environment. A missing implicit config is fine; an explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` exits `2` before any request or network call.
+
+```toml
+[defaults]
+timeout_secs = 30
+body_limit = 4096
+session = "dev"
+env_file = ".env.local"
+cacert = "ca.pem"
+client_cert = "client.pem"
+client_key = "client.key"
+
+[secrets]
+backend = "keyring"
+
+[environments.dev]
+env_file = ".env.dev"
+base_url = "http://localhost:3000"
+
+[environments.prod]
+env_file = ".env.prod"
+base_url = "https://api.example.com"
+```
+
+- Allowed keys are `[defaults]` `timeout_secs`, `body_limit`, `session`, `env_file`, `cacert`, `client_cert`, `client_key`, `[secrets]` `backend`, and `[environments.<name>]` `env_file` plus arbitrary plain string variables (valid identifiers, e.g. `base_url`). `body_limit` is a non-negative integer or `"full"`; invalid values are config errors (exit 2). `[secrets] backend` is `"file"` (default) or `"keyring"`; other values, non-strings, or unknown keys under `[secrets]` are config errors (exit 2) naming the config path. `client_cert` and `client_key` must be set together; a config with only one is a config error (exit 2). `[defaults] session` must match `[A-Za-z0-9_.-]+`; invalid names are config errors (exit 2).
+- Effective settings precedence: CLI flags (`--timeout`, `--body-limit`, `--env-file`, `--cacert`, `--client-cert`, `--client-key`, `--session`) > selected environment (`env_file`) > `[defaults]` > built-in defaults.
+- `[secrets] backend = "keyring"` selects the OS credential store scoped to the canonicalized working directory (project root); it does not read or create `.suzi/secrets.local.toml` and is isolated per project root. The keyring stores a project-scoped name index so `secret list` works without scanning unrelated credentials. `[secrets] backend = "file"` keeps the existing plaintext local store and never touches the OS keyring.
+- Environment keys other than `env_file` are plain `{{name}}` variables with precedence captures > file `@name` vars > process environment > selected environment > env file. They are never secrets and never redacted. Never put secrets in `suzi.toml`; secret precedence is unchanged (process env `SUZI_SECRET_<NAME>` > env file `SUZI_SECRET_<NAME>` > configured secret backend).
+- Relative `env_file`, `cacert`, `client_cert`, and `client_key` paths in the config resolve from the config file's directory. CLI paths and the secret store root (`.suzi/secrets.local.toml` under the working directory, or the keyring project scope for that working directory) stay as before.
+- `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs load the config from the working directory and honor the resolved settings; config errors abort before any request or network call.
+
+## Transport
+
+- HTTP/2 is negotiated via ALPN over TLS when the server supports it (reqwest `http2` feature); HTTP/1.1 is used otherwise.
+- Compressed responses (`Content-Encoding: gzip`, `deflate`, `brotli`) are decoded automatically.
+- Standard proxy environment variables are honored: `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` (with `ALL_PROXY` also supported by reqwest's system proxy support).
+- Response bodies are decoded as lossy UTF-8; no charset transcoding is performed.
+- Mutual TLS: a configured client certificate/key identity (`--client-cert`/`--client-key` or `[defaults] client_cert`/`client_key`) is presented on every live request, including `@oauth` token acquisition and refresh. Validation happens before any request; `--dry-run` validates the files, while `--replay` does not read them.
+- Client identity PEM constraints: the certificate file holds one or more PEM `CERTIFICATE` blocks (leaf first, then any chain certificates); the private key file holds one unencrypted private key block accepted by reqwest/rustls `Identity::from_pem` — PKCS#1 RSA (`RSA PRIVATE KEY`), SEC1 EC (`EC PRIVATE KEY`), or PKCS#8 (`PRIVATE KEY`; algorithm supported by the rustls provider). Other PEM section kinds are rejected, and the key must match the leaf certificate. Key file contents are never printed in errors or output.
+- No `--insecure` / certificate-verification-disabling option is provided; TLS verification cannot be disabled. For self-signed or local servers, pass the CA bundle with `--cacert` (and a client identity when the server requires mutual TLS).
+
+## Redirects, retries and per-request timeouts
+
+Per-request directives before the request line:
+
+```http
+# @timeout 5
+# @redirects 5
+# @retry 3 delay=250ms backoff=2
+GET {{base}}/flaky
+```
+
+- `# @timeout <secs>`: positive integer seconds; overrides `--timeout`/config for that request's execution, its `@oauth` token acquisition, and OAuth refreshes. Duplicate directives are parse errors (`file:line`, exit `2`).
+- `# @redirects <N>`: integer `0..=100` overriding the default redirect limit of `10` for that request. `0` disables redirect following and returns the redirect response itself (using reqwest `Policy::none()`); `N > 0` uses reqwest `Policy::limited(N)` (a chain exceeding `N` redirects fails the request with a redirect error, like the default limit). `@oauth` token acquisition always keeps the default limit of `10` regardless of the target request's directive. Duplicate directives and malformed values (empty, negative, non-integer, or greater than `100`) are parse errors (`file:line`, exit `2`).
+- `# @retry <attempts> [delay=<duration>] [backoff=<factor>]`: `<attempts>` is total attempts including the first (`2..=10`); `<duration>` is a positive integer with an `ms` or `s` suffix (for example `250ms`, `2s`); `<factor>` is an integer `1..=10`. Defaults are `delay=250ms` and `backoff=1`. The delay before attempt N is `delay * backoff^(N-2)`, capped at 60 seconds, with no jitter. Duplicate directives and malformed values are parse errors (`file:line`, exit `2`).
+- Suzi retries only on transport errors and HTTP statuses `429`, `500`, `502`, `503`, and `504`; other statuses are final immediately. Attempts reuse the same resolved request and OAuth token. Intermediate responses are discarded: not evaluated for assertions or captures, not rendered, not scanned for redaction, and not written to fixtures. Only the final attempt produces the result, assertions/captures, redaction scan, and recorded fixture.
+- If every attempt ends in a transport error, the request fails with an error naming the attempt count and the last error (redacted in output). A final retryable HTTP status is returned normally for assertion evaluation. `duration_ms` includes all attempts and retry delays, excluding OAuth token acquisition and refresh; a 401 refresh retry counts its target attempts and delays too.
+- `--dry-run` and `--replay` make no network calls and perform no retries; `--record` stores only the final target response.
+
+## File format
+
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @tag <name>` (repeatable, `[A-Za-z0-9_.-]+`, duplicates deduplicated, invalid/empty values are parse errors), `# @assert status`/`jsonpath`/`header`/`body`/`duration` (including `matches` regex operators and duration `<`/`<=`/`>`/`>=` ms thresholds), `# @capture ... = status`/`body regex`/`jsonpath`/`header`, `# @timeout <secs>`, `# @retry <attempts> [delay=<duration>] [backoff=<factor>]`, `# @oauth client_credentials|refresh_token|authorization_code|browser ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `# @body-file`/`# @form-field`/`# @form-file`, `# @download <path>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+
+Variables support built-ins and defaults wherever `{{name}}` resolves (URLs, header values, bodies, and GraphQL/OAuth directive values): `{{$uuid}}` (lowercase hyphenated UUID v4), `{{$timestamp}}` (Unix epoch seconds as decimal text), `{{$isoTimestamp}}` (UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`), `{{$randomInt <min> <max>}}` (inclusive range; bounds are non-negative decimal integers with `min <= max`), and plain defaults `{{name ?? <fallback>}}` (spaces around `??` optional; used only when `name` is unavailable from captures/file/process/config/env-file; trimmed literal fallback may be empty and cannot contain nested templates). Repeated identical built-in expressions in one request share one value; the next request gets fresh values and different expressions resolve independently. Unknown `$name`, malformed built-ins, invalid bounds, or `{{secret:NAME ?? ...}}` fail the request before any HTTP call with an error naming the expression (exit `1`). Built-in values and defaults are not known secrets and are not redacted unless captured; `--dry-run` shows generated/resolved values as with normal variables.
+
+## GraphQL
+
+Mark a request body as a raw GraphQL query document with `# @graphql` before the request line; optional `# @graphql-variables <json>` and `# @graphql-operation <name>` directives attach variables and an operation name:
+
+```http
+# @graphql
+# @graphql-variables {"id": "{{user_id}}", "token": "{{secret:api_token}}"}
+# @graphql-operation GetUser
+POST {{base}}/graphql
+
+query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
+```
+
+- `# @graphql` takes no arguments and marks the request body as raw GraphQL. `# @graphql-variables` takes a JSON object (after variable substitution; internal spacing is preserved in the directive) and `# @graphql-operation` takes an operation name; both accept `{{name}}` and `{{secret:NAME}}` placeholders and may appear before or after `# @graphql` in the preamble.
+- At execution, suzi resolves the body as usual, trims it, and sends compact JSON with top-level keys in order: `{"query": <trimmed body>, "variables": <object>, "operationName": <string>}`. `variables` and `operationName` are omitted when their directives are absent.
+- If the request has no explicit `Content-Type` header (case-insensitive), suzi adds `Content-Type: application/json`; an explicit header is preserved as written.
+- Parse errors (`file:line`, exit `2`): duplicate `@graphql`/`@graphql-variables`/`@graphql-operation` directives, arguments after `# @graphql`, missing arguments to the other two, `@graphql-variables`/`@graphql-operation` without `# @graphql`, and an empty raw query body. Request errors (exit `1`, before any HTTP call): empty query after substitution, invalid resolved `@graphql-variables` JSON, or variables that are not a JSON object. Error messages never include the resolved variables or secret values.
+- Existing assertions and captures operate on the response normally. Resolved secrets used in the query, variables, or operation name stay known values and are redacted (`***`) from output, including JSON-escaped forms in response bodies; explicit `Content-Type` does not affect the JSON body transformation.
+- `--dry-run` shows the transformed JSON body and headers, with secrets redacted, and sends no HTTP.
+
+## Body files and multipart forms
+
+Send raw file bytes with `# @body-file <path>` before the request line:
+
+```http
+# @body-file payload.bin
+POST {{base}}/upload
+```
+
+- `<path>` is relative to the `.http` file's directory, independent of the process working directory. Empty paths, absolute paths, and paths escaping above the request directory are parse errors (`file:line`, exit `2`). `@body-file` cannot be combined with a literal request body or form directives, and duplicate `@body-file` directives are parse errors.
+- The file is sent as exact raw bytes (binary and NUL-safe). If the request has no explicit `Content-Type` header (case-insensitive), suzi adds `Content-Type: application/octet-stream`.
+- A missing, unreadable, non-file, or escaping path is a per-request failure before any HTTP call (exit `1`), and the error names the path. File contents are never printed in output or errors.
+
+Build a standards-compliant `multipart/form-data` body with repeatable directives before the request line:
+
+```http
+# @form-field title=report
+# @form-field token={{secret:api_token}}
+# @form-file upload=assets/chart.png
+POST {{base}}/upload
+```
+
+- `# @form-field <name>=<value>` sends a UTF-8 text field. The first `=` splits name and value; values support `{{name}}`, `{{secret:NAME}}`, defaults, and built-ins. `# @form-file <name>=<path>` follows the same relative/confined path rules as `@body-file` and sends the file's raw bytes with `filename` set to its basename sanitized to `[A-Za-z0-9._-]` (fallback `file`).
+- Field names must be valid header-token tokens; duplicate field names are allowed, and directive order is preserved across fields and files. `@body-file` is mutually exclusive with form directives, form directives cannot be combined with a literal body, and at least one form directive is required.
+- Multipart output uses CRLF line endings, per-part `Content-Disposition: form-data; name="..."` (plus `filename="..."` for files), raw bytes, and a closing `--BOUNDARY--\r\n`. Suzi generates a random boundary with `getrandom` and regenerates it if it collides with any part content or header value. Suzi sets or overrides `Content-Type` (case-insensitively) to `multipart/form-data; boundary=<boundary>`.
+- Missing, unreadable, non-file, or escaping form files are per-request failures before HTTP (exit `1`), naming the path; file contents never appear in output or errors.
+- `--dry-run` reads files to validate them and prints placeholders: `@body-file <path> (<N> bytes)`, resolved/redacted `@form-field <name>=<value>` values, and `@form-file <name>=<path> (<N> bytes)`, along with the resolved headers. JSON output does not include request bodies.
+- Live requests send the raw bytes; secrets resolved in form field values are known values and are redacted everywhere as usual. `--replay` never reads body or form files (saved fixtures still replay after files are deleted), but still resolves URLs, headers, and form field values so resolved secrets remain known and redacted.
+
+## Downloads
+
+Save the exact raw response bytes to a file with `# @download <path>` before the request line:
+
+```http
+# @download artifacts/report.pdf
+GET {{base}}/reports/latest
+```
+
+- `<path>` is a literal path (no `{{...}}` templates). Relative paths resolve from the working directory (the `run` root); absolute paths are allowed. The display path in output strips a leading `./`. Empty paths and duplicate `@download` directives are parse errors (`file:line`, exit `2`).
+- After a completed HTTP response, suzi creates missing parent directories and writes the exact raw bytes atomically: a temporary file in the destination directory is written, synced, then renamed over the destination (overwriting an existing file). Write, rename, or parent-directory errors are per-request failures (exit `1`) naming the path; the HTTP request has already been sent.
+- Assertions and captures still run against status, headers, and the lossy UTF-8 view of the response body. Normal human and JSON output do not embed the raw response body: JSON response has `status`, `headers`, `body: ""`, `truncated: false`, and `download: {path, bytes}`, and human output shows `  download: <path> (<N> bytes)` under the result line. A download failure also shows an indented `  error:` detail line. JUnit remains pass/fail based.
+- Download paths and metadata are rendered through normal known-value redaction, but **the downloaded file itself contains exact raw response bytes and is not redacted or scrubbed**; it may contain sensitive data even when output is redacted. Raw bytes are never printed or embedded in normal output.
+- `--dry-run` sends no HTTP and writes no download file. `--replay` never writes downloaded files; when the request has `@download`, replay still reports `download: {path, bytes}` from the saved raw bytes (body empty, `truncated: false`) and evaluates assertions/captures from the decoded lossy response view.
+
+## OAuth
+
+Requests that need a bearer token can declare an OAuth grant before the request line:
+
+```http
+# @oauth refresh_token {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} refresh_token={{secret:oauth_refresh_token}} scope=offline_access
+GET {{base}}/oauth/protected
+```
+
+- Supported grants (options may appear in any order after flow and token URL; values support `{{name}}` and `{{secret:NAME}}` placeholders and resolve like other request values):
+  - `# @oauth client_credentials <token-url> client_id=<value> client_secret=<value> [scope=<scope>]` — required `client_id`, `client_secret`; optional `scope`. Posts `grant_type=client_credentials&client_id=...&client_secret=...[&scope=...]`.
+  - `# @oauth refresh_token <token-url> client_id=<value> [client_secret=<value>] refresh_token=<value> [scope=<scope>]` — required `client_id`, `refresh_token`; optional `client_secret`, `scope`. Posts `grant_type=refresh_token&client_id=...&refresh_token=...[&client_secret=...][&scope=...]`.
+  - `# @oauth authorization_code <token-url> client_id=<value> [client_secret=<value>] code=<value> redirect_uri=<value> [code_verifier=<value>] [scope=<scope>]` — required `client_id`, `code`, `redirect_uri`; optional `client_secret`, PKCE `code_verifier`, `scope`. Posts `grant_type=authorization_code&client_id=...&code=...&redirect_uri=...[&client_secret=...][&code_verifier=...][&scope=...]`.
+  - `# @oauth browser <token-url> authorize_url=<url> client_id=<value> [client_secret=<value>] [scope=<scope>]` — required `authorize_url`, `client_id`; optional `client_secret`, `scope`. Runs a local authorization-code login with PKCE: `authorize_url` and `client_id` are required, other keys are rejected, duplicate directives are parse errors, and malformed literal URLs (only absolute `http`/`https` URLs are accepted; templated URLs such as `{{base}}/token` or `https://{{host}}/path` parse) are parse errors (`file:line`, exit `2`).
+- Token requests (initial acquisition and refresh) are `application/x-www-form-urlencoded` POSTs to `<token-url>` using the request's effective timeout (`# @timeout` when set, otherwise the run's `--timeout`/config setting), `--cacert` settings, and any configured client certificate/key identity; redirects for token acquisition and refresh always use the default limit of `10`. On a non-2xx response, transport error, invalid JSON, or a missing/empty `access_token`, the request fails with a clear error (a failed initial acquisition sends no target request; a failed refresh is a per-request failure), exit `1`; token response bodies are never included in errors or output.
+- Unsupported flows, unknown or duplicate keys for the chosen flow, missing required keys, empty values, bad syntax, a missing flow/token URL, or a duplicate `@oauth` directive on one request are parse errors (`file:line`, exit `2`).
+- Unless the request already has an explicit `Authorization` header (case-insensitive), suzi adds `Authorization: Bearer <token>`. An explicit `Authorization` header skips token acquisition, the browser login flow/listener, and placeholder resolution for the `@oauth` directive.
+- Browser login flow: suzi generates a 43-character URL-safe `code_verifier` from 32 cryptographic random bytes, its S256 `code_challenge` (SHA-256, base64url without padding), and a random URL-safe `state` (24 random bytes). It binds a loopback listener on `127.0.0.1` at an ephemeral port and uses `http://127.0.0.1:<port>/callback` as `redirect_uri`. The authorize URL preserves existing query parameters and adds `response_type=code`, `client_id`, `redirect_uri`, `code_challenge`, `code_challenge_method=S256`, `state`, and optional `scope`, with URL encoding. The authorization URL is printed alone on a stderr line (existing known secrets in it are redacted; `client_secret` never appears; the generated `state`/`code_challenge` stay usable for manual copy). Unless `--no-browser` is set, suzi tries to open the default browser (`xdg-open`, `open`, or `cmd /C start`) with spawn errors ignored and child stdio discarded.
+- The callback listener accepts only `GET /callback`; other methods/paths get plain-text `405`/`404` responses and the listener keeps waiting. A callback must have exactly one non-empty `state` matching the generated value, no duplicate query parameters, no OAuth `error`/`error_description`, and a non-empty `code`. Success and failure return plain-text `Content-Type: text/plain; charset=utf-8` pages with no external resources or secrets (`200`/`400`); the listener stops after a callback, a callback failure, or the `--oauth-login-timeout` deadline (default `300` seconds). Any OAuth error, wrong/missing state, missing code, or timeout fails the request (exit `1`) without sending the target request.
+- After a successful callback, suzi exchanges the code at `<token-url>` using the authorization-code form with `code_verifier` and `redirect_uri` (and optional `client_secret`/`scope`), using the same client, timeout, TLS, redirect, and token-cache rules as other flows. The generated `code_verifier`, `state`, callback `code`, acquired/refreshed `access_token`, and any returned or rotated `refresh_token` are known values redacted (`***`) from all output, headers, response bodies, and errors; token response bodies never appear in output or errors. `--dry-run` and `--replay` skip the browser flow and listener entirely; `--record` saves only the final target response.
+- Tokens are cached for the run by resolved `(token-url, form body)`, covering flow, client id, scope, and every resolved grant input (`client_secret`, `refresh_token`, `code`, `redirect_uri`, `code_verifier`, and so on), so repeated matching requests make one token call while differing grant inputs make separate calls. With `--session`, entries persist across live runs keyed opaquely by a hash of resolved token URL + grant form (raw secrets are not used in the key), including access token, absolute expiry metadata, refresh token where present, token URL, and grant inputs needed to refresh; loaded values are known values for redaction, and loaded expired entries refresh the same way as in-run entries.
+- A token response with numeric `expires_in` (seconds) sets an absolute expiry 30 seconds early (safety skew); missing or non-numeric `expires_in` leaves expiry unknown. Before sending a request, an expired cached token is renewed in place in the same cache entry: `client_credentials` reacquires the same grant; `refresh_token`, `authorization_code`, and `browser` POST a `refresh_token` grant using the latest returned refresh token or originally configured one plus the original client id/client secret/scope as applicable. A new returned `refresh_token` updates the cache (rotation); otherwise the old one is kept. If renewal is impossible or fails, the request fails before the target send (exit `1`, redacted error, no token response body). Later matching requests reuse the refreshed token until its next expiry.
+- On a target `401` with OAuth active (no explicit `Authorization`), suzi refreshes once when a refresh path exists and retries the target request once with the new Bearer token (`client_credentials` may reacquire; flows with no refresh token do not retry and return the `401` response). At most one refresh/retry happens per request; a retried `401` is returned normally for assertion evaluation. A refresh failure marks the request failed. The retry resends the same resolved request bytes; the intermediate `401` response is not evaluated, captured, downloaded, scanned, or recorded, and token acquisition/refresh responses are never output or recorded.
+- The resolved `client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, acquired and refreshed `access_token` values, and returned or rotated `refresh_token` values are known values and are redacted (`***`) from all output, headers, response bodies, and errors, including token-request failures.
+- `--dry-run` skips token acquisition and does not add an automatic `Authorization` header (explicit headers are kept as written).
+- `--record <dir>` saves only completed target responses (never OAuth token responses); `--replay <dir>` skips token acquisition and evaluates saved target responses offline.
+- For headless use, the manual `refresh_token` and `authorization_code` grants still accept values supplied through `{{name}}`/`{{secret:NAME}}` placeholders; the `browser` grant handles the local browser login, loopback listener, PKCE, and code exchange itself. The callback listener is loopback-only (`127.0.0.1`), the authorization URL may contain the generated `state`/`code_challenge` (treat stderr as sensitive in shared logs), and `client_secret`, the callback code, the verifier, and tokens are never printed. Existing known secrets resolved into `authorize_url` are redacted from the printed URL.
+
+## Record and replay fixtures
+
+`--record <dir>` saves each completed HTTP response after a live run as a deterministic JSON fixture under `<dir>`; `--replay <dir>` loads those fixtures by request file display path + request name and evaluates them without network calls. Fixture files use deterministic, safe filenames derived from the request key (no path separators or `..`), and are written with a temp file + rename. A fixture contains:
+
+```json
+{
+  "file": "api.http",
+  "name": "login",
+  "method": "POST",
+  "url": "http://localhost:3000/auth/login",
+  "status": 200,
+  "headers": {"content-type": "application/json"},
+  "body": "{\"token\":\"...\"}",
+  "body_base64": "<optional: base64 of exact raw response bytes>"
+}
+```
+
+- The fixture key is `(file, name)` where `file` is the request file display path passed to `run` and `name` is the request name (`# @name` or default `<file-stem>#<n>`). Duplicate keys in the selected requests are a config error (exit `2`) for both record and replay before any request runs.
+- Record writes fixtures only after the live run finishes. Requests that fail before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Record directory creation, write, and rename errors are config errors (exit `2`).
+- For `@download` responses and any non-UTF-8/binary response, record stores the exact raw bytes base64-encoded in the optional `body_base64` field (with `body` empty). Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid, and replay decodes `body_base64` when present and asserts/captures against a lossy UTF-8 view of the decoded bytes.
+- Replay resolves variables/secrets and runs assertions, captures, cookie handling, and response credential scanning against the saved status, headers, and body. It sends no HTTP and skips OAuth token acquisition. For requests with `@download`, replay reports `download: {path, bytes}` from the saved raw bytes but never writes a file. Missing or malformed fixture files (including invalid `body_base64`) are per-request failures naming the fixture path (exit `1`); other requests still run unless `--fail-fast`. Conflicting flags (`--record` + `--replay`, or `--replay` + `--dry-run`) are usage/config errors (exit `2`).
+- **Fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or other sensitive response content.** Do not commit, publish, or paste fixtures from production or authenticated runs; handle and delete them like secret material. Normal `suzi` human/JSON/JUnit output still applies known-value redaction when replaying.
+
+## Secrets and redaction
+
+- Store backends: `[secrets] backend = "file"` (default) stores secrets in `.suzi/secrets.local.toml` relative to the current directory, written atomically with mode 0600; `.suzi/.gitignore` is created to ignore it, and `sessions/` is appended when sessions are used. `suzi secret rm NAME` rewrites the store atomically without that entry (or does nothing if it is absent). The store root remains the working directory even when `--config` points elsewhere. The file backend is plaintext on disk; restrict its permissions, never commit it, and prefer `keyring` where an OS credential store is available.
+- Keyring backend: set `[secrets] backend = "keyring"` in `suzi.toml` (see Project config), then run `suzi secret set NAME` as usual; `secret set/list/rm` and run-time secret resolution use the OS credential store scoped to the canonicalized project root and never read or create `.suzi/secrets.local.toml` (the file store is left untouched, and keyring-mode `secret` commands do not create `.suzi/`). Each project stores its own name index in the keyring, so `secret list` returns only that project's names sorted and removing the last name clears the index entry. Setup/caveats: macOS uses Keychain, Windows uses Credential Manager, Linux uses the kernel keyutils session/persistent keyring (via the `keyring` crate; no DBus/libsecret service is required). Headless Linux hosts, containers, or environments without an available kernel keyring may report the backend unavailable; use `SUZI_SECRET_<NAME>`/`--env-file` or switch to `backend = "file"` there. Keyring operations and resolution failures are config errors (exit 2) with redacted messages and never print secret values (including on `secret set` failure).
+- Precedence: process env `SUZI_SECRET_<NAME>` (uppercase) > effective env file `SUZI_SECRET_<NAME>` (CLI `--env-file`, selected environment `env_file`, or `[defaults] env_file`) > configured backend value (file store or keyring) > missing. Keyring availability is lazy: runs with no secret references, and references satisfied by process env/env-file, never access the keyring. Secret values from the env file are known secrets and are redacted like store/keyring/env secrets; plain env-file values and `suzi.toml` environment variables are not treated as secrets and are not redacted.
+- Resolved secret values and captured values are redacted (`***`) from every rendered string: URLs, request headers/body, response headers/body, dry-run output, JSON output, and error messages. Known values are matched in their raw, URL-percent-encoded, JSON-string-escaped, and standard/URL-safe Base64 (padded and unpadded) forms. Cookie values received via `Set-Cookie` (including cookies loaded from a session) and explicit request `Cookie` headers are also known values and are redacted everywhere, including response headers/bodies and dry-run request headers. Session-loaded OAuth access/refresh tokens and client secrets are known values too.
+- **Response scanning:** after every HTTP response, the response body and sensitive response headers are scanned for credential-like values and added to the run's known values before human, JSON, error, and JUnit rendering. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and remain redacted in output.
+  - Sensitive headers (case-insensitive): `authorization` and `proxy-authorization` (the credential after the scheme), `set-cookie` (cookie values), `x-api-key`, and `x-auth-token`.
+  - Body patterns: `Bearer <token>` values of at least 8 characters; GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`); AWS access key IDs (`AKIA`/`ASIA` + 16 uppercase alphanumerics); Slack tokens (`xox[baprs]-...`); JWTs (`eyJ...` with three dot-separated segments); JSON string values under sensitive keys (case-insensitive `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, and `token`); and form `key=value` pairs for those same keys (with percent-decoded values also added).
+  - JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of `[A-Za-z0-9+/=_-]`, with at least one ASCII letter and one ASCII digit and Shannon entropy of at least 4.0 bits/char, are added as known values. Pure ASCII hex, canonical UUIDs (8-4-4-4-12 hex with hyphens), `***`, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes are skipped.
+  - Base64/Base64url decoded credentials: JSON string values of 24–512 bytes in the token charset above (including low-entropy values) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with only the existing heuristics above (Bearer/GitHub/AWS/Slack/JWT patterns, sensitive form pairs + percent-decoded values, and JSON string values under sensitive keys; no recursive entropy or Base64 scanning). If any of those match, the original Base64 string and every decoded matched value are added to known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path (the original string may still be added independently by the high-entropy rule).
+  - Empty values, values shorter than 6 characters for the generic JSON/form/header values, values with no ASCII alphanumeric, and `***` are ignored so ordinary short words are not redacted.
+- **Downloaded files:** `# @download` writes the exact raw response bytes to disk without redaction or scrubbing. Download paths and metadata are redacted in human/JSON/error output like other rendered strings, but the saved file itself may contain sensitive data; handle it accordingly.
+- **Limit:** JSON key, entropy, and Base64 scanning runs only on valid JSON response bodies (trimmed body starts with `{` or `[` and parses); non-JSON response bodies are checked only for the token patterns and form pairs. Unknown low-entropy tokens, pure hex hashes, UUIDs, Base64 of non-sensitive payloads, and other sensitive content are not added (an arbitrary-key value can still match the entropy rule). Known values are redacted in their raw, URL-percent-encoded, JSON-string-escaped, and standard/URL-safe Base64 (padded and unpadded) forms; Base64 of larger payloads that embed a known value, hashing, and double encoding are not detected.
+
+## MCP server
+
+`suzi mcp` runs a stdio MCP server with two tools:
+
+- `list_requests(pattern?, tags?, request?)` — returns `[{file,name,method,url,tags}]` for matching `.http` files (default pattern `**/*.http`). `tags` matches requests having any listed tag (OR; empty or omitted means no tag filter); `request` matches exact request names (OR; empty or omitted means no name filter). When both are present, a request must match both filters. Requests without tags report `tags: []`. Secret placeholders become `***`; other placeholders stay literal. Annotated read-only, non-destructive, idempotent, and closed-world.
+- `run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?)` — returns the same JSON document as `suzi run --json`. `tags`/`request` use the same selection semantics as `list_requests` and `suzi run --tag/--request`; `env` selects `[environments.<name>]` from `suzi.toml`; `config` supplies an explicit config path (relative paths resolve from the server's working directory); `fail_fast` stops after the first failed request (default `false`). Missing/malformed config, an unknown `env`, invalid argument types, or no matching requests return a tool error without running requests. Annotated mutating/destructive and open-world; `dry_run=true` is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.
+
+Example tool arguments:
+
+```json
+{"name": "list_requests", "arguments": {"tags": ["smoke"], "request": ["login"]}}
+```
+
+```json
+{"name": "run_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"], "env": "dev", "dry_run": true}}
+```
+
+Both tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because rmcp strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using the `2026-07-28` inline lifecycle receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both.
+
+## Local browser UI
+
+`suzi ui [PATH] [--port <PORT>]` serves a minimal local browser UI for the configured `PATH` (default `.`) on `127.0.0.1` only. The port defaults to `0`, which picks an ephemeral port. On success suzi prints `http://127.0.0.1:<port>` to stdout and serves until terminated; invalid port arguments and bind/listen errors exit `2` with no URL on stdout.
+
+The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript with no external resources or scripts, and server data is rendered as text rather than HTML. It lists each request with its tags, supports text and tag filtering, and provides Run and Dry-run buttons for the filtered selection or an individual request, plus an environment selector populated from `/api/environments`. The local JSON API is:
+
+- `GET /api/requests` — the requests for the configured `PATH` as a `[{file,name,method,url,tags}]` array (`tags: []` when untagged), with `{{secret:NAME}}` placeholders shown as `***` and other placeholders left literal. The path is fixed by the `suzi ui` invocation; query parameters cannot change it.
+- `GET /api/environments` — returns `{"environments": ["dev", "prod"]}` with the sorted `[environments.<name>]` names from the project config (`suzi.toml` in the working directory). A missing config returns an empty array; config errors return `400` JSON.
+- `POST /api/run` — runs the configured `PATH` through the normal run pipeline and returns the same JSON document as `suzi run --json`, including known-value redaction. It requires `Content-Type: application/json` (media type case-insensitive, parameters ignored); a missing or other media type returns `415` JSON. The optional JSON body accepts `dry_run` (boolean, default `false`), `tags` (array of strings; OR within the list, empty means no tag filter), `request` (array of exact request names; OR within the list, empty means no name filter), and `env` (named environment from `suzi.toml`); when both `tags` and `request` are present a request must match both groups. An empty body or omitted/empty fields preserve the default behavior, and unknown JSON fields are ignored. Malformed JSON, non-object bodies, wrong field types, an unknown environment, or a selection matching no requests return `400` JSON without running. A completed run returns `200` even when requests or assertions fail (the summary reports failures).
+
+Every request must send a `Host` header matching the listener: `127.0.0.1:<port>` or `localhost:<port>` (host comparison case-insensitive, no trailing dot). A missing or mismatched `Host` returns `403` JSON before routing. If an `Origin` header is present, its scheme and host must match `http://127.0.0.1:<port>` or `http://localhost:<port>` (case-insensitive, no path); any other origin (including `null`, another port, `https`, or a path) returns `403` JSON, while an absent `Origin` is allowed for same-origin navigation. Rejected requests never start a run.
+
+Top-level errors are JSON objects `{"error":"..."}` with an appropriate 4xx/5xx status. Unknown routes return `404`; wrong methods return `405` with an `Allow` header. There are no CORS headers. The UI is loopback-only and does not implement authentication; do not expose it beyond the local machine.
