@@ -261,7 +261,7 @@ pub fn list_path(
 pub fn normalize_display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
-    let s = std::borrow::Cow::Owned(s.replace('\\', "/"));
+    let s = s.replace('\\', "/");
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
