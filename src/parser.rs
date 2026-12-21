@@ -106,14 +106,38 @@ pub struct Assertion {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssertTarget {
-    Status { op: EqOp, code: u16 },
-    Jsonpath { expr: String, op: JsonOp, literal: String },
-    JsonpathMatches { expr: String, regex: AssertRegex },
-    Header { name: String, op: JsonOp, literal: String },
-    HeaderMatches { name: String, regex: AssertRegex },
-    BodyContains { literal: String },
-    BodyMatches { regex: AssertRegex },
-    Duration { op: DurationOp, ms: u64 },
+    Status {
+        op: EqOp,
+        code: u16,
+    },
+    Jsonpath {
+        expr: String,
+        op: JsonOp,
+        literal: String,
+    },
+    JsonpathMatches {
+        expr: String,
+        regex: AssertRegex,
+    },
+    Header {
+        name: String,
+        op: JsonOp,
+        literal: String,
+    },
+    HeaderMatches {
+        name: String,
+        regex: AssertRegex,
+    },
+    BodyContains {
+        literal: String,
+    },
+    BodyMatches {
+        regex: AssertRegex,
+    },
+    Duration {
+        op: DurationOp,
+        ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +234,7 @@ pub fn is_valid_ident(s: &str) -> bool {
 
 fn is_valid_tag(s: &str) -> bool {
     !s.is_empty()
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
@@ -258,9 +281,9 @@ pub fn parse_str_at(path: &str, base_dir: &Path, content: &str) -> Result<Reques
     for (idx, line) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed_start = line.trim_start();
-        if trimmed_start.starts_with("###") {
+        if let Some(rest) = trimmed_start.strip_prefix("###") {
             segments.push(current);
-            let name = trimmed_start[3..].trim();
+            let name = rest.trim();
             current = Segment {
                 separator_name: if name.is_empty() {
                     None
@@ -349,8 +372,7 @@ fn parse_segment(
                     "file variable outside file header: must appear before the first request and before any `###`".to_string(),
                 ));
             };
-            let (name, value) =
-                parse_file_var(trimmed).map_err(|message| (line_no, message))?;
+            let (name, value) = parse_file_var(trimmed).map_err(|message| (line_no, message))?;
             vars.insert(name, value);
             idx += 1;
             continue;
@@ -368,7 +390,10 @@ fn parse_segment(
     };
 
     if !directives.graphql {
-        let missing = match (directive_lines.graphql_variables, directive_lines.graphql_operation) {
+        let missing = match (
+            directive_lines.graphql_variables,
+            directive_lines.graphql_operation,
+        ) {
             (Some(v), Some(o)) if v <= o => Some((v, "@graphql-variables")),
             (Some(_), Some(o)) => Some((o, "@graphql-operation")),
             (Some(v), None) => Some((v, "@graphql-variables")),
@@ -380,8 +405,12 @@ fn parse_segment(
         }
     }
 
-    let (method, url) = parse_request_line(req_line)
-        .ok_or_else(|| (req_line_no, "malformed request line: expected uppercase METHOD and URL".to_string()))?;
+    let (method, url) = parse_request_line(req_line).ok_or_else(|| {
+        (
+            req_line_no,
+            "malformed request line: expected uppercase METHOD and URL".to_string(),
+        )
+    })?;
 
     let name = if let Some(n) = name_directive {
         n
@@ -414,7 +443,10 @@ fn parse_segment(
             continue;
         }
         let Some((header_name, header_value)) = line.split_once(':') else {
-            return Err((line_no, "malformed header: expected `Name: value`".to_string()));
+            return Err((
+                line_no,
+                "malformed header: expected `Name: value`".to_string(),
+            ));
         };
         let header_name = header_name.trim();
         if header_name.is_empty() {
@@ -427,7 +459,10 @@ fn parse_segment(
             .bytes()
             .all(|b| b == b'\t' || (32..=126).contains(&b))
         {
-            return Err((line_no, "malformed header: invalid header value".to_string()));
+            return Err((
+                line_no,
+                "malformed header: invalid header value".to_string(),
+            ));
         }
         headers.push((header_name.to_string(), header_value.trim().to_string()));
     }
@@ -451,10 +486,16 @@ fn parse_segment(
 
     if body.is_some() {
         if let Some(line_no) = directive_lines.body_file {
-            return Err((line_no, "@body-file cannot be combined with a literal request body".to_string()));
+            return Err((
+                line_no,
+                "@body-file cannot be combined with a literal request body".to_string(),
+            ));
         }
         if let Some(line_no) = directive_lines.form {
-            return Err((line_no, "form directives cannot be combined with a literal request body".to_string()));
+            return Err((
+                line_no,
+                "form directives cannot be combined with a literal request body".to_string(),
+            ));
         }
     }
 
@@ -490,14 +531,14 @@ fn split_template_aware(input: &str) -> Vec<&str> {
     let mut start: Option<usize> = None;
     let mut i = 0;
     while i < input.len() {
-        if input[i..].starts_with("{{") {
-            if let Some(close) = input[i + 2..].find("}}") {
-                if start.is_none() {
-                    start = Some(i);
-                }
-                i += 2 + close + 2;
-                continue;
+        if input[i..].starts_with("{{")
+            && let Some(close) = input[i + 2..].find("}}")
+        {
+            if start.is_none() {
+                start = Some(i);
             }
+            i += 2 + close + 2;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         if ch.is_whitespace() {
@@ -551,13 +592,19 @@ fn parse_directive(
     match keyword {
         "name" => {
             if rest.is_empty() {
-                return Err((line_no, "malformed @name directive: expected a name".to_string()));
+                return Err((
+                    line_no,
+                    "malformed @name directive: expected a name".to_string(),
+                ));
             }
             *name_directive = Some(rest.to_string());
         }
         "tag" => {
             if rest.is_empty() {
-                return Err((line_no, "malformed @tag directive: expected a tag name".to_string()));
+                return Err((
+                    line_no,
+                    "malformed @tag directive: expected a tag name".to_string(),
+                ));
             }
             if !is_valid_tag(rest) {
                 return Err((line_no, format!("invalid @tag directive: `{rest}`")));
@@ -617,7 +664,10 @@ fn parse_directive(
         }
         "graphql-variables" => {
             if directives.graphql_variables.is_some() {
-                return Err((line_no, "duplicate @graphql-variables directive".to_string()));
+                return Err((
+                    line_no,
+                    "duplicate @graphql-variables directive".to_string(),
+                ));
             }
             if rest.is_empty() {
                 return Err((
@@ -630,12 +680,16 @@ fn parse_directive(
         }
         "graphql-operation" => {
             if directives.graphql_operation.is_some() {
-                return Err((line_no, "duplicate @graphql-operation directive".to_string()));
+                return Err((
+                    line_no,
+                    "duplicate @graphql-operation directive".to_string(),
+                ));
             }
             if rest.is_empty() {
                 return Err((
                     line_no,
-                    "malformed @graphql-operation directive: expected an operation name".to_string(),
+                    "malformed @graphql-operation directive: expected an operation name"
+                        .to_string(),
                 ));
             }
             directives.graphql_operation = Some(rest.to_string());
@@ -646,10 +700,16 @@ fn parse_directive(
                 return Err((line_no, "duplicate @body-file directive".to_string()));
             }
             if !directives.form.is_empty() {
-                return Err((line_no, "@body-file cannot be combined with form directives".to_string()));
+                return Err((
+                    line_no,
+                    "@body-file cannot be combined with form directives".to_string(),
+                ));
             }
             if rest.is_empty() {
-                return Err((line_no, "malformed @body-file directive: expected a path".to_string()));
+                return Err((
+                    line_no,
+                    "malformed @body-file directive: expected a path".to_string(),
+                ));
             }
             validate_relative_path(rest, "@body-file").map_err(|message| (line_no, message))?;
             directives.body_file = Some(rest.to_string());
@@ -660,7 +720,10 @@ fn parse_directive(
                 return Err((line_no, "duplicate @download directive".to_string()));
             }
             if rest.is_empty() {
-                return Err((line_no, "malformed @download directive: expected a path".to_string()));
+                return Err((
+                    line_no,
+                    "malformed @download directive: expected a path".to_string(),
+                ));
             }
             if rest.contains('\0') {
                 return Err((line_no, format!("invalid @download path `{rest}`")));
@@ -669,7 +732,10 @@ fn parse_directive(
         }
         "form-field" => {
             if directives.body_file.is_some() {
-                return Err((line_no, "@form-field cannot be combined with @body-file".to_string()));
+                return Err((
+                    line_no,
+                    "@form-field cannot be combined with @body-file".to_string(),
+                ));
             }
             let Some((name, value)) = rest.split_once('=') else {
                 return Err((
@@ -688,7 +754,10 @@ fn parse_directive(
         }
         "form-file" => {
             if directives.body_file.is_some() {
-                return Err((line_no, "@form-file cannot be combined with @body-file".to_string()));
+                return Err((
+                    line_no,
+                    "@form-file cannot be combined with @body-file".to_string(),
+                ));
             }
             let Some((name, path)) = rest.split_once('=') else {
                 return Err((
@@ -700,7 +769,10 @@ fn parse_directive(
                 return Err((line_no, format!("invalid @form-file name `{name}`")));
             }
             if path.is_empty() {
-                return Err((line_no, "malformed @form-file directive: expected a path".to_string()));
+                return Err((
+                    line_no,
+                    "malformed @form-file directive: expected a path".to_string(),
+                ));
             }
             validate_relative_path(path, "@form-file").map_err(|message| (line_no, message))?;
             directives.form.push(FormPart::File {
@@ -730,7 +802,9 @@ fn validate_relative_path(path: &str, directive: &str) -> Result<(), String> {
             Component::CurDir => {}
             Component::ParentDir => {
                 if depth == 0 {
-                    return Err(format!("{directive} path escapes the request directory: `{path}`"));
+                    return Err(format!(
+                        "{directive} path escapes the request directory: `{path}`"
+                    ));
                 }
                 depth -= 1;
             }
@@ -956,9 +1030,8 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
         return Err(malformed());
     }
     let compile = |pattern: &str| -> Result<AssertRegex, String> {
-        AssertRegex::compile(pattern).map_err(|err| {
-            format!("invalid regex in @assert directive: `{pattern}`: {err}")
-        })
+        AssertRegex::compile(pattern)
+            .map_err(|err| format!("invalid regex in @assert directive: `{pattern}`: {err}"))
     };
     let target = if let Some(status_rest) = expr.strip_prefix("status") {
         if !status_rest.starts_with(char::is_whitespace) {
@@ -1009,7 +1082,9 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
             "contains" => AssertTarget::BodyContains {
                 literal: strip_one_pair_of_quotes(arg).to_string(),
             },
-            "matches" => AssertTarget::BodyMatches { regex: compile(arg)? },
+            "matches" => AssertTarget::BodyMatches {
+                regex: compile(arg)?,
+            },
             _ => return Err(malformed()),
         }
     } else if let Some(json_rest) = expr.strip_prefix("jsonpath") {
@@ -1022,8 +1097,7 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
             return Err(malformed());
         }
         let after_expr = after_expr.trim_start();
-        let (op_token, literal_rest) =
-            split_first_token(after_expr).ok_or_else(malformed)?;
+        let (op_token, literal_rest) = split_first_token(after_expr).ok_or_else(malformed)?;
         let literal_raw = literal_rest.trim();
         if literal_raw.is_empty() {
             return Err(malformed());
@@ -1052,8 +1126,7 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
             return Err(malformed());
         }
         let after_name = after_name.trim_start();
-        let (op_token, literal_rest) =
-            split_first_token(after_name).ok_or_else(malformed)?;
+        let (op_token, literal_rest) = split_first_token(after_name).ok_or_else(malformed)?;
         let literal_raw = literal_rest.trim();
         if literal_raw.is_empty() {
             return Err(malformed());
@@ -1122,9 +1195,8 @@ fn parse_capture(rest: &str) -> Result<Capture, String> {
         if pattern.is_empty() {
             return Err(malformed());
         }
-        let regex = AssertRegex::compile(pattern).map_err(|err| {
-            format!("invalid regex in @capture directive: `{pattern}`: {err}")
-        })?;
+        let regex = AssertRegex::compile(pattern)
+            .map_err(|err| format!("invalid regex in @capture directive: `{pattern}`: {err}"))?;
         CaptureSource::BodyRegex(regex)
     } else {
         return Err(malformed());
@@ -1189,18 +1261,27 @@ Authorization: Bearer {{token}}
         assert_eq!(r1.name, "login");
         assert_eq!(r1.method, "POST");
         assert_eq!(r1.url_template, "{{base_url}}/auth/login");
-        assert_eq!(r1.headers, vec![("Content-Type".to_string(), "application/json".to_string())]);
+        assert_eq!(
+            r1.headers,
+            vec![("Content-Type".to_string(), "application/json".to_string())]
+        );
         assert_eq!(r1.body.as_deref(), Some("{\"user\": \"me\"}"));
         let r2 = &file.requests[1];
         assert_eq!(r2.name, "get-users");
         assert_eq!(r2.method, "GET");
-        assert_eq!(r2.headers, vec![("Authorization".to_string(), "Bearer {{token}}".to_string())]);
+        assert_eq!(
+            r2.headers,
+            vec![("Authorization".to_string(), "Bearer {{token}}".to_string())]
+        );
         assert_eq!(r2.body, None);
         assert_eq!(r2.directives.assertions.len(), 1);
         assert_eq!(r2.directives.assertions[0].expr, "status == 200");
         assert!(matches!(
             r2.directives.assertions[0].target,
-            AssertTarget::Status { op: EqOp::Eq, code: 200 }
+            AssertTarget::Status {
+                op: EqOp::Eq,
+                code: 200
+            }
         ));
     }
 
@@ -1222,7 +1303,12 @@ GET https://a.example/four
         let names: Vec<&str> = file.requests.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["requests#1", "from-separator", "from-directive", "requests#4"]
+            vec![
+                "requests#1",
+                "from-separator",
+                "from-directive",
+                "requests#4"
+            ]
         );
     }
 
@@ -1296,7 +1382,13 @@ GET https://a.example/x
         );
         assert_eq!(d.assertions.len(), 4);
         assert_eq!(d.assertions[0].expr, "status != 404");
-        assert!(matches!(d.assertions[0].target, AssertTarget::Status { op: EqOp::Ne, code: 404 }));
+        assert!(matches!(
+            d.assertions[0].target,
+            AssertTarget::Status {
+                op: EqOp::Ne,
+                code: 404
+            }
+        ));
         assert_eq!(d.assertions[1].expr, "jsonpath $.data[0].id == \"u1\"");
         assert!(matches!(
             &d.assertions[1].target,
@@ -1462,19 +1554,31 @@ GET https://x
         ));
         assert!(matches!(
             d.assertions[5].target,
-            AssertTarget::Duration { op: DurationOp::Lt, ms: 50 }
+            AssertTarget::Duration {
+                op: DurationOp::Lt,
+                ms: 50
+            }
         ));
         assert!(matches!(
             d.assertions[6].target,
-            AssertTarget::Duration { op: DurationOp::Le, ms: 0 }
+            AssertTarget::Duration {
+                op: DurationOp::Le,
+                ms: 0
+            }
         ));
         assert!(matches!(
             d.assertions[7].target,
-            AssertTarget::Duration { op: DurationOp::Gt, ms: 10 }
+            AssertTarget::Duration {
+                op: DurationOp::Gt,
+                ms: 10
+            }
         ));
         assert!(matches!(
             d.assertions[8].target,
-            AssertTarget::Duration { op: DurationOp::Ge, ms: 20 }
+            AssertTarget::Duration {
+                op: DurationOp::Ge,
+                ms: 20
+            }
         ));
     }
 
@@ -1499,7 +1603,8 @@ GET https://x
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, 1, "{src}: {err}");
             assert!(
-                err.to_string().starts_with("bad.http:1: malformed @assert directive"),
+                err.to_string()
+                    .starts_with("bad.http:1: malformed @assert directive"),
                 "{src}: {err}"
             );
         }
@@ -1537,56 +1642,63 @@ GET https://x
         for src in cases {
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, 1, "{err}");
-            assert!(err.to_string().starts_with("bad.http:1: malformed @"), "{err}");
+            assert!(
+                err.to_string().starts_with("bad.http:1: malformed @"),
+                "{err}"
+            );
         }
     }
 
     #[test]
     fn oauth_directive_browser_flow_validates_urls_and_options() {
-    let src = "\
+        let src = "\
 # @oauth browser {{base}}/oauth/token authorize_url=https://id.example/authorize?foo=bar client_id={{client}} client_secret={{secret:s}} scope=read\n\
 GET https://x\n";
-    let file = parse_str("oauth.http", src).unwrap();
-    assert_eq!(
-        file.requests[0].directives.oauth,
-        Some(OAuthDirective {
-            token_url: "{{base}}/oauth/token".into(),
-            grant: OAuthGrant::Browser {
-                authorize_url: "https://id.example/authorize?foo=bar".into(),
-                client_id: "{{client}}".into(),
-                client_secret: Some("{{secret:s}}".into()),
-                scope: Some("read".into()),
-            },
-        })
-    );
-    let src = "\
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "{{base}}/oauth/token".into(),
+                grant: OAuthGrant::Browser {
+                    authorize_url: "https://id.example/authorize?foo=bar".into(),
+                    client_id: "{{client}}".into(),
+                    client_secret: Some("{{secret:s}}".into()),
+                    scope: Some("read".into()),
+                },
+            })
+        );
+        let src = "\
 # @oauth browser https://{{host}}/oauth/token authorize_url={{base}}/authorize client_id=c\n\
 GET https://x\n";
-    let file = parse_str("oauth.http", src).unwrap();
-    assert_eq!(
-        file.requests[0].directives.oauth,
-        Some(OAuthDirective {
-            token_url: "https://{{host}}/oauth/token".into(),
-            grant: OAuthGrant::Browser {
-                authorize_url: "{{base}}/authorize".into(),
-                client_id: "c".into(),
-                client_secret: None,
-                scope: None,
-            },
-        })
-    );
-    let src = "\
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.oauth,
+            Some(OAuthDirective {
+                token_url: "https://{{host}}/oauth/token".into(),
+                grant: OAuthGrant::Browser {
+                    authorize_url: "{{base}}/authorize".into(),
+                    client_id: "c".into(),
+                    client_secret: None,
+                    scope: None,
+                },
+            })
+        );
+        let src = "\
 # @oauth browser http://127.0.0.1:{{port}}/oauth/token authorize_url=http://127.0.0.1:{{port}}/authorize client_id=c\n\
 GET https://x\n";
-    let file = parse_str("oauth.http", src).unwrap();
-    assert_eq!(
-        file.requests[0].directives.oauth.as_ref().map(|oauth| oauth.token_url.as_str()),
-        Some("http://127.0.0.1:{{port}}/oauth/token")
-    );
-}
+        let file = parse_str("oauth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0]
+                .directives
+                .oauth
+                .as_ref()
+                .map(|oauth| oauth.token_url.as_str()),
+            Some("http://127.0.0.1:{{port}}/oauth/token")
+        );
+    }
 
-#[test]
-fn oauth_directive_parses_all_flows_and_reports_errors() {
+    #[test]
+    fn oauth_directive_parses_all_flows_and_reports_errors() {
         let src = "\
 # @oauth client_credentials {{base_url}}/oauth/token client_id={{client}} client_secret={{secret:oauth_secret}} scope=read write
 # @name token
@@ -1594,7 +1706,10 @@ POST https://a.example/protected
 ";
         let err = parse_str("bad.http", src).unwrap_err();
         assert_eq!(err.line, 1);
-        assert!(err.to_string().starts_with("bad.http:1: malformed @oauth directive"));
+        assert!(
+            err.to_string()
+                .starts_with("bad.http:1: malformed @oauth directive")
+        );
 
         let src = "\
 # @oauth client_credentials {{base_url}}/oauth/token client_id={{client}} client_secret={{secret:oauth_secret}} scope=read
@@ -1771,7 +1886,10 @@ GET https://x
 ";
         let err = parse_str("bad.http", src).unwrap_err();
         assert_eq!(err.line, 5);
-        assert!(err.to_string().starts_with("bad.http:5: malformed @oauth directive"));
+        assert!(
+            err.to_string()
+                .starts_with("bad.http:5: malformed @oauth directive")
+        );
 
         let src = "\
 # @oauth client_credentials https://a.example/token client_id=c client_secret=s
@@ -1946,7 +2064,11 @@ query Ping { ping }
             "# @graphql\nPOST https://x\nContent-Type: application/json\n\n  \n",
         ] {
             let err = parse_str("bad.http", src).unwrap_err();
-            assert_eq!(err.line, src.lines().position(|l| l.starts_with("POST")).unwrap() + 1, "{src}");
+            assert_eq!(
+                err.line,
+                src.lines().position(|l| l.starts_with("POST")).unwrap() + 1,
+                "{src}"
+            );
             assert_eq!(err.message, "empty @graphql query body", "{src}");
         }
     }
@@ -1954,13 +2076,19 @@ query Ping { ping }
     #[test]
     fn malformed_errors_include_file_and_line() {
         let err = parse_str("bad.http", "GET\n").unwrap_err();
-        assert_eq!(err.to_string(), "bad.http:1: malformed request line: expected uppercase METHOD and URL");
+        assert_eq!(
+            err.to_string(),
+            "bad.http:1: malformed request line: expected uppercase METHOD and URL"
+        );
 
         let err = parse_str("bad.http", "get https://x\n").unwrap_err();
         assert_eq!(err.line, 1);
 
         let err = parse_str("bad.http", "# @assert status == nope\nGET https://x\n").unwrap_err();
-        assert!(err.to_string().starts_with("bad.http:1: malformed @assert directive"));
+        assert!(
+            err.to_string()
+                .starts_with("bad.http:1: malformed @assert directive")
+        );
 
         let err = parse_str("bad.http", "GET https://x\nNot-A-Header\n").unwrap_err();
         assert!(err.to_string().starts_with("bad.http:2: malformed header"));
@@ -2037,7 +2165,10 @@ query Ping { ping }
 
         let err = parse_str("bad.http", "GET https://x\nBad Name: x\n").unwrap_err();
         assert_eq!(err.line, 2);
-        assert_eq!(err.to_string(), "bad.http:2: malformed header: invalid header name");
+        assert_eq!(
+            err.to_string(),
+            "bad.http:2: malformed header: invalid header name"
+        );
 
         for src in [
             "GET https://x\nX-Bad: a\x01b\n",
@@ -2048,14 +2179,24 @@ query Ping { ping }
         ] {
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, 2);
-            assert_eq!(err.to_string(), "bad.http:2: malformed header: invalid header value");
+            assert_eq!(
+                err.to_string(),
+                "bad.http:2: malformed header: invalid header value"
+            );
         }
     }
 
     #[test]
     fn directive_in_body_is_body_text() {
-        let file = parse_str("ok.http", "GET https://x\n\nbody\n# @assert status == 200\n").unwrap();
-        assert_eq!(file.requests[0].body.as_deref(), Some("body\n# @assert status == 200"));
+        let file = parse_str(
+            "ok.http",
+            "GET https://x\n\nbody\n# @assert status == 200\n",
+        )
+        .unwrap();
+        assert_eq!(
+            file.requests[0].body.as_deref(),
+            Some("body\n# @assert status == 200")
+        );
         assert!(file.requests[0].directives.assertions.is_empty());
     }
 
@@ -2068,9 +2209,17 @@ query Ping { ping }
 
     #[test]
     fn capture_ident_validation() {
-        let err = parse_str("bad.http", "# @capture 9token = jsonpath $.x\nGET https://x\n").unwrap_err();
+        let err = parse_str(
+            "bad.http",
+            "# @capture 9token = jsonpath $.x\nGET https://x\n",
+        )
+        .unwrap_err();
         assert_eq!(err.line, 1);
-        let ok = parse_str("ok.http", "# @capture _tok1 = jsonpath $.x\nGET https://x\n").unwrap();
+        let ok = parse_str(
+            "ok.http",
+            "# @capture _tok1 = jsonpath $.x\nGET https://x\n",
+        )
+        .unwrap();
         assert_eq!(ok.requests[0].directives.captures[0].name, "_tok1");
     }
 
@@ -2116,7 +2265,10 @@ POST {{base}}/two
         assert_eq!(
             file.file_vars,
             BTreeMap::from([
-                ("_tok".to_string(), "literal-{{base}}-{{secret:x}}".to_string()),
+                (
+                    "_tok".to_string(),
+                    "literal-{{base}}-{{secret:x}}".to_string()
+                ),
                 ("base".to_string(), "http://localhost:4000".to_string()),
             ])
         );
@@ -2128,18 +2280,32 @@ POST {{base}}/two
 
     #[test]
     fn file_var_errors_report_line() {
-        let err = parse_str("bad.http", "GET https://x\n###\n@base = http://x\nGET https://x/2\n")
-            .unwrap_err();
+        let err = parse_str(
+            "bad.http",
+            "GET https://x\n###\n@base = http://x\nGET https://x/2\n",
+        )
+        .unwrap_err();
         assert_eq!(err.line, 3);
-        assert!(err.message.contains("file variable outside file header"), "{}", err);
+        assert!(
+            err.message.contains("file variable outside file header"),
+            "{}",
+            err
+        );
 
-        let err = parse_str("bad.http", "@base = http://x\nGET https://x/1\n###\n@late = 1\nGET https://x/2\n")
-            .unwrap_err();
+        let err = parse_str(
+            "bad.http",
+            "@base = http://x\nGET https://x/1\n###\n@late = 1\nGET https://x/2\n",
+        )
+        .unwrap_err();
         assert_eq!(err.line, 4);
 
         let err = parse_str("bad.http", "@9bad = x\nGET https://x\n").unwrap_err();
         assert_eq!(err.line, 1);
-        assert!(err.message.contains("invalid file variable name `9bad`"), "{}", err);
+        assert!(
+            err.message.contains("invalid file variable name `9bad`"),
+            "{}",
+            err
+        );
 
         let err = parse_str("bad.http", "@base\nGET https://x\n").unwrap_err();
         assert_eq!(err.line, 1);
@@ -2181,7 +2347,10 @@ GET https://x/three
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, line, "{src:?} -> {err}");
             assert!(err.message.contains("@tag"), "{src:?} -> {err}");
-            assert!(err.to_string().starts_with(&format!("bad.http:{line}: ")), "{err}");
+            assert!(
+                err.to_string().starts_with(&format!("bad.http:{line}: ")),
+                "{err}"
+            );
         }
     }
 
@@ -2250,8 +2419,16 @@ GET https://x/three
             ("# @timeout -1\nGET https://x\n", 1, "@timeout"),
             ("# @timeout 5s\nGET https://x\n", 1, "@timeout"),
             ("# @timeout 5 extra\nGET https://x\n", 1, "@timeout"),
-            ("# @timeout 18446744073709551616\nGET https://x\n", 1, "@timeout"),
-            ("# @timeout 5\n# @timeout 6\nGET https://x\n", 2, "duplicate @timeout"),
+            (
+                "# @timeout 18446744073709551616\nGET https://x\n",
+                1,
+                "@timeout",
+            ),
+            (
+                "# @timeout 5\n# @timeout 6\nGET https://x\n",
+                2,
+                "duplicate @timeout",
+            ),
             ("# @retry\nGET https://x\n", 1, "@retry"),
             ("# @retry 1\nGET https://x\n", 1, "@retry"),
             ("# @retry 11\nGET https://x\n", 1, "@retry"),
@@ -2261,23 +2438,42 @@ GET https://x/three
             ("# @retry 2 delay=2\nGET https://x\n", 1, "@retry"),
             ("# @retry 2 delay=-1s\nGET https://x\n", 1, "@retry"),
             ("# @retry 2 delay=1m\nGET https://x\n", 1, "@retry"),
-            ("# @retry 2 delay=9223372036854775808s\nGET https://x\n", 1, "@retry"),
+            (
+                "# @retry 2 delay=9223372036854775808s\nGET https://x\n",
+                1,
+                "@retry",
+            ),
             ("# @retry 2 backoff=0\nGET https://x\n", 1, "@retry"),
             ("# @retry 2 backoff=11\nGET https://x\n", 1, "@retry"),
             ("# @retry 2 backoff=x\nGET https://x\n", 1, "@retry"),
-            ("# @retry 2 delay=10ms delay=20ms\nGET https://x\n", 1, "@retry"),
-            ("# @retry 2 backoff=2 backoff=3\nGET https://x\n", 1, "@retry"),
+            (
+                "# @retry 2 delay=10ms delay=20ms\nGET https://x\n",
+                1,
+                "@retry",
+            ),
+            (
+                "# @retry 2 backoff=2 backoff=3\nGET https://x\n",
+                1,
+                "@retry",
+            ),
             ("# @retry 2 bogus=1\nGET https://x\n", 1, "@retry"),
             ("# @retry 2 extra\nGET https://x\n", 1, "@retry"),
-            ("# @retry 2\n# @retry 3\nGET https://x\n", 2, "duplicate @retry"),
-            ("GET https://x\n###\n# @retry 0\nGET https://x\n", 3, "@retry"),
+            (
+                "# @retry 2\n# @retry 3\nGET https://x\n",
+                2,
+                "duplicate @retry",
+            ),
+            (
+                "GET https://x\n###\n# @retry 0\nGET https://x\n",
+                3,
+                "@retry",
+            ),
         ] {
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, line, "{src:?} -> {err}");
             assert!(err.message.contains(needle), "{src:?} -> {err}");
             assert!(
-                err.to_string()
-                    .starts_with(&format!("bad.http:{line}: ")),
+                err.to_string().starts_with(&format!("bad.http:{line}: ")),
                 "{err}"
             );
         }
@@ -2317,15 +2513,22 @@ GET https://x/default
             ("# @redirects 101\nGET https://x\n", 1, "@redirects"),
             ("# @redirects 999\nGET https://x\n", 1, "@redirects"),
             ("# @redirects 1 extra\nGET https://x\n", 1, "@redirects"),
-            ("# @redirects 1\n# @redirects 2\nGET https://x\n", 2, "duplicate @redirects"),
-            ("GET https://x\n###\n# @redirects 101\nGET https://x\n", 3, "@redirects"),
+            (
+                "# @redirects 1\n# @redirects 2\nGET https://x\n",
+                2,
+                "duplicate @redirects",
+            ),
+            (
+                "GET https://x\n###\n# @redirects 101\nGET https://x\n",
+                3,
+                "@redirects",
+            ),
         ] {
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, line, "{src:?} -> {err}");
             assert!(err.message.contains(needle), "{src:?} -> {err}");
             assert!(
-                err.to_string()
-                    .starts_with(&format!("bad.http:{line}: ")),
+                err.to_string().starts_with(&format!("bad.http:{line}: ")),
                 "{err}"
             );
         }

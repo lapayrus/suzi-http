@@ -1,7 +1,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 
 use clap::{CommandFactory, Parser, Subcommand};
-use clap_complete::{generate, Shell};
+use clap_complete::{Shell, generate};
 
 use crate::output::BodyLimit;
 use crate::run::{self, RunOptions};
@@ -10,13 +10,18 @@ use crate::session;
 use crate::skill;
 
 #[derive(Debug, Parser)]
-#[command(name = "suzi", version, about = "Single-binary HTTP client for .http files with secret redaction")]
+#[command(
+    name = "suzi",
+    version,
+    about = "Single-binary HTTP client for .http files with secret redaction"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Run requests from an .http file or directory
     Run {
@@ -318,10 +323,7 @@ fn run_command(
             if let Some(junit_path) = junit {
                 let xml = crate::output::render_junit(&output);
                 if let Err(err) = std::fs::write(&junit_path, xml) {
-                    eprintln!(
-                        "error: failed to write {}: {err}",
-                        junit_path.display()
-                    );
+                    eprintln!("error: failed to write {}: {err}", junit_path.display());
                     return 2;
                 }
             }
@@ -588,8 +590,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "0"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
-        let err =
-            Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "abc"]).unwrap_err();
+        let err = Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "abc"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "bogus"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
@@ -646,13 +647,46 @@ mod tests {
             _ => panic!("expected run"),
         }
         let cli = Cli::try_parse_from([
-            "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--verbose",
-            "--body-limit", "full", "--timeout", "5",
-            "--cacert", "ca.pem", "--client-cert", "client.pem", "--client-key", "key.pem",
-            "--junit", "report.xml", "--env-file", "vars.env",
-            "--record", "fixtures", "--config", "suzi.toml", "--env", "dev",
-            "--tag", "smoke", "--tag", "auth", "--request", "login", "--request", "me",
-            "--no-browser", "--oauth-login-timeout", "45", "--session", "ci",
+            "suzi",
+            "run",
+            "dir",
+            "--dry-run",
+            "--json",
+            "--fail-fast",
+            "--verbose",
+            "--body-limit",
+            "full",
+            "--timeout",
+            "5",
+            "--cacert",
+            "ca.pem",
+            "--client-cert",
+            "client.pem",
+            "--client-key",
+            "key.pem",
+            "--junit",
+            "report.xml",
+            "--env-file",
+            "vars.env",
+            "--record",
+            "fixtures",
+            "--config",
+            "suzi.toml",
+            "--env",
+            "dev",
+            "--tag",
+            "smoke",
+            "--tag",
+            "auth",
+            "--request",
+            "login",
+            "--request",
+            "me",
+            "--no-browser",
+            "--oauth-login-timeout",
+            "45",
+            "--session",
+            "ci",
         ])
         .unwrap();
         match cli.command {
@@ -705,22 +739,22 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["suzi", "run", "--replay", "fixtures"]).unwrap();
         match cli.command {
-            Command::Run { record, replay, dry_run, .. } => {
+            Command::Run {
+                record,
+                replay,
+                dry_run,
+                ..
+            } => {
                 assert_eq!(record, None);
                 assert_eq!(replay, Some(std::path::PathBuf::from("fixtures")));
                 assert!(!dry_run);
             }
             _ => panic!("expected run"),
         }
-        let err = Cli::try_parse_from([
-            "suzi", "run", "--record", "a", "--replay", "b",
-        ])
-        .unwrap_err();
+        let err =
+            Cli::try_parse_from(["suzi", "run", "--record", "a", "--replay", "b"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
-        let err = Cli::try_parse_from([
-            "suzi", "run", "--replay", "a", "--dry-run",
-        ])
-        .unwrap_err();
+        let err = Cli::try_parse_from(["suzi", "run", "--replay", "a", "--dry-run"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--record <DIR>"));
@@ -749,8 +783,16 @@ mod tests {
                 if path == "." && tag.is_empty() && request.is_empty() && !json
         ));
         let cli = Cli::try_parse_from([
-            "suzi", "list", "dir", "--tag", "smoke", "--tag", "auth",
-            "--request", "login", "--json",
+            "suzi",
+            "list",
+            "dir",
+            "--tag",
+            "smoke",
+            "--tag",
+            "auth",
+            "--request",
+            "login",
+            "--json",
         ])
         .unwrap();
         assert!(matches!(
@@ -767,21 +809,44 @@ mod tests {
         assert!(help.to_string().contains("--request <NAME>"));
         assert!(help.to_string().contains("--json"));
         let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();
-        assert!(matches!(cli.command, Command::Skill { stdout: true, check: false }));
+        assert!(matches!(
+            cli.command,
+            Command::Skill {
+                stdout: true,
+                check: false
+            }
+        ));
         let cli = Cli::try_parse_from(["suzi", "skill", "--check"]).unwrap();
-        assert!(matches!(cli.command, Command::Skill { stdout: false, check: true }));
+        assert!(matches!(
+            cli.command,
+            Command::Skill {
+                stdout: false,
+                check: true
+            }
+        ));
         let err = Cli::try_parse_from(["suzi", "skill", "--stdout", "--check"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let cli = Cli::try_parse_from(["suzi", "secret", "set", "NAME"]).unwrap();
-        assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Set { name } } if name == "NAME"));
+        assert!(
+            matches!(cli.command, Command::Secret { command: SecretCommand::Set { name } } if name == "NAME")
+        );
         let cli = Cli::try_parse_from(["suzi", "secret", "rm", "NAME"]).unwrap();
-        assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Rm { name } } if name == "NAME"));
+        assert!(
+            matches!(cli.command, Command::Secret { command: SecretCommand::Rm { name } } if name == "NAME")
+        );
         let err = Cli::try_parse_from(["suzi", "secret", "rm"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let cli = Cli::try_parse_from(["suzi", "session", "list"]).unwrap();
-        assert!(matches!(cli.command, Command::Session { command: SessionCommand::List }));
+        assert!(matches!(
+            cli.command,
+            Command::Session {
+                command: SessionCommand::List
+            }
+        ));
         let cli = Cli::try_parse_from(["suzi", "session", "rm", "ci"]).unwrap();
-        assert!(matches!(cli.command, Command::Session { command: SessionCommand::Rm { name } } if name == "ci"));
+        assert!(
+            matches!(cli.command, Command::Session { command: SessionCommand::Rm { name } } if name == "ci")
+        );
         let err = Cli::try_parse_from(["suzi", "session", "rm"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
 
@@ -818,10 +883,25 @@ mod tests {
 
     #[test]
     fn piped_secret_reading_trims_trailing_newline_only() {
-        assert_eq!(read_piped_secret(&mut Cursor::new(b"tok123\n".to_vec())).unwrap(), "tok123");
-        assert_eq!(read_piped_secret(&mut Cursor::new(b"tok123".to_vec())).unwrap(), "tok123");
-        assert_eq!(read_piped_secret(&mut Cursor::new(b"tok123\r\n".to_vec())).unwrap(), "tok123");
-        assert_eq!(read_piped_secret(&mut Cursor::new(b" tok \n".to_vec())).unwrap(), " tok ");
-        assert_eq!(read_piped_secret(&mut Cursor::new(b"".to_vec())).unwrap(), "");
+        assert_eq!(
+            read_piped_secret(&mut Cursor::new(b"tok123\n".to_vec())).unwrap(),
+            "tok123"
+        );
+        assert_eq!(
+            read_piped_secret(&mut Cursor::new(b"tok123".to_vec())).unwrap(),
+            "tok123"
+        );
+        assert_eq!(
+            read_piped_secret(&mut Cursor::new(b"tok123\r\n".to_vec())).unwrap(),
+            "tok123"
+        );
+        assert_eq!(
+            read_piped_secret(&mut Cursor::new(b" tok \n".to_vec())).unwrap(),
+            " tok "
+        );
+        assert_eq!(
+            read_piped_secret(&mut Cursor::new(b"".to_vec())).unwrap(),
+            ""
+        );
     }
 }

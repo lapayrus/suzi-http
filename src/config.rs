@@ -83,11 +83,15 @@ struct RawEnvironment {
 }
 
 fn display_path(path: &Path, root: &Path) -> String {
-    if let Ok(rel) = path.strip_prefix(root) {
-        rel.to_string_lossy().into_owned()
+    let display = if let Ok(rel) = path.strip_prefix(root) {
+        rel
     } else {
-        path.to_string_lossy().into_owned()
-    }
+        path
+    };
+    let s = display.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let s = s.replace('\\', "/");
+    s
 }
 
 fn parse_raw_body_limit(
@@ -125,10 +129,7 @@ fn resolve_relative(base_dir: &Path, value: &str) -> PathBuf {
     }
 }
 
-fn load_raw(
-    explicit: Option<&Path>,
-    root: &Path,
-) -> Result<(RawConfig, PathBuf, String), String> {
+fn load_raw(explicit: Option<&Path>, root: &Path) -> Result<(RawConfig, PathBuf, String), String> {
     let (config_path, implicit) = match explicit {
         Some(path) => {
             let path = if path.is_absolute() {
@@ -160,13 +161,13 @@ fn load_raw(
     if let Some(backend) = raw.secrets.backend.as_ref() {
         SecretBackend::parse(backend, &display)?;
     }
-    if let Some(session) = raw.defaults.session.as_deref() {
-        if !crate::session::is_valid_name(session) {
-            return Err(format!(
-                "config `{display}`: {}",
-                crate::session::invalid_name_message(session)
-            ));
-        }
+    if let Some(session) = raw.defaults.session.as_deref()
+        && !crate::session::is_valid_name(session)
+    {
+        return Err(format!(
+            "config `{display}`: {}",
+            crate::session::invalid_name_message(session)
+        ));
     }
     for (name, env) in &raw.environments {
         for (key, value) in &env.vars {
@@ -359,7 +360,10 @@ base_url = "https://api.example.com"
             ("[defaults]\nbody_limit = true\n", "body_limit"),
             ("[defaults]\nbody_limit = [1]\n", "body_limit"),
             ("[environments.dev]\nbase_url = 5\n", "must be a string"),
-            ("[environments.dev]\nbad-key = \"x\"\n", "not a valid variable name"),
+            (
+                "[environments.dev]\nbad-key = \"x\"\n",
+                "not a valid variable name",
+            ),
             ("[defaults\n", "failed to parse config"),
         ];
         for (content, expected) in cases {
@@ -375,14 +379,26 @@ base_url = "https://api.example.com"
         let root = temp_root("body-limit");
         let path = root.join("suzi.toml");
         fs::write(&path, "[defaults]\nbody_limit = 10\n").unwrap();
-        assert_eq!(load(None, &root, None).unwrap().body_limit, Some(BodyLimit::Bytes(10)));
+        assert_eq!(
+            load(None, &root, None).unwrap().body_limit,
+            Some(BodyLimit::Bytes(10))
+        );
         fs::write(&path, "[defaults]\nbody_limit = 0\n").unwrap();
-        assert_eq!(load(None, &root, None).unwrap().body_limit, Some(BodyLimit::Bytes(0)));
+        assert_eq!(
+            load(None, &root, None).unwrap().body_limit,
+            Some(BodyLimit::Bytes(0))
+        );
         fs::write(&path, "[defaults]\nbody_limit = \"full\"\n").unwrap();
-        assert_eq!(load(None, &root, None).unwrap().body_limit, Some(BodyLimit::Full));
+        assert_eq!(
+            load(None, &root, None).unwrap().body_limit,
+            Some(BodyLimit::Full)
+        );
         fs::write(&path, "[defaults]\nbody_limit = -5\n").unwrap();
         let err = load(None, &root, None).unwrap_err();
-        assert!(err.contains("suzi.toml") && err.contains("body_limit"), "{err}");
+        assert!(
+            err.contains("suzi.toml") && err.contains("body_limit"),
+            "{err}"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -390,19 +406,34 @@ base_url = "https://api.example.com"
     fn secret_backend_defaults_to_file_and_validates_values() {
         let root = temp_root("secret-backend");
         let path = root.join("suzi.toml");
-        assert_eq!(load(None, &root, None).unwrap().secret_backend, SecretBackend::File);
+        assert_eq!(
+            load(None, &root, None).unwrap().secret_backend,
+            SecretBackend::File
+        );
 
         fs::write(&path, "[secrets]\nbackend = \"keyring\"\n").unwrap();
         let settings = load(None, &root, None).unwrap();
         assert_eq!(settings.secret_backend, SecretBackend::Keyring);
 
         fs::write(&path, "[secrets]\nbackend = \"file\"\n").unwrap();
-        assert_eq!(load(None, &root, None).unwrap().secret_backend, SecretBackend::File);
+        assert_eq!(
+            load(None, &root, None).unwrap().secret_backend,
+            SecretBackend::File
+        );
 
         for (content, expected) in [
-            ("[secrets]\nbackend = \"vault\"\n", "must be \"file\" or \"keyring\""),
-            ("[secrets]\nbackend = 1\n", "must be \"file\" or \"keyring\""),
-            ("[secrets]\nbackend = true\n", "must be \"file\" or \"keyring\""),
+            (
+                "[secrets]\nbackend = \"vault\"\n",
+                "must be \"file\" or \"keyring\"",
+            ),
+            (
+                "[secrets]\nbackend = 1\n",
+                "must be \"file\" or \"keyring\"",
+            ),
+            (
+                "[secrets]\nbackend = true\n",
+                "must be \"file\" or \"keyring\"",
+            ),
             ("[secrets]\nunknown = \"x\"\n", "unknown field"),
             ("[secrets\n", "failed to parse config"),
         ] {

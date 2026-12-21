@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -100,10 +99,14 @@ pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(),
     if tmp.exists() {
         let _ = fs::remove_file(&tmp);
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&tmp)
         .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
     file.write_all(content.as_bytes())
@@ -116,7 +119,9 @@ pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(),
 
 pub fn set_secret(root: &Path, name: &str, value: &str) -> Result<(), String> {
     if !is_valid_name(name) {
-        return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
+        return Err(format!(
+            "invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"
+        ));
     }
     let mut secrets = load_store(root)?;
     secrets.insert(name.to_string(), value.to_string());
@@ -130,7 +135,9 @@ pub fn list_secret_names(root: &Path) -> Result<Vec<String>, String> {
 
 pub fn remove_secret(root: &Path, name: &str) -> Result<(), String> {
     if !is_valid_name(name) {
-        return Err(format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"));
+        return Err(format!(
+            "invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"
+        ));
     }
     let mut secrets = load_store(root)?;
     if secrets.remove(name).is_some() {
@@ -298,9 +305,9 @@ fn keyring_write_index(root: &Path, names: &BTreeSet<String>) -> Result<(), Stri
         };
     }
     let content = names.iter().cloned().collect::<Vec<_>>().join("\n");
-    entry.set_password(&content).map_err(|err| {
-        keyring_access_error("failed to update keyring secret index", err)
-    })
+    entry
+        .set_password(&content)
+        .map_err(|err| keyring_access_error("failed to update keyring secret index", err))
 }
 
 fn keyring_get_secret(root: &Path, name: &str) -> Result<Option<String>, String> {
@@ -415,15 +422,15 @@ pub(crate) mod keyring_test_support {
         user: String,
     }
 
-    static STORE: LazyLock<Mutex<HashMap<(String, String), Vec<u8>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    type StoreKey = (String, String);
+    type StoreMap = HashMap<StoreKey, Vec<u8>>;
+
+    static STORE: LazyLock<Mutex<StoreMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static FAILURE: LazyLock<Mutex<TestFailure>> = LazyLock::new(|| Mutex::new(TestFailure::None));
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     fn platform_error() -> keyring::Error {
-        keyring::Error::PlatformFailure(Box::new(std::io::Error::other(
-            "test keyring unavailable",
-        )))
+        keyring::Error::PlatformFailure(Box::new(std::io::Error::other("test keyring unavailable")))
     }
 
     fn no_access_error() -> keyring::Error {
@@ -482,10 +489,10 @@ pub(crate) mod keyring_test_support {
             if *FAILURE.lock().unwrap() == TestFailure::SetPlatform {
                 return Err(platform_error());
             }
-            STORE.lock().unwrap().insert(
-                (self.service.clone(), self.user.clone()),
-                secret.to_vec(),
-            );
+            STORE
+                .lock()
+                .unwrap()
+                .insert((self.service.clone(), self.user.clone()), secret.to_vec());
             Ok(())
         }
 
@@ -531,6 +538,7 @@ pub(crate) mod keyring_test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -554,7 +562,10 @@ mod tests {
         let store = load_store(&root).unwrap();
         assert!(store.is_empty());
         let gitignore = root.join(".suzi/.gitignore");
-        assert_eq!(fs::read_to_string(&gitignore).unwrap(), "secrets.local.toml\n");
+        assert_eq!(
+            fs::read_to_string(&gitignore).unwrap(),
+            "secrets.local.toml\n"
+        );
         assert!(list_secret_names(&root).unwrap().is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -563,7 +574,10 @@ mod tests {
     fn store_roundtrip_sorted_and_permissions() {
         let root = temp_root("roundtrip");
         load_store(&root).unwrap();
-        assert_eq!(fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(), "secrets.local.toml\n");
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+            "secrets.local.toml\n"
+        );
         set_secret(&root, "zeta", "value with \"quotes\"\nand newline").unwrap();
         set_secret(&root, "alpha", "one").unwrap();
         assert_eq!(
@@ -572,13 +586,19 @@ mod tests {
         );
         let store = load_store(&root).unwrap();
         assert_eq!(store.get("alpha").unwrap(), "one");
-        assert_eq!(store.get("zeta").unwrap(), "value with \"quotes\"\nand newline");
-        let mode = fs::metadata(root.join(".suzi/secrets.local.toml"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(
+            store.get("zeta").unwrap(),
+            "value with \"quotes\"\nand newline"
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(root.join(".suzi/secrets.local.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert!(!root.join(".suzi/secrets.local.toml.tmp").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -598,17 +618,26 @@ mod tests {
         set_secret(&root, "keep_me", "keep-value").unwrap();
         set_secret(&root, "drop_me", "drop-value").unwrap();
         remove_secret(&root, "drop_me").unwrap();
-        assert_eq!(list_secret_names(&root).unwrap(), vec!["keep_me".to_string()]);
+        assert_eq!(
+            list_secret_names(&root).unwrap(),
+            vec!["keep_me".to_string()]
+        );
         let store = load_store(&root).unwrap();
         assert_eq!(store.get("keep_me").unwrap(), "keep-value");
         assert!(!store.contains_key("drop_me"));
-        assert_eq!(fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(), "secrets.local.toml\n");
-        let mode = fs::metadata(root.join(".suzi/secrets.local.toml"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+            "secrets.local.toml\n"
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(root.join(".suzi/secrets.local.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert!(!root.join(".suzi/secrets.local.toml.tmp").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -621,10 +650,21 @@ mod tests {
         set_secret(&root, "only_one", "only-value").unwrap();
         remove_secret(&root, "only_one").unwrap();
         assert!(list_secret_names(&root).unwrap().is_empty());
-        assert_eq!(fs::metadata(root.join(".suzi/secrets.local.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(root.join(".suzi/secrets.local.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         let content = fs::read_to_string(root.join(".suzi/secrets.local.toml")).unwrap();
         remove_secret(&root, "only_one").unwrap();
-        assert_eq!(fs::read_to_string(root.join(".suzi/secrets.local.toml")).unwrap(), content);
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/secrets.local.toml")).unwrap(),
+            content
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -637,7 +677,10 @@ mod tests {
             assert!(err.contains("invalid secret name"), "{err}");
             assert!(!err.contains("super-secret-value"), "{err}");
         }
-        assert_eq!(list_secret_names(&root).unwrap(), vec!["real_secret".to_string()]);
+        assert_eq!(
+            list_secret_names(&root).unwrap(),
+            vec!["real_secret".to_string()]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -668,7 +711,10 @@ mod tests {
         assert!(!known.contains("store-value"));
         unsafe { env::remove_var(&env_key) };
         let mut known = BTreeSet::new();
-        assert_eq!(resolve_secret("env_prec_token", &store, &mut known).unwrap(), "store-value");
+        assert_eq!(
+            resolve_secret("env_prec_token", &store, &mut known).unwrap(),
+            "store-value"
+        );
         assert!(known.contains("store-value"));
         fs::remove_dir_all(&root).unwrap();
     }
@@ -686,7 +732,11 @@ mod tests {
         assert!(!err.contains("super-secret-value"), "{err}");
         assert!(err.contains("failed to parse"), "{err}");
         assert!(err.contains("line 2, column"), "{err}");
-        fs::write(root.join(STORE_DIR).join(STORE_FILE), "[secrets]\napi = 123456789\n").unwrap();
+        fs::write(
+            root.join(STORE_DIR).join(STORE_FILE),
+            "[secrets]\napi = 123456789\n",
+        )
+        .unwrap();
         let err = load_store(&root).unwrap_err();
         assert!(!err.contains("123456789"), "{err}");
         assert!(err.contains("line 2, column"), "{err}");
@@ -710,8 +760,10 @@ mod tests {
         // SAFETY: unique test env var name, sequential within this test.
         unsafe { env::remove_var("SUZI_SECRET_FILE_SECRET") };
         let store = BTreeMap::from([("file_secret".to_string(), "store-value".to_string())]);
-        let env_file =
-            BTreeMap::from([("SUZI_SECRET_FILE_SECRET".to_string(), "file-value".to_string())]);
+        let env_file = BTreeMap::from([(
+            "SUZI_SECRET_FILE_SECRET".to_string(),
+            "file-value".to_string(),
+        )]);
 
         let mut known = BTreeSet::new();
         let value =
@@ -764,7 +816,10 @@ mod tests {
         keyring_remove_secret(&root, "zeta").unwrap();
         keyring_remove_secret(&root, "zeta").unwrap();
         keyring_remove_secret(&root, "never_set").unwrap();
-        assert_eq!(keyring_list_secret_names(&root).unwrap(), vec!["alpha".to_string()]);
+        assert_eq!(
+            keyring_list_secret_names(&root).unwrap(),
+            vec!["alpha".to_string()]
+        );
         assert!(!root.join(STORE_DIR).exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -785,7 +840,10 @@ mod tests {
             keyring_list_secret_names(&root_a).unwrap(),
             vec!["only_a".to_string(), "shared".to_string()]
         );
-        assert_eq!(keyring_list_secret_names(&root_b).unwrap(), vec!["shared".to_string()]);
+        assert_eq!(
+            keyring_list_secret_names(&root_b).unwrap(),
+            vec!["shared".to_string()]
+        );
         let store = BTreeMap::new();
         let mut known = BTreeSet::new();
         assert_eq!(
@@ -797,8 +855,14 @@ mod tests {
             "value-b"
         );
         keyring_remove_secret(&root_a, "shared").unwrap();
-        assert_eq!(keyring_list_secret_names(&root_a).unwrap(), vec!["only_a".to_string()]);
-        assert_eq!(keyring_list_secret_names(&root_b).unwrap(), vec!["shared".to_string()]);
+        assert_eq!(
+            keyring_list_secret_names(&root_a).unwrap(),
+            vec!["only_a".to_string()]
+        );
+        assert_eq!(
+            keyring_list_secret_names(&root_b).unwrap(),
+            vec!["shared".to_string()]
+        );
         assert_eq!(
             resolve_secret_with_backend("shared", &store, None, Some(&root_b), &mut known).unwrap(),
             "value-b"
@@ -821,8 +885,8 @@ mod tests {
             let err = keyring_remove_secret(&root, bad).unwrap_err();
             assert!(err.contains("invalid secret name"), "{err}");
             let mut known = BTreeSet::new();
-            let err =
-                resolve_secret_with_backend(bad, &store, None, Some(&root), &mut known).unwrap_err();
+            let err = resolve_secret_with_backend(bad, &store, None, Some(&root), &mut known)
+                .unwrap_err();
             assert!(!err.is_config(), "{err}");
             assert!(err.message().contains("invalid secret name"), "{err}");
         }
@@ -837,25 +901,40 @@ mod tests {
         let value = "super-secret-value-931";
         set_failure(TestFailure::BuildPlatform);
         let err = keyring_set_secret(&root, "api", value).unwrap_err();
-        assert!(err.contains("failed to access keyring secret store for project"), "{err}");
+        assert!(
+            err.contains("failed to access keyring secret store for project"),
+            "{err}"
+        );
         assert!(!err.contains(value), "{err}");
         let err = keyring_list_secret_names(&root).unwrap_err();
-        assert!(err.contains("failed to access keyring secret store for project"), "{err}");
+        assert!(
+            err.contains("failed to access keyring secret store for project"),
+            "{err}"
+        );
         let err = keyring_remove_secret(&root, "api").unwrap_err();
-        assert!(err.contains("failed to access keyring secret store for project"), "{err}");
+        assert!(
+            err.contains("failed to access keyring secret store for project"),
+            "{err}"
+        );
         assert!(!err.contains(value), "{err}");
 
         set_failure(TestFailure::None);
         keyring_set_secret(&root, "api", value).unwrap();
         set_failure(TestFailure::SetPlatform);
         let err = keyring_set_secret(&root, "api", "new-secret-value-444").unwrap_err();
-        assert!(err.contains("failed to store secret `api` in keyring"), "{err}");
+        assert!(
+            err.contains("failed to store secret `api` in keyring"),
+            "{err}"
+        );
         assert!(!err.contains("new-secret-value-444"), "{err}");
         assert!(!err.contains(value), "{err}");
 
         set_failure(TestFailure::DeletePlatform);
         let err = keyring_remove_secret(&root, "api").unwrap_err();
-        assert!(err.contains("failed to remove secret `api` from keyring"), "{err}");
+        assert!(
+            err.contains("failed to remove secret `api` from keyring"),
+            "{err}"
+        );
         assert!(!err.contains(value), "{err}");
 
         set_failure(TestFailure::GetNoStorageAccess);
@@ -864,7 +943,11 @@ mod tests {
         let err =
             resolve_secret_with_backend("api", &store, None, Some(&root), &mut known).unwrap_err();
         assert!(err.is_config(), "{err}");
-        assert!(err.message().contains("failed to access keyring secret store for project"), "{err}");
+        assert!(
+            err.message()
+                .contains("failed to access keyring secret store for project"),
+            "{err}"
+        );
         assert!(!err.message().contains(value), "{err}");
 
         set_failure(TestFailure::None);

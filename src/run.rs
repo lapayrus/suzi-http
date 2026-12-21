@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::output::BodyLimit;
-use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, FormPart, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
-use crate::redact::{collect_response_credentials, Redactor};
+use crate::parser::{
+    AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, FormPart,
+    JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
+};
+use crate::redact::{Redactor, collect_response_credentials};
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -257,6 +260,8 @@ pub fn list_path(
 
 pub fn normalize_display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
+    #[cfg(windows)]
+    let s = std::borrow::Cow::Owned(s.replace('\\', "/"));
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
@@ -300,9 +305,7 @@ fn visit_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let path = entry.path();
         if file_type.is_dir() {
             visit_dir(&path, out)?;
-        } else if path.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("http")
-        {
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("http") {
             out.push(path);
         }
     }
@@ -348,12 +351,12 @@ pub fn run_file_groups(
         ));
     }
     let session_name = options.session_override.clone().or(config.session.clone());
-    if let Some(name) = session_name.as_deref() {
-        if !crate::session::is_valid_name(name) {
-            return Err(RunFailure::Config(
-                crate::session::invalid_name_message(name),
-            ));
-        }
+    if let Some(name) = session_name.as_deref()
+        && !crate::session::is_valid_name(name)
+    {
+        return Err(RunFailure::Config(crate::session::invalid_name_message(
+            name,
+        )));
     }
     let live_session = !options.dry_run && options.replay.is_none();
     let client_identity_paths = resolve_client_identity_paths(options, &config)?;
@@ -411,9 +414,8 @@ pub fn run_file_groups(
     // Read and parse all files up front so parse errors abort before any request is sent.
     let mut parsed_files = Vec::with_capacity(files.len());
     for (display, path) in files {
-        let content = fs::read_to_string(&path).map_err(|e| {
-            RunFailure::Config(format!("failed to read `{display}`: {e}"))
-        })?;
+        let content = fs::read_to_string(&path)
+            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
         let base_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -429,7 +431,12 @@ pub fn run_file_groups(
                 selection_matches(request, &options.tags, &options.request_names)
             });
         }
-        if parsed_files.iter().map(|file| file.requests.len()).sum::<usize>() == 0 {
+        if parsed_files
+            .iter()
+            .map(|file| file.requests.len())
+            .sum::<usize>()
+            == 0
+        {
             return Err(RunFailure::Config(format!(
                 "no requests match selection: {}",
                 selection_description(&options.tags, &options.request_names)
@@ -440,10 +447,10 @@ pub fn run_file_groups(
     if options.record.is_some() || options.replay.is_some() {
         validate_fixture_keys(&parsed_files)?;
     }
-    if let Some(dir) = &options.record {
-        if !options.dry_run {
-            ensure_fixture_dir(dir)?;
-        }
+    if let Some(dir) = &options.record
+        && !options.dry_run
+    {
+        ensure_fixture_dir(dir)?;
     }
 
     let file_store = match secret_backend {
@@ -454,19 +461,17 @@ pub fn run_file_groups(
     };
     let empty_store = BTreeMap::new();
     let store = file_store.as_ref().unwrap_or(&empty_store);
-    let keyring_root = (secret_backend == crate::config::SecretBackend::Keyring)
-        .then_some(options.root.as_path());
+    let keyring_root =
+        (secret_backend == crate::config::SecretBackend::Keyring).then_some(options.root.as_path());
     let replay_dir = options.replay.as_deref();
     let loaded_session = match (&session_name, live_session) {
-        (Some(name), true) => Some(
-            crate::session::load(&options.root, name).map_err(RunFailure::Config)?,
-        ),
+        (Some(name), true) => {
+            Some(crate::session::load(&options.root, name).map_err(RunFailure::Config)?)
+        }
         _ => None,
     };
     let cookie_jar = Arc::new(match &loaded_session {
-        Some(state) => {
-            crate::session::SessionCookieJar::from_cookies(state.cookies.clone())
-        }
+        Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
     let mut clients: Option<BTreeMap<u8, reqwest::blocking::Client>> =
@@ -505,10 +510,10 @@ pub fn run_file_groups(
             if !entry.access_token.is_empty() {
                 known_values.insert(entry.access_token.clone());
             }
-            if let Some(refresh_token) = &entry.refresh_token {
-                if !refresh_token.is_empty() {
-                    known_values.insert(refresh_token.clone());
-                }
+            if let Some(refresh_token) = &entry.refresh_token
+                && !refresh_token.is_empty()
+            {
+                known_values.insert(refresh_token.clone());
             }
             let grant = cached_grant_from_session(&entry.grant);
             match &grant {
@@ -526,7 +531,8 @@ pub fn run_file_groups(
                     }
                 }
                 CachedOAuthGrant::Refreshable {
-                    client_secret: None, ..
+                    client_secret: None,
+                    ..
                 } => {}
             }
             token_cache.insert(
@@ -556,8 +562,13 @@ pub fn run_file_groups(
                         Some(root) => vars.with_keyring_root(root),
                         None => vars,
                     };
-                    let resolved =
-                        resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Replay);
+                    let resolved = resolve_request(
+                        request,
+                        &file.base_dir,
+                        &vars,
+                        &mut known_values,
+                        BodyMode::Replay,
+                    );
                     (resolved, vars.fatal_error())
                 };
                 if let Some(message) = fatal {
@@ -602,7 +613,13 @@ pub fn run_file_groups(
                         Some(root) => vars.with_keyring_root(root),
                         None => vars,
                     };
-                    let prepared = match resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Live) {
+                    let prepared = match resolve_request(
+                        request,
+                        &file.base_dir,
+                        &vars,
+                        &mut known_values,
+                        BodyMode::Live,
+                    ) {
                         Ok(mut resolved) => {
                             let oauth_client = clients
                                 .as_ref()
@@ -639,9 +656,10 @@ pub fn run_file_groups(
                     Ok((resolved, oauth)) => {
                         let redirect_limit =
                             request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
-                        let all_clients =
-                            clients.as_mut().expect("clients built for non-dry run");
-                        if !all_clients.contains_key(&redirect_limit) {
+                        let all_clients = clients.as_mut().expect("clients built for non-dry run");
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            all_clients.entry(redirect_limit)
+                        {
                             let client = build_client(
                                 timeout_secs,
                                 &cacerts,
@@ -649,7 +667,7 @@ pub fn run_file_groups(
                                 redirect_limit,
                                 &cookie_jar,
                             )?;
-                            all_clients.insert(redirect_limit, client);
+                            e.insert(client);
                         }
                         let target_client = all_clients
                             .get(&redirect_limit)
@@ -675,27 +693,29 @@ pub fn run_file_groups(
                     Err((err, url)) => (failure_result(&file.path, request, url, err), None),
                 }
             };
-            if options.record.is_some() && !options.dry_run && replay_dir.is_none() {
-                if let Some(response) = &result.response {
-                    let raw = raw_body.as_deref().unwrap_or(response.body.as_bytes());
-                    let needs_base64 = request.directives.download.is_some()
-                        || std::str::from_utf8(raw).is_err();
-                    let (body, body_base64) = if needs_base64 {
-                        (String::new(), Some(STANDARD.encode(raw)))
-                    } else {
-                        (response.body.clone(), None)
-                    };
-                    fixtures.push(Fixture {
-                        file: result.file.clone(),
-                        name: result.name.clone(),
-                        method: result.method.clone(),
-                        url: result.url.clone(),
-                        status: response.status,
-                        headers: response.headers.clone(),
-                        body,
-                        body_base64,
-                    });
-                }
+            if options.record.is_some()
+                && !options.dry_run
+                && replay_dir.is_none()
+                && let Some(response) = &result.response
+            {
+                let raw = raw_body.as_deref().unwrap_or(response.body.as_bytes());
+                let needs_base64 =
+                    request.directives.download.is_some() || std::str::from_utf8(raw).is_err();
+                let (body, body_base64) = if needs_base64 {
+                    (String::new(), Some(STANDARD.encode(raw)))
+                } else {
+                    (response.body.clone(), None)
+                };
+                fixtures.push(Fixture {
+                    file: result.file.clone(),
+                    name: result.name.clone(),
+                    method: result.method.clone(),
+                    url: result.url.clone(),
+                    status: response.status,
+                    headers: response.headers.clone(),
+                    body,
+                    body_base64,
+                });
             }
             let failed = !result.passed();
             results.push(result);
@@ -759,9 +779,9 @@ fn validate_replay_dir(dir: &Path) -> Result<(), RunFailure> {
         Ok(_) => Err(RunFailure::Config(format!(
             "fixture directory is not a directory: `{display}`"
         ))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RunFailure::Config(
-            format!("fixture directory not found: `{display}`"),
-        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RunFailure::Config(format!(
+            "fixture directory not found: `{display}`"
+        ))),
         Err(err) => Err(RunFailure::Config(format!(
             "failed to read fixture directory `{display}`: {err}"
         ))),
@@ -799,9 +819,7 @@ fn sanitize_fixture_part(input: &str) -> String {
             break;
         }
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => {
-                out.push(byte as char)
-            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => out.push(byte as char),
             _ => out.push('_'),
         }
     }
@@ -871,7 +889,7 @@ fn replay_response(
                 request,
                 resolved.url,
                 format!("failed to read fixture `{display}`: {err}"),
-            )
+            );
         }
     };
     let fixture: Fixture = match serde_json::from_str(&content) {
@@ -882,7 +900,7 @@ fn replay_response(
                 request,
                 resolved.url,
                 format!("failed to parse fixture `{display}`: {err}"),
-            )
+            );
         }
     };
     if fixture.file != file.path || fixture.name != request.name {
@@ -904,10 +922,8 @@ fn replay_response(
                     &file.path,
                     request,
                     resolved.url,
-                    format!(
-                        "failed to parse fixture `{display}`: invalid body_base64: {err}"
-                    ),
-                )
+                    format!("failed to parse fixture `{display}`: invalid body_base64: {err}"),
+                );
             }
         },
         None => fixture.body.as_bytes().to_vec(),
@@ -927,10 +943,14 @@ fn replay_response(
         captures,
         known_values,
     );
-    let download = request.directives.download.as_deref().map(|path| DownloadResult {
-        path: normalize_display_path(Path::new(path)),
-        bytes: raw_body.len(),
-    });
+    let download = request
+        .directives
+        .download
+        .as_deref()
+        .map(|path| DownloadResult {
+            path: normalize_display_path(Path::new(path)),
+            bytes: raw_body.len(),
+        });
     let body = if download.is_some() {
         String::new()
     } else {
@@ -963,9 +983,7 @@ fn load_cacerts(path: &Path) -> Result<Vec<reqwest::Certificate>, RunFailure> {
         ))
     })?;
     let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
-        RunFailure::Config(format!(
-            "invalid CA certificate bundle `{display}`: {e}"
-        ))
+        RunFailure::Config(format!("invalid CA certificate bundle `{display}`: {e}"))
     })?;
     if certs.is_empty() {
         return Err(RunFailure::Config(format!(
@@ -1037,9 +1055,7 @@ fn load_client_identity(cert_path: &Path, key_path: &Path) -> Result<ClientIdent
         )));
     }
     let certs = reqwest::Certificate::from_pem_bundle(&cert_pem).map_err(|e| {
-        RunFailure::Config(format!(
-            "invalid client certificate `{cert_display}`: {e}"
-        ))
+        RunFailure::Config(format!("invalid client certificate `{cert_display}`: {e}"))
     })?;
     if certs.is_empty() {
         return Err(RunFailure::Config(format!(
@@ -1170,7 +1186,9 @@ fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Ve
     let target = fs::canonicalize(&joined)
         .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
     if !target.starts_with(&base) {
-        return Err(format!("{label} `{relative}` escapes the request directory"));
+        return Err(format!(
+            "{label} `{relative}` escapes the request directory"
+        ));
     }
     let metadata = fs::metadata(&target)
         .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
@@ -1201,7 +1219,10 @@ fn sanitize_form_filename(path: &str) -> String {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn generate_boundary(parts: &[ResolvedFormPart]) -> Result<String, String> {
@@ -1385,10 +1406,7 @@ fn resolve_request(
                             lines.push(format!("@form-field {name}={value}"));
                         }
                         ResolvedFormPart::File {
-                            name,
-                            path,
-                            bytes,
-                            ..
+                            name, path, bytes, ..
                         } => {
                             let size = bytes.as_ref().map_or(0, Vec::len);
                             lines.push(format!("@form-file {name}={path} ({size} bytes)"));
@@ -1422,8 +1440,12 @@ fn resolve_request(
         let variables = match &request.directives.graphql_variables {
             Some(raw) => {
                 let resolved = vars.resolve(raw, known).map_err(|err| (err, url.clone()))?;
-                let value: Value = serde_json::from_str(&resolved)
-                    .map_err(|err| (format!("invalid @graphql-variables JSON: {err}"), url.clone()))?;
+                let value: Value = serde_json::from_str(&resolved).map_err(|err| {
+                    (
+                        format!("invalid @graphql-variables JSON: {err}"),
+                        url.clone(),
+                    )
+                })?;
                 if !value.is_object() {
                     return Err(("@graphql-variables must be a JSON object".to_string(), url));
                 }
@@ -1494,9 +1516,7 @@ enum CachedOAuthGrant {
     },
 }
 
-fn cached_grant_from_session(
-    grant: &crate::session::SessionOAuthGrant,
-) -> CachedOAuthGrant {
+fn cached_grant_from_session(grant: &crate::session::SessionOAuthGrant) -> CachedOAuthGrant {
     match grant {
         crate::session::SessionOAuthGrant::ClientCredentials {
             client_id,
@@ -1519,9 +1539,7 @@ fn cached_grant_from_session(
     }
 }
 
-fn session_grant_from_cached(
-    grant: &CachedOAuthGrant,
-) -> crate::session::SessionOAuthGrant {
+fn session_grant_from_cached(grant: &CachedOAuthGrant) -> crate::session::SessionOAuthGrant {
     match grant {
         CachedOAuthGrant::ClientCredentials {
             client_id,
@@ -1580,6 +1598,7 @@ impl CachedOAuthToken {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_oauth(
     oauth: &OAuthDirective,
     resolved: &mut ResolvedRequest,
@@ -1656,7 +1675,7 @@ fn acquire_browser_oauth_token(
     let client_id = vars.resolve(client_id, known_values)?;
     let client_secret = resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
     let scope = resolve_oauth_optional(scope, vars, known_values)?;
-    let token_url = validate_oauth_url(&token_url, "token")?;
+    let token_url = validate_oauth_url(token_url, "token")?;
     let mut authorize_url = validate_oauth_url(&authorize_url_raw, "authorization")?;
 
     let code_verifier = generate_oauth_random(32)?;
@@ -1691,11 +1710,7 @@ fn acquire_browser_oauth_token(
         open_browser(&authorization_url);
     }
 
-    let code = wait_for_oauth_callback(
-        listener,
-        &state,
-        Duration::from_secs(login_timeout_secs),
-    )?;
+    let code = wait_for_oauth_callback(listener, &state, Duration::from_secs(login_timeout_secs))?;
     known_values.insert(code.clone());
 
     let grant = OAuthGrant::AuthorizationCode {
@@ -1858,9 +1873,7 @@ fn read_callback_request(stream: &mut TcpStream) -> Option<(String, String)> {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|window| window == b"\r\n\r\n")
-                    || buf.ends_with(b"\n\n")
-                {
+                if buf.windows(4).any(|window| window == b"\r\n\r\n") || buf.ends_with(b"\n\n") {
                     break;
                 }
                 if buf.len() > 16 * 1024 {
@@ -2008,17 +2021,14 @@ fn cached_oauth_grant(grant: &OAuthGrant) -> Result<CachedOAuthGrant, String> {
     }
 }
 
-fn register_oauth_token_values(
-    response: &OAuthTokenResponse,
-    known_values: &mut BTreeSet<String>,
-) {
+fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut BTreeSet<String>) {
     if !response.access_token.is_empty() {
         known_values.insert(response.access_token.clone());
     }
-    if let Some(refresh_token) = &response.refresh_token {
-        if !refresh_token.is_empty() {
-            known_values.insert(refresh_token.clone());
-        }
+    if let Some(refresh_token) = &response.refresh_token
+        && !refresh_token.is_empty()
+    {
+        known_values.insert(refresh_token.clone());
     }
 }
 
@@ -2119,13 +2129,7 @@ fn acquire_cached_oauth_token(
         if !entry.can_refresh() {
             return Err("OAuth token expired and cannot be refreshed".to_string());
         }
-        let token = refresh_cached_oauth_token(
-            &key,
-            client,
-            timeout,
-            token_cache,
-            known_values,
-        )?;
+        let token = refresh_cached_oauth_token(&key, client, timeout, token_cache, known_values)?;
         return Ok((token, key));
     }
     let cached_grant = cached_oauth_grant(grant)?;
@@ -2314,7 +2318,9 @@ fn oauth_form_body(grant: &OAuthGrant) -> String {
                 push("scope", scope);
             }
         }
-        OAuthGrant::Browser { .. } => unreachable!("browser grant is converted before form encoding"),
+        OAuthGrant::Browser { .. } => {
+            unreachable!("browser grant is converted before form encoding")
+        }
     }
     body
 }
@@ -2410,12 +2416,7 @@ fn form_encode(input: &str) -> String {
     out
 }
 
-fn failure_result(
-    file: &str,
-    request: &Request,
-    url: String,
-    error: String,
-) -> RequestResult {
+fn failure_result(file: &str, request: &Request, url: String, error: String) -> RequestResult {
     RequestResult {
         file: file.to_string(),
         name: request.name.clone(),
@@ -2544,10 +2545,7 @@ fn send_target_request(
         let bytes = match response.bytes() {
             Ok(bytes) => bytes.to_vec(),
             Err(err) => {
-                last_error = Some((
-                    Some(status),
-                    format!("failed to read response body: {err}"),
-                ));
+                last_error = Some((Some(status), format!("failed to read response body: {err}")));
                 continue;
             }
         };
@@ -2579,12 +2577,11 @@ fn set_authorization_header(resolved: &mut ResolvedRequest, token: &str) {
     {
         *existing = value;
     } else {
-        resolved
-            .headers
-            .push(("Authorization".to_string(), value));
+        resolved.headers.push(("Authorization".to_string(), value));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_live_resolved(
     file: &crate::parser::RequestFile,
     request: &Request,
@@ -2636,30 +2633,28 @@ fn run_live_resolved(
             }
         };
 
-        if response.status == 401 && !retried_after_401 {
-            if let Some(session) = oauth.as_ref() {
-                let can_refresh = token_cache
-                    .get(&session.cache_key)
-                    .is_some_and(CachedOAuthToken::can_refresh);
-                if can_refresh {
-                    retried_after_401 = true;
-                    match refresh_cached_oauth_token(
-                        &session.cache_key,
-                        oauth_client,
-                        request_timeout,
-                        token_cache,
-                        known_values,
-                    ) {
-                        Ok(token) => {
-                            set_authorization_header(&mut resolved, &token);
-                            continue;
-                        }
-                        Err(err) => {
-                            return (
-                                failure_result(&file.path, request, resolved.url, err),
-                                None,
-                            );
-                        }
+        if response.status == 401
+            && !retried_after_401
+            && let Some(session) = oauth.as_ref()
+        {
+            let can_refresh = token_cache
+                .get(&session.cache_key)
+                .is_some_and(CachedOAuthToken::can_refresh);
+            if can_refresh {
+                retried_after_401 = true;
+                match refresh_cached_oauth_token(
+                    &session.cache_key,
+                    oauth_client,
+                    request_timeout,
+                    token_cache,
+                    known_values,
+                ) {
+                    Ok(token) => {
+                        set_authorization_header(&mut resolved, &token);
+                        continue;
+                    }
+                    Err(err) => {
+                        return (failure_result(&file.path, request, resolved.url, err), None);
                     }
                 }
             }
@@ -2732,17 +2727,15 @@ fn save_download(root: &Path, raw_path: &str, bytes: &[u8]) -> Result<(), String
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    fs::create_dir_all(&parent).map_err(|err| {
-        format!("failed to create directory for download `{display}`: {err}")
-    })?;
+    fs::create_dir_all(&parent)
+        .map_err(|err| format!("failed to create directory for download `{display}`: {err}"))?;
     let file_name = destination
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("download");
     let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|err| {
-        format!("failed to name temporary file for download `{display}`: {err}")
-    })?;
+    getrandom::fill(&mut random)
+        .map_err(|err| format!("failed to name temporary file for download `{display}`: {err}"))?;
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let temp = parent.join(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
     let write_result = (|| -> std::io::Result<()> {
@@ -2829,9 +2822,7 @@ pub fn evaluate_assertions(
     duration_ms: u64,
     assertions: &[Assertion],
 ) -> Vec<AssertionResult> {
-    let match_actual = |passed: bool| {
-        if passed { "match" } else { "no match" }.to_string()
-    };
+    let match_actual = |passed: bool| if passed { "match" } else { "no match" }.to_string();
     assertions
         .iter()
         .map(|assertion| {
@@ -2948,9 +2939,10 @@ fn evaluate_capture(
     match &capture.source {
         CaptureSource::Status => Ok(status.to_string()),
         CaptureSource::BodyRegex(regex) => {
-            let caps = regex.regex().captures(body).ok_or_else(|| {
-                format!("body regex `{}` matched nothing", regex.pattern())
-            })?;
+            let caps = regex
+                .regex()
+                .captures(body)
+                .ok_or_else(|| format!("body regex `{}` matched nothing", regex.pattern()))?;
             if regex.regex().captures_len() > 1 {
                 caps.get(1).map(|m| m.as_str().to_string()).ok_or_else(|| {
                     format!(
@@ -3055,6 +3047,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn collect_dedupes_symlink_aliases_by_canonical_path() {
         use std::os::unix::fs::symlink;
 
@@ -3136,7 +3129,12 @@ GET https://x/x
         .unwrap();
         let results = evaluate_assertions(200, "", Some(&json), &BTreeMap::new(), 0, &d.assertions);
         let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
-        assert_eq!(checks, vec![true, true, true, false, true, true, true, true, false, false]);
+        assert_eq!(
+            checks,
+            vec![
+                true, true, true, false, true, true, true, true, false, false
+            ]
+        );
         assert_eq!(results[0].actual, "u1");
         assert_eq!(results[2].actual, "u1");
         assert_eq!(results[4].actual, "5");
@@ -3206,16 +3204,15 @@ GET https://x/x
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let (assertions, err) =
-            evaluate_response(
-                200,
-                r#"{"token":"abc"}"#,
-                &BTreeMap::new(),
-                0,
-                d,
-                &mut captures,
-                &mut known,
-            );
+        let (assertions, err) = evaluate_response(
+            200,
+            r#"{"token":"abc"}"#,
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
         assert!(!assertions[0].passed);
         assert_eq!(err, None);
         assert_eq!(captures.get("token").unwrap(), "abc");
@@ -3233,16 +3230,15 @@ GET https://x/x
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let (_, err) =
-            evaluate_response(
-                200,
-                r#"{"a":"one","b":"two"}"#,
-                &BTreeMap::new(),
-                0,
-                d,
-                &mut captures,
-                &mut known,
-            );
+        let (_, err) = evaluate_response(
+            200,
+            r#"{"a":"one","b":"two"}"#,
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
         let err = err.unwrap();
         assert!(err.contains("capture `second` failed"));
         assert!(err.contains("matched nothing"));
@@ -3253,8 +3249,15 @@ GET https://x/x
         // Non-JSON body fails capture too.
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let (_, err) =
-            evaluate_response(200, "not json", &BTreeMap::new(), 0, d, &mut captures, &mut known);
+        let (_, err) = evaluate_response(
+            200,
+            "not json",
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
         assert!(err.unwrap().contains("response body is not JSON"));
     }
 
@@ -3285,7 +3288,14 @@ GET https://x/x
             ("X-Dup".to_string(), "one".to_string()),
             ("x-dup".to_string(), "two".to_string()),
         ]);
-        let results = evaluate_assertions(200, "", None, &duplicate_keys, 0, &[d.assertions[0].clone()]);
+        let results = evaluate_assertions(
+            200,
+            "",
+            None,
+            &duplicate_keys,
+            0,
+            &[d.assertions[0].clone()],
+        );
         assert!(results[0].passed);
         assert_eq!(results[0].actual, "one, two");
     }
@@ -3365,15 +3375,8 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let body = "other=SECRET_BODY_1234";
-        let (_, err) = evaluate_response(
-            200,
-            body,
-            &BTreeMap::new(),
-            0,
-            d,
-            &mut captures,
-            &mut known,
-        );
+        let (_, err) =
+            evaluate_response(200, body, &BTreeMap::new(), 0, d, &mut captures, &mut known);
         let err = err.unwrap();
         assert!(err.contains("capture `second` failed"), "{err}");
         assert!(err.contains("matched nothing"), "{err}");
@@ -3393,15 +3396,8 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let body = "line=SECRET_BODY_5678";
-        let (_, err) = evaluate_response(
-            200,
-            body,
-            &BTreeMap::new(),
-            0,
-            d,
-            &mut captures,
-            &mut known,
-        );
+        let (_, err) =
+            evaluate_response(200, body, &BTreeMap::new(), 0, d, &mut captures, &mut known);
         let err = err.unwrap();
         assert!(err.contains("capture `second` failed"), "{err}");
         assert!(err.contains("capture group 1 did not participate"), "{err}");
@@ -3428,17 +3424,16 @@ GET https://x/x
 "#;
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
-        let json: Value =
-            serde_json::from_str(r#"{"data":[{"id":"u1"}]}"#).unwrap();
+        let json: Value = serde_json::from_str(r#"{"data":[{"id":"u1"}]}"#).unwrap();
         let body = r#"{"data":[{"id":"u1"}]}"#;
-        let headers = BTreeMap::from([
-            ("x-dup".to_string(), "one, two".to_string()),
-        ]);
+        let headers = BTreeMap::from([("x-dup".to_string(), "one, two".to_string())]);
         let results = evaluate_assertions(200, body, Some(&json), &headers, 0, &d.assertions);
         let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
         assert_eq!(
             checks,
-            vec![true, false, true, false, true, false, false, true, false, false]
+            vec![
+                true, false, true, false, true, false, false, true, false, false
+            ]
         );
         for index in [0, 2, 4, 7] {
             assert_eq!(results[index].actual, "match", "assertion {index}");
@@ -3472,8 +3467,7 @@ GET https://x/x
 ";
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
-        let json: Value =
-            serde_json::from_str(r#"{"n":5,"b":true,"arr":[1,2]}"#).unwrap();
+        let json: Value = serde_json::from_str(r#"{"n":5,"b":true,"arr":[1,2]}"#).unwrap();
         let results = evaluate_assertions(200, "", Some(&json), &BTreeMap::new(), 0, &d.assertions);
         assert!(results[0].passed);
         assert!(results[1].passed);
@@ -3499,15 +3493,25 @@ GET https://x/x
         let d = &file.requests[0].directives;
         let results = evaluate_assertions(200, "", None, &BTreeMap::new(), 42, &d.assertions);
         let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
-        assert_eq!(checks, vec![true, false, true, false, true, false, true, false]);
+        assert_eq!(
+            checks,
+            vec![true, false, true, false, true, false, true, false]
+        );
         assert!(results.iter().all(|r| r.actual == "42ms"));
 
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let (results, err) =
-            evaluate_response(200, "ok", &BTreeMap::new(), 42, d, &mut captures, &mut known);
+        let (results, err) = evaluate_response(
+            200,
+            "ok",
+            &BTreeMap::new(),
+            42,
+            d,
+            &mut captures,
+            &mut known,
+        );
         assert_eq!(err, None);
-        assert_eq!(results[2].passed, true);
+        assert!(results[2].passed);
         assert_eq!(results[2].actual, "42ms");
     }
 
@@ -3530,10 +3534,7 @@ GET https://x/x
 
     #[test]
     fn oauth_form_encode_escapes_reserved_bytes() {
-        assert_eq!(
-            form_encode("a b&c=d/%+~-._"),
-            "a+b%26c%3Dd%2F%25%2B~-._"
-        );
+        assert_eq!(form_encode("a b&c=d/%+~-._"), "a+b%26c%3Dd%2F%25%2B~-._");
     }
 
     #[test]
@@ -3629,10 +3630,8 @@ GET https://x/x
     fn keyring_backend_is_lazy_and_unavailable_is_a_config_error() {
         use crate::secrets::keyring_test_support::{self, TestFailure};
         let _guard = keyring_test_support::install();
-        let root = std::env::temp_dir().join(format!(
-            "suzi-run-keyring-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("suzi-run-keyring-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("suzi.toml"), "[secrets]\nbackend = \"keyring\"\n").unwrap();
@@ -3681,7 +3680,10 @@ GET https://x/x
         let out = run_path(&root.join("missing.http"), &options).unwrap();
         assert_eq!(out.summary.failed, 1);
         let err = out.results[0].error.as_deref().unwrap();
-        assert!(err.contains("missing secret `keyring_absent_name`"), "{err}");
+        assert!(
+            err.contains("missing secret `keyring_absent_name`"),
+            "{err}"
+        );
 
         // Unavailable keyring surfaces as a config error with a redacted message.
         keyring_test_support::set_failure(TestFailure::BuildPlatform);

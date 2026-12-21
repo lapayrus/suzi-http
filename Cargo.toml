@@ -1,6 +1,6 @@
 [package]
 name = "suzi-http"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 description = "Single-binary HTTP client for .http files with secret redaction, agent skill, and MCP server"
 license = "MIT"

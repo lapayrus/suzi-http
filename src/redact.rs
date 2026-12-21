@@ -31,7 +31,10 @@ impl Redactor {
             unique.insert(URL_SAFE_NO_PAD.encode(bytes));
             unique.insert(value);
         }
-        let matchers = unique.iter().map(|value| ValueMatcher::new(value)).collect();
+        let matchers = unique
+            .iter()
+            .map(|value| ValueMatcher::new(value))
+            .collect();
         Self { matchers }
     }
 
@@ -51,10 +54,10 @@ impl Redactor {
             let rest = &input[pos..];
             let mut matched = 0;
             for (index, matcher) in self.matchers.iter().enumerate() {
-                if let Some(anchor) = &anchors[index] {
-                    if !anchor.may_match(pos) {
-                        continue;
-                    }
+                if let Some(anchor) = &anchors[index]
+                    && !anchor.may_match(pos)
+                {
+                    continue;
                 }
                 matched = matched.max(matcher.match_at(rest));
             }
@@ -187,8 +190,8 @@ impl ValueMatcher {
             let mut next_end = 0usize;
 
             if popcount <= SPARSE_POPCOUNT {
-                for word_index in cur_start..=cur_end {
-                    let mut word = cur[word_index];
+                for (word_index, slot) in cur.iter().enumerate().take(cur_end + 1).skip(cur_start) {
+                    let mut word = *slot;
                     while word != 0 {
                         let bit = word.trailing_zeros() as usize;
                         word &= word - 1;
@@ -307,12 +310,7 @@ fn tail_mask(limit: usize) -> u64 {
     }
 }
 
-fn build_masks(
-    bytes: &[u8],
-    ch: char,
-    max_len: usize,
-    words: usize,
-) -> Vec<(usize, Vec<u64>)> {
+fn build_masks(bytes: &[u8], ch: char, max_len: usize, words: usize) -> Vec<(usize, Vec<u64>)> {
     let mut by_len: Vec<(usize, Vec<u64>)> = Vec::new();
     for pos in 0..=max_len {
         for len in matching_lengths(bytes, pos, ch) {
@@ -408,11 +406,12 @@ fn add_encodings(
         lengths[*count] = 3 * raw.len();
         *count += 1;
     }
-    if let Some(code) = short_escape_byte(ch) {
-        if bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&code) {
-            lengths[*count] = 2;
-            *count += 1;
-        }
+    if let Some(code) = short_escape_byte(ch)
+        && bytes.get(pos) == Some(&b'\\')
+        && bytes.get(pos + 1) == Some(&code)
+    {
+        lengths[*count] = 2;
+        *count += 1;
     }
     let mut unit_buf = [0u16; 2];
     let units = ch.encode_utf16(&mut unit_buf);
@@ -449,9 +448,8 @@ const SENSITIVE_KEYS: &[&str] = &[
     "token",
 ];
 
-static BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})").unwrap()
-});
+static BEARER_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})").unwrap());
 static GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b").unwrap()
 });
@@ -514,10 +512,10 @@ fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) {
     }
     scan_existing_body_patterns(body, known);
     let trimmed = body.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
-            scan_json_value(&value, known);
-        }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(value) = serde_json::from_str::<Value>(body)
+    {
+        scan_json_value(&value, known);
     }
 }
 
@@ -532,12 +530,7 @@ fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool
             }
         }
     }
-    for regex in [
-        &*GITHUB_TOKEN,
-        &*AWS_ACCESS_KEY,
-        &*SLACK_TOKEN,
-        &*JWT_TOKEN,
-    ] {
+    for regex in [&*GITHUB_TOKEN, &*AWS_ACCESS_KEY, &*SLACK_TOKEN, &*JWT_TOKEN] {
         for found in regex.find_iter(text) {
             known.insert(found.as_str().to_string());
             matched = true;
@@ -549,10 +542,11 @@ fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool
             if insert_generic_secret(raw, known) {
                 matched = true;
             }
-            if let Some(decoded) = percent_decode(raw) {
-                if decoded != raw && insert_generic_secret(&decoded, known) {
-                    matched = true;
-                }
+            if let Some(decoded) = percent_decode(raw)
+                && decoded != raw
+                && insert_generic_secret(&decoded, known)
+            {
+                matched = true;
             }
         }
     }
@@ -563,10 +557,10 @@ fn scan_json_value(value: &Value, known: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
             for (key, nested) in map {
-                if is_sensitive_key(key) {
-                    if let Value::String(text) = nested {
-                        insert_generic_secret(text, known);
-                    }
+                if is_sensitive_key(key)
+                    && let Value::String(text) = nested
+                {
+                    insert_generic_secret(text, known);
                 }
                 scan_json_value(nested, known);
             }
@@ -586,10 +580,10 @@ fn scan_json_sensitive(value: &Value, known: &mut BTreeSet<String>) -> bool {
         Value::Object(map) => {
             let mut matched = false;
             for (key, nested) in map {
-                if is_sensitive_key(key) {
-                    if let Value::String(text) = nested {
-                        matched |= insert_generic_secret(text, known);
-                    }
+                if is_sensitive_key(key)
+                    && let Value::String(text) = nested
+                {
+                    matched |= insert_generic_secret(text, known);
                 }
                 matched |= scan_json_sensitive(nested, known);
             }
@@ -675,10 +669,10 @@ fn scan_base64_candidate(candidate: &str, known: &mut BTreeSet<String>) {
     };
     let mut matched = scan_existing_body_patterns(&decoded, known);
     let trimmed = decoded.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(value) = serde_json::from_str::<Value>(&decoded) {
-            matched |= scan_json_sensitive(&value, known);
-        }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(value) = serde_json::from_str::<Value>(&decoded)
+    {
+        matched |= scan_json_sensitive(&value, known);
     }
     if matched {
         known.insert(candidate.to_string());
@@ -874,10 +868,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             redactor.redact("{\"access_token\":\"tok%20%22with%22%20spaces\"}"),
             "{\"access_token\":\"***\"}"
         );
-        assert_eq!(
-            redactor.redact(&json_body),
-            "{\"access_token\":\"***\"}"
-        );
+        assert_eq!(redactor.redact(&json_body), "{\"access_token\":\"***\"}");
     }
 
     #[test]
@@ -889,7 +880,10 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             "supersecret".to_string(),
         ]);
         assert_eq!(r.redact("tok123 and tok"), "*** and ***");
-        assert_eq!(r.redact("Bearer supersecret and tok123"), "Bearer *** and ***");
+        assert_eq!(
+            r.redact("Bearer supersecret and tok123"),
+            "Bearer *** and ***"
+        );
         assert_eq!(r.redact("plain"), "plain");
         let empty = Redactor::new(vec![String::new()]);
         assert_eq!(empty.redact("anything"), "anything");
@@ -899,7 +893,10 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     fn redacts_in_url_header_body_error_strings() {
         let r = Redactor::new(vec!["s3cr3t".to_string(), "cap_val".to_string()]);
         assert_eq!(r.redact("https://x/?token=s3cr3t"), "https://x/?token=***");
-        assert_eq!(r.redact("Authorization: Bearer s3cr3t"), "Authorization: Bearer ***");
+        assert_eq!(
+            r.redact("Authorization: Bearer s3cr3t"),
+            "Authorization: Bearer ***"
+        );
         assert_eq!(r.redact("{\"v\":\"cap_val\"}"), "{\"v\":\"***\"}");
         assert_eq!(r.redact("error: cap_val failed"), "error: *** failed");
     }
@@ -910,13 +907,25 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let r = Redactor::new(vec![secret.to_string()]);
         assert_eq!(r.redact("?t=pa%20ss%22q\\w"), "?t=***");
         assert_eq!(r.redact("?t=pa+ss"), "?t=pa+ss");
-        assert_eq!(r.redact("{\"seen\":\"pa ss\\\"q\\\\w\"}"), "{\"seen\":\"***\"}");
-        assert_eq!(r.redact("{\"seen\":\"pa%20ss%22q\\w\"}"), "{\"seen\":\"***\"}");
+        assert_eq!(
+            r.redact("{\"seen\":\"pa ss\\\"q\\\\w\"}"),
+            "{\"seen\":\"***\"}"
+        );
+        assert_eq!(
+            r.redact("{\"seen\":\"pa%20ss%22q\\w\"}"),
+            "{\"seen\":\"***\"}"
+        );
         assert_eq!(r.redact("https://x/pa%20ss%22q%5Cw"), "https://x/***");
         assert_eq!(r.redact("https://x/p/pa%20ss%22q/w"), "https://x/p/***");
         let apostrophe = Redactor::new(vec!["pass word's".to_string()]);
-        assert_eq!(apostrophe.redact("https://x/p/pass%20word's"), "https://x/p/***");
-        assert_eq!(apostrophe.redact("https://x/?q=pass%20word%27s"), "https://x/?q=***");
+        assert_eq!(
+            apostrophe.redact("https://x/p/pass%20word's"),
+            "https://x/p/***"
+        );
+        assert_eq!(
+            apostrophe.redact("https://x/?q=pass%20word%27s"),
+            "https://x/?q=***"
+        );
     }
 
     #[test]
@@ -948,7 +957,10 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             "a=b&c".to_string(),
             "pa ss@!w".to_string(),
         ]);
-        assert_eq!(r.redact("{\"x\":\"pa ss\\u0022q\\\\w\"}"), "{\"x\":\"***\"}");
+        assert_eq!(
+            r.redact("{\"x\":\"pa ss\\u0022q\\\\w\"}"),
+            "{\"x\":\"***\"}"
+        );
         assert_eq!(r.redact("{\"x\":\"a\\u0060b\"}"), "{\"x\":\"***\"}");
         assert_eq!(r.redact("{\"x\":\"a=b\\u0027c\"}"), "{\"x\":\"***\"}");
         assert_eq!(r.redact("{\"x\":\"a=b\\u003cc\"}"), "{\"x\":\"***\"}");
@@ -1003,7 +1015,10 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let output = r.redact(&input);
         let elapsed = started.elapsed();
         assert_eq!(output, "{\"v\":\"***\"}");
-        assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "redaction took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1017,7 +1032,10 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let output = r.redact(&body);
         let elapsed = started.elapsed();
         assert_eq!(output, body);
-        assert!(elapsed < Duration::from_secs(5), "redaction took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "redaction took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1200,9 +1218,8 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let json_b64 = "eyJ0b2tlbiI6InNlY3JldD9hPmJjP3g+In0=";
         let form_b64 = "dG9rZW49c2VjcmV0P2E/YmM/eA==";
         let bearer_b64 = "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8=";
-        let body = format!(
-            r#"{{"a":"{opaque}","b":"{json_b64}","c":"{form_b64}","d":"{bearer_b64}"}}"#
-        );
+        let body =
+            format!(r#"{{"a":"{opaque}","b":"{json_b64}","c":"{form_b64}","d":"{bearer_b64}"}}"#);
         let mut known = BTreeSet::new();
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         assert!(known.contains(opaque), "{known:?}");
@@ -1211,10 +1228,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert!(known.contains("abc~def~ghi~jkl~mno"), "{known:?}");
 
         let redactor = Redactor::new(known);
-        assert_eq!(
-            redactor.redact(&format!("raw {opaque}")),
-            "raw ***"
-        );
+        assert_eq!(redactor.redact(&format!("raw {opaque}")), "raw ***");
         assert_eq!(
             redactor.redact("Zx9Kq2Lm7Rt4Vw8Yb3Nc%2B6Hd1Pf5%2Fg0"),
             "***"
@@ -1291,11 +1305,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     fn response_scanner_only_checks_entropy_inside_valid_json_bodies() {
         let token = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
         let mut known = BTreeSet::new();
-        collect_response_credentials(
-            &format!("not json {token}"),
-            &BTreeMap::new(),
-            &mut known,
-        );
+        collect_response_credentials(&format!("not json {token}"), &BTreeMap::new(), &mut known);
         assert!(!known.contains(token), "unexpected redactions: {known:?}");
         assert!(known.is_empty(), "unexpected redactions: {known:?}");
 

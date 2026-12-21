@@ -2,17 +2,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{symlink, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use regex::Regex;
@@ -30,10 +31,7 @@ struct TestDir {
 impl TestDir {
     fn new(label: &str) -> Self {
         let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "suzi-it-{}-{label}-{n}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("suzi-it-{}-{label}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -491,19 +489,19 @@ fn compressed_response(encoding: &str, body: &'static [u8]) -> Response {
 
 // Plain body: {"compressed":"ok","data":[{"id":"u1"}]}
 const GZIP_BODY: &[u8] = &[
-    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 207, 45, 40, 74, 45, 46, 78, 77,
-    81, 178, 82, 202, 207, 86, 210, 81, 74, 73, 44, 73, 84, 178, 138, 174, 86, 202, 4, 9,
-    149, 26, 42, 213, 198, 214, 2, 0, 155, 216, 169, 248, 40, 0, 0, 0,
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 207, 45, 40, 74, 45, 46, 78, 77, 81, 178,
+    82, 202, 207, 86, 210, 81, 74, 73, 44, 73, 84, 178, 138, 174, 86, 202, 4, 9, 149, 26, 42, 213,
+    198, 214, 2, 0, 155, 216, 169, 248, 40, 0, 0, 0,
 ];
 const DEFLATE_BODY: &[u8] = &[
-    120, 156, 171, 86, 74, 206, 207, 45, 40, 74, 45, 46, 78, 77, 81, 178, 82, 202, 207, 86,
-    210, 81, 74, 73, 44, 73, 84, 178, 138, 174, 86, 202, 4, 9, 149, 26, 42, 213, 198, 214,
-    2, 0, 20, 158, 12, 243,
+    120, 156, 171, 86, 74, 206, 207, 45, 40, 74, 45, 46, 78, 77, 81, 178, 82, 202, 207, 86, 210,
+    81, 74, 73, 44, 73, 84, 178, 138, 174, 86, 202, 4, 9, 149, 26, 42, 213, 198, 214, 2, 0, 20,
+    158, 12, 243,
 ];
 const BROTLI_BODY: &[u8] = &[
-    143, 19, 128, 123, 34, 99, 111, 109, 112, 114, 101, 115, 115, 101, 100, 34, 58, 34,
-    111, 107, 34, 44, 34, 100, 97, 116, 97, 34, 58, 91, 123, 34, 105, 100, 34, 58, 34,
-    117, 49, 34, 125, 93, 125, 3,
+    143, 19, 128, 123, 34, 99, 111, 109, 112, 114, 101, 115, 115, 101, 100, 34, 58, 34, 111, 107,
+    34, 44, 34, 100, 97, 116, 97, 34, 58, 91, 123, 34, 105, 100, 34, 58, 34, 117, 49, 34, 125, 93,
+    125, 3,
 ];
 
 fn http_get(addr: &str, path: &str) -> (u16, BTreeMap<String, String>, String) {
@@ -515,8 +513,12 @@ fn http_get(addr: &str, path: &str) -> (u16, BTreeMap<String, String>, String) {
 
 fn http_call(addr: &str, request: &str) -> (u16, BTreeMap<String, String>, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
@@ -583,8 +585,14 @@ impl UiChild {
             .env_remove("SUZI_IT_ENV_PLAIN")
             .env_remove("SUZI_IT_ENV_PREC");
         for key in [
-            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
-            "ALL_PROXY", "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "ALL_PROXY",
+            "all_proxy",
         ] {
             cmd.env_remove(key);
         }
@@ -697,7 +705,10 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         assert!(html.contains(needle), "HTML missing `{needle}`: {html}");
     }
     for forbidden in ["http://", "https://", "<link", "<script src", "src="] {
-        assert!(!html.contains(forbidden), "HTML contains external `{forbidden}`");
+        assert!(
+            !html.contains(forbidden),
+            "HTML contains external `{forbidden}`"
+        );
     }
 
     let (status, headers, body) = http_get(&addr, "/api/requests");
@@ -721,7 +732,10 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
     assert!(!body.contains(secret));
     let (status, _, override_body) = http_get(&addr, "/api/requests?path=/etc");
     assert_eq!(status, 200);
-    assert_eq!(override_body, body, "query must not override configured path");
+    assert_eq!(
+        override_body, body,
+        "query must not override configured path"
+    );
 
     let hits_before = server.request_count();
     let (status, headers, body) = http_post(&addr, "/api/run", r#"{"dry_run":true}"#);
@@ -743,14 +757,19 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         format!("{base}/login?t=***&q=alice")
     );
     assert!(!body.contains(secret));
-    assert_eq!(server.request_count(), hits_before, "dry-run must not send HTTP");
-
-    let cli_out = suzi_with_env(
-        dir.path(),
-        &["run", "a.http", "--json", "--dry-run"],
-        &envs,
+    assert_eq!(
+        server.request_count(),
+        hits_before,
+        "dry-run must not send HTTP"
     );
-    assert_eq!(cli_out.status.code(), Some(0), "stderr: {}", stderr(&cli_out));
+
+    let cli_out = suzi_with_env(dir.path(), &["run", "a.http", "--json", "--dry-run"], &envs);
+    assert_eq!(
+        cli_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&cli_out)
+    );
     let cli_doc: Value = serde_json::from_str(&stdout(&cli_out)).unwrap();
     assert_eq!(dry_doc, cli_doc, "UI dry-run must match `suzi run --json`");
     assert!(!stdout(&cli_out).contains(secret));
@@ -766,7 +785,11 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         let error: Value = serde_json::from_str(&body).unwrap();
         assert!(error["error"].is_string(), "{body}");
     }
-    assert_eq!(server.request_count(), hits_before, "bad bodies must not run");
+    assert_eq!(
+        server.request_count(),
+        hits_before,
+        "bad bodies must not run"
+    );
 
     let (status, _, body) = http_post(&addr, "/api/run", "");
     assert_eq!(status, 200, "{body}");
@@ -781,7 +804,10 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         live_doc["results"][0]["url"],
         format!("{base}/login?t=***&q=alice")
     );
-    assert!(!body.contains(secret), "live run JSON leaked secret: {body}");
+    assert!(
+        !body.contains(secret),
+        "live run JSON leaked secret: {body}"
+    );
     assert_eq!(server.request_count(), hits_before + 1);
     let recorded = server.requests();
     assert!(
@@ -856,8 +882,18 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     ] {
         assert!(html.contains(needle), "HTML missing `{needle}`: {html}");
     }
-    for forbidden in ["http://", "https://", "<link", "<script src", "src=", "innerHTML"] {
-        assert!(!html.contains(forbidden), "HTML contains external/unsafe `{forbidden}`");
+    for forbidden in [
+        "http://",
+        "https://",
+        "<link",
+        "<script src",
+        "src=",
+        "innerHTML",
+    ] {
+        assert!(
+            !html.contains(forbidden),
+            "HTML contains external/unsafe `{forbidden}`"
+        );
     }
 
     let (status, _, body) = http_get(&addr, "/api/requests");
@@ -882,7 +918,10 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"tags":["smoke"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert_eq!(doc["results"][0]["name"], "ping");
 
     let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"request":["login"]}"#);
@@ -922,7 +961,11 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     );
     assert!(!body.contains(secret));
 
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"tags":[],"request":[]}"#);
+    let (status, _, body) = http_post(
+        &addr,
+        "/api/run",
+        r#"{"dry_run":true,"tags":[],"request":[]}"#,
+    );
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(doc["summary"]["total"], 4);
@@ -931,13 +974,23 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"request":["echo"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
-    assert_eq!(server.request_count(), hits_before, "dry-runs must not send HTTP");
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
+    assert_eq!(
+        server.request_count(),
+        hits_before,
+        "dry-runs must not send HTTP"
+    );
 
     let (status, _, body) = http_post(&addr, "/api/run", r#"{"request":["echo"],"env":"prod"}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert_eq!(
         doc["results"][0]["url"],
         format!("{base}/prod/redact-echo?t=***")
@@ -945,11 +998,13 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     assert!(!body.contains(secret), "run response leaked secret: {body}");
     assert_eq!(server.request_count(), hits_before + 1);
     let recorded = server.requests();
-    assert!(recorded
-        .last()
-        .unwrap()
-        .target
-        .contains(&format!("/prod/redact-echo?t={secret}")));
+    assert!(
+        recorded
+            .last()
+            .unwrap()
+            .target
+            .contains(&format!("/prod/redact-echo?t={secret}"))
+    );
 
     let hits_after_live = server.request_count();
     for body in [
@@ -984,7 +1039,10 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     let (status, _, body) = http_post(&addr, "/api/run", r#"{"request":["fail"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
 
     let (_, stderr_text) = ui.stop();
     assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
@@ -1005,72 +1063,100 @@ fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
     let bad_requests = [
         (
             "missing host",
-            format!("GET /api/requests HTTP/1.1\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET /api/requests HTTP/1.1\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "wrong port host",
-            format!("GET /api/requests HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET /api/requests HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "trailing dot host",
-            format!("GET /api/requests HTTP/1.1\r\nHost: localhost.:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET /api/requests HTTP/1.1\r\nHost: localhost.:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "external host",
-            format!("GET /api/requests HTTP/1.1\r\nHost: example.com:{port}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET /api/requests HTTP/1.1\r\nHost: example.com:{port}\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "null origin",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "cross-origin",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://example.com\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://example.com\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "wrong port origin",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:1\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:1\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "https origin",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "path origin",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}/x\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}/x\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "duplicate host",
-            format!("GET /api/requests HTTP/1.1\r\nHost: example.com:{port}\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET /api/requests HTTP/1.1\r\nHost: example.com:{port}\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "duplicate origin",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             403,
         ),
         (
             "missing content-type",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             415,
         ),
         (
             "wrong content-type",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             415,
         ),
         (
             "duplicate content-type",
-            format!("POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
             415,
         ),
     ];
@@ -1093,25 +1179,41 @@ fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
             "{label}"
         );
         assert_no_cors(&headers);
-        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string(), "{label}: {body}");
+        assert!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"].is_string(),
+            "{label}: {body}"
+        );
     }
-    assert_eq!(server.request_count(), hits_before, "rejected requests must not run");
+    assert_eq!(
+        server.request_count(),
+        hits_before,
+        "rejected requests must not run"
+    );
 
     let (status, _, body) = http_call(
         &addr,
-        &format!("GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"),
+        &format!(
+            "GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"
+        ),
     );
     assert_eq!(status, 200, "{body}");
     let (status, _, body) = http_call(
         &addr,
-        &format!("GET /api/requests HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+        &format!(
+            "GET /api/requests HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        ),
     );
     assert_eq!(status, 200, "absent Origin should be allowed: {body}");
     let (status, _, body) = http_call(
         &addr,
-        &format!("GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: HTTP://LOCALHOST:{port}\r\nConnection: close\r\n\r\n"),
+        &format!(
+            "GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: HTTP://LOCALHOST:{port}\r\nConnection: close\r\n\r\n"
+        ),
     );
-    assert_eq!(status, 200, "origin scheme/host compare case-insensitively: {body}");
+    assert_eq!(
+        status, 200,
+        "origin scheme/host compare case-insensitively: {body}"
+    );
     let (status, _, body) = http_post(&addr, "/api/run", "");
     assert_eq!(status, 200, "{body}");
     assert_eq!(server.request_count(), hits_before + 1);
@@ -1161,10 +1263,10 @@ fn read_request<R: Read>(stream: &mut R) -> Option<Recorded> {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
-                header_end = Some(pos + 4);
-            }
+        if header_end.is_none()
+            && let Some(pos) = find_bytes(&buf, b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
         }
         if let Some(he) = header_end {
             let head = String::from_utf8_lossy(&buf[..he - 4]).to_string();
@@ -1242,8 +1344,14 @@ fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env_remove("SUZI_IT_ENV_PLAIN")
         .env_remove("SUZI_IT_ENV_PREC");
     for key in [
-        "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
-        "ALL_PROXY", "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "all_proxy",
     ] {
         cmd.env_remove(key);
     }
@@ -1315,7 +1423,11 @@ fn percent_decode(value: &str) -> String {
 
 fn json(out: &Output) -> Value {
     serde_json::from_str(&stdout(out)).unwrap_or_else(|e| {
-        panic!("stdout was not JSON ({e}): {:?}, stderr: {:?}", stdout(out), stderr(out))
+        panic!(
+            "stdout was not JSON ({e}): {:?}, stderr: {:?}",
+            stdout(out),
+            stderr(out)
+        )
     })
 }
 
@@ -1334,18 +1446,29 @@ fn status_assert_pass_fail_exit_codes() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
     assert!(text.starts_with("PASS  ping  200  "), "{}", text);
-    assert!(text.contains("Summary: 1 passed, 0 failed, 1 total\n"), "{}", text);
+    assert!(
+        text.contains("Summary: 1 passed, 0 failed, 1 total\n"),
+        "{}",
+        text
+    );
 
     dir.write(
         "fail.http",
-        &format!("# @name bad\n# @assert status == 201\nGET {}/status/200\n", server.base()),
+        &format!(
+            "# @name bad\n# @assert status == 201\nGET {}/status/200\n",
+            server.base()
+        ),
     );
     let out = suzi(dir.path(), &["run", "fail.http"]);
     assert_eq!(out.status.code(), Some(1));
     let text = stdout(&out);
     assert!(text.contains("FAIL  bad  200  "), "{}", text);
     assert!(text.contains("  status == 201 (actual: 200)\n"), "{}", text);
-    assert!(text.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{}", text);
+    assert!(
+        text.contains("Summary: 0 passed, 1 failed, 1 total\n"),
+        "{}",
+        text
+    );
 }
 
 #[test]
@@ -1367,12 +1490,17 @@ GET {}/assert-json
     let out = suzi(dir.path(), &["run", "pass.http", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
-    assert!(value["results"][0]["assertions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|a| a["passed"] == true));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert!(
+        value["results"][0]["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["passed"] == true)
+    );
 
     dir.write(
         "fail.http",
@@ -1421,7 +1549,10 @@ fn jsonpath_missing_and_not_json_fail_without_error() {
 
     dir.write(
         "missing.http",
-        &format!("# @assert jsonpath $.nope == x\nGET {}/assert-json\n", server.base()),
+        &format!(
+            "# @assert jsonpath $.nope == x\nGET {}/assert-json\n",
+            server.base()
+        ),
     );
     let out = suzi(dir.path(), &["run", "missing.http", "--json"]);
     assert_eq!(out.status.code(), Some(1));
@@ -1456,7 +1587,10 @@ GET {}/header-echo
     let out = suzi(dir.path(), &["run", "pass.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert_eq!(value["results"][0]["status"], 200);
     assert!(value["results"][0]["error"].is_null());
     let assertions = value["results"][0]["assertions"].as_array().unwrap();
@@ -1492,7 +1626,10 @@ GET {}/header-echo
     );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
     assert_eq!(value["results"][0]["status"], 200);
     assert!(value["results"][0]["error"].is_null());
     let assertions = value["results"][0]["assertions"].as_array().unwrap();
@@ -1531,16 +1668,26 @@ GET {}/header-echo
     let human = suzi(dir.path(), &["run", "fail.http"]);
     assert_eq!(human.status.code(), Some(1), "stderr: {}", stderr(&human));
     let human_text = stdout(&human);
-    assert_eq!(human_text.matches("(actual: no match)").count(), 4, "{human_text}");
-    assert_eq!(human_text.matches("(actual: <missing>)").count(), 2, "{human_text}");
-    assert!(
-        human_text
-            .lines()
-            .any(|line| line.trim_start().starts_with("duration < 0 (actual: ")
-                && line.ends_with("ms)")),
+    assert_eq!(
+        human_text.matches("(actual: no match)").count(),
+        4,
         "{human_text}"
     );
-    assert!(human_text.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{human_text}");
+    assert_eq!(
+        human_text.matches("(actual: <missing>)").count(),
+        2,
+        "{human_text}"
+    );
+    assert!(
+        human_text.lines().any(
+            |line| line.trim_start().starts_with("duration < 0 (actual: ") && line.ends_with("ms)")
+        ),
+        "{human_text}"
+    );
+    assert!(
+        human_text.contains("Summary: 0 passed, 1 failed, 1 total\n"),
+        "{human_text}"
+    );
 
     dir.write(
         "notjson.http",
@@ -1579,9 +1726,18 @@ fn invalid_regex_and_duration_directives_are_parse_errors_with_line() {
         ("# @assert duration ~ 5", "malformed @assert"),
         ("# @assert duration <= 1.5", "malformed @assert"),
         ("# @assert body matches", "malformed @assert"),
-        ("# @capture tok = body regex (", "invalid regex in @capture directive"),
-        ("# @capture tok = body regex", "malformed @capture directive"),
-        ("# @capture tok = status extra", "malformed @capture directive"),
+        (
+            "# @capture tok = body regex (",
+            "invalid regex in @capture directive",
+        ),
+        (
+            "# @capture tok = body regex",
+            "malformed @capture directive",
+        ),
+        (
+            "# @capture tok = status extra",
+            "malformed @capture directive",
+        ),
     ];
     for (i, (directive, expected)) in cases.iter().enumerate() {
         let file = format!("bad{i}.http");
@@ -1633,7 +1789,10 @@ X-Custom: <custom&secret>
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let stdout_text = stdout(&out);
     let stderr_text = stderr(&out);
-    assert!(!stdout_text.contains(secret), "secret leaked: {stdout_text}");
+    assert!(
+        !stdout_text.contains(secret),
+        "secret leaked: {stdout_text}"
+    );
     assert!(!stderr_text.contains(secret));
     let value = json(&out);
     assert_eq!(value["results"][0]["status"], 200);
@@ -1644,10 +1803,12 @@ X-Custom: <custom&secret>
         assert_eq!(assertion["passed"], false, "{value}");
         assert_eq!(assertion["actual"], "no match", "{value}");
     }
-    assert!(value["results"][0]["response"]["headers"]["x-echo-target"]
-        .as_str()
-        .unwrap()
-        .contains("***"));
+    assert!(
+        value["results"][0]["response"]["headers"]["x-echo-target"]
+            .as_str()
+            .unwrap()
+            .contains("***")
+    );
 
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(!xml.contains(secret), "junit leaked secret: {xml}");
@@ -1672,10 +1833,20 @@ X-Custom: <custom&secret>
     assert_eq!(human.status.code(), Some(1), "stderr: {}", stderr(&human));
     let human_stdout = stdout(&human);
     let human_stderr = stderr(&human);
-    assert!(!human_stdout.contains(secret), "human leaked secret: {human_stdout}");
+    assert!(
+        !human_stdout.contains(secret),
+        "human leaked secret: {human_stdout}"
+    );
     assert!(!human_stderr.contains(secret));
-    assert_eq!(human_stdout.matches("(actual: no match)").count(), 4, "{human_stdout}");
-    assert!(human_stdout.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{human_stdout}");
+    assert_eq!(
+        human_stdout.matches("(actual: no match)").count(),
+        4,
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Summary: 0 passed, 1 failed, 1 total\n"),
+        "{human_stdout}"
+    );
 }
 
 #[test]
@@ -1709,25 +1880,42 @@ Authorization: Bearer {{{{token}}}}
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let stdout_json = stdout(&out);
     let stderr_text = stderr(&out);
-    assert!(!stdout_json.contains("tok-secret-9f3a"), "token leaked: {stdout_json}");
+    assert!(
+        !stdout_json.contains("tok-secret-9f3a"),
+        "token leaked: {stdout_json}"
+    );
     assert!(!stderr_text.contains("tok-secret-9f3a"));
     // Documented limit: unknown credentials in responses stay untouched.
     assert!(stdout_json.contains("unknown-cred-777"));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
-    assert!(value["results"][0]["response"]["body"]
-        .as_str()
-        .unwrap()
-        .contains("\"access_token\":\"***\""));
-    assert!(value["results"][1]["url"]
-        .as_str()
-        .unwrap()
-        .contains("token=***"));
-    assert!(value["results"][1]["response"]["body"]
-        .as_str()
-        .unwrap()
-        .contains("Bearer ***"));
-    assert!(value["results"][1]["url"].as_str().unwrap().contains("token=***"));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert!(
+        value["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("\"access_token\":\"***\"")
+    );
+    assert!(
+        value["results"][1]["url"]
+            .as_str()
+            .unwrap()
+            .contains("token=***")
+    );
+    assert!(
+        value["results"][1]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer ***")
+    );
+    assert!(
+        value["results"][1]["url"]
+            .as_str()
+            .unwrap()
+            .contains("token=***")
+    );
 
     let recorded = server.requests();
     assert_eq!(recorded.len(), 2);
@@ -1840,7 +2028,10 @@ fn redacts_normalized_path_backslash_with_json_escaped_slashes() {
     let body = result["response"]["body"].as_str().unwrap();
     assert_eq!(body.matches("***").count(), 3, "{body}");
     for leak in leaks {
-        assert!(!body.contains(leak), "response body leaked {leak:?}: {body}");
+        assert!(
+            !body.contains(leak),
+            "response body leaked {leak:?}: {body}"
+        );
     }
 
     let recorded = server.requests();
@@ -1881,7 +2072,10 @@ X-Custom: {{{{secret:tricky}}}}
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_no_tricky_leak(&stdout(&out), &stderr(&out), "echo run stdout");
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
     for (i, result) in value["results"].as_array().unwrap().iter().enumerate() {
         let url = result["url"].as_str().unwrap();
         assert!(url.contains("***"), "result {i} url: {url}");
@@ -1891,7 +2085,11 @@ X-Custom: {{{{secret:tricky}}}}
         let headers = result["response"]["headers"].as_object().unwrap();
         for (name, header_value) in headers {
             let header_value = header_value.as_str().unwrap();
-            assert_no_tricky_leak(header_value, "", &format!("result {i} response header {name}"));
+            assert_no_tricky_leak(
+                header_value,
+                "",
+                &format!("result {i} response header {name}"),
+            );
         }
         assert!(headers["x-echo-custom"].as_str().unwrap().contains("***"));
         assert!(headers["x-echo-target"].as_str().unwrap().contains("***"));
@@ -2114,7 +2312,10 @@ X-Component: {{{{secret:it_component}}}}
     let value = json(&out);
     let body = value["results"][0]["response"]["body"].as_str().unwrap();
     for leak in leaks {
-        assert!(!body.contains(leak), "response body leaked {leak:?}: {body}");
+        assert!(
+            !body.contains(leak),
+            "response body leaked {leak:?}: {body}"
+        );
     }
     assert_eq!(body.matches("***").count(), 15, "body: {body}");
     assert_eq!(server.request_count(), 1);
@@ -2203,7 +2404,11 @@ Authorization: Bearer {{secret:dry_tok}}
     assert!(text.contains(&expected_url), "{}", text);
     assert!(text.contains("  Authorization: Bearer ***\n"), "{}", text);
     assert!(text.contains("  {\"body_secret\":\"***\"}\n"), "{}", text);
-    assert!(text.contains("Summary: 1 passed, 0 failed, 1 total\n"), "{}", text);
+    assert!(
+        text.contains("Summary: 1 passed, 0 failed, 1 total\n"),
+        "{}",
+        text
+    );
     assert!(!text.contains("dry-secret-abc"));
     assert_eq!(server.request_count(), 0);
 }
@@ -2245,7 +2450,10 @@ GET {{{{base}}}}/status/200
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let doc = json(&out);
-    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
     let first_url = doc["results"][0]["url"].as_str().unwrap();
     assert!(first_url.contains("q=alice"), "{first_url}");
     assert!(first_url.contains("s=***"), "{first_url}");
@@ -2259,7 +2467,10 @@ GET {{{{base}}}}/status/200
         recorded[0].target,
         format!("/redact-echo?q=alice&s={secret}")
     );
-    assert_eq!(recorded[0].headers.get("x-custom").map(String::as_str), Some("from-file alice"));
+    assert_eq!(
+        recorded[0].headers.get("x-custom").map(String::as_str),
+        Some("from-file alice")
+    );
     assert_eq!(
         recorded[0].headers.get("authorization"),
         Some(&format!("Bearer {secret}"))
@@ -2278,7 +2489,10 @@ GET {{{{base}}}}/status/200
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
-    assert!(text.contains(&format!("GET {}/redact-echo?q=alice&s=***", server.base())), "{text}");
+    assert!(
+        text.contains(&format!("GET {}/redact-echo?q=alice&s=***", server.base())),
+        "{text}"
+    );
     assert!(text.contains("  X-Custom: from-file alice\n"), "{text}");
     assert!(text.contains("  body=alice&env=env-only-val\n"), "{text}");
     assert_eq!(server.request_count(), 2);
@@ -2290,16 +2504,25 @@ fn directory_summary_counts_and_default_path() {
     let server = TestServer::start();
     dir.write(
         "a.http",
-        &format!("# @assert status == 200\nGET {}/status/200\n", server.base()),
+        &format!(
+            "# @assert status == 200\nGET {}/status/200\n",
+            server.base()
+        ),
     );
     dir.write(
         "sub/b.http",
-        &format!("# @assert status == 200\nGET {}/status/201\n", server.base()),
+        &format!(
+            "# @assert status == 200\nGET {}/status/201\n",
+            server.base()
+        ),
     );
     let out = suzi(dir.path(), &["run", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
     let files: Vec<&str> = value["results"]
         .as_array()
         .unwrap()
@@ -2331,7 +2554,11 @@ fn parse_error_anywhere_exit_2_zero_requests() {
     let out = suzi(dir.path(), &["run", ".", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("z-bad.http:1:"), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("z-bad.http:1:"),
+        "stderr: {}",
+        stderr(&out)
+    );
     assert_eq!(server.request_count(), 0);
 }
 
@@ -2377,7 +2604,10 @@ fn invalid_header_or_method_parse_errors_exit_2_zero_requests_live_and_dry_run()
             );
             assert_eq!(stdout(&out), "", "{label} {args:?}");
             let err = stderr(&out);
-            assert!(err.contains(&format!("z-bad.http:{line}:")), "{label}: {err}");
+            assert!(
+                err.contains(&format!("z-bad.http:{line}:")),
+                "{label}: {err}"
+            );
             assert_eq!(server.request_count(), 0, "{label} {args:?}");
         }
     }
@@ -2427,13 +2657,19 @@ GET {}/status/200
     let out = suzi(dir.path(), &["run", "ff.http", "--fail-fast", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
     assert_eq!(server.request_count(), 1);
 
     let out = suzi(dir.path(), &["run", "ff.http", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let value = json(&out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
     assert_eq!(server.request_count(), 3);
 }
 
@@ -2447,7 +2683,14 @@ fn json_shape_optional_fields_and_truncation() {
     let value = json(&out);
     let result = value["results"][0].as_object().unwrap();
     for key in [
-        "file", "name", "method", "url", "status", "duration_ms", "assertions", "error",
+        "file",
+        "name",
+        "method",
+        "url",
+        "status",
+        "duration_ms",
+        "assertions",
+        "error",
         "response",
     ] {
         assert!(result.contains_key(key), "missing key {key}");
@@ -2462,14 +2705,21 @@ fn json_shape_optional_fields_and_truncation() {
     assert_eq!(body.len(), 4096);
     assert_eq!(response["headers"]["content-type"], "text/plain");
     assert_eq!(response["headers"]["set-cookie"], "a=***, b=***");
-    assert_eq!(response["headers"]["set-cookie"].as_str().unwrap(), "a=***, b=***");
+    assert_eq!(
+        response["headers"]["set-cookie"].as_str().unwrap(),
+        "a=***, b=***"
+    );
 }
 
 #[test]
 fn env_precedence_store_gitignore_and_secret_commands() {
     let dir = TestDir::new("secrets");
     let server = TestServer::start();
-    let out = suzi_piped(dir.path(), &["secret", "set", "api_token"], "store-secret-111\n");
+    let out = suzi_piped(
+        dir.path(),
+        &["secret", "set", "api_token"],
+        "store-secret-111\n",
+    );
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), "api_token\n");
     assert!(!stdout(&out).contains("store-secret-111"));
@@ -2497,7 +2747,10 @@ fn env_precedence_store_gitignore_and_secret_commands() {
 
     dir.write(
         "token.http",
-        &format!("GET {}/echo?token={{{{secret:api_token}}}}\n", server.base()),
+        &format!(
+            "GET {}/echo?token={{{{secret:api_token}}}}\n",
+            server.base()
+        ),
     );
     let out = suzi_with_env(
         dir.path(),
@@ -2508,7 +2761,12 @@ fn env_precedence_store_gitignore_and_secret_commands() {
     assert!(!stdout(&out).contains("env-secret-222"));
     assert!(!stdout(&out).contains("store-secret-111"));
     let value = json(&out);
-    assert!(value["results"][0]["url"].as_str().unwrap().contains("token=***"));
+    assert!(
+        value["results"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("token=***")
+    );
     let last = server.requests().last().cloned().unwrap();
     assert!(last.target.contains("token=env-secret-222"));
 
@@ -2539,9 +2797,17 @@ fn secret_list_missing_store_and_invalid_name() {
 #[test]
 fn secret_rm_removes_entry_and_is_idempotent() {
     let dir = TestDir::new("secretrm");
-    let out = suzi_piped(dir.path(), &["secret", "set", "keep_token"], "keep-secret-111\n");
+    let out = suzi_piped(
+        dir.path(),
+        &["secret", "set", "keep_token"],
+        "keep-secret-111\n",
+    );
     assert_eq!(out.status.code(), Some(0));
-    let out = suzi_piped(dir.path(), &["secret", "set", "drop_token"], "drop-secret-222\n");
+    let out = suzi_piped(
+        dir.path(),
+        &["secret", "set", "drop_token"],
+        "drop-secret-222\n",
+    );
     assert_eq!(out.status.code(), Some(0));
 
     let out = suzi(dir.path(), &["secret", "rm", "drop_token"]);
@@ -2597,7 +2863,10 @@ fn skill_check_match_missing_stale_and_conflict() {
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
     assert!(err.contains("missing"), "stderr was: {err}");
-    assert!(err.contains(".claude/skills/suzi/SKILL.md"), "stderr was: {err}");
+    assert!(
+        err.contains(".claude/skills/suzi/SKILL.md"),
+        "stderr was: {err}"
+    );
     assert!(err.contains("suzi skill"), "stderr was: {err}");
 
     let out = suzi(dir.path(), &["skill"]);
@@ -2614,7 +2883,10 @@ fn skill_check_match_missing_stale_and_conflict() {
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
     assert!(err.contains("stale"), "stderr was: {err}");
-    assert!(err.contains(".claude/skills/suzi/SKILL.md"), "stderr was: {err}");
+    assert!(
+        err.contains(".claude/skills/suzi/SKILL.md"),
+        "stderr was: {err}"
+    );
     assert!(err.contains("suzi skill"), "stderr was: {err}");
 
     let out = suzi(dir.path(), &["skill", "--stdout", "--check"]);
@@ -2669,7 +2941,10 @@ fn combined_dry_run_json() {
     let server = TestServer::start();
     dir.write(
         "dry.http",
-        &format!("# @name dry\nGET {}/x?t={{{{secret:dry_tok}}}}\n", server.base()),
+        &format!(
+            "# @name dry\nGET {}/x?t={{{{secret:dry_tok}}}}\n",
+            server.base()
+        ),
     );
     let out = suzi_with_env(
         dir.path(),
@@ -2685,7 +2960,10 @@ fn combined_dry_run_json() {
     assert_eq!(result["assertions"], serde_json::json!([]));
     assert!(!result.contains_key("response"));
     assert!(result["url"].as_str().unwrap().contains("t=***"));
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert!(!stdout(&out).contains("dry-secret-abc"));
     assert!(!stdout(&out).contains("DRY-RUN"));
     assert_eq!(server.request_count(), 0);
@@ -2697,22 +2975,38 @@ fn combined_dry_run_json() {
     let out = suzi(dir.path(), &["run", "missing.http", "--dry-run", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let value = json(&out);
-    assert!(value["results"][0]["error"].as_str().unwrap().contains("missing variable `missing_x`"));
+    assert!(
+        value["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing variable `missing_x`")
+    );
     assert_eq!(value["results"][0]["status"], Value::Null);
-    assert!(!value["results"][0].as_object().unwrap().contains_key("response"));
+    assert!(
+        !value["results"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("response")
+    );
 }
 
 #[test]
 fn non_2xx_without_assert_passes() {
     let dir = TestDir::new("non2xx");
     let server = TestServer::start();
-    dir.write("status.http", &format!("GET {}/status/503\n", server.base()));
+    dir.write(
+        "status.http",
+        &format!("GET {}/status/503\n", server.base()),
+    );
     let out = suzi(dir.path(), &["run", "status.http", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let value = json(&out);
     assert_eq!(value["results"][0]["status"], 503);
     assert!(value["results"][0]["error"].is_null());
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
 }
 
 #[test]
@@ -2788,7 +3082,10 @@ X-Cap: {{{{cap}}}}
     let results = value["results"].as_array().unwrap();
     assert_eq!(results[0]["status"], 201);
     assert_eq!(results[1]["status"], 200);
-    assert_eq!(results[1]["url"].as_str().unwrap(), format!("{}/redact-echo?cap=***&tricky=***&code=***", server.base()));
+    assert_eq!(
+        results[1]["url"].as_str().unwrap(),
+        format!("{}/redact-echo?cap=***&tricky=***&code=***", server.base())
+    );
     let body = results[1]["response"]["body"].as_str().unwrap();
     assert!(body.contains("***"), "{body}");
     let echoed: Value = serde_json::from_str(body).unwrap();
@@ -2877,7 +3174,10 @@ GET {}/redact-echo?code={{{{first}}}}
     );
     let results = value["results"].as_array().unwrap();
     let missing_err = results[0]["error"].as_str().unwrap();
-    assert!(missing_err.contains("capture `bad` failed"), "{missing_err}");
+    assert!(
+        missing_err.contains("capture `bad` failed"),
+        "{missing_err}"
+    );
     assert!(missing_err.contains("matched nothing"), "{missing_err}");
     assert!(
         !missing_err.contains("body-marker-91") && !missing_err.contains("cap?a>bc?z"),
@@ -2923,7 +3223,10 @@ fn capture_failure_fails_request() {
     assert_eq!(result["assertions"][0]["passed"], true);
     let err = result["error"].as_str().unwrap();
     assert!(err.contains("capture `token` failed"), "{err}");
-    assert_eq!(value["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
 }
 
 #[test]
@@ -2956,23 +3259,37 @@ X-Custom: {{{{tok}}}}
     let out = suzi(dir.path(), &["run", "headers.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let rendered = stdout(&out);
-    assert!(!rendered.contains("hdr-token-4c1e"), "captured header leaked: {rendered}");
+    assert!(
+        !rendered.contains("hdr-token-4c1e"),
+        "captured header leaked: {rendered}"
+    );
     assert!(!stderr(&out).contains("hdr-token-4c1e"));
     let doc = json(&out);
-    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
     let assertions = doc["results"][0]["assertions"].as_array().unwrap();
     assert_eq!(assertions.len(), 5);
-    assert!(assertions.iter().all(|a| a["passed"] == true), "{assertions:?}");
+    assert!(
+        assertions.iter().all(|a| a["passed"] == true),
+        "{assertions:?}"
+    );
     assert_eq!(assertions[1]["actual"], "one, two");
     assert_eq!(doc["results"][0]["response"]["headers"]["x-token"], "***");
-    assert!(doc["results"][0]["response"]["headers"]["x-dup"]
-        .as_str()
-        .unwrap()
-        .contains("one, two"));
+    assert!(
+        doc["results"][0]["response"]["headers"]["x-dup"]
+            .as_str()
+            .unwrap()
+            .contains("one, two")
+    );
     let body = doc["results"][0]["response"]["body"].as_str().unwrap();
     assert!(body.contains("\"token\":\"***\""), "{body}");
     assert!(body.contains("\"dup\":\"one, two\""), "{body}");
-    assert_eq!(doc["results"][1]["response"]["headers"]["x-echo-custom"], "***");
+    assert_eq!(
+        doc["results"][1]["response"]["headers"]["x-echo-custom"],
+        "***"
+    );
     let body2 = doc["results"][1]["response"]["body"].as_str().unwrap();
     assert!(body2.contains("\"custom\":\"***\""), "{body2}");
 
@@ -3040,7 +3357,10 @@ X-Third: {{{{third}}}}
     let out = suzi(dir.path(), &["run", "captures.http", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let doc = json(&out);
-    assert_eq!(doc["summary"], serde_json::json!({"total": 3, "passed": 1, "failed": 2}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 3, "passed": 1, "failed": 2})
+    );
     let first = &doc["results"][0];
     assert_eq!(first["status"], 200);
     let err = first["error"].as_str().unwrap();
@@ -3058,7 +3378,7 @@ X-Third: {{{{third}}}}
         recorded[2].headers.get("x-first").map(String::as_str),
         Some("application/json")
     );
-    assert!(recorded.iter().all(|r| r.headers.get("x-third").is_none()));
+    assert!(recorded.iter().all(|r| !r.headers.contains_key("x-third")));
 }
 
 #[test]
@@ -3087,10 +3407,16 @@ GET {}/session-me
     let out = suzi(dir.path(), &["run", "session.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let rendered = stdout(&out);
-    assert!(!rendered.contains("cookie-secret-5a7c"), "cookie leaked: {rendered}");
+    assert!(
+        !rendered.contains("cookie-secret-5a7c"),
+        "cookie leaked: {rendered}"
+    );
     assert!(!stderr(&out).contains("cookie-secret-5a7c"));
     let doc = json(&out);
-    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
     let login = &doc["results"][0];
     let set_cookie = login["response"]["headers"]["set-cookie"].as_str().unwrap();
     assert!(set_cookie.contains("sid=***"), "{set_cookie}");
@@ -3102,7 +3428,9 @@ GET {}/session-me
     let me_body = me["response"]["body"].as_str().unwrap();
     assert!(me_body.contains("\"authorized\":true"), "{me_body}");
     assert!(me_body.contains("sid=***"), "{me_body}");
-    let seen = me["response"]["headers"]["x-session-seen"].as_str().unwrap();
+    let seen = me["response"]["headers"]["x-session-seen"]
+        .as_str()
+        .unwrap();
     assert!(seen.contains("sid=***"), "{seen}");
     let recorded = server.requests();
     assert_eq!(recorded.len(), 2);
@@ -3133,7 +3461,7 @@ GET {}/session-me
     assert_eq!(doc["results"][0]["assertions"][0]["actual"], "401");
     let recorded = server.requests();
     assert_eq!(recorded.len(), before + 1);
-    assert!(recorded.last().unwrap().headers.get("cookie").is_none());
+    assert!(!recorded.last().unwrap().headers.contains_key("cookie"));
 }
 
 #[test]
@@ -3157,7 +3485,10 @@ Cookie: session=explicit-cookie-9d2a; theme=dark-mode-4b
     assert!(!text.contains("explicit-cookie-9d2a"), "{text}");
     assert!(!text.contains("dark-mode-4b"), "{text}");
     assert!(text.contains("seen=***"), "{text}");
-    assert!(text.contains("  Cookie: session=***; theme=***\n"), "{text}");
+    assert!(
+        text.contains("  Cookie: session=***; theme=***\n"),
+        "{text}"
+    );
 
     let out = suzi(dir.path(), &["run", "dry.http", "--dry-run", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -3165,7 +3496,12 @@ Cookie: session=explicit-cookie-9d2a; theme=dark-mode-4b
     assert!(!rendered.contains("explicit-cookie-9d2a"), "{rendered}");
     assert!(!rendered.contains("dark-mode-4b"), "{rendered}");
     let doc = json(&out);
-    assert!(doc["results"][0]["url"].as_str().unwrap().contains("seen=***"));
+    assert!(
+        doc["results"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("seen=***")
+    );
     assert_eq!(server.request_count(), 0);
 }
 
@@ -3196,25 +3532,54 @@ GET {}/status/200
     assert!(human.contains("PASS  ok  200  "), "{human}");
     assert!(human.contains("FAIL  bad  200  "), "{human}");
     assert!(human.contains("  status == 201 (actual: 200)\n"), "{human}");
-    assert!(human.contains("Summary: 1 passed, 1 failed, 2 total\n"), "{human}");
+    assert!(
+        human.contains("Summary: 1 passed, 1 failed, 2 total\n"),
+        "{human}"
+    );
     assert!(!human.contains("<?xml"), "{human}");
     assert!(!human.contains("<testsuite"), "{human}");
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
-    assert!(xml.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"), "{xml}");
-    assert!(xml.contains("<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\""), "{xml}");
+    assert!(
+        xml.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\""),
+        "{xml}"
+    );
     assert_eq!(xml.matches("<testcase ").count(), 2, "{xml}");
-    assert!(xml.contains("name=\"ok\" classname=\"suite.http\""), "{xml}");
-    assert!(xml.contains("name=\"bad\" classname=\"suite.http\""), "{xml}");
+    assert!(
+        xml.contains("name=\"ok\" classname=\"suite.http\""),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("name=\"bad\" classname=\"suite.http\""),
+        "{xml}"
+    );
     assert!(xml.contains("<failure message="), "{xml}");
-    assert!(xml.contains("assertion failed: status == 201 (actual: 200)"), "{xml}");
+    assert!(
+        xml.contains("assertion failed: status == 201 (actual: 200)"),
+        "{xml}"
+    );
 
-    let json_out = suzi(dir.path(), &["run", "suite.http", "--json", "--junit", "report-json.xml"]);
-    assert_eq!(json_out.status.code(), Some(1), "stderr: {}", stderr(&json_out));
+    let json_out = suzi(
+        dir.path(),
+        &["run", "suite.http", "--json", "--junit", "report-json.xml"],
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr(&json_out)
+    );
     let stdout_text = stdout(&json_out);
     assert!(!stdout_text.contains("<?xml"), "{stdout_text}");
     assert!(!stdout_text.contains("<testsuite"), "{stdout_text}");
     let value = json(&json_out);
-    assert_eq!(value["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    assert_eq!(
+        value["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
     let json_xml = fs::read_to_string(dir.path().join("report-json.xml")).unwrap();
     assert!(
         json_xml.contains("<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\""),
@@ -3233,26 +3598,41 @@ fn junit_pass_exit_0_contains_self_closing_testcase() {
     let server = TestServer::start();
     dir.write(
         "ok.http",
-        &format!("# @name ok\n# @assert status == 200\nGET {}/status/200\n", server.base()),
+        &format!(
+            "# @name ok\n# @assert status == 200\nGET {}/status/200\n",
+            server.base()
+        ),
     );
     let out = suzi(dir.path(), &["run", "ok.http", "--junit", "report.xml"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("PASS  ok  200  "));
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(xml.contains("tests=\"1\" failures=\"0\""), "{xml}");
-    assert!(xml.contains("<testcase name=\"ok\" classname=\"ok.http\" time=\"") && xml.contains("\"/>"), "{xml}");
+    assert!(
+        xml.contains("<testcase name=\"ok\" classname=\"ok.http\" time=\"") && xml.contains("\"/>"),
+        "{xml}"
+    );
     assert!(!xml.contains("<failure"), "{xml}");
 }
 
 #[test]
 fn junit_request_error_in_failure_details() {
     let dir = TestDir::new("juniterror");
-    dir.write("missing.http", "GET http://127.0.0.1:1/x?t={{missing_junit_var}}\n");
-    let out = suzi(dir.path(), &["run", "missing.http", "--junit", "report.xml"]);
+    dir.write(
+        "missing.http",
+        "GET http://127.0.0.1:1/x?t={{missing_junit_var}}\n",
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "missing.http", "--junit", "report.xml"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(xml.contains("failures=\"1\""), "{xml}");
-    assert!(xml.contains("request error: missing variable `missing_junit_var`"), "{xml}");
+    assert!(
+        xml.contains("request error: missing variable `missing_junit_var`"),
+        "{xml}"
+    );
     assert!(xml.contains("<failure message="), "{xml}");
 }
 
@@ -3282,7 +3662,12 @@ GET {}/redact-echo?token={{{{secret:it_junit}}}}
     assert!(!stderr(&out).contains(secret));
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(!xml.contains(secret), "secret leaked in XML: {xml}");
-    assert!(xml.contains("assertion failed: jsonpath $.target == nope (actual: /redact-echo?token=***)"), "{xml}");
+    assert!(
+        xml.contains(
+            "assertion failed: jsonpath $.target == nope (actual: /redact-echo?token=***)"
+        ),
+        "{xml}"
+    );
     assert!(xml.contains("***"), "{xml}");
 }
 
@@ -3292,7 +3677,10 @@ fn junit_write_failure_exit_2_no_normal_output() {
     let server = TestServer::start();
     dir.write(
         "ok.http",
-        &format!("# @name ok\n# @assert status == 200\nGET {}/status/200\n", server.base()),
+        &format!(
+            "# @name ok\n# @assert status == 200\nGET {}/status/200\n",
+            server.base()
+        ),
     );
     fs::create_dir_all(dir.path().join("reportdir")).unwrap();
     let out = suzi(dir.path(), &["run", "ok.http", "--junit", "reportdir"]);
@@ -3387,14 +3775,20 @@ X-Custom: {{{{form_token}}}}
     }
     assert!(human.contains("(actual: ***)"), "{human}");
     assert!(human.contains("(actual: Bearer ***)"), "{human}");
-    assert!(xml.contains("assertion failed: header x-api-key == mismatch (actual: ***)"), "{xml}");
+    assert!(
+        xml.contains("assertion failed: header x-api-key == mismatch (actual: ***)"),
+        "{xml}"
+    );
     assert!(xml.contains("actual: Bearer ***"), "{xml}");
 
     let out = suzi(dir.path(), &["run", "credscan.http", "--json"]);
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let rendered = stdout(&out);
     for secret in secrets {
-        assert!(!rendered.contains(secret), "json leaked {secret}: {rendered}");
+        assert!(
+            !rendered.contains(secret),
+            "json leaked {secret}: {rendered}"
+        );
     }
     let doc = json(&out);
     let scan = &doc["results"][0];
@@ -3403,7 +3797,10 @@ X-Custom: {{{{form_token}}}}
     assert!(body.contains("\"github\":\"***\""), "{body}");
     assert!(body.contains("\"jwt\":\"***\""), "{body}");
     assert!(body.contains("\"bearer\":\"Bearer ***\""), "{body}");
-    assert!(body.contains("\"form\":\"token=***&api_key=***\""), "{body}");
+    assert!(
+        body.contains("\"form\":\"token=***&api_key=***\""),
+        "{body}"
+    );
     let headers = &scan["response"]["headers"];
     assert_eq!(headers["authorization"], "Bearer ***");
     assert_eq!(headers["proxy-authorization"], "Basic ***");
@@ -3418,10 +3815,7 @@ X-Custom: {{{{form_token}}}}
     assert_eq!(scan["assertions"][2]["actual"], "***");
 
     let form = &doc["results"][1];
-    assert_eq!(
-        form["response"]["body"],
-        "token=***&password=***"
-    );
+    assert_eq!(form["response"]["body"], "token=***&password=***");
     assert_eq!(form["response"]["headers"]["x-echo-form"], "***");
     assert_eq!(form["assertions"][1]["actual"], "***");
 
@@ -3432,13 +3826,24 @@ X-Custom: {{{{form_token}}}}
     assert!(replay_url.contains("token=***"), "{replay_url}");
     assert!(replay_url.contains("form=***"), "{replay_url}");
     let replay_body = replay["response"]["body"].as_str().unwrap();
-    assert!(replay_body.contains("\"auth\":\"Bearer ***\""), "{replay_body}");
+    assert!(
+        replay_body.contains("\"auth\":\"Bearer ***\""),
+        "{replay_body}"
+    );
 
     let recorded = server.requests();
     assert_eq!(recorded.len(), 6);
     let last = recorded.last().unwrap();
-    assert!(last.target.contains("token=json-access-token-9a1b"), "{}", last.target);
-    assert!(last.target.contains("form=form-body-token-9a1b"), "{}", last.target);
+    assert!(
+        last.target.contains("token=json-access-token-9a1b"),
+        "{}",
+        last.target
+    );
+    assert!(
+        last.target.contains("form=form-body-token-9a1b"),
+        "{}",
+        last.target
+    );
     assert_eq!(
         last.headers.get("authorization").map(String::as_str),
         Some("Bearer json-access-token-9a1b")
@@ -3455,7 +3860,10 @@ fn response_scan_does_not_over_redact_short_or_unrelated_values() {
     let server = TestServer::start();
     dir.write(
         "safe.http",
-        &format!("# @name safe\n# @assert status == 200\nGET {}/credscan-safe\n", server.base()),
+        &format!(
+            "# @name safe\n# @assert status == 200\nGET {}/credscan-safe\n",
+            server.base()
+        ),
     );
     let out = suzi(dir.path(), &["run", "safe.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -3466,6 +3874,18 @@ fn response_scan_does_not_over_redact_short_or_unrelated_values() {
         doc["results"][0]["response"]["body"],
         r#"{"note":"ordinary words","token":"abc","password":"12345","cred":"raw-unknown-secret-999"}"#
     );
+}
+
+#[test]
+fn version_reports_package_version() {
+    let dir = TestDir::new("version");
+    let out = suzi(dir.path(), &["--version"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("suzi {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
 }
 
 #[test]
@@ -3570,8 +3990,7 @@ impl TlsServer {
     }
 
     fn start_mtls() -> Self {
-        let (ca_pem, client_cert_pem, client_key_pem, config) =
-            generate_mtls_config(Vec::new());
+        let (ca_pem, client_cert_pem, client_key_pem, config) = generate_mtls_config(Vec::new());
         Self::start_with(ca_pem, config, Some((client_cert_pem, client_key_pem)))
     }
 
@@ -3605,7 +4024,7 @@ impl TlsServer {
                         };
                         let response = route(&req);
                         write_response(&mut tls, response);
-                        let _ = tls.conn.send_close_notify();
+                        tls.conn.send_close_notify();
                         let _ = tls.flush();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -3812,9 +4231,7 @@ fn http_proxy_and_no_proxy_are_honored() {
     let proxy_base = proxy.base();
     dir.write(
         "proxy.http",
-        &format!(
-            "# @assert status == 200\nGET {target_base}/proxy-target\n"
-        ),
+        &format!("# @assert status == 200\nGET {target_base}/proxy-target\n"),
     );
 
     let out = suzi_with_env(
@@ -3933,23 +4350,36 @@ GET https://{}/secure
             stdout(&out),
             stderr(&out)
         );
-        assert!(stderr(&out).contains(expected), "case {path}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(expected),
+            "case {path}: {}",
+            stderr(&out)
+        );
         assert!(stdout(&out).is_empty(), "case {path}: {}", stdout(&out));
-        assert_eq!(tls.request_count(), connections_after_success, "case {path}");
+        assert_eq!(
+            tls.request_count(),
+            connections_after_success,
+            "case {path}"
+        );
     }
 }
 
+#[cfg(unix)]
 struct ReadOnlyDirGuard {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl ReadOnlyDirGuard {
     fn new(path: &Path) -> Self {
         fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
-        Self { path: path.to_path_buf() }
+        Self {
+            path: path.to_path_buf(),
+        }
     }
 }
 
+#[cfg(unix)]
 impl Drop for ReadOnlyDirGuard {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
@@ -3957,6 +4387,7 @@ impl Drop for ReadOnlyDirGuard {
 }
 
 #[test]
+#[cfg(unix)]
 fn directory_symlink_loop_runs_request_once() {
     let dir = TestDir::new("symlinkloop");
     let server = TestServer::start();
@@ -3979,6 +4410,7 @@ fn directory_symlink_loop_runs_request_once() {
 }
 
 #[test]
+#[cfg(unix)]
 fn directory_symlinked_file_alias_runs_once() {
     let dir = TestDir::new("symlinkfile");
     let server = TestServer::start();
@@ -4001,6 +4433,7 @@ fn directory_symlinked_file_alias_runs_once() {
 }
 
 #[test]
+#[cfg(unix)]
 fn read_only_cwd_dry_run_and_environment_secret_resolution() {
     let dir = TestDir::new("readonly");
     dir.write(
@@ -4012,7 +4445,10 @@ fn read_only_cwd_dry_run_and_environment_secret_resolution() {
     let out = suzi_with_env(
         dir.path(),
         &["run", "a.http", "--dry-run"],
-        &[("SUZI_SECRET_RO_TOK", "ro-secret-abc"), ("ro_user", "alice")],
+        &[
+            ("SUZI_SECRET_RO_TOK", "ro-secret-abc"),
+            ("ro_user", "alice"),
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
@@ -4181,8 +4617,11 @@ fn mcp_stdio_protocol_and_tools() {
         }),
     );
 
-    let (status, stdout_text, stderr_text) =
-        run_mcp_session(&dir, &[("SUZI_SECRET_TOK", "legacy-mcp-secret-123")], &input);
+    let (status, stdout_text, stderr_text) = run_mcp_session(
+        &dir,
+        &[("SUZI_SECRET_TOK", "legacy-mcp-secret-123")],
+        &input,
+    );
     assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
     let responses = parse_mcp_responses(&stdout_text, &stderr_text);
 
@@ -4220,8 +4659,14 @@ fn mcp_stdio_protocol_and_tools() {
     let run_text: Value =
         serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(run_call["structuredContent"], run_text);
-    assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
-    assert_eq!(run_text["results"][0]["url"], "https://file.example/run?t=***");
+    assert_eq!(
+        run_text["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(
+        run_text["results"][0]["url"],
+        "https://file.example/run?t=***"
+    );
 
     let error_call = &responses[&5]["result"];
     assert_eq!(error_call["isError"], true);
@@ -4230,7 +4675,10 @@ fn mcp_stdio_protocol_and_tools() {
         "error result should not carry structuredContent: {error_call}"
     );
     let error_text = error_call["content"][0]["text"].as_str().unwrap();
-    assert!(error_text.contains("invalid glob pattern `[`"), "{error_text}");
+    assert!(
+        error_text.contains("invalid glob pattern `[`"),
+        "{error_text}"
+    );
     assert!(!stdout_text.contains("legacy-mcp-secret-123"));
     assert!(!stderr_text.contains("legacy-mcp-secret-123"));
 }
@@ -4271,14 +4719,18 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
         }),
     );
 
-    let (status, stdout_text, stderr_text) =
-        run_mcp_session(&dir, &[("SUZI_SECRET_TOK", "inline-mcp-secret-456")], &input);
+    let (status, stdout_text, stderr_text) = run_mcp_session(
+        &dir,
+        &[("SUZI_SECRET_TOK", "inline-mcp-secret-456")],
+        &input,
+    );
     assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
     let responses = parse_mcp_responses(&stdout_text, &stderr_text);
 
     let list_call = &responses[&1]["result"];
     assert_eq!(list_call["isError"], false);
-    let listed: Value = serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    let listed: Value =
+        serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
     let expected = serde_json::json!([{
         "file": request_file.display().to_string(),
         "name": "ping",
@@ -4296,7 +4748,10 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
     let run_text: Value =
         serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(run_call["structuredContent"], run_text);
-    assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        run_text["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert_eq!(
         run_text["results"][0]["url"],
         "https://file.example/ping?t=***"
@@ -4335,7 +4790,8 @@ fn mcp_stdio_no_argument_defaults_preserve_behavior() {
 
     let list_call = &responses[&1]["result"];
     assert_eq!(list_call["isError"], false);
-    let listed: Value = serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    let listed: Value =
+        serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         listed,
         serde_json::json!([{
@@ -4353,7 +4809,10 @@ fn mcp_stdio_no_argument_defaults_preserve_behavior() {
     let run_text: Value =
         serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(run_call["structuredContent"], run_text);
-    assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        run_text["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert_eq!(run_text["results"][0]["status"], 200);
     assert_eq!(server.request_count(), 1);
 }
@@ -4372,9 +4831,7 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
     );
     let env_file = dir.write(
         "env.http",
-        &format!(
-            "# @name envping\n# @tag smoke\nGET {{{{base_url}}}}/status/200?t={{{{secret:tok}}}}\n"
-        ),
+        "# @name envping\n# @tag smoke\nGET {{base_url}}/status/200?t={{secret:tok}}\n",
     );
     dir.write(
         "suzi.toml",
@@ -4425,7 +4882,8 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
 
     let list_ok = &responses[&1]["result"];
     assert_eq!(list_ok["isError"], false);
-    let listed: Value = serde_json::from_str(list_ok["content"][0]["text"].as_str().unwrap()).unwrap();
+    let listed: Value =
+        serde_json::from_str(list_ok["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         listed,
         serde_json::json!([{
@@ -4456,38 +4914,68 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
     let env_text: Value =
         serde_json::from_str(env_run["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(env_run["structuredContent"], env_text);
-    assert_eq!(env_text["results"][0]["url"], format!("{base}/status/200?t=***"));
+    assert_eq!(
+        env_text["results"][0]["url"],
+        format!("{base}/status/200?t=***")
+    );
 
     let unknown_env = &responses[&6]["result"];
     assert_eq!(unknown_env["isError"], true);
-    assert!(unknown_env["content"][0]["text"].as_str().unwrap().contains("unknown environment"));
+    assert!(
+        unknown_env["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown environment")
+    );
     let missing_config = &responses[&7]["result"];
     assert_eq!(missing_config["isError"], true);
-    assert!(missing_config["content"][0]["text"].as_str().unwrap().contains("failed to read config"));
+    assert!(
+        missing_config["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("failed to read config")
+    );
 
     let filtered_run = &responses[&8]["result"];
     assert_eq!(filtered_run["isError"], false, "{filtered_run}");
     let filtered_text: Value =
         serde_json::from_str(filtered_run["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(filtered_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        filtered_text["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     assert_eq!(filtered_text["results"][0]["name"], "login");
-    assert_eq!(filtered_text["results"][0]["url"], format!("{base}/status/200?t=***"));
+    assert_eq!(
+        filtered_text["results"][0]["url"],
+        format!("{base}/status/200?t=***")
+    );
 
     let no_match = &responses[&9]["result"];
     assert_eq!(no_match["isError"], true);
-    assert!(no_match["content"][0]["text"].as_str().unwrap().contains("no requests match selection"));
+    assert!(
+        no_match["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no requests match selection")
+    );
 
     let fail_fast = &responses[&10]["result"];
     assert_eq!(fail_fast["isError"], false, "{fail_fast}");
     let fail_fast_text: Value =
         serde_json::from_str(fail_fast["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(fail_fast_text["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(
+        fail_fast_text["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
     assert_eq!(fail_fast_text["results"][0]["name"], "first");
     let continue_run = &responses[&11]["result"];
     assert_eq!(continue_run["isError"], false, "{continue_run}");
     let continue_text: Value =
         serde_json::from_str(continue_run["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(continue_text["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    assert_eq!(
+        continue_text["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
     assert_eq!(server.request_count() - before, 3);
 
     let invalid_run = &responses[&12]["result"];
@@ -4496,7 +4984,10 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
     assert_eq!(dry_run["isError"], false, "{dry_run}");
     let dry_text: Value =
         serde_json::from_str(dry_run["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(dry_text["results"][0]["url"], format!("{base}/status/200?t=***"));
+    assert_eq!(
+        dry_text["results"][0]["url"],
+        format!("{base}/status/200?t=***")
+    );
 
     assert!(!stdout_text.contains("mcp-ext-secret-9c2d"));
     assert!(!stderr_text.contains("mcp-ext-secret-9c2d"));
@@ -4549,9 +5040,21 @@ fn env_file_supplies_variables_and_redacts_env_file_secrets() {
             .contains("env-file-secret-4d2a")
     );
     let request = server.requests().last().cloned().unwrap();
-    assert!(request.target.contains("plain=plain-env-value"), "{}", request.target);
-    assert!(request.target.contains("sq=literal-value"), "{}", request.target);
-    assert!(request.target.contains("tok=env-file-secret-4d2a"), "{}", request.target);
+    assert!(
+        request.target.contains("plain=plain-env-value"),
+        "{}",
+        request.target
+    );
+    assert!(
+        request.target.contains("sq=literal-value"),
+        "{}",
+        request.target
+    );
+    assert!(
+        request.target.contains("tok=env-file-secret-4d2a"),
+        "{}",
+        request.target
+    );
     assert_eq!(
         request.headers.get("x-note").map(String::as_str),
         Some("plain-env-value")
@@ -4592,9 +5095,21 @@ fn env_file_process_env_wins_for_plain_and_secret() {
     assert!(url.contains("p=from-process"), "{url}");
     assert!(url.contains("t=***"), "{url}");
     let request = server.requests().last().cloned().unwrap();
-    assert!(request.target.contains("p=from-process"), "{}", request.target);
-    assert!(request.target.contains("t=process-secret-222"), "{}", request.target);
-    assert!(!request.target.contains("env-file-secret-111"), "{}", request.target);
+    assert!(
+        request.target.contains("p=from-process"),
+        "{}",
+        request.target
+    );
+    assert!(
+        request.target.contains("t=process-secret-222"),
+        "{}",
+        request.target
+    );
+    assert!(
+        !request.target.contains("env-file-secret-111"),
+        "{}",
+        request.target
+    );
 }
 
 #[test]
@@ -4621,7 +5136,10 @@ fn env_file_parse_and_missing_errors_exit_2_before_requests() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
     let err = stderr(&out);
-    assert!(err.contains("failed to read env file `missing.env`"), "{err}");
+    assert!(
+        err.contains("failed to read env file `missing.env`"),
+        "{err}"
+    );
     assert_eq!(server.request_count(), 0);
 }
 
@@ -4684,7 +5202,10 @@ GET {{{{base}}}}/oauth/protected?n=2\n"
         form.get("grant_type").map(String::as_str),
         Some("client_credentials")
     );
-    assert_eq!(form.get("client_id").map(String::as_str), Some("client id&x"));
+    assert_eq!(
+        form.get("client_id").map(String::as_str),
+        Some("client id&x")
+    );
     assert_eq!(form.get("client_secret").map(String::as_str), Some(secret));
     assert_eq!(form.get("scope").map(String::as_str), Some("read write"));
     assert_eq!(form.len(), 4, "{:?}", form);
@@ -4848,7 +5369,9 @@ GET {}/oauth/protected?mode={mode}\n",
         assert_eq!(
             requests
                 .iter()
-                .filter(|r| r.target.starts_with(&format!("/oauth/protected?mode={mode}")))
+                .filter(|r| r
+                    .target
+                    .starts_with(&format!("/oauth/protected?mode={mode}")))
                 .count(),
             0,
             "{mode}"
@@ -4883,7 +5406,10 @@ Authorization: Bearer manual-dry-token\n",
     let text = stdout(&out);
     assert!(text.contains("DRY-RUN  auto"), "{text}");
     assert!(text.contains("DRY-RUN  manual"), "{text}");
-    assert!(text.contains("  Authorization: Bearer manual-dry-token\n"), "{text}");
+    assert!(
+        text.contains("  Authorization: Bearer manual-dry-token\n"),
+        "{text}"
+    );
     assert_eq!(
         text.lines()
             .filter(|line| line.trim_start().starts_with("Authorization:"))
@@ -4899,8 +5425,14 @@ fn assert_no_leaks(out: &Output, leaks: &[&str], label: &str) {
     let text = stdout(out);
     let err = stderr(out);
     for leak in leaks {
-        assert!(!text.contains(leak), "{label}: stdout leaked {leak:?}: {text}");
-        assert!(!err.contains(leak), "{label}: stderr leaked {leak:?}: {err}");
+        assert!(
+            !text.contains(leak),
+            "{label}: stdout leaked {leak:?}: {text}"
+        );
+        assert!(
+            !err.contains(leak),
+            "{label}: stderr leaked {leak:?}: {err}"
+        );
     }
 }
 
@@ -4962,10 +5494,7 @@ GET {{{{base}}}}/oauth/protected?n=3\n"
         2,
         "expected one token call per distinct refresh token"
     );
-    let forms: Vec<_> = token_requests
-        .iter()
-        .map(|r| form_pairs(&r.body))
-        .collect();
+    let forms: Vec<_> = token_requests.iter().map(|r| form_pairs(&r.body)).collect();
     assert_eq!(
         forms[0].get("grant_type").map(String::as_str),
         Some("refresh_token")
@@ -4982,7 +5511,10 @@ GET {{{{base}}}}/oauth/protected?n=3\n"
         forms[0].get("client_secret").map(String::as_str),
         Some(client_secret)
     );
-    assert_eq!(forms[0].get("scope").map(String::as_str), Some("read write"));
+    assert_eq!(
+        forms[0].get("scope").map(String::as_str),
+        Some("read write")
+    );
     assert_eq!(forms[0].len(), 5, "{:?}", forms[0]);
     assert_eq!(
         forms[1].get("refresh_token").map(String::as_str),
@@ -4992,7 +5524,10 @@ GET {{{{base}}}}/oauth/protected?n=3\n"
     let raw = &token_requests[0].body;
     assert!(raw.contains("grant_type=refresh_token"), "{raw}");
     assert!(raw.contains("client_id=client+id%26rt"), "{raw}");
-    assert!(raw.contains("refresh_token=refresh-tok%26en%3D123"), "{raw}");
+    assert!(
+        raw.contains("refresh_token=refresh-tok%26en%3D123"),
+        "{raw}"
+    );
     assert!(raw.contains("client_secret=rt-sec%2Bret%26%3D%2F"), "{raw}");
     assert!(raw.contains("scope=read+write"), "{raw}");
     let protected: Vec<_> = requests
@@ -5024,7 +5559,10 @@ GET {{{{base}}}}/oauth/protected?n=3\n"
         results[0]["url"],
         format!("{base}/oauth/protected?rt=***&secret=***")
     );
-    assert_eq!(results[0]["response"]["headers"]["x-oauth-seen"], "Bearer ***");
+    assert_eq!(
+        results[0]["response"]["headers"]["x-oauth-seen"],
+        "Bearer ***"
+    );
     let body = results[0]["response"]["body"].as_str().unwrap();
     assert!(body.contains("Bearer ***"), "{body}");
     assert_eq!(results[1]["assertions"][1]["actual"], "Bearer ***");
@@ -5036,7 +5574,10 @@ GET {{{{base}}}}/oauth/protected?n=3\n"
     }
     let requests = server.requests();
     assert_eq!(
-        requests.iter().filter(|r| r.target == "/oauth/token").count(),
+        requests
+            .iter()
+            .filter(|r| r.target == "/oauth/token")
+            .count(),
         4,
         "expected one token call per refresh token value per run"
     );
@@ -5112,13 +5653,12 @@ GET {{{{base}}}}/oauth/protected?n=4\n"
         results[0]["url"],
         format!("{base}/redact-echo?code=***&verifier=***&secret=***")
     );
-    assert_eq!(
-        results[0]["assertions"][1]["actual"],
-        "Bearer ***"
-    );
+    assert_eq!(results[0]["assertions"][1]["actual"], "Bearer ***");
     let actual = results[0]["assertions"][2]["actual"].as_str().unwrap();
     assert!(
-        actual.contains("code=***") && actual.contains("verifier=***") && actual.contains("secret=***"),
+        actual.contains("code=***")
+            && actual.contains("verifier=***")
+            && actual.contains("secret=***"),
         "{actual}"
     );
     let body = results[0]["response"]["body"].as_str().unwrap();
@@ -5126,7 +5666,10 @@ GET {{{{base}}}}/oauth/protected?n=4\n"
     assert!(!body.contains(code), "{body}");
     assert!(!body.contains(verifier), "{body}");
     assert!(!body.contains(client_secret), "{body}");
-    assert_eq!(results[0]["response"]["headers"]["x-echo-target"], format!("/redact-echo?code=***&verifier=***&secret=***"));
+    assert_eq!(
+        results[0]["response"]["headers"]["x-echo-target"],
+        "/redact-echo?code=***&verifier=***&secret=***"
+    );
     assert_eq!(results[0]["response"]["headers"]["x-echo-custom"], "");
     for result in &results[1..] {
         assert_eq!(result["response"]["status"], 200);
@@ -5143,22 +5686,38 @@ GET {{{{base}}}}/oauth/protected?n=4\n"
         .iter()
         .filter(|r| r.target == "/oauth/token")
         .collect();
-    assert_eq!(token_requests.len(), 3, "expected ac-2 cached and ac-3/ac-4 separate");
-    let forms: Vec<_> = token_requests
-        .iter()
-        .map(|r| form_pairs(&r.body))
-        .collect();
+    assert_eq!(
+        token_requests.len(),
+        3,
+        "expected ac-2 cached and ac-3/ac-4 separate"
+    );
+    let forms: Vec<_> = token_requests.iter().map(|r| form_pairs(&r.body)).collect();
     assert_eq!(forms[0].len(), 7, "{:?}", forms[0]);
     assert_eq!(
         forms[0].get("grant_type").map(String::as_str),
         Some("authorization_code")
     );
-    assert_eq!(forms[0].get("client_id").map(String::as_str), Some("client id&ac"));
+    assert_eq!(
+        forms[0].get("client_id").map(String::as_str),
+        Some("client id&ac")
+    );
     assert_eq!(forms[0].get("code").map(String::as_str), Some(code));
-    assert_eq!(forms[0].get("redirect_uri").map(String::as_str), Some(redirect));
-    assert_eq!(forms[0].get("client_secret").map(String::as_str), Some(client_secret));
-    assert_eq!(forms[0].get("code_verifier").map(String::as_str), Some(verifier));
-    assert_eq!(forms[0].get("scope").map(String::as_str), Some("openid profile"));
+    assert_eq!(
+        forms[0].get("redirect_uri").map(String::as_str),
+        Some(redirect)
+    );
+    assert_eq!(
+        forms[0].get("client_secret").map(String::as_str),
+        Some(client_secret)
+    );
+    assert_eq!(
+        forms[0].get("code_verifier").map(String::as_str),
+        Some(verifier)
+    );
+    assert_eq!(
+        forms[0].get("scope").map(String::as_str),
+        Some("openid profile")
+    );
     let raw = &token_requests[0].body;
     assert!(raw.contains("grant_type=authorization_code"), "{raw}");
     assert!(raw.contains("client_id=client+id%26ac"), "{raw}");
@@ -5168,7 +5727,10 @@ GET {{{{base}}}}/oauth/protected?n=4\n"
         "{raw}"
     );
     assert!(raw.contains("client_secret=ac-sec%2B%2F%3D%26"), "{raw}");
-    assert!(raw.contains("code_verifier=pkce+verifier%2B%2F%3D"), "{raw}");
+    assert!(
+        raw.contains("code_verifier=pkce+verifier%2B%2F%3D"),
+        "{raw}"
+    );
     assert!(raw.contains("scope=openid+profile"), "{raw}");
     assert_eq!(
         forms[1].get("code_verifier").map(String::as_str),
@@ -5272,7 +5834,10 @@ Authorization: Bearer manual-dry-token\n",
     assert!(text.contains("DRY-RUN  refresh-dry"), "{text}");
     assert!(text.contains("DRY-RUN  code-dry"), "{text}");
     assert!(text.contains("DRY-RUN  manual-dry"), "{text}");
-    assert!(text.contains("  Authorization: Bearer manual-dry-token\n"), "{text}");
+    assert!(
+        text.contains("  Authorization: Bearer manual-dry-token\n"),
+        "{text}"
+    );
     assert_eq!(
         text.lines()
             .filter(|line| line.trim_start().starts_with("Authorization:"))
@@ -5293,13 +5858,7 @@ fn oauth_new_flow_token_failures_fail_without_sending_target() {
     let refresh = "newflow-refresh-b2c3";
     let code = "newflow-code-c3d4";
     let verifier = "newflow-verifier-d4e5";
-    let leaks = [
-        secret,
-        refresh,
-        code,
-        verifier,
-        "oauth-bearer-token-7c3d",
-    ];
+    let leaks = [secret, refresh, code, verifier, "oauth-bearer-token-7c3d"];
     let cases = [
         (
             "denied",
@@ -5369,7 +5928,10 @@ GET {base}/oauth/protected?{query}\n"
             let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
             assert!(junit.contains(expected), "{name}: {junit}");
             for leak in leaks_with_marker {
-                assert!(!junit.contains(leak), "{name}: junit leaked {leak:?}: {junit}");
+                assert!(
+                    !junit.contains(leak),
+                    "{name}: junit leaked {leak:?}: {junit}"
+                );
             }
             let value = json(&out);
             let result = &value["results"][0];
@@ -5446,10 +6008,12 @@ GET {{{{base}}}}/oauth/protected?flow=code\n"
         assert!(!name.contains("token"), "{name}");
         assert_eq!(value["method"], "GET");
         assert_eq!(value["status"], 200);
-        assert!(value["headers"]["x-oauth-seen"]
-            .as_str()
-            .unwrap()
-            .contains(token));
+        assert!(
+            value["headers"]["x-oauth-seen"]
+                .as_str()
+                .unwrap()
+                .contains(token)
+        );
         names.push(name);
     }
     names.sort();
@@ -5457,7 +6021,10 @@ GET {{{{base}}}}/oauth/protected?flow=code\n"
 
     let requests = server.requests();
     assert_eq!(
-        requests.iter().filter(|r| r.target == "/oauth/token").count(),
+        requests
+            .iter()
+            .filter(|r| r.target == "/oauth/token")
+            .count(),
         2
     );
     assert_eq!(
@@ -5485,15 +6052,22 @@ GET {{{{base}}}}/oauth/protected?flow=code\n"
     for result in results {
         assert_eq!(result["status"], 200);
         assert_eq!(result["response"]["headers"]["x-oauth-seen"], "Bearer ***");
-        assert!(result["response"]["body"]
-            .as_str()
-            .unwrap()
-            .contains("Bearer ***"));
+        assert!(
+            result["response"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Bearer ***")
+        );
     }
 
     drop(server);
     let out = suzi(dir.path(), &replay_args);
-    assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stopped server: {}",
+        stderr(&out)
+    );
     assert_no_leaks(&out, &leaks, "replay offline");
     assert_eq!(json(&out)["summary"]["passed"], 2);
 }
@@ -5560,7 +6134,7 @@ GET {{base}}/graphql?captured={{answer}}
     let expected_body = format!(
         "{{\"query\":{},\"variables\":{},\"operationName\":{}}}",
         serde_json::to_string(expected_query).unwrap(),
-        expected_variables.to_string(),
+        expected_variables,
         serde_json::to_string("Run_fast").unwrap()
     );
     assert_eq!(first.body, expected_body);
@@ -5653,9 +6227,7 @@ fn graphql_validation_failures_happen_before_http() {
         ),
         (
             "empty-query",
-            format!(
-                "@empty_q = \n# @graphql\nPOST {base}/graphql\n\n{{{{empty_q}}}}\n"
-            ),
+            format!("@empty_q = \n# @graphql\nPOST {base}/graphql\n\n{{{{empty_q}}}}\n"),
             "empty @graphql query body",
         ),
         (
@@ -5764,7 +6336,10 @@ POST {}/graphql\n\nquery Ping {{ ping }}\n",
     assert!(!err.contains(secret), "{err}");
     assert!(text.contains("DRY-RUN  gql-dry\n"), "{text}");
     assert!(text.contains("  POST "), "{text}");
-    assert!(text.contains("  Content-Type: application/json\n"), "{text}");
+    assert!(
+        text.contains("  Content-Type: application/json\n"),
+        "{text}"
+    );
     let expected_body =
         r#"  {"query":"query Ping { ping }","variables":{"token":"***"},"operationName":"Ping"}"#;
     assert!(text.contains(expected_body), "{text}");
@@ -5834,7 +6409,12 @@ GET {{{{base}}}}/session-me?token={{{{token}}}}
     let login = &parsed["login"];
     assert_eq!(login["method"], "POST");
     assert!(login["body"].as_str().unwrap().contains(cookie));
-    assert!(login["headers"]["set-cookie"].as_str().unwrap().contains(cookie));
+    assert!(
+        login["headers"]["set-cookie"]
+            .as_str()
+            .unwrap()
+            .contains(cookie)
+    );
     assert_eq!(parsed["me"]["method"], "GET");
 
     let out = suzi_with_env(dir.path(), &record_args, &[("SUZI_SECRET_API_KEY", secret)]);
@@ -5866,14 +6446,30 @@ GET {{{{base}}}}/session-me?token={{{{token}}}}
         results[0]["response"]["headers"]["set-cookie"],
         "sid=***; Path=/; HttpOnly"
     );
-    assert!(results[0]["response"]["body"].as_str().unwrap().contains("\"sid\":\"***\""));
+    assert!(
+        results[0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("\"sid\":\"***\"")
+    );
     let me = &results[1];
     assert_eq!(me["name"], "me");
     assert_eq!(me["status"], 200);
     assert_eq!(me["duration_ms"], 0);
     assert!(me["url"].as_str().unwrap().contains("token=***"));
-    assert!(me["assertions"].as_array().unwrap().iter().all(|a| a["passed"] == true));
-    assert!(me["response"]["body"].as_str().unwrap().contains("\"authorized\":true"));
+    assert!(
+        me["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["passed"] == true)
+    );
+    assert!(
+        me["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("\"authorized\":true")
+    );
     assert!(me["response"]["body"].as_str().unwrap().contains("sid=***"));
     assert!(
         me["response"]["headers"]["x-session-seen"]
@@ -5884,7 +6480,12 @@ GET {{{{base}}}}/session-me?token={{{{token}}}}
 
     drop(server);
     let out = suzi_with_env(dir.path(), &replay_args, &[("SUZI_SECRET_API_KEY", secret)]);
-    assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stopped server: {}",
+        stderr(&out)
+    );
     assert!(!stdout(&out).contains(secret));
     assert!(!stdout(&out).contains(cookie));
 }
@@ -5919,7 +6520,10 @@ fn replay_missing_and_malformed_fixtures_are_per_request_errors() {
     let before = server.request_count();
 
     fs::remove_file(&one_path).unwrap();
-    let out = suzi(dir.path(), &["run", "two.http", "--replay", "fixtures", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "two.http", "--replay", "fixtures", "--json"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let doc = json(&out);
     assert_eq!(
@@ -5933,7 +6537,10 @@ fn replay_missing_and_malformed_fixtures_are_per_request_errors() {
     let err = missing["error"].as_str().unwrap();
     assert!(err.contains("failed to read fixture"), "{err}");
     assert!(err.contains("fixtures/"), "{err}");
-    assert!(err.contains(one_path.file_name().unwrap().to_str().unwrap()), "{err}");
+    assert!(
+        err.contains(one_path.file_name().unwrap().to_str().unwrap()),
+        "{err}"
+    );
     let valid = &doc["results"][1];
     assert_eq!(valid["name"], "two");
     assert_eq!(valid["status"], 200);
@@ -5943,7 +6550,10 @@ fn replay_missing_and_malformed_fixtures_are_per_request_errors() {
     fs::write(&one_path, &one_bytes).unwrap();
     let two_path = by_name["two"].clone();
     fs::write(&two_path, "{not json").unwrap();
-    let out = suzi(dir.path(), &["run", "two.http", "--replay", "fixtures", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "two.http", "--replay", "fixtures", "--json"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let doc = json(&out);
     assert_eq!(
@@ -5960,7 +6570,10 @@ fn replay_missing_and_malformed_fixtures_are_per_request_errors() {
     let err = corrupt["error"].as_str().unwrap();
     assert!(err.contains("failed to parse fixture"), "{err}");
     assert!(err.contains("fixtures/"), "{err}");
-    assert!(err.contains(two_path.file_name().unwrap().to_str().unwrap()), "{err}");
+    assert!(
+        err.contains(two_path.file_name().unwrap().to_str().unwrap()),
+        "{err}"
+    );
     assert_eq!(server.request_count(), before);
 }
 
@@ -5971,9 +6584,7 @@ fn record_and_replay_reject_duplicate_fixture_keys() {
     let base = server.base();
     dir.write(
         "dup.http",
-        &format!(
-            "# @name dup\nGET {base}/status/200\n###\n# @name dup\nGET {base}/status/201\n"
-        ),
+        &format!("# @name dup\nGET {base}/status/200\n###\n# @name dup\nGET {base}/status/201\n"),
     );
     fs::create_dir_all(dir.path().join("fixtures")).unwrap();
     for (label, args) in [
@@ -5996,10 +6607,7 @@ fn fixture_flag_conflicts_and_directory_errors_exit_2() {
     let dir = TestDir::new("fixture-conflicts");
     let server = TestServer::start();
     let base = server.base();
-    dir.write(
-        "ok.http",
-        &format!("# @name ping\nGET {base}/status/200\n"),
-    );
+    dir.write("ok.http", &format!("# @name ping\nGET {base}/status/200\n"));
     dir.write("notdir", "x");
 
     let out = suzi(
@@ -6009,7 +6617,10 @@ fn fixture_flag_conflicts_and_directory_errors_exit_2() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
-    assert!(err.contains("--record") && err.contains("--replay"), "{err}");
+    assert!(
+        err.contains("--record") && err.contains("--replay"),
+        "{err}"
+    );
     assert_eq!(server.request_count(), 0);
 
     let out = suzi(
@@ -6019,7 +6630,10 @@ fn fixture_flag_conflicts_and_directory_errors_exit_2() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
-    assert!(err.contains("--replay") && err.contains("--dry-run"), "{err}");
+    assert!(
+        err.contains("--replay") && err.contains("--dry-run"),
+        "{err}"
+    );
     assert_eq!(server.request_count(), 0);
 
     let out = suzi(
@@ -6040,7 +6654,10 @@ fn fixture_flag_conflicts_and_directory_errors_exit_2() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
-    assert!(err.contains("fixture directory is not a directory"), "{err}");
+    assert!(
+        err.contains("fixture directory is not a directory"),
+        "{err}"
+    );
     assert!(err.contains("notdir"), "{err}");
     assert_eq!(server.request_count(), 0);
 
@@ -6125,17 +6742,24 @@ GET {{{{base}}}}/oauth/protected?n=1
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(fixtures.len(), 1);
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    let value: Value = serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
     assert_eq!(value["name"], "protected");
     assert_eq!(value["method"], "GET");
     assert_eq!(value["status"], 200);
-    assert!(value["headers"]["x-oauth-seen"].as_str().unwrap().contains(token));
+    assert!(
+        value["headers"]["x-oauth-seen"]
+            .as_str()
+            .unwrap()
+            .contains(token)
+    );
     assert!(value["body"].as_str().unwrap().contains(token));
 
     let requests = server.requests();
     assert_eq!(
-        requests.iter().filter(|r| r.target == "/oauth/token").count(),
+        requests
+            .iter()
+            .filter(|r| r.target == "/oauth/token")
+            .count(),
         1
     );
     assert_eq!(
@@ -6170,14 +6794,25 @@ GET {{{{base}}}}/oauth/protected?n=1
     assert_eq!(result["name"], "protected");
     assert_eq!(result["status"], 200);
     assert_eq!(result["duration_ms"], 0);
-    assert!(result["assertions"].as_array().unwrap().iter().all(|a| a["passed"] == true));
+    assert!(
+        result["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["passed"] == true)
+    );
     assert!(
         result["response"]["headers"]["x-oauth-seen"]
             .as_str()
             .unwrap()
             .contains("Bearer ***")
     );
-    assert!(result["response"]["body"].as_str().unwrap().contains("Bearer ***"));
+    assert!(
+        result["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer ***")
+    );
 
     drop(server);
     let out = suzi_with_env(
@@ -6185,7 +6820,12 @@ GET {{{{base}}}}/oauth/protected?n=1
         &replay_args,
         &[("SUZI_SECRET_OAUTH_REPLAY_SECRET", secret)],
     );
-    assert_eq!(out.status.code(), Some(0), "stopped server: {}", stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stopped server: {}",
+        stderr(&out)
+    );
     assert!(!stdout(&out).contains(token));
 }
 
@@ -6321,7 +6961,10 @@ fn response_scan_redacts_entropy_and_base64_credentials_and_keeps_raw_evaluation
         ),
         "{human}"
     );
-    assert!(human.contains("Summary: 1 passed, 1 failed, 2 total\n"), "{human}");
+    assert!(
+        human.contains("Summary: 1 passed, 1 failed, 2 total\n"),
+        "{human}"
+    );
 
     let recorded = server.requests();
     assert_eq!(recorded.len(), 2);
@@ -6383,8 +7026,14 @@ fn response_scan_redacts_entropy_and_base64_credentials_and_keeps_raw_evaluation
     assert_eq!(assertions[8]["passed"], false);
     assert_eq!(assertions[8]["actual"], "***");
     assert_eq!(assertions[9]["passed"], true);
-    assert_eq!(assertions[9]["actual"], "123e4567-e89b-12d3-a456-426614174000");
-    assert_eq!(assertions[10]["actual"], "123e4567-e89b-12d3-a456-426614174000");
+    assert_eq!(
+        assertions[9]["actual"],
+        "123e4567-e89b-12d3-a456-426614174000"
+    );
+    assert_eq!(
+        assertions[10]["actual"],
+        "123e4567-e89b-12d3-a456-426614174000"
+    );
     assert_eq!(
         assertions[11]["actual"],
         "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
@@ -6415,7 +7064,12 @@ fn response_scan_redacts_entropy_and_base64_credentials_and_keeps_raw_evaluation
     }
     let headers = &use_result["response"]["headers"];
     assert_eq!(headers["x-echo-custom"], "***");
-    assert!(headers["x-echo-target"].as_str().unwrap().contains("cap=***"));
+    assert!(
+        headers["x-echo-target"]
+            .as_str()
+            .unwrap()
+            .contains("cap=***")
+    );
 
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     for leak in SCAN_ENTROPY_LEAKS {
@@ -6502,7 +7156,10 @@ fn record_then_replay_preserves_entropy_and_base64_response_redaction() {
     assert_eq!(assertions[4]["passed"], true);
     assert_eq!(assertions[4]["actual"], "***");
     assert_eq!(assertions[9]["passed"], true);
-    assert_eq!(assertions[9]["actual"], "123e4567-e89b-12d3-a456-426614174000");
+    assert_eq!(
+        assertions[9]["actual"],
+        "123e4567-e89b-12d3-a456-426614174000"
+    );
     assert_eq!(
         assertions[11]["actual"],
         "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
@@ -6552,14 +7209,8 @@ fn record_then_replay_preserves_entropy_and_base64_response_redaction() {
         serde_json::json!({"total": 2, "passed": 1, "failed": 1})
     );
     assert_eq!(offline_doc["results"][0]["response"]["body"], scan_body);
-    assert_eq!(
-        offline_doc["results"][0]["assertions"][1]["actual"],
-        "***"
-    );
-    assert_eq!(
-        offline_doc["results"][1]["assertions"][2]["actual"],
-        "***"
-    );
+    assert_eq!(offline_doc["results"][0]["assertions"][1]["actual"], "***");
+    assert_eq!(offline_doc["results"][1]["assertions"][2]["actual"], "***");
 }
 
 #[test]
@@ -6664,7 +7315,11 @@ GET {}/redact-echo?token={{{{token}}}}&override={{{{SUZI_IT_CFG_OVERRIDE}}}}&sha
     assert!(url.contains("plain=config-plain-value"), "{url}");
     assert!(url.contains("tok=***"), "{url}");
     assert!(text.contains("plain=config-plain-value"), "{text}");
-    for absent in ["cfg-secret-token-4d9a", "tok-secret-9f3a", "from-default-env"] {
+    for absent in [
+        "cfg-secret-token-4d9a",
+        "tok-secret-9f3a",
+        "from-default-env",
+    ] {
         assert!(!text.contains(absent), "{absent} leaked in {text}");
         assert!(!stderr(&out).contains(absent), "{absent} leaked in stderr");
     }
@@ -6752,7 +7407,10 @@ base_url = "{}"
     assert!(url.contains("o=from-defaults-env"), "{url}");
     assert_eq!(server.request_count(), 1);
 
-    let out = suzi(dir.path(), &["run", "default.http", "--env", "dev", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "default.http", "--env", "dev", "--json"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     assert_eq!(server.request_count(), 1);
 
@@ -6767,7 +7425,13 @@ base_url = "{}"
     let out = suzi(
         dir.path(),
         &[
-            "run", "env.http", "--env", "dev", "--env-file", "cli.env", "--json",
+            "run",
+            "env.http",
+            "--env",
+            "dev",
+            "--env-file",
+            "cli.env",
+            "--json",
         ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -6792,10 +7456,7 @@ fn config_relative_env_file_and_cacert_resolve_from_config_dir_and_cli_overrides
         "cfg/dev.env",
         "SUZI_IT_REL_ENV=from-cfg-dir-env\nSUZI_IT_REL_OVERRIDE=from-cfg-dev-env\n",
     );
-    dir.write(
-        "cfg/defaults.env",
-        "SUZI_IT_REL_ENV=from-cfg-defaults\n",
-    );
+    dir.write("cfg/defaults.env", "SUZI_IT_REL_ENV=from-cfg-defaults\n");
     dir.write(
         "cfg/suzi.toml",
         &format!(
@@ -6969,7 +7630,10 @@ fn config_errors_exit_2_before_any_request_and_unknown_env() {
     );
     assert_eq!(server.request_count(), 0);
 
-    dir.write("envcase/suzi.toml", "[environments.dev]\nbase_url = \"http://x\"\n");
+    dir.write(
+        "envcase/suzi.toml",
+        "[environments.dev]\nbase_url = \"http://x\"\n",
+    );
     dir.write("envcase/good.http", &good);
     let out = suzi(
         &dir.path().join("envcase"),
@@ -6998,12 +7662,23 @@ fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
 
     let run_dir = dir.path().join("run");
     fs::create_dir_all(&run_dir).unwrap();
-    fs::write(run_dir.join("suzi.toml"), "[secrets]\nbackend = \"keyring\"\n").unwrap();
-    fs::write(run_dir.join("good.http"), "GET https://example.invalid/plain\n").unwrap();
+    fs::write(
+        run_dir.join("suzi.toml"),
+        "[secrets]\nbackend = \"keyring\"\n",
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("good.http"),
+        "GET https://example.invalid/plain\n",
+    )
+    .unwrap();
     let out = suzi(&run_dir, &["run", "good.http", "--dry-run", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(json(&out)["summary"]["passed"], 1);
-    assert!(!run_dir.join(".suzi").exists(), "keyring mode created .suzi");
+    assert!(
+        !run_dir.join(".suzi").exists(),
+        "keyring mode created .suzi"
+    );
 
     fs::write(
         run_dir.join("env.http"),
@@ -7018,10 +7693,18 @@ fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
-    assert!(json(&out)["results"][0]["url"].as_str().unwrap().contains("token=***"));
+    assert!(
+        json(&out)["results"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("token=***")
+    );
     let last = server.requests().last().cloned().unwrap();
     assert!(last.target.contains(&format!("token={secret}")));
-    assert!(!run_dir.join(".suzi").exists(), "keyring env run created .suzi");
+    assert!(
+        !run_dir.join(".suzi").exists(),
+        "keyring env run created .suzi"
+    );
 
     fs::write(
         run_dir.join("file.http"),
@@ -7038,10 +7721,17 @@ fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
         &["run", "file.http", "--env-file", "secrets.env", "--json"],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    assert!(!stdout(&out).contains("envfile-keyring-secret-773"), "{}", stdout(&out));
+    assert!(
+        !stdout(&out).contains("envfile-keyring-secret-773"),
+        "{}",
+        stdout(&out)
+    );
     let last = server.requests().last().cloned().unwrap();
     assert!(last.target.contains("token=envfile-keyring-secret-773"));
-    assert!(!run_dir.join(".suzi").exists(), "keyring env-file run created .suzi");
+    assert!(
+        !run_dir.join(".suzi").exists(),
+        "keyring env-file run created .suzi"
+    );
 
     for (label, config, expected) in [
         (
@@ -7060,10 +7750,19 @@ fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
         let case_dir = dir.path().join(format!("bad-{label}"));
         fs::create_dir_all(&case_dir).unwrap();
         fs::write(case_dir.join("suzi.toml"), config).unwrap();
-        fs::write(case_dir.join("good.http"), "GET https://example.invalid/plain\n").unwrap();
+        fs::write(
+            case_dir.join("good.http"),
+            "GET https://example.invalid/plain\n",
+        )
+        .unwrap();
         let before = server.request_count();
         let out = suzi(&case_dir, &["run", "good.http", "--json"]);
-        assert_eq!(out.status.code(), Some(2), "{label} stderr: {}", stderr(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} stderr: {}",
+            stderr(&out)
+        );
         assert!(stdout(&out).is_empty(), "{label} stdout: {}", stdout(&out));
         let err = stderr(&out);
         assert!(err.contains("error:"), "{label} stderr: {err}");
@@ -7072,18 +7771,49 @@ fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
         assert_eq!(server.request_count(), before, "{label} sent a request");
 
         let out = suzi(&case_dir, &["secret", "list"]);
-        assert_eq!(out.status.code(), Some(2), "{label} list stderr: {}", stderr(&out));
-        assert!(stdout(&out).is_empty(), "{label} list stdout: {}", stdout(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} list stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stdout(&out).is_empty(),
+            "{label} list stdout: {}",
+            stdout(&out)
+        );
 
-        let out = suzi_piped(&case_dir, &["secret", "set", "api_token"], "never-store-value-555\n");
-        assert_eq!(out.status.code(), Some(2), "{label} set stderr: {}", stderr(&out));
-        assert!(stdout(&out).is_empty(), "{label} set stdout: {}", stdout(&out));
+        let out = suzi_piped(
+            &case_dir,
+            &["secret", "set", "api_token"],
+            "never-store-value-555\n",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} set stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stdout(&out).is_empty(),
+            "{label} set stdout: {}",
+            stdout(&out)
+        );
         assert!(!stdout(&out).contains("never-store-value-555"));
         assert!(!stderr(&out).contains("never-store-value-555"));
 
         let out = suzi(&case_dir, &["secret", "rm", "api_token"]);
-        assert_eq!(out.status.code(), Some(2), "{label} rm stderr: {}", stderr(&out));
-        assert!(stdout(&out).is_empty(), "{label} rm stdout: {}", stdout(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} rm stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stdout(&out).is_empty(),
+            "{label} rm stdout: {}",
+            stdout(&out)
+        );
         assert!(!case_dir.join(".suzi").exists(), "{label} created .suzi");
     }
 }
@@ -7123,10 +7853,7 @@ SUZI_IT_REPLAY_VALUE = "cfg-replay-value"
     );
     assert_eq!(record.status.code(), Some(0), "stderr: {}", stderr(&record));
     let record_text = stdout(&record);
-    assert!(
-        record_text.contains("x=cfg-replay-value"),
-        "{record_text}"
-    );
+    assert!(record_text.contains("x=cfg-replay-value"), "{record_text}");
     assert!(!record_text.contains("cfg-replay-secret-8e2b"));
     assert_eq!(server.request_count(), 1);
 
@@ -7288,10 +8015,7 @@ fn selection_parse_errors_abort_before_network_and_list_errors() {
     let dir = TestDir::new("selectionparse");
     let server = TestServer::start();
     let base = server.base();
-    dir.write(
-        "good.http",
-        &format!("# @tag ok\nGET {base}/status/200\n"),
-    );
+    dir.write("good.http", &format!("# @tag ok\nGET {base}/status/200\n"));
     dir.write(
         "bad.http",
         &format!("# @tag bad tag\nGET {base}/status/200\n"),
@@ -7333,7 +8057,10 @@ GET {base}/me?token={{{{token}}}}
         ),
     );
 
-    let out = suzi(dir.path(), &["run", "chain.http", "--request", "me", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "chain.http", "--request", "me", "--json"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let doc = json(&out);
     assert_eq!(
@@ -7477,8 +8204,7 @@ GET {base}/status/201
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(fixtures.len(), 1);
-    let fixture: Value =
-        serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
     assert_eq!(fixture["name"], "one");
     assert_eq!(fixture["status"], 200);
 
@@ -7500,7 +8226,11 @@ GET {base}/status/201
     let before = server.request_count();
     let out = suzi(dir.path(), &["run", "dup.http", "--record", "dup-fixtures"]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("duplicate fixture key"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("duplicate fixture key"),
+        "{}",
+        stderr(&out)
+    );
     assert_eq!(server.request_count(), before);
 
     let out = suzi(
@@ -7525,7 +8255,9 @@ GET {base}/status/201
     assert_eq!(doc["results"][0]["status"], 200);
     assert_eq!(server.request_count(), before + 1);
     assert_eq!(
-        fs::read_dir(dir.path().join("dup-fixtures")).unwrap().count(),
+        fs::read_dir(dir.path().join("dup-fixtures"))
+            .unwrap()
+            .count(),
         1
     );
 
@@ -7586,10 +8318,12 @@ GET {base}/status/201
     );
     assert_eq!(doc["results"][0]["name"], "two");
     assert_eq!(doc["results"][0]["status"], Value::Null);
-    assert!(doc["results"][0]["error"]
-        .as_str()
-        .unwrap()
-        .contains("failed to read fixture"));
+    assert!(
+        doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to read fixture")
+    );
 }
 
 fn assert_uuid_v4(value: &str) {
@@ -7691,10 +8425,12 @@ X-Custom: {{ $uuid }}
         echo0["custom"].as_str().unwrap(),
         format!("{uuid0}|{ts0}|{rand0}")
     );
-    assert!(echo0["target"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("u={uuid0}")));
+    assert!(
+        echo0["target"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("u={uuid0}"))
+    );
 
     let r1 = &doc["results"][1];
     let url1 = r1["url"].as_str().unwrap();
@@ -8285,13 +9021,19 @@ GET {base}/exhaust?token={{{{secret:api_token}}}}\n"
     let doc = json(&out);
     let result = &doc["results"][0];
     assert_eq!(result["status"], Value::Null, "{doc}");
-    assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+    assert!(
+        !result.as_object().unwrap().contains_key("response"),
+        "{doc}"
+    );
     let err = result["error"].as_str().unwrap();
     assert!(err.contains("after 3 attempts"), "{err}");
     assert!(err.contains("request failed"), "{err}");
     assert!(err.contains("***"), "{err}");
     assert!(!err.contains(secret), "{err}");
-    assert!(result["url"].as_str().unwrap().contains("token=***"), "{doc}");
+    assert!(
+        result["url"].as_str().unwrap().contains("token=***"),
+        "{doc}"
+    );
     assert_eq!(server.requests().len(), 3);
 }
 
@@ -8364,7 +9106,10 @@ X-Client: client\n\
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[0].target, "/oauth/token");
     let form = form_pairs(&requests[0].body);
-    assert_eq!(form.get("grant_type").map(String::as_str), Some("client_credentials"));
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("client_credentials")
+    );
     assert_eq!(form.get("client_id").map(String::as_str), Some("client"));
     assert_eq!(
         form.get("client_secret").map(String::as_str),
@@ -8446,11 +9191,11 @@ GET {base}/second?tok={{{{tok}}}}\n"
     assert!(!body.contains("intermediate-marker-only"), "{body}");
     let second = &results[1];
     assert_eq!(second["status"], Value::Null, "{doc}");
-    assert!(!second.as_object().unwrap().contains_key("response"), "{doc}");
     assert!(
-        second["error"].as_str().unwrap().contains("tok"),
+        !second.as_object().unwrap().contains_key("response"),
         "{doc}"
     );
+    assert!(second["error"].as_str().unwrap().contains("tok"), "{doc}");
     assert!(!stdout(&out).contains("intermediate-marker-only"));
     let requests = server.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -8502,8 +9247,7 @@ GET {base}/final\n"
     assert_eq!(result["status"], 200, "{doc}");
     assert_eq!(result["assertions"][0]["passed"], true, "{doc}");
     assert_eq!(
-        result["response"]["body"],
-        r#"{"token":"***","ok":true}"#,
+        result["response"]["body"], r#"{"token":"***","ok":true}"#,
         "{doc}"
     );
     assert_eq!(server.requests().len(), 2);
@@ -8519,8 +9263,14 @@ GET {base}/final\n"
     assert_eq!(fixture["status"], 200);
     let fixture_body = fixture["body"].as_str().unwrap();
     assert!(fixture_body.contains(token), "{fixture_body}");
-    assert!(!fixture_body.contains("first-attempt-token"), "{fixture_body}");
-    assert!(!fixture_body.contains("first-attempt-marker"), "{fixture_body}");
+    assert!(
+        !fixture_body.contains("first-attempt-token"),
+        "{fixture_body}"
+    );
+    assert!(
+        !fixture_body.contains("first-attempt-marker"),
+        "{fixture_body}"
+    );
 
     let out = suzi(
         dir.path(),
@@ -8540,13 +9290,15 @@ GET {base}/final\n"
     );
     let replay_text = stdout(&out);
     assert!(!replay_text.contains(token), "{replay_text}");
-    assert!(!replay_text.contains("first-attempt-marker"), "{replay_text}");
+    assert!(
+        !replay_text.contains("first-attempt-marker"),
+        "{replay_text}"
+    );
     let doc = json(&out);
     assert_eq!(doc["results"][0]["status"], 200, "{doc}");
     assert_eq!(doc["results"][0]["assertions"][0]["passed"], true, "{doc}");
     assert_eq!(
-        doc["results"][0]["response"]["body"],
-        r#"{"token":"***","ok":true}"#,
+        doc["results"][0]["response"]["body"], r#"{"token":"***","ok":true}"#,
         "{doc}"
     );
 }
@@ -8628,12 +9380,11 @@ Authorization: Bearer {{{{secret:dry_secret}}}}\n"
     let doc = json(&out);
     let result = &doc["results"][0];
     assert_eq!(result["status"], Value::Null, "{doc}");
-    assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
-    assert_eq!(
-        result["url"],
-        format!("{base}/dry?token=***"),
+    assert!(
+        !result.as_object().unwrap().contains_key("response"),
         "{doc}"
     );
+    assert_eq!(result["url"], format!("{base}/dry?token=***"), "{doc}");
 }
 
 #[test]
@@ -8660,7 +9411,10 @@ fn per_request_timeout_overrides_run_timeout_for_target() {
         let doc = json(&out);
         let result = &doc["results"][0];
         assert_eq!(result["status"], Value::Null, "{doc}");
-        assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+        assert!(
+            !result.as_object().unwrap().contains_key("response"),
+            "{doc}"
+        );
         assert!(
             result["error"].as_str().unwrap().contains("request failed"),
             "{doc}"
@@ -8688,7 +9442,10 @@ fn per_request_timeout_overrides_run_timeout_for_target() {
         let doc = json(&out);
         assert_eq!(doc["results"][0]["status"], 200, "{doc}");
         assert_eq!(doc["results"][0]["error"], Value::Null, "{doc}");
-        assert_eq!(doc["results"][0]["response"]["body"], r#"{"ok":true}"#, "{doc}");
+        assert_eq!(
+            doc["results"][0]["response"]["body"], r#"{"ok":true}"#,
+            "{doc}"
+        );
         assert_eq!(server.requests().len(), 1);
     }
 }
@@ -8733,7 +9490,10 @@ GET {base}/protected\n"
         let doc = json(&out);
         let result = &doc["results"][0];
         assert_eq!(result["status"], Value::Null, "{doc}");
-        assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+        assert!(
+            !result.as_object().unwrap().contains_key("response"),
+            "{doc}"
+        );
         assert!(
             result["error"]
                 .as_str()
@@ -8784,18 +9544,14 @@ GET {base}/protected\n"
         assert_eq!(result["status"], 200, "{doc}");
         assert_eq!(result["error"], Value::Null, "{doc}");
         assert_eq!(
-            result["response"]["body"],
-            r#"{"ok":true,"token":"***"}"#,
+            result["response"]["body"], r#"{"ok":true,"token":"***"}"#,
             "{doc}"
         );
         let requests = server.requests();
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert_eq!(requests[0].target, "/oauth/token");
         let form = form_pairs(&requests[0].body);
-        assert_eq!(
-            form.get("client_secret").map(String::as_str),
-            Some(secret)
-        );
+        assert_eq!(form.get("client_secret").map(String::as_str), Some(secret));
         assert_eq!(requests[1].target, "/protected");
         let expected_auth = format!("Bearer {token}");
         assert_eq!(
@@ -8821,16 +9577,8 @@ fn invalid_retry_and_timeout_directives_exit_2_with_zero_requests() {
             format!("# @retry 2\n# @retry 3\nGET {base}/x\n"),
             2,
         ),
-        (
-            "attempts-low",
-            format!("# @retry 1\nGET {base}/x\n"),
-            1,
-        ),
-        (
-            "attempts-high",
-            format!("# @retry 11\nGET {base}/x\n"),
-            1,
-        ),
+        ("attempts-low", format!("# @retry 1\nGET {base}/x\n"), 1),
+        ("attempts-high", format!("# @retry 11\nGET {base}/x\n"), 1),
         (
             "bad-delay-unit",
             format!("# @retry 2 delay=2m\nGET {base}/x\n"),
@@ -8846,16 +9594,8 @@ fn invalid_retry_and_timeout_directives_exit_2_with_zero_requests() {
             format!("# @retry 2 backoff=11\nGET {base}/x\n"),
             1,
         ),
-        (
-            "zero-timeout",
-            format!("# @timeout 0\nGET {base}/x\n"),
-            1,
-        ),
-        (
-            "bad-timeout",
-            format!("# @timeout soon\nGET {base}/x\n"),
-            1,
-        ),
+        ("zero-timeout", format!("# @timeout 0\nGET {base}/x\n"), 1),
+        ("bad-timeout", format!("# @timeout soon\nGET {base}/x\n"), 1),
     ];
     for (name, src, line) in cases {
         dir.write("bad.http", &src);
@@ -8869,10 +9609,7 @@ fn invalid_retry_and_timeout_directives_exit_2_with_zero_requests() {
         );
         assert!(stdout(&out).is_empty(), "{name}: {}", stdout(&out));
         let err = stderr(&out);
-        assert!(
-            err.contains(&format!("bad.http:{line}:")),
-            "{name}: {err}"
-        );
+        assert!(err.contains(&format!("bad.http:{line}:")), "{name}: {err}");
     }
     assert_eq!(server.connection_count(), 0);
 }
@@ -8885,9 +9622,7 @@ fn body_file_sends_raw_binary_bytes_relative_to_request_file() {
     let payload: Vec<u8> = b"prefix\x00\xff\xfe\r\nsuffix".to_vec();
     dir.write(
         "nested/request.http",
-        &format!(
-            "# @name raw-binary\n# @body-file payload.bin\nPOST {base}/raw\n"
-        ),
+        &format!("# @name raw-binary\n# @body-file payload.bin\nPOST {base}/raw\n"),
     );
     fs::write(dir.path().join("nested/payload.bin"), &payload).unwrap();
 
@@ -9016,8 +9751,7 @@ content-type: text/plain\n"
         .unwrap_or_else(|| panic!("unexpected content-type: {content_type}"));
     assert!(boundary.starts_with("suzi-"), "{boundary}");
     assert!(!content_type.contains("text/plain"), "{content_type}");
-    assert!(!String::from_utf8_lossy(&requests[0].body_bytes)
-        .contains("report 2026@final?.pdf"));
+    assert!(!String::from_utf8_lossy(&requests[0].body_bytes).contains("report 2026@final?.pdf"));
 
     let parts = parse_parts(&requests[0].body_bytes, boundary);
     let expected = vec![
@@ -9103,28 +9837,31 @@ fn body_file_errors_fail_before_http_and_zero_requests() {
         assert!(result.get("response").is_none(), "{file}: {doc}");
     }
 
-    dir.write("outside.bin", "outside-body-secret-marker");
-    dir.write(
-        "nested/escape.http",
-        &format!("# @name symlink-body\n# @body-file link.bin\nPOST {base}/x\n"),
-    );
-    symlink("../outside.bin", dir.path().join("nested/link.bin")).unwrap();
-    let out = suzi(dir.path(), &["run", "nested/escape.http", "--json"]);
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "stdout {} stderr {}",
-        stdout(&out),
-        stderr(&out)
-    );
-    let text = stdout(&out);
-    assert!(
-        text.contains("link.bin"),
-        "stdout {text} stderr {}",
-        stderr(&out)
-    );
-    assert!(!text.contains("outside-body-secret-marker"), "{text}");
-    assert!(!stderr(&out).contains("outside-body-secret-marker"));
+    #[cfg(unix)]
+    {
+        dir.write("outside.bin", "outside-body-secret-marker");
+        dir.write(
+            "nested/escape.http",
+            &format!("# @name symlink-body\n# @body-file link.bin\nPOST {base}/x\n"),
+        );
+        symlink("../outside.bin", dir.path().join("nested/link.bin")).unwrap();
+        let out = suzi(dir.path(), &["run", "nested/escape.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        assert!(
+            text.contains("link.bin"),
+            "stdout {text} stderr {}",
+            stderr(&out)
+        );
+        assert!(!text.contains("outside-body-secret-marker"), "{text}");
+        assert!(!stderr(&out).contains("outside-body-secret-marker"));
+    }
     assert_eq!(server.request_count(), 0);
 }
 
@@ -9249,10 +9986,7 @@ fn invalid_body_and_form_directives_exit_2_with_zero_requests() {
         );
         assert!(stdout(&out).is_empty(), "{name}: {}", stdout(&out));
         let err = stderr(&out);
-        assert!(
-            err.contains(&format!("bad.http:{line}:")),
-            "{name}: {err}"
-        );
+        assert!(err.contains(&format!("bad.http:{line}:")), "{name}: {err}");
         assert!(err.contains(fragment), "{name}: {err}");
     }
     assert_eq!(server.request_count(), 0);
@@ -9342,7 +10076,11 @@ content-type: text/plain\n"
     );
     let json_text = stdout(&out_json);
     let doc = json(&out_json);
-    assert_eq!(doc["summary"], serde_json::json!({"total": 2, "passed": 2, "failed": 0}), "{doc}");
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0}),
+        "{doc}"
+    );
     let results = doc["results"].as_array().unwrap();
     assert_eq!(results.len(), 2, "{doc}");
     for result in results {
@@ -9374,7 +10112,10 @@ content-type: text/plain\n"
     assert!(missing_text.contains("FAIL  dry-missing"), "{missing_text}");
     assert!(missing_text.contains("absent-dry.bin"), "{missing_text}");
 
-    let missing_json = suzi(dir.path(), &["run", "dry_missing.http", "--dry-run", "--json"]);
+    let missing_json = suzi(
+        dir.path(),
+        &["run", "dry_missing.http", "--dry-run", "--json"],
+    );
     assert_eq!(missing_json.status.code(), Some(1));
     let missing_doc = json(&missing_json);
     let missing_result = &missing_doc["results"][0];
@@ -9437,8 +10178,14 @@ POST {base}/redact-echo?token={{{{secret:REPLAY_TOKEN}}}}\n"
     let record_text = stdout(&record);
     assert!(!record_text.contains(secret), "{record_text}");
     assert!(!stderr(&record).contains(secret));
-    assert!(!record_text.contains("replay-body-file-marker"), "{record_text}");
-    assert!(!record_text.contains("replay-form-file-marker"), "{record_text}");
+    assert!(
+        !record_text.contains("replay-body-file-marker"),
+        "{record_text}"
+    );
+    assert!(
+        !record_text.contains("replay-form-file-marker"),
+        "{record_text}"
+    );
     let record_doc = json(&record);
     assert_eq!(
         record_doc["summary"],
@@ -9482,8 +10229,14 @@ POST {base}/redact-echo?token={{{{secret:REPLAY_TOKEN}}}}\n"
     let replay_text = stdout(&replay);
     assert!(!replay_text.contains(secret), "{replay_text}");
     assert!(!stderr(&replay).contains(secret));
-    assert!(!replay_text.contains("replay-body-file-marker"), "{replay_text}");
-    assert!(!replay_text.contains("replay-form-file-marker"), "{replay_text}");
+    assert!(
+        !replay_text.contains("replay-body-file-marker"),
+        "{replay_text}"
+    );
+    assert!(
+        !replay_text.contains("replay-form-file-marker"),
+        "{replay_text}"
+    );
     let replay_doc = json(&replay);
     assert_eq!(
         replay_doc["summary"],
@@ -9497,7 +10250,9 @@ POST {base}/redact-echo?token={{{{secret:REPLAY_TOKEN}}}}\n"
     }
     let echo = &results[2];
     assert!(
-        echo["url"].as_str().is_some_and(|url| url.contains("***") && !url.contains(secret)),
+        echo["url"]
+            .as_str()
+            .is_some_and(|url| url.contains("***") && !url.contains(secret)),
         "{replay_doc}"
     );
     let echo_body = echo["response"]["body"].as_str().unwrap();
@@ -9509,7 +10264,8 @@ const DOWNLOAD_BINARY_BODY: &[u8] =
     b"\x00\xff\xfePK\x03\x04binary-download-71-marker\x80\xfftail\r\n";
 
 #[test]
-fn download_saves_exact_binary_bytes_creates_parents_overwrites_and_evaluates_assertions_captures() {
+fn download_saves_exact_binary_bytes_creates_parents_overwrites_and_evaluates_assertions_captures()
+{
     let dir = TestDir::new("download-binary");
     let server = TestServer::start();
     let base = server.base();
@@ -9556,11 +10312,14 @@ GET {base}/redact-echo?captured={{{{marker}}}}\n"
     assert_eq!(binary["status"], 200, "{doc}");
     assert_eq!(binary["error"], Value::Null, "{doc}");
     assert_eq!(binary["assertions"].as_array().unwrap().len(), 3, "{doc}");
-    assert!(binary["assertions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|assertion| assertion["passed"] == true), "{doc}");
+    assert!(
+        binary["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|assertion| assertion["passed"] == true),
+        "{doc}"
+    );
     assert_eq!(binary["response"]["status"], 200, "{doc}");
     assert_eq!(binary["response"]["headers"]["x-binary"], "yes", "{doc}");
     assert_eq!(binary["response"]["body"], "", "{doc}");
@@ -9575,8 +10334,14 @@ GET {base}/redact-echo?captured={{{{marker}}}}\n"
     );
     assert_eq!(results[1]["error"], Value::Null, "{doc}");
     let raw_json_stdout = stdout(&out);
-    assert!(!raw_json_stdout.contains("binary-download-71-marker"), "{raw_json_stdout}");
-    assert!(raw_json_stdout.contains("captured=***") || !raw_json_stdout.contains("captured=marker"), "{raw_json_stdout}");
+    assert!(
+        !raw_json_stdout.contains("binary-download-71-marker"),
+        "{raw_json_stdout}"
+    );
+    assert!(
+        raw_json_stdout.contains("captured=***") || !raw_json_stdout.contains("captured=marker"),
+        "{raw_json_stdout}"
+    );
     assert!(!out.stdout.iter().any(|byte| *byte == 0 || *byte == 0xff));
     assert!(!stderr(&out).contains("binary-download-71-marker"));
 
@@ -9693,7 +10458,10 @@ GET {base}/download-binary\n"
         "{doc}"
     );
     let blocked_error = blocked["error"].as_str().unwrap_or_else(|| panic!("{doc}"));
-    assert!(blocked_error.contains("failed to replace download `blocked`"), "{doc}");
+    assert!(
+        blocked_error.contains("failed to replace download `blocked`"),
+        "{doc}"
+    );
     let parent = &results[1];
     assert_eq!(parent["status"], 200, "{doc}");
     assert_eq!(parent["response"]["body"], "", "{doc}");
@@ -9712,12 +10480,21 @@ GET {base}/download-binary\n"
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(!root_names.iter().any(|name| name.ends_with(".tmp")), "{root_names:?}");
+    assert!(
+        !root_names.iter().any(|name| name.ends_with(".tmp")),
+        "{root_names:?}"
+    );
     let raw = stdout(&out);
     assert!(!raw.contains("binary-download-71-marker"), "{raw}");
 
     let human = suzi(dir.path(), &["run", "errors.http"]);
-    assert_eq!(human.status.code(), Some(1), "stdout {} stderr {}", stdout(&human), stderr(&human));
+    assert_eq!(
+        human.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&human),
+        stderr(&human)
+    );
     assert_eq!(server.request_count(), 4);
     let text = stdout(&human);
     assert!(text.contains("FAIL  blocked  200  "), "{text}");
@@ -9810,7 +10587,10 @@ GET {base}/download-binary\n"
         ),
     );
 
-    let record = suzi(dir.path(), &["run", "replay.http", "--record", "fixtures", "--json"]);
+    let record = suzi(
+        dir.path(),
+        &["run", "replay.http", "--record", "fixtures", "--json"],
+    );
     assert_eq!(
         record.status.code(),
         Some(0),
@@ -9832,8 +10612,14 @@ GET {base}/download-binary\n"
         serde_json::json!({"path": "replay/out.bin", "bytes": DOWNLOAD_BINARY_BODY.len()}),
         "{record_doc}"
     );
-    assert_eq!(record_doc["results"][0]["response"]["body"], "", "{record_doc}");
-    assert_eq!(record_doc["results"][0]["response"]["truncated"], false, "{record_doc}");
+    assert_eq!(
+        record_doc["results"][0]["response"]["body"], "",
+        "{record_doc}"
+    );
+    assert_eq!(
+        record_doc["results"][0]["response"]["truncated"], false,
+        "{record_doc}"
+    );
 
     let mut fixtures = Vec::new();
     for entry in fs::read_dir(dir.path().join("fixtures")).unwrap() {
@@ -9861,7 +10647,10 @@ GET {base}/download-binary\n"
 
     fs::remove_file(&saved_path).unwrap();
     let before = server.request_count();
-    let replay = suzi(dir.path(), &["run", "replay.http", "--replay", "fixtures", "--json"]);
+    let replay = suzi(
+        dir.path(),
+        &["run", "replay.http", "--replay", "fixtures", "--json"],
+    );
     assert_eq!(
         replay.status.code(),
         Some(0),
@@ -9881,7 +10670,10 @@ GET {base}/download-binary\n"
     assert_eq!(saved_replay["status"], 200, "{replay_doc}");
     assert_eq!(saved_replay["error"], Value::Null, "{replay_doc}");
     assert_eq!(saved_replay["response"]["status"], 200, "{replay_doc}");
-    assert_eq!(saved_replay["response"]["headers"]["x-binary"], "yes", "{replay_doc}");
+    assert_eq!(
+        saved_replay["response"]["headers"]["x-binary"], "yes",
+        "{replay_doc}"
+    );
     assert_eq!(saved_replay["response"]["body"], "", "{replay_doc}");
     assert_eq!(saved_replay["response"]["truncated"], false, "{replay_doc}");
     assert_eq!(
@@ -9892,9 +10684,17 @@ GET {base}/download-binary\n"
     let view_replay = &replay_doc["results"][1];
     assert_eq!(view_replay["status"], 200, "{replay_doc}");
     assert_eq!(view_replay["error"], Value::Null, "{replay_doc}");
-    assert!(view_replay["response"].get("download").is_none(), "{replay_doc}");
-    let view_body = view_replay["response"]["body"].as_str().unwrap_or_else(|| panic!("{replay_doc}"));
-    assert!(view_body.contains("binary-download-71-marker"), "{view_body}");
+    assert!(
+        view_replay["response"].get("download").is_none(),
+        "{replay_doc}"
+    );
+    let view_body = view_replay["response"]["body"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{replay_doc}"));
+    assert!(
+        view_body.contains("binary-download-71-marker"),
+        "{view_body}"
+    );
     assert!(view_body.contains('\u{FFFD}'), "{view_body}");
     assert_eq!(view_replay["response"]["truncated"], false, "{replay_doc}");
 
@@ -9934,7 +10734,10 @@ fn download_replay_accepts_legacy_body_fixture_without_writing() {
 GET {base}/login\n"
     );
     dir.write("legacy.http", &original);
-    let record = suzi(dir.path(), &["run", "legacy.http", "--record", "fixtures", "--json"]);
+    let record = suzi(
+        dir.path(),
+        &["run", "legacy.http", "--record", "fixtures", "--json"],
+    );
     assert_eq!(
         record.status.code(),
         Some(0),
@@ -9965,7 +10768,10 @@ GET {base}/login\n"
         ),
     );
     let before = server.request_count();
-    let replay = suzi(dir.path(), &["run", "legacy.http", "--replay", "fixtures", "--json"]);
+    let replay = suzi(
+        dir.path(),
+        &["run", "legacy.http", "--replay", "fixtures", "--json"],
+    );
     assert_eq!(
         replay.status.code(),
         Some(0),
@@ -10253,7 +11059,10 @@ fn mtls_client_identity_validation_and_replay_skip_loading() {
     let dir = TestDir::new("mtls-validation");
     let server = TestServer::start();
     let mtls = TlsServer::start_mtls();
-    dir.write("plain.http", &format!("# @assert status == 200\nGET {}/secure\n", server.base()));
+    dir.write(
+        "plain.http",
+        &format!("# @assert status == 200\nGET {}/secure\n", server.base()),
+    );
     dir.write("client.pem", mtls.client_cert_pem());
     dir.write("client.key", mtls.client_key_pem());
     dir.write("empty.pem", "");
@@ -10377,7 +11186,12 @@ fn mtls_client_identity_validation_and_replay_skip_loading() {
             "empty.pem",
         ),
         (
-            vec!["--client-cert", "bad-cert.pem", "--client-key", "client.key"],
+            vec![
+                "--client-cert",
+                "bad-cert.pem",
+                "--client-key",
+                "client.key",
+            ],
             "invalid client certificate",
             "bad-cert.pem",
         ),
@@ -10387,12 +11201,22 @@ fn mtls_client_identity_validation_and_replay_skip_loading() {
             "bad-key.pem",
         ),
         (
-            vec!["--client-cert", "client.pem", "--client-key", "garbage-key.pem"],
+            vec![
+                "--client-cert",
+                "client.pem",
+                "--client-key",
+                "garbage-key.pem",
+            ],
             "invalid client certificate/key identity",
             "garbage-key.pem",
         ),
         (
-            vec!["--client-cert", "client.pem", "--client-key", "mismatch.key"],
+            vec![
+                "--client-cert",
+                "client.pem",
+                "--client-key",
+                "mismatch.key",
+            ],
             "invalid client certificate/key identity",
             "mismatch.key",
         ),
@@ -10634,7 +11458,11 @@ fn invalid_or_duplicate_redirect_directives_exit_2_before_http() {
         ("# @redirects 1.5\n", 1, "malformed @redirects"),
         ("# @redirects\n", 1, "malformed @redirects"),
         ("# @redirects nope\n", 1, "malformed @redirects"),
-        ("# @redirects 1\n# @redirects 2\n", 2, "duplicate @redirects"),
+        (
+            "# @redirects 1\n# @redirects 2\n",
+            2,
+            "duplicate @redirects",
+        ),
     ];
     for (directives, line, needle) in cases {
         dir.write(
@@ -10651,7 +11479,10 @@ fn invalid_or_duplicate_redirect_directives_exit_2_before_http() {
         );
         assert!(stdout(&out).is_empty(), "directives {directives:?}");
         let err = stderr(&out);
-        assert!(err.contains(&format!("bad.http:{line}:")), "{directives:?}: {err}");
+        assert!(
+            err.contains(&format!("bad.http:{line}:")),
+            "{directives:?}: {err}"
+        );
         assert!(err.contains(needle), "{directives:?}: {err}");
         assert_eq!(server.request_count(), 0, "directives {directives:?}");
     }
@@ -10677,8 +11508,14 @@ impl OAuthProcess {
             .env_remove("SUZI_IT_ENV_PLAIN")
             .env_remove("SUZI_IT_ENV_PREC");
         for key in [
-            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
-            "ALL_PROXY", "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "ALL_PROXY",
+            "all_proxy",
         ] {
             cmd.env_remove(key);
         }
@@ -10871,7 +11708,14 @@ GET {{{{base}}}}/oauth/browser/protected
     );
     let proc = OAuthProcess::start(
         dir.path(),
-        &["run", "login.http", "--no-browser", "--json", "--junit", "report.xml"],
+        &[
+            "run",
+            "login.http",
+            "--no-browser",
+            "--json",
+            "--junit",
+            "report.xml",
+        ],
         &[("SUZI_SECRET_BROWSER_SECRET", client_secret)],
     );
     let authorize_url = proc.read_authorize_url();
@@ -10882,9 +11726,15 @@ GET {{{{base}}}}/oauth/browser/protected
     assert!(!authorize_url.contains(client_secret), "{authorize_url}");
     assert!(authorize_url.contains("leak=***"), "{authorize_url}");
     let authorize = inspect_authorize_url(&authorize_url);
-    assert_eq!(authorize.params.get("existing").map(String::as_str), Some("1"));
+    assert_eq!(
+        authorize.params.get("existing").map(String::as_str),
+        Some("1")
+    );
     assert_eq!(authorize.params.get("x").map(String::as_str), Some("a b"));
-    assert_eq!(authorize.params.get("leak").map(String::as_str), Some("***"));
+    assert_eq!(
+        authorize.params.get("leak").map(String::as_str),
+        Some("***")
+    );
     assert_eq!(
         authorize.params.get("response_type").map(String::as_str),
         Some("code")
@@ -10894,7 +11744,10 @@ GET {{{{base}}}}/oauth/browser/protected
         Some("browser-client-id")
     );
     assert_eq!(
-        authorize.params.get("code_challenge_method").map(String::as_str),
+        authorize
+            .params
+            .get("code_challenge_method")
+            .map(String::as_str),
         Some("S256")
     );
     assert_eq!(
@@ -10953,13 +11806,19 @@ GET {{{{base}}}}/oauth/browser/protected
         form.get("grant_type").map(String::as_str),
         Some("authorization_code")
     );
-    assert_eq!(form.get("client_id").map(String::as_str), Some("browser-client-id"));
+    assert_eq!(
+        form.get("client_id").map(String::as_str),
+        Some("browser-client-id")
+    );
     assert_eq!(form.get("code").map(String::as_str), Some(code));
     assert_eq!(
         form.get("redirect_uri").map(String::as_str),
         Some(authorize.redirect_uri.as_str())
     );
-    assert_eq!(form.get("client_secret").map(String::as_str), Some(client_secret));
+    assert_eq!(
+        form.get("client_secret").map(String::as_str),
+        Some(client_secret)
+    );
     assert_eq!(form.get("scope").map(String::as_str), Some("openid"));
     let verifier = form.get("code_verifier").cloned().expect("code_verifier");
     assert_eq!(verifier.len(), 43, "{verifier}");
@@ -10988,13 +11847,22 @@ GET {{{{base}}}}/oauth/browser/protected
 
     let doc: Value = serde_json::from_str(&out)
         .unwrap_or_else(|err| panic!("stdout was not JSON ({err}): {out:?}, stderr: {err:?}"));
-    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     let result = &doc["results"][0];
     assert_eq!(result["status"], 200);
     assert_eq!(result["response"]["headers"]["x-oauth-seen"], "Bearer ***");
     let response_body = result["response"]["body"].as_str().unwrap();
-    assert!(response_body.contains("\"seen\":\"Bearer ***\""), "{response_body}");
-    assert!(response_body.contains("\"refresh\":\"***\""), "{response_body}");
+    assert!(
+        response_body.contains("\"seen\":\"Bearer ***\""),
+        "{response_body}"
+    );
+    assert!(
+        response_body.contains("\"refresh\":\"***\""),
+        "{response_body}"
+    );
 
     let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     let rest_err = err.replace(&authorize_url, "");
@@ -11011,7 +11879,10 @@ GET {{{{base}}}}/oauth/browser/protected
             !rest_err.contains(forbidden),
             "stderr leaked {forbidden}: {rest_err}"
         );
-        assert!(!junit.contains(forbidden), "junit leaked {forbidden}: {junit}");
+        assert!(
+            !junit.contains(forbidden),
+            "junit leaked {forbidden}: {junit}"
+        );
     }
     assert_listener_closed(&authorize.callback_addr, "success");
 }
@@ -11031,7 +11902,11 @@ fn oauth_browser_callback_failures_fail_without_sending_target() {
         ),
         ("missing-code", "state={state}", "missing `code`"),
         ("missing-state", "code=callback-code", "missing `state`"),
-        ("duplicate-code", "code=one&code=two&state={state}", "duplicate"),
+        (
+            "duplicate-code",
+            "code=one&code=two&state={state}",
+            "duplicate",
+        ),
     ];
     for (label, template, needle) in cases {
         let dir = TestDir::new(&format!("oauth-browser-fail-{label}"));
@@ -11058,10 +11933,8 @@ GET {{{{base}}}}/oauth/browser/protected
         let authorize = inspect_authorize_url(&authorize_url);
         let state = authorize.params.get("state").cloned().unwrap();
         let query = template.replace("{state}", &state);
-        let (status, headers, body) = callback_request(
-            &authorize.callback_addr,
-            &format!("/callback?{query}"),
-        );
+        let (status, headers, body) =
+            callback_request(&authorize.callback_addr, &format!("/callback?{query}"));
         assert_eq!(status, 400, "{label}: {body}");
         assert_eq!(
             headers.get("content-type").map(String::as_str),
@@ -11080,7 +11953,12 @@ GET {{{{base}}}}/oauth/browser/protected
 
         let (exit, out, err) = proc.finish();
         assert_eq!(exit, Some(1), "{label}: stdout {out}\nstderr {err}");
-        assert_eq!(server.request_count(), 0, "{label}: {:?}", server.requests());
+        assert_eq!(
+            server.request_count(),
+            0,
+            "{label}: {:?}",
+            server.requests()
+        );
         assert!(out.contains(needle), "{label}: {out}");
         assert!(!out.contains("callback-code"), "{label}: {out}");
         assert!(!out.contains(client_secret), "{label}: {out}");
@@ -11127,14 +12005,16 @@ GET {{{{base}}}}/oauth/browser/protected
     let authorize = inspect_authorize_url(&authorize_url);
     let state = authorize.params.get("state").cloned().unwrap();
 
-    let (status, headers, body) =
-        callback_request(&authorize.callback_addr, "/not-callback");
+    let (status, headers, body) = callback_request(&authorize.callback_addr, "/not-callback");
     assert_eq!(status, 404, "{body}");
     assert_eq!(
         headers.get("content-type").map(String::as_str),
         Some("text/plain; charset=utf-8")
     );
-    assert!(proc.is_running(), "404 callback should not stop the listener");
+    assert!(
+        proc.is_running(),
+        "404 callback should not stop the listener"
+    );
     let (status, _headers, body) = http_call(
         &authorize.callback_addr,
         &format!(
@@ -11143,7 +12023,10 @@ GET {{{{base}}}}/oauth/browser/protected
         ),
     );
     assert_eq!(status, 405, "{body}");
-    assert!(proc.is_running(), "405 callback should not stop the listener");
+    assert!(
+        proc.is_running(),
+        "405 callback should not stop the listener"
+    );
 
     let (exit, out, err) = proc.finish();
     assert_eq!(exit, Some(1), "stdout: {out}\nstderr: {err}");
@@ -11225,7 +12108,7 @@ GET {{{{base}}}}/oauth/protected
         assert_eq!(requests[0].target, format!("/oauth/token/{mode}"), "{mode}");
         let form = form_pairs(&requests[0].body);
         assert_eq!(form.get("code").map(String::as_str), Some(code.as_str()));
-        assert!(form.get("code_verifier").is_some(), "{mode}");
+        assert!(form.contains_key("code_verifier"), "{mode}");
         assert_eq!(
             form.get("redirect_uri").map(String::as_str),
             Some(authorize.redirect_uri.as_str())
@@ -11253,8 +12136,11 @@ GET {{{{base}}}}/oauth/protected
     let proc = OAuthProcess::start(dir.path(), &["run", "login.http", "--no-browser"], &[]);
     let authorize_url = proc.read_authorize_url();
     let authorize = inspect_authorize_url(&authorize_url);
-    assert!(authorize.params.get("scope").is_none(), "{authorize_url}");
-    assert!(authorize.params.get("client_secret").is_none(), "{authorize_url}");
+    assert!(!authorize.params.contains_key("scope"), "{authorize_url}");
+    assert!(
+        !authorize.params.contains_key("client_secret"),
+        "{authorize_url}"
+    );
     let state = authorize.params.get("state").cloned().unwrap();
     let (status, _, body) = callback_request(
         &authorize.callback_addr,
@@ -11274,8 +12160,8 @@ GET {{{{base}}}}/oauth/protected
         Some("authorization_code")
     );
     assert_eq!(form.get("code").map(String::as_str), Some("opt-code"));
-    assert!(form.get("client_secret").is_none(), "{form:?}");
-    assert!(form.get("scope").is_none(), "{form:?}");
+    assert!(!form.contains_key("client_secret"), "{form:?}");
+    assert!(!form.contains_key("scope"), "{form:?}");
     let target = requests
         .iter()
         .find(|request| request.target == "/oauth/protected")
@@ -11415,9 +12301,12 @@ GET {{{{base}}}}/oauth/protected
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(fixtures.len(), 1, "expected only target fixture: {fixtures:?}");
-    let fixture: Value =
-        serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    assert_eq!(
+        fixtures.len(),
+        1,
+        "expected only target fixture: {fixtures:?}"
+    );
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
     assert_eq!(fixture["name"], "browser-login");
     assert_eq!(fixture["method"], "GET");
     assert_eq!(fixture["status"], 200);
@@ -11439,7 +12328,10 @@ GET {{{{base}}}}/oauth/protected
     );
     let recorded = server.request_count();
 
-    let out = suzi(dir.path(), &["run", "login.http", "--replay", "fixtures", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "login.http", "--replay", "fixtures", "--json"],
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -11452,7 +12344,11 @@ GET {{{{base}}}}/oauth/protected
         "replay must skip the OAuth flow: {}",
         stderr(&out)
     );
-    assert_eq!(server.request_count(), recorded, "replay must not send requests");
+    assert_eq!(
+        server.request_count(),
+        recorded,
+        "replay must not send requests"
+    );
     let text = stdout(&out);
     assert!(!text.contains(access_token), "{text}");
     assert!(!text.contains(refresh_token), "{text}");
@@ -11464,7 +12360,10 @@ GET {{{{base}}}}/oauth/protected
         "Bearer ***"
     );
     let response_body = doc["results"][0]["response"]["body"].as_str().unwrap();
-    assert!(response_body.contains("\"seen\":\"Bearer ***\""), "{response_body}");
+    assert!(
+        response_body.contains("\"seen\":\"Bearer ***\""),
+        "{response_body}"
+    );
 }
 
 #[test]
@@ -11474,31 +12373,45 @@ fn oauth_browser_parse_errors_and_cli_timeout_validation_exit_2() {
     let base = server.base();
     let cases = [
         (
-            format!("# @oauth browser {base}/oauth/browser/token client_id=c\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser {base}/oauth/browser/token client_id=c\nGET {base}/oauth/browser/protected\n"
+            ),
             "malformed @oauth",
         ),
         (
-            format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c extra=1\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c extra=1\nGET {base}/oauth/browser/protected\n"
+            ),
             "malformed @oauth",
         ),
         (
-            format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize authorize_url={base}/auth client_id=c\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize authorize_url={base}/auth client_id=c\nGET {base}/oauth/browser/protected\n"
+            ),
             "malformed @oauth",
         ),
         (
-            format!("# @oauth browser {base}/oauth/browser/token authorize_url=/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser {base}/oauth/browser/token authorize_url=/authorize client_id=c\nGET {base}/oauth/browser/protected\n"
+            ),
             "malformed @oauth",
         ),
         (
-            format!("# @oauth browser {base}/oauth/browser/token authorize_url=ftp://id.example/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser {base}/oauth/browser/token authorize_url=ftp://id.example/authorize client_id=c\nGET {base}/oauth/browser/protected\n"
+            ),
             "malformed @oauth",
         ),
         (
-            format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\n# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\n# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"
+            ),
             "duplicate @oauth directive",
         ),
         (
-            format!("# @oauth browser /token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
+            format!(
+                "# @oauth browser /token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"
+            ),
             "malformed @oauth",
         ),
     ];
@@ -11543,7 +12456,11 @@ fn oauth_browser_parse_errors_and_cli_timeout_validation_exit_2() {
             stdout(&out),
             stderr(&out)
         );
-        assert!(stderr(&out).contains("oauth"), "timeout {value}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("oauth"),
+            "timeout {value}: {}",
+            stderr(&out)
+        );
         assert_eq!(server.request_count(), 0, "timeout {value}");
     }
 
@@ -11569,7 +12486,11 @@ GET {{{{base}}}}/oauth/browser/protected
         stdout(&out),
         stderr(&out)
     );
-    assert!(stderr(&out).is_empty(), "no URL should be printed: {}", stderr(&out));
+    assert!(
+        stderr(&out).is_empty(),
+        "no URL should be printed: {}",
+        stderr(&out)
+    );
     let doc = json(&out);
     assert_eq!(doc["results"][0]["status"], Value::Null);
     assert!(
@@ -11646,34 +12567,22 @@ GET {base}/protected?n=3
             Some("client_credentials")
         );
         assert_eq!(form.get("client_id").map(String::as_str), Some("cc-client"));
-        assert_eq!(
-            form.get("client_secret").map(String::as_str),
-            Some(secret)
-        );
+        assert_eq!(form.get("client_secret").map(String::as_str), Some(secret));
         assert!(!form.contains_key("refresh_token"), "{form:?}");
     }
     assert_eq!(requests[1].target, "/protected?n=1");
     assert_eq!(
-        requests[1]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[1].headers.get("authorization").map(String::as_str),
         Some("Bearer cc-access-1")
     );
     assert_eq!(requests[3].target, "/protected?n=2");
     assert_eq!(
-        requests[3]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[3].headers.get("authorization").map(String::as_str),
         Some("Bearer cc-access-2")
     );
     assert_eq!(requests[4].target, "/protected?n=3");
     assert_eq!(
-        requests[4]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[4].headers.get("authorization").map(String::as_str),
         Some("Bearer cc-access-2")
     );
 
@@ -11712,19 +12621,13 @@ fn oauth_401_refreshes_once_and_retries_with_rotated_refresh_token_and_body() {
             200,
             r#"{"access_token":"rt-access-2","refresh_token":"rt-refresh-2","expires_in":3600,"token_only":"rt-token-only-2"}"#,
         ),
-        script_response(
-            200,
-            r#"{"final":"final-one","echo":"rt-access-2"}"#,
-        ),
+        script_response(200, r#"{"final":"final-one","echo":"rt-access-2"}"#),
         script_response(401, r#"{"intermediate":"rt-intermediate-2"}"#),
         script_response(
             200,
             r#"{"access_token":"rt-access-3","refresh_token":"rt-refresh-3","expires_in":3600,"token_only":"rt-token-only-3"}"#,
         ),
-        script_response(
-            200,
-            r#"{"final":"final-two","echo":"rt-access-3"}"#,
-        ),
+        script_response(200, r#"{"final":"final-two","echo":"rt-access-3"}"#),
     ]);
     let base = server.base();
     let secret = "rt-client-secret-9c2f";
@@ -11781,10 +12684,7 @@ GET {base}/protected?step=2
             Some("refresh_token")
         );
         assert_eq!(form.get("client_id").map(String::as_str), Some("rt-client"));
-        assert_eq!(
-            form.get("client_secret").map(String::as_str),
-            Some(secret)
-        );
+        assert_eq!(form.get("client_secret").map(String::as_str), Some(secret));
         assert_eq!(
             form.get("refresh_token").map(String::as_str),
             Some(expected_refresh)
@@ -11821,15 +12721,11 @@ GET {base}/protected?step=2
     assert_eq!(doc["summary"]["failed"], 0);
     assert_eq!(doc["results"][0]["status"], 200);
     assert_eq!(doc["results"][1]["status"], 200);
-    let first_body = doc["results"][0]["response"]["body"]
-        .as_str()
-        .unwrap();
+    let first_body = doc["results"][0]["response"]["body"].as_str().unwrap();
     assert!(first_body.contains("final-one"), "{first_body}");
     assert!(first_body.contains("***"), "{first_body}");
     assert!(!first_body.contains("rt-intermediate-1"), "{first_body}");
-    let second_body = doc["results"][1]["response"]["body"]
-        .as_str()
-        .unwrap();
+    let second_body = doc["results"][1]["response"]["body"].as_str().unwrap();
     assert!(second_body.contains("final-two"), "{second_body}");
     assert!(second_body.contains("***"), "{second_body}");
     assert!(!second_body.contains("rt-intermediate-2"), "{second_body}");
@@ -11926,17 +12822,11 @@ GET {base}/protected
     assert_eq!(requests[2].target, "/token");
     assert_eq!(requests[3].target, "/protected");
     assert_eq!(
-        requests[1]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[1].headers.get("authorization").map(String::as_str),
         Some("Bearer retry-access-1")
     );
     assert_eq!(
-        requests[3]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[3].headers.get("authorization").map(String::as_str),
         Some("Bearer retry-access-2")
     );
     let refresh_form = form_pairs(&requests[2].body);
@@ -11996,18 +12886,17 @@ Authorization: Bearer manual-token
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].target, "/protected");
     assert_eq!(
-        requests[0]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[0].headers.get("authorization").map(String::as_str),
         Some("Bearer manual-token")
     );
     let doc = json(&out);
     assert_eq!(doc["results"][0]["status"], 401);
-    assert!(doc["results"][0]["response"]["body"]
-        .as_str()
-        .unwrap()
-        .contains("manual-401"));
+    assert!(
+        doc["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("manual-401")
+    );
     assert_no_leaks(&out, &["oauth_manual_never_set"], "explicit auth no retry");
 
     let no_refresh_dir = TestDir::new("oauth-no-retry-no-refresh");
@@ -12030,10 +12919,7 @@ GET {no_refresh_base}/protected
 "
         ),
     );
-    let out = suzi(
-        no_refresh_dir.path(),
-        &["run", "authcode.http", "--json"],
-    );
+    let out = suzi(no_refresh_dir.path(), &["run", "authcode.http", "--json"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -12049,20 +12935,14 @@ GET {no_refresh_base}/protected
         form.get("grant_type").map(String::as_str),
         Some("authorization_code")
     );
-    assert_eq!(
-        form.get("code").map(String::as_str),
-        Some("norefresh-code")
-    );
+    assert_eq!(form.get("code").map(String::as_str), Some("norefresh-code"));
     assert_eq!(
         form.get("redirect_uri").map(String::as_str),
         Some("http://127.0.0.1/callback")
     );
     assert_eq!(requests[1].target, "/protected");
     assert_eq!(
-        requests[1]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
+        requests[1].headers.get("authorization").map(String::as_str),
         Some("Bearer norefresh-access")
     );
     let doc = json(&out);
@@ -12130,7 +13010,10 @@ GET {base}/protected?n=2
     assert_eq!(doc["results"][0]["status"], 200);
     assert_eq!(doc["results"][1]["status"], Value::Null);
     let error = doc["results"][1]["error"].as_str().unwrap();
-    assert!(error.contains("OAuth token expired and cannot be refreshed"), "{error}");
+    assert!(
+        error.contains("OAuth token expired and cannot be refreshed"),
+        "{error}"
+    );
     assert!(doc["results"][1].get("response").is_none(), "{doc}");
     assert_no_leaks(
         &out,
@@ -12379,7 +13262,12 @@ GET {base}/protected
     let error = doc["results"][0]["error"].as_str().unwrap();
     assert!(error.contains("HTTP 400"), "{error}");
     assert!(doc["results"][0].get("response").is_none(), "{doc}");
-    assert!(doc["results"][0]["assertions"].as_array().unwrap().is_empty());
+    assert!(
+        doc["results"][0]["assertions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_no_leaks(
         &out,
         &[
@@ -12423,44 +13311,69 @@ GET {base}/session-me
         ),
     );
 
-    let out = suzi(dir.path(), &["run", "login.http", "--session", "dev", "--json"]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr(&out)
+    let out = suzi(
+        dir.path(),
+        &["run", "login.http", "--session", "dev", "--json"],
     );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_no_leaks(&out, &[cookie], "session login");
 
-    let out = suzi(dir.path(), &["run", "me.http", "--session", "dev", "--json"]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr(&out)
+    let out = suzi(
+        dir.path(),
+        &["run", "me.http", "--session", "dev", "--json"],
     );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_no_leaks(&out, &[cookie], "session me");
     let doc = json(&out);
-    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
     let seen = doc["results"][0]["response"]["headers"]["x-session-seen"]
         .as_str()
         .unwrap();
     assert!(seen.contains("sid=***"), "{seen}");
     assert_eq!(
-        server.requests().last().unwrap().headers.get("cookie").map(String::as_str),
+        server
+            .requests()
+            .last()
+            .unwrap()
+            .headers
+            .get("cookie")
+            .map(String::as_str),
         Some("sid=cookie-secret-5a7c")
     );
 
     let session_dir = dir.path().join(".suzi/sessions/dev");
     let state_file = session_dir.join("state.json");
     assert!(state_file.is_file());
-    assert_eq!(fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::metadata(&state_file).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&state_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let state = fs::read_to_string(&state_file).unwrap();
-    assert!(state.contains(cookie), "session state should persist the cookie");
+    assert!(
+        state.contains(cookie),
+        "session state should persist the cookie"
+    );
     let gitignore = fs::read_to_string(dir.path().join(".suzi/.gitignore")).unwrap();
-    assert!(gitignore.lines().any(|line| line.trim() == "secrets.local.toml"), "{gitignore}");
-    assert!(gitignore.lines().any(|line| line.trim() == "sessions/"), "{gitignore}");
+    assert!(
+        gitignore
+            .lines()
+            .any(|line| line.trim() == "secrets.local.toml"),
+        "{gitignore}"
+    );
+    assert!(
+        gitignore.lines().any(|line| line.trim() == "sessions/"),
+        "{gitignore}"
+    );
 }
 
 #[test]
@@ -12495,12 +13408,21 @@ GET {base}/oauth/protected
         );
         assert_no_leaks(&out, &[secret, token], &format!("session oauth run {run}"));
         let doc = json(&out);
-        assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+        assert_eq!(
+            doc["summary"],
+            serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+        );
         let body = doc["results"][0]["response"]["body"].as_str().unwrap();
         assert!(body.contains("Bearer ***"), "{body}");
     }
     let requests = server.requests();
-    assert_eq!(requests.iter().filter(|r| r.target == "/oauth/token").count(), 1);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.target == "/oauth/token")
+            .count(),
+        1
+    );
     let protected: Vec<_> = requests
         .iter()
         .filter(|r| r.target.starts_with("/oauth/protected"))
@@ -12570,7 +13492,10 @@ GET {base}/protected
     let requests = server.requests();
     assert_eq!(requests.len(), 4);
     let initial_form = form_pairs(&requests[0].body);
-    assert_eq!(initial_form.get("grant_type").map(String::as_str), Some("refresh_token"));
+    assert_eq!(
+        initial_form.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
     assert_eq!(
         initial_form.get("refresh_token").map(String::as_str),
         Some(initial_refresh)
@@ -12581,7 +13506,10 @@ GET {base}/protected
     );
     assert_eq!(requests[2].target, "/token");
     let refresh_form = form_pairs(&requests[2].body);
-    assert_eq!(refresh_form.get("grant_type").map(String::as_str), Some("refresh_token"));
+    assert_eq!(
+        refresh_form.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
     assert_eq!(
         refresh_form.get("refresh_token").map(String::as_str),
         Some("session-refresh-one-b1")
@@ -12617,17 +13545,23 @@ fn session_corrupt_invalid_and_symlinked_names_are_config_errors_before_requests
     dir.write(".suzi/sessions/corrupt/state.json", "{ not valid json");
     dir.write("outside/state.json", r#"{"oauth":{},"cookies":[]}"#);
     fs::create_dir_all(dir.path().join(".suzi/sessions")).unwrap();
+    #[cfg(unix)]
     symlink(
         dir.path().join("outside"),
         dir.path().join(".suzi/sessions/link"),
     )
     .unwrap();
 
-    for (args, needle) in [
+    let mut cases = vec![
         (vec!["run", "ok.http", "--session", "corrupt"], "corrupt"),
-        (vec!["run", "ok.http", "--session", "link"], "symlink"),
-        (vec!["run", "ok.http", "--session", "bad/name"], "invalid session name"),
-    ] {
+        (
+            vec!["run", "ok.http", "--session", "bad/name"],
+            "invalid session name",
+        ),
+    ];
+    #[cfg(unix)]
+    cases.push((vec!["run", "ok.http", "--session", "link"], "symlink"));
+    for (args, needle) in cases {
         let out = suzi(dir.path(), &args);
         assert_eq!(
             out.status.code(),
@@ -12646,7 +13580,11 @@ fn session_corrupt_invalid_and_symlinked_names_are_config_errors_before_requests
     dir.write("suzi.toml", "[defaults]\nsession = \"bad name\"\n");
     let out = suzi(dir.path(), &["run", "ok.http"]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("invalid session name"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("invalid session name"),
+        "{}",
+        stderr(&out)
+    );
     assert_eq!(server.request_count(), 0);
 }
 
@@ -12669,7 +13607,10 @@ fn session_config_default_and_cli_override_select_session() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(dir.path().join(".suzi/sessions/cfg/state.json").is_file());
 
-    let out = suzi(dir.path(), &["run", "me.http", "--session", "cli", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "me.http", "--session", "cli", "--json"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     assert_eq!(json(&out)["results"][0]["status"], 401);
     assert!(dir.path().join(".suzi/sessions/cli/state.json").is_file());
@@ -12677,7 +13618,10 @@ fn session_config_default_and_cli_override_select_session() {
     let out = suzi(dir.path(), &["run", "me.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 
-    let out = suzi(dir.path(), &["run", "me.http", "--session", "cfg", "--json"]);
+    let out = suzi(
+        dir.path(),
+        &["run", "me.http", "--session", "cfg", "--json"],
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }
 
@@ -12689,7 +13633,10 @@ fn session_list_and_rm_are_names_only_sorted_and_idempotent() {
         ".suzi/sessions/beta/state.json",
         &format!(r#"{{"oauth":{{}},"cookies":[],"marker":"{marker}"}}"#),
     );
-    dir.write(".suzi/sessions/alpha/state.json", r#"{"oauth":{},"cookies":[]}"#);
+    dir.write(
+        ".suzi/sessions/alpha/state.json",
+        r#"{"oauth":{},"cookies":[]}"#,
+    );
 
     let out = suzi(dir.path(), &["session", "list"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -12709,7 +13656,11 @@ fn session_list_and_rm_are_names_only_sorted_and_idempotent() {
     let out = suzi(dir.path(), &["session", "rm", "../escape"]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
     assert!(stdout(&out).is_empty());
-    assert!(stderr(&out).contains("invalid session name"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("invalid session name"),
+        "{}",
+        stderr(&out)
+    );
 
     let out = suzi(dir.path(), &["session", "rm", "beta"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -12760,7 +13711,15 @@ fn session_dry_run_and_replay_do_not_read_or_write_session_state() {
 
     let out = suzi(
         dir.path(),
-        &["run", "ping.http", "--replay", "fixtures", "--session", "ghost", "--json"],
+        &[
+            "run",
+            "ping.http",
+            "--replay",
+            "fixtures",
+            "--session",
+            "ghost",
+            "--json",
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(json(&out)["results"][0]["status"], 200);
@@ -12769,7 +13728,15 @@ fn session_dry_run_and_replay_do_not_read_or_write_session_state() {
 
     let out = suzi(
         dir.path(),
-        &["run", "ping.http", "--replay", "fixtures", "--session", "fresh2", "--json"],
+        &[
+            "run",
+            "ping.http",
+            "--replay",
+            "fixtures",
+            "--session",
+            "fresh2",
+            "--json",
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(!dir.path().join(".suzi/sessions/fresh2").exists());
@@ -12872,7 +13839,13 @@ fn body_limit_config_cli_override_and_invalid_values_before_send() {
     let out = suzi(dir.path(), &["run", "big.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let value = json(&out);
-    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5);
+    assert_eq!(
+        value["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .len(),
+        5
+    );
     assert_eq!(value["results"][0]["response"]["truncated"], true);
 
     let out = suzi(
@@ -12881,7 +13854,13 @@ fn body_limit_config_cli_override_and_invalid_values_before_send() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let value = json(&out);
-    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 8);
+    assert_eq!(
+        value["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .len(),
+        8
+    );
     assert_eq!(value["results"][0]["response"]["truncated"], true);
 
     let out = suzi(
@@ -12890,14 +13869,26 @@ fn body_limit_config_cli_override_and_invalid_values_before_send() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let value = json(&out);
-    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5000);
+    assert_eq!(
+        value["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .len(),
+        5000
+    );
     assert_eq!(value["results"][0]["response"]["truncated"], false);
 
     dir.write("suzi.toml", "[defaults]\nbody_limit = \"full\"\n");
     let out = suzi(dir.path(), &["run", "big.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let value = json(&out);
-    assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5000);
+    assert_eq!(
+        value["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .len(),
+        5000
+    );
     assert_eq!(value["results"][0]["response"]["truncated"], false);
 
     let before = server.request_count();
@@ -12907,9 +13898,18 @@ fn body_limit_config_cli_override_and_invalid_values_before_send() {
         vec!["run", "big.http", "--json", "--body-limit", "1.5"],
     ] {
         let out = suzi(dir.path(), &args);
-        assert_eq!(out.status.code(), Some(2), "{args:?} stderr: {}", stderr(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
         assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
-        assert!(stderr(&out).contains("invalid"), "{args:?} stderr: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("invalid"),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
         assert_eq!(server.request_count(), before, "{args:?} sent a request");
     }
 
@@ -12920,10 +13920,22 @@ fn body_limit_config_cli_override_and_invalid_values_before_send() {
     ] {
         dir.write("suzi.toml", content);
         let out = suzi(dir.path(), &["run", "big.http", "--json"]);
-        assert_eq!(out.status.code(), Some(2), "{content:?} stderr: {}", stderr(&out));
-        assert!(stdout(&out).is_empty(), "{content:?} stdout: {}", stdout(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{content:?} stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stdout(&out).is_empty(),
+            "{content:?} stdout: {}",
+            stdout(&out)
+        );
         let err = stderr(&out);
-        assert!(err.contains("suzi.toml") && err.contains("body_limit"), "{err}");
+        assert!(
+            err.contains("suzi.toml") && err.contains("body_limit"),
+            "{err}"
+        );
         assert_eq!(server.request_count(), before, "{content:?} sent a request");
     }
 }
@@ -12947,15 +13959,24 @@ fn verbose_human_redacts_response_headers_and_body_and_honors_limit() {
     let human = stdout(&out);
     assert!(human.starts_with("PASS  echo  200  "), "{human}");
     assert!(human.contains("  status: 200\n"), "{human}");
-    assert!(human.contains("  content-type: application/json\n"), "{human}");
+    assert!(
+        human.contains("  content-type: application/json\n"),
+        "{human}"
+    );
     assert!(
         human.contains("  x-echo-target: /redact-echo?token=***\n"),
         "{human}"
     );
     assert!(human.contains("  x-echo-custom: ***\n"), "{human}");
     assert!(human.contains("\"custom\":\"***\""), "{human}");
-    assert!(human.contains("\"target\":\"/redact-echo?token=***\""), "{human}");
-    assert!(human.contains("Summary: 1 passed, 0 failed, 1 total\n"), "{human}");
+    assert!(
+        human.contains("\"target\":\"/redact-echo?token=***\""),
+        "{human}"
+    );
+    assert!(
+        human.contains("Summary: 1 passed, 0 failed, 1 total\n"),
+        "{human}"
+    );
     assert!(!human.contains(secret), "{human}");
     assert!(!stderr(&out).contains(secret));
 
@@ -12976,9 +13997,18 @@ fn verbose_human_redacts_response_headers_and_body_and_honors_limit() {
         &env,
     );
     assert_eq!(plain.status.code(), Some(0), "stderr: {}", stderr(&plain));
-    assert_eq!(verbose.status.code(), Some(0), "stderr: {}", stderr(&verbose));
+    assert_eq!(
+        verbose.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&verbose)
+    );
     assert_eq!(stdout(&plain), stdout(&verbose));
-    assert!(!stdout(&verbose).contains("  status:"), "{}", stdout(&verbose));
+    assert!(
+        !stdout(&verbose).contains("  status:"),
+        "{}",
+        stdout(&verbose)
+    );
 }
 
 #[test]
@@ -13006,14 +14036,17 @@ fn verbose_failed_assertions_stay_visible_and_json_ignores_verbose() {
     assert!(human.starts_with("FAIL  expect-fail  200  "), "{human}");
     assert!(human.contains("  status == 201 (actual: 200)\n"), "{human}");
     assert!(human.contains("  status: 200\n"), "{human}");
-    assert!(human.contains("  content-type: application/json\n"), "{human}");
-    assert!(human.contains("\n  {\"code\":200}\n"), "{human}");
-    assert!(human.contains("Summary: 0 passed, 1 failed, 1 total\n"), "{human}");
-
-    let out = suzi(
-        dir.path(),
-        &["run", "fail.http", "--verbose", "--json"],
+    assert!(
+        human.contains("  content-type: application/json\n"),
+        "{human}"
     );
+    assert!(human.contains("\n  {\"code\":200}\n"), "{human}");
+    assert!(
+        human.contains("Summary: 0 passed, 1 failed, 1 total\n"),
+        "{human}"
+    );
+
+    let out = suzi(dir.path(), &["run", "fail.http", "--verbose", "--json"]);
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let value = json(&out);
     assert_eq!(value["results"][0]["status"], 200);
@@ -13033,14 +14066,28 @@ fn completions_generate_scripts_and_usage_errors() {
         assert_eq!(stderr(&out), "", "{shell}");
         let script = stdout(&out);
         for token in [
-            "suzi", "run", "list", "secret", "session", "skill", "mcp", "ui", "completions",
+            "suzi",
+            "run",
+            "list",
+            "secret",
+            "session",
+            "skill",
+            "mcp",
+            "ui",
+            "completions",
         ] {
             assert!(script.contains(token), "{shell} script missing {token}");
         }
         let flags: &[&str] = if shell == "fish" {
             &["dry-run", "json", "fail-fast", "timeout", "cacert"]
         } else {
-            &["--dry-run", "--json", "--fail-fast", "--timeout", "--cacert"]
+            &[
+                "--dry-run",
+                "--json",
+                "--fail-fast",
+                "--timeout",
+                "--cacert",
+            ]
         };
         for flag in flags {
             assert!(script.contains(flag), "{shell} script missing {flag}");

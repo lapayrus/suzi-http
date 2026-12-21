@@ -85,7 +85,10 @@ fn state_path(dir: &Path) -> PathBuf {
 }
 
 fn symlink_error(path: &Path, what: &str) -> String {
-    format!("refusing to follow symlink for {what}: `{}`", path.display())
+    format!(
+        "refusing to follow symlink for {what}: `{}`",
+        path.display()
+    )
 }
 
 /// Inspect an existing directory, rejecting symlinks and non-directories.
@@ -101,15 +104,22 @@ fn check_dir(path: &Path, what: &str) -> Result<bool, String> {
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("failed to inspect {what} `{}`: {e}", path.display())),
+        Err(e) => Err(format!(
+            "failed to inspect {what} `{}`: {e}",
+            path.display()
+        )),
     }
 }
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32, what: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("failed to set permissions on {what} `{}`: {e}", path.display()))
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        format!(
+            "failed to set permissions on {what} `{}`: {e}",
+            path.display()
+        )
+    })
 }
 
 #[cfg(not(unix))]
@@ -140,14 +150,16 @@ fn ensure_private_dir(path: &Path, what: &str) -> Result<(), String> {
                     return ensure_private_dir(path, what);
                 }
                 Err(e) => {
-                    return Err(format!(
-                        "failed to create {what} `{}`: {e}",
-                        path.display()
-                    ));
+                    return Err(format!("failed to create {what} `{}`: {e}", path.display()));
                 }
             }
         }
-        Err(e) => return Err(format!("failed to inspect {what} `{}`: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect {what} `{}`: {e}",
+                path.display()
+            ));
+        }
     }
     set_mode(path, 0o700, what)
 }
@@ -179,13 +191,11 @@ fn ensure_sessions_gitignore(root: &Path) -> Result<(), String> {
             fs::write(&path, updated)
                 .map_err(|e| format!("failed to write `{}`: {e}", path.display()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::write(
-                &path,
-                format!("{}\nsessions/\n", crate::secrets::STORE_FILE),
-            )
-            .map_err(|e| format!("failed to write `{}`: {e}", path.display()))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::write(
+            &path,
+            format!("{}\nsessions/\n", crate::secrets::STORE_FILE),
+        )
+        .map_err(|e| format!("failed to write `{}`: {e}", path.display())),
         Err(e) => Err(format!("failed to inspect `{}`: {e}", path.display())),
     }
 }
@@ -272,7 +282,11 @@ pub fn save(root: &Path, name: &str, state: &SessionState) -> Result<(), String>
     getrandom::fill(&mut random)
         .map_err(|e| format!("failed to generate session temp name: {e}"))?;
     let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = dir.join(format!(".{STATE_FILE}.{}.{}.tmp", std::process::id(), suffix));
+    let tmp = dir.join(format!(
+        ".{STATE_FILE}.{}.{}.tmp",
+        std::process::id(),
+        suffix
+    ));
 
     let write_result = (|| -> Result<(), String> {
         let mut options = fs::OpenOptions::new();
@@ -282,21 +296,23 @@ pub fn save(root: &Path, name: &str, state: &SessionState) -> Result<(), String>
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| format!("failed to create session temp file `{}`: {e}", tmp.display()))?;
+        let mut file = options.open(&tmp).map_err(|e| {
+            format!(
+                "failed to create session temp file `{}`: {e}",
+                tmp.display()
+            )
+        })?;
         set_mode(&tmp, 0o600, "session temp file")?;
         file.write_all(&content)
             .map_err(|e| format!("failed to write session `{name}`: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("failed to sync session `{name}`: {e}"))?;
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(symlink_error(&path, "session state"));
-            }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(symlink_error(&path, "session state"));
         }
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("failed to save session `{name}`: {e}"))
+        fs::rename(&tmp, &path).map_err(|e| format!("failed to save session `{name}`: {e}"))
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -326,11 +342,13 @@ pub fn list(root: &Path) -> Result<Vec<String>, String> {
     };
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            format!("failed to list sessions `{}`: {e}", sessions_dir.display())
-        })?;
+        let entry = entry
+            .map_err(|e| format!("failed to list sessions `{}`: {e}", sessions_dir.display()))?;
         let file_type = entry.file_type().map_err(|e| {
-            format!("failed to inspect session `{}`: {e}", entry.path().display())
+            format!(
+                "failed to inspect session `{}`: {e}",
+                entry.path().display()
+            )
         })?;
         if file_type.is_symlink() || !file_type.is_dir() {
             continue;
@@ -387,11 +405,9 @@ impl SessionCookieJar {
                 seen.insert(value.to_string());
             }
         }
-        let store = CookieStore::from_cookies::<_, std::io::Error>(
-            cookies.into_iter().map(Ok),
-            false,
-        )
-        .unwrap_or_else(|_| CookieStore::new());
+        let store =
+            CookieStore::from_cookies::<_, std::io::Error>(cookies.into_iter().map(Ok), false)
+                .unwrap_or_else(|_| CookieStore::new());
         Self {
             store: RwLock::new(store),
             seen: Mutex::new(seen),
@@ -416,16 +432,20 @@ fn record_set_cookie_value(raw: &str, seen: &Mutex<BTreeSet<String>>) {
     let first = raw.split(';').next().unwrap_or("");
     if let Some((_, value)) = first.split_once('=') {
         let value = value.trim();
-        if !value.is_empty() {
-            if let Ok(mut seen) = seen.lock() {
-                seen.insert(value.to_string());
-            }
+        if !value.is_empty()
+            && let Ok(mut seen) = seen.lock()
+        {
+            seen.insert(value.to_string());
         }
     }
 }
 
 impl ReqwestCookieStore for SessionCookieJar {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>, url: &url::Url) {
+    fn set_cookies(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &url::Url,
+    ) {
         let mut store = match self.store.write() {
             Ok(store) => store,
             Err(_) => return,

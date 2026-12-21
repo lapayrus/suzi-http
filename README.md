@@ -2,12 +2,64 @@
 
 Single-binary Rust CLI for API requests stored as plain `.http` files in your repo. Requests are authored and edited like code (by humans or coding agents), reviewed in git diffs, and run locally. Secrets are referenced by name only, resolved at run time, and redacted from everything suzi prints.
 
-## Install / build
+## Install
+
+### Prebuilt binaries
+
+Every GitHub Release publishes prebuilt binaries (built with rustls, so no OpenSSL is required):
+
+- Linux x86_64 (`x86_64-unknown-linux-gnu`)
+- macOS x86_64 (`x86_64-apple-darwin`) and Apple Silicon (`aarch64-apple-darwin`)
+- Windows x86_64 (`x86_64-pc-windows-msvc`)
+
+Each archive is named `suzi-<version>-<target>.tar.gz` (`.zip` for Windows) and contains the `suzi` binary, `README.md`, and `LICENSE`. The release also carries `SHA256SUMS`. Verify the archive before installing.
+
+```bash
+# Linux x86_64 (replace version as needed)
+version=2.0.0
+target=x86_64-unknown-linux-gnu
+curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
+curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf "suzi-${version}-${target}.tar.gz"
+install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
+```
+
+```powershell
+# Windows x86_64
+$version = "2.0.0"
+$target = "x86_64-pc-windows-msvc"
+$zip = "suzi-$version-$target.zip"
+Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
+Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS" -OutFile SHA256SUMS
+# Verify (Get-FileHash $zip -Algorithm SHA256).Hash against the zip's line in SHA256SUMS.
+Expand-Archive $zip -DestinationPath .
+# Move suzi-$version-$target\suzi.exe into a directory on PATH.
+```
+
+On macOS, verify with `shasum -a 256` against the matching line of `SHA256SUMS` instead of `sha256sum`.
+
+### Build from source
 
 ```bash
 cargo build --release
-# binary at target/release/suzi
+# binary at target/release/suzi (target\release\suzi.exe on Windows)
 ```
+
+### Release workflow
+
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.0.0`), verifies that the tag and built `--version` match the package version, creates the archives, generates `SHA256SUMS`, and publishes a GitHub Release with generated notes. Running the workflow manually (`workflow_dispatch`) builds and uploads the archives as workflow artifacts without creating a release.
+
+Manual tag workflow check:
+
+```bash
+gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
+git tag v2.0.0
+git push origin v2.0.0                     # build and publish the GitHub Release
+gh release view v2.0.0                     # confirm archives, LICENSE, README, SHA256SUMS
+```
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
 
 ## Quick start
 
