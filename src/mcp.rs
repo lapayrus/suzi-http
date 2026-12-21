@@ -14,11 +14,41 @@ use crate::vars;
 
 const DEFAULT_PATTERN: &str = "**/*.http";
 
+/// Wraps tool arguments so schema/type errors become MCP tool errors instead of JSON-RPC protocol errors.
+#[derive(Debug)]
+struct Lenient<T>(Result<T, String>);
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(serde_json::from_value(value).map_err(|e| e.to_string())))
+    }
+}
+
+impl<T: schemars::JsonSchema> schemars::JsonSchema for Lenient<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        T::json_schema(generator)
+    }
+}
+
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct ListRequestsArgs {
     /// Glob pattern for .http files (default `**/*.http` over the current directory)
     #[serde(default)]
     pattern: Option<String>,
+    /// Only list requests matching any listed tag; empty or omitted means no tag filter
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    /// Only list requests whose name equals one listed name; empty or omitted means no name filter
+    #[serde(default)]
+    request: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -29,6 +59,21 @@ struct RunRequestsArgs {
     /// Resolve variables and print requests without sending HTTP (default false)
     #[serde(default)]
     dry_run: Option<bool>,
+    /// Only run requests matching any listed tag; empty or omitted means no tag filter
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    /// Only run requests whose name equals one listed name; empty or omitted means no name filter
+    #[serde(default)]
+    request: Option<Vec<String>>,
+    /// Named environment from `suzi.toml`
+    #[serde(default)]
+    env: Option<String>,
+    /// Explicit config path (relative paths resolve from the current directory)
+    #[serde(default)]
+    config: Option<String>,
+    /// Stop after the first failed request (default false)
+    #[serde(default)]
+    fail_fast: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +93,7 @@ impl SuziServer {
 impl SuziServer {
     #[tool(
         name = "list_requests",
-        description = "List requests from .http files matching a glob pattern. Secret placeholders are shown as *** and other placeholders stay literal.",
+        description = "List requests from .http files matching a glob pattern, optionally filtered by tags or exact request names. Secret placeholders are shown as *** and other placeholders stay literal.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -58,14 +103,15 @@ impl SuziServer {
     )]
     async fn list_requests(
         &self,
-        Parameters(args): Parameters<ListRequestsArgs>,
+        Parameters(args): Parameters<Lenient<ListRequestsArgs>>,
     ) -> Result<CallToolResult, String> {
+        let args = args.0?;
         list_requests_impl(&args).map(CallToolResult::structured)
     }
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. With dry_run=true it resolves variables and prints requests without sending HTTP or mutating anything; otherwise it sends real HTTP requests.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Optionally filter by tags/request names, select a named env or config path, or fail fast. With dry_run=true it resolves variables and prints requests without sending HTTP or mutating anything; otherwise it sends real HTTP requests.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -75,8 +121,9 @@ impl SuziServer {
     )]
     async fn run_requests(
         &self,
-        Parameters(args): Parameters<RunRequestsArgs>,
+        Parameters(args): Parameters<Lenient<RunRequestsArgs>>,
     ) -> Result<CallToolResult, String> {
+        let args = args.0?;
         // reqwest::blocking builds its own Tokio runtime; keep it off the MCP runtime threads.
         let value = tokio::task::spawn_blocking(move || {
             let root = std::env::current_dir()
@@ -122,28 +169,38 @@ fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(files)
 }
 
-fn list_requests_from_files(files: Vec<(String, PathBuf)>) -> Result<serde_json::Value, String> {
+fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<(String, parser::Request)>, String> {
     let mut out = Vec::new();
     for (display, path) in files {
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read `{display}`: {e}"))?;
         let parsed = parser::parse_str(&display, &content).map_err(|e| e.to_string())?;
         for request in parsed.requests {
-            out.push(json!({
-                "file": display,
-                "name": request.name,
-                "method": request.method,
-                "url": vars::mask_secret_refs(&request.url_template),
-            }));
+            out.push((display.clone(), request));
         }
     }
-    Ok(serde_json::Value::Array(out))
+    Ok(out)
 }
 
 fn list_requests_impl(args: &ListRequestsArgs) -> Result<serde_json::Value, String> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern)?;
-    list_requests_from_files(files)
+    let tags = args.tags.as_deref().unwrap_or(&[]);
+    let names = args.request.as_deref().unwrap_or(&[]);
+    let mut out = Vec::new();
+    for (display, request) in parsed_requests(files)? {
+        if !run::selection_matches(&request, tags, names) {
+            continue;
+        }
+        out.push(json!({
+            "file": display,
+            "name": request.name,
+            "method": request.method,
+            "url": vars::mask_secret_refs(&request.url_template),
+            "tags": request.tags,
+        }));
+    }
+    Ok(serde_json::Value::Array(out))
 }
 
 pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, String> {
@@ -155,7 +212,18 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
             (display, p)
         })
         .collect();
-    list_requests_from_files(files)
+    let out = parsed_requests(files)?
+        .into_iter()
+        .map(|(display, request)| {
+            json!({
+                "file": display,
+                "name": request.name,
+                "method": request.method,
+                "url": vars::mask_secret_refs(&request.url_template),
+            })
+        })
+        .collect();
+    Ok(serde_json::Value::Array(out))
 }
 
 fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json::Value, String> {
@@ -166,6 +234,11 @@ fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json
     }
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
+    options.fail_fast = args.fail_fast.unwrap_or(false);
+    options.tags = args.tags.clone().unwrap_or_default();
+    options.request_names = args.request.clone().unwrap_or_default();
+    options.env = args.env.clone();
+    options.config = args.config.as_ref().map(PathBuf::from);
     match run::run_file_groups(files, &options) {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
         Err(err) => Err(err.to_string()),
@@ -227,20 +300,24 @@ mod tests {
         .unwrap();
         fs::write(dir.join("ignored.txt"), "GET https://x/ignore\n").unwrap();
         let pattern = format!("{}/**/*.http", dir.display());
-        let args = ListRequestsArgs { pattern: Some(pattern.clone()) };
+        let args = ListRequestsArgs { pattern: Some(pattern.clone()), ..Default::default() };
         let value = list_requests_impl(&args).unwrap();
         let items = value.as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items[0]["file"].as_str().unwrap().ends_with("b.http"));
         assert_eq!(items[0]["name"], "b");
         assert_eq!(items[0]["url"], "https://x/b?t=***");
+        assert_eq!(items[0]["tags"], json!([]));
         assert!(items[1]["file"].as_str().unwrap().ends_with("sub/a.http"));
         assert_eq!(items[1]["url"], "{{base_url}}/a");
 
-        let empty = ListRequestsArgs { pattern: Some(format!("{}/**/*.nothing", dir.display())) };
+        let empty = ListRequestsArgs {
+            pattern: Some(format!("{}/**/*.nothing", dir.display())),
+            ..Default::default()
+        };
         assert_eq!(list_requests_impl(&empty).unwrap(), json!([]));
 
-        let invalid = ListRequestsArgs { pattern: Some("[".into()) };
+        let invalid = ListRequestsArgs { pattern: Some("[".into()), ..Default::default() };
         assert!(list_requests_impl(&invalid).is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -259,6 +336,7 @@ mod tests {
         let args = RunRequestsArgs {
             pattern: Some(format!("{}/**/*.http", dir.display())),
             dry_run: Some(true),
+            ..Default::default()
         };
         let value = run_requests_impl(&args, dir.clone()).unwrap();
         assert_eq!(value["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
@@ -271,11 +349,159 @@ mod tests {
         let none = RunRequestsArgs {
             pattern: Some(format!("{}/**/*.none", dir.display())),
             dry_run: None,
+            ..Default::default()
         };
         assert!(run_requests_impl(&none, dir.clone()).unwrap_err().contains("no .http files match"));
-        let bad = RunRequestsArgs { pattern: Some("[".into()), dry_run: None };
+        let bad = RunRequestsArgs { pattern: Some("[".into()), dry_run: None, ..Default::default() };
         assert!(run_requests_impl(&bad, dir.clone()).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_requests_filters_by_tags_and_names_and_includes_tags() {
+        let dir = temp_dir("list-filter");
+        fs::write(
+            dir.join("a.http"),
+            "### first\n# @tag smoke\nGET https://x/1?t={{secret:tok}}\n\
+             ###\n# @name named\n# @tag smoke\n# @tag auth\nGET https://x/2\n\
+             ###\n# @name other\n# @tag auth\nGET https://x/3\n",
+        )
+        .unwrap();
+        let pattern = format!("{}/**/*.http", dir.display());
+
+        let by_tag = ListRequestsArgs {
+            pattern: Some(pattern.clone()),
+            tags: Some(vec!["smoke".into()]),
+            ..Default::default()
+        };
+        let value = list_requests_impl(&by_tag).unwrap();
+        let items = value.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], "first");
+        assert_eq!(items[0]["url"], "https://x/1?t=***");
+        assert_eq!(items[0]["tags"], json!(["smoke"]));
+        assert_eq!(items[1]["name"], "named");
+        assert_eq!(items[1]["tags"], json!(["smoke", "auth"]));
+
+        let both = ListRequestsArgs {
+            pattern: Some(pattern.clone()),
+            tags: Some(vec!["auth".into()]),
+            request: Some(vec!["named".into()]),
+        };
+        assert_eq!(list_requests_impl(&both).unwrap().as_array().unwrap().len(), 1);
+
+        let by_name = ListRequestsArgs {
+            pattern: Some(pattern),
+            request: Some(vec!["named".into(), "other".into()]),
+            ..Default::default()
+        };
+        let names: Vec<serde_json::Value> = list_requests_impl(&by_name)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].clone())
+            .collect();
+        assert_eq!(names, vec![json!("named"), json!("other")]);
+
+        let no_tags = ListRequestsArgs {
+            pattern: Some(format!("{}/**/*.http", dir.display())),
+            tags: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(list_requests_impl(&no_tags).unwrap().as_array().unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_requests_env_config_selection_and_fail_fast() {
+        let dir = temp_dir("env-config");
+        fs::write(
+            dir.join("suzi.toml"),
+            "[environments.dev]\nbase_url = \"https://dev.example\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("a.http"),
+            "# @name first\n# @tag smoke\nGET {{base_url}}/one?t={{secret:mcp_test_tok}}\n\
+             ###\n# @name second\n# @tag other\nGET {{base_url}}/two\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_TEST_TOK", "secret-val-xyz") };
+        let pattern = format!("{}/**/*.http", dir.display());
+
+        let args = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            tags: Some(vec!["smoke".into()]),
+            env: Some("dev".into()),
+            config: Some("suzi.toml".into()),
+            ..Default::default()
+        };
+        let value = run_requests_impl(&args, dir.clone()).unwrap();
+        assert_eq!(value["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
+        assert_eq!(value["results"][0]["name"], "first");
+        assert_eq!(value["results"][0]["url"], "https://dev.example/one?t=***");
+        assert!(!value.to_string().contains("secret-val-xyz"));
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_TEST_TOK") };
+
+        let missing_config = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            config: Some("missing.toml".into()),
+            ..Default::default()
+        };
+        assert!(run_requests_impl(&missing_config, dir.clone())
+            .unwrap_err()
+            .contains("failed to read config"));
+
+        let unknown_env = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            env: Some("nope".into()),
+            ..Default::default()
+        };
+        assert!(run_requests_impl(&unknown_env, dir.clone())
+            .unwrap_err()
+            .contains("unknown environment"));
+
+        let no_match = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            tags: Some(vec!["nope".into()]),
+            ..Default::default()
+        };
+        assert!(run_requests_impl(&no_match, dir.clone())
+            .unwrap_err()
+            .contains("no requests match selection"));
+
+        let fail_fast = RunRequestsArgs {
+            pattern: Some(pattern),
+            dry_run: Some(true),
+            fail_fast: Some(true),
+            ..Default::default()
+        };
+        let failed = run_requests_impl(&fail_fast, dir.clone()).unwrap();
+        assert_eq!(failed["summary"], json!({"total": 1, "passed": 0, "failed": 1}));
+        assert_eq!(failed["results"][0]["name"], "first");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_argument_types_are_tool_errors() {
+        let bad = serde_json::from_value::<Lenient<ListRequestsArgs>>(
+            json!({"tags": "smoke", "request": ["a"]}),
+        )
+        .unwrap();
+        assert!(bad.0.is_err());
+        let bad_run = serde_json::from_value::<Lenient<RunRequestsArgs>>(
+            json!({"fail_fast": "yes"}),
+        )
+        .unwrap();
+        assert!(bad_run.0.is_err());
+        let ok = serde_json::from_value::<Lenient<RunRequestsArgs>>(json!({})).unwrap();
+        assert!(ok.0.is_ok());
     }
 
     #[test]

@@ -311,8 +311,18 @@ GET {{base}}/oauth/protected
 
 `suzi mcp` runs a stdio MCP server with two tools:
 
-- `list_requests(pattern?)` — returns `[{file,name,method,url}]` for matching `.http` files (default pattern `**/*.http`). Secret placeholders become `***`; other placeholders stay literal. Annotated read-only, non-destructive, idempotent, and closed-world.
-- `run_requests(pattern?, dry_run?)` — returns the same JSON document as `suzi run --json`. Annotated mutating/destructive and open-world; `dry_run=true` is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.
+- `list_requests(pattern?, tags?, request?)` — returns `[{file,name,method,url,tags}]` for matching `.http` files (default pattern `**/*.http`). `tags` matches requests having any listed tag (OR; empty or omitted means no tag filter); `request` matches exact request names (OR; empty or omitted means no name filter). When both are present, a request must match both filters. Requests without tags report `tags: []`. Secret placeholders become `***`; other placeholders stay literal. Annotated read-only, non-destructive, idempotent, and closed-world.
+- `run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?)` — returns the same JSON document as `suzi run --json`. `tags`/`request` use the same selection semantics as `list_requests` and `suzi run --tag/--request`; `env` selects `[environments.<name>]` from `suzi.toml`; `config` supplies an explicit config path (relative paths resolve from the server's working directory); `fail_fast` stops after the first failed request (default `false`). Missing/malformed config, an unknown `env`, invalid argument types, or no matching requests return a tool error without running requests. Annotated mutating/destructive and open-world; `dry_run=true` is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.
+
+Example tool arguments:
+
+```json
+{"name": "list_requests", "arguments": {"tags": ["smoke"], "request": ["login"]}}
+```
+
+```json
+{"name": "run_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"], "env": "dev", "dry_run": true}}
+```
 
 Both tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because rmcp strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using the `2026-07-28` inline lifecycle receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both.
 
@@ -322,7 +332,7 @@ Both tools return the JSON payload as text content (so existing clients keep wor
 
 The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript with no external resources or scripts, and server data is rendered as text rather than HTML. The local JSON API is:
 
-- `GET /api/requests` — the same `[{file,name,method,url}]` array as the MCP `list_requests` tool for the configured `PATH`, with `{{secret:NAME}}` placeholders shown as `***` and other placeholders left literal. The path is fixed by the `suzi ui` invocation; query parameters cannot change it.
+- `GET /api/requests` — the requests for the configured `PATH` as a `[{file,name,method,url}]` array, with `{{secret:NAME}}` placeholders shown as `***` and other placeholders left literal. The path is fixed by the `suzi ui` invocation; query parameters cannot change it.
 - `POST /api/run` — runs the configured `PATH` through the normal run pipeline and returns the same JSON document as `suzi run --json`, including known-value redaction. It requires `Content-Type: application/json` (media type case-insensitive, parameters ignored); a missing or other media type returns `415` JSON. The optional JSON body is `{"dry_run": true|false}`; an empty body or omitted `dry_run` defaults to `false`. Malformed JSON, non-object bodies, or a non-boolean `dry_run` return `400` without running. A completed run returns `200` even when requests or assertions fail (the summary reports failures).
 
 Every request must send a `Host` header matching the listener: `127.0.0.1:<port>` or `localhost:<port>` (host comparison case-insensitive, no trailing dot). A missing or mismatched `Host` returns `403` JSON before routing. If an `Origin` header is present, its scheme and host must match `http://127.0.0.1:<port>` or `http://localhost:<port>` (case-insensitive, no path); any other origin (including `null`, another port, `https`, or a path) returns `403` JSON, while an absent `Origin` is allowed for same-origin navigation. Rejected requests never start a run.
