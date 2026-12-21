@@ -1,21 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, FormPart, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
-use crate::redact::collect_response_credentials;
+use crate::redact::{collect_response_credentials, Redactor};
 use crate::secrets;
 use crate::vars::Vars;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_REDIRECTS: u8 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -152,6 +159,10 @@ pub struct RunOptions {
     pub tags: Vec<String>,
     /// Only run requests matching any of these names; empty means no name filter.
     pub request_names: Vec<String>,
+    /// Print OAuth authorization URLs without launching a browser.
+    pub no_browser: bool,
+    /// Seconds to wait for the browser OAuth callback.
+    pub oauth_login_timeout_secs: u64,
 }
 
 impl RunOptions {
@@ -174,6 +185,8 @@ impl RunOptions {
             client_key_override: None,
             tags: Vec::new(),
             request_names: Vec::new(),
+            no_browser: false,
+            oauth_login_timeout_secs: DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS,
         }
     }
 }
@@ -496,6 +509,8 @@ pub fn run_file_groups(
                                     request.directives.timeout.map(Duration::from_secs),
                                     &mut token_cache,
                                     &mut known_values,
+                                    options.no_browser,
+                                    options.oauth_login_timeout_secs,
                                 ),
                                 None => Ok(()),
                             };
@@ -1316,6 +1331,8 @@ fn apply_oauth(
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<(String, String), String>,
     known_values: &mut BTreeSet<String>,
+    no_browser: bool,
+    login_timeout_secs: u64,
 ) -> Result<(), String> {
     if resolved
         .headers
@@ -1325,24 +1342,406 @@ fn apply_oauth(
         return Ok(());
     }
     let token_url = vars.resolve(&oauth.token_url, known_values)?;
-    let grant = resolve_oauth_grant(&oauth.grant, vars, known_values)?;
-    let form = oauth_form_body(&grant);
-    let key = (token_url, form);
-    let token = match token_cache.get(&key) {
-        Some(token) => token.clone(),
-        None => {
-            let token = acquire_oauth_token(&key.0, &key.1, client, timeout)?;
-            if !token.is_empty() {
-                known_values.insert(token.clone());
-            }
-            token_cache.insert(key, token.clone());
-            token
+    let token = match &oauth.grant {
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => acquire_browser_oauth_token(
+            &token_url,
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+            vars,
+            client,
+            timeout,
+            token_cache,
+            known_values,
+            no_browser,
+            login_timeout_secs,
+        )?,
+        grant => {
+            let grant = resolve_oauth_grant(grant, vars, known_values)?;
+            acquire_cached_oauth_token(
+                &token_url,
+                &grant,
+                client,
+                timeout,
+                token_cache,
+                known_values,
+            )?
         }
     };
     resolved
         .headers
         .push(("Authorization".to_string(), format!("Bearer {token}")));
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_browser_oauth_token(
+    token_url: &str,
+    authorize_url: &str,
+    client_id: &str,
+    client_secret: &Option<String>,
+    scope: &Option<String>,
+    vars: &Vars<'_>,
+    client: &reqwest::blocking::Client,
+    timeout: Option<Duration>,
+    token_cache: &mut BTreeMap<(String, String), String>,
+    known_values: &mut BTreeSet<String>,
+    no_browser: bool,
+    login_timeout_secs: u64,
+) -> Result<String, String> {
+    let authorize_url_raw = vars.resolve(authorize_url, known_values)?;
+    let client_id = vars.resolve(client_id, known_values)?;
+    let client_secret = resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
+    let scope = resolve_oauth_optional(scope, vars, known_values)?;
+    let token_url = validate_oauth_url(&token_url, "token")?;
+    let mut authorize_url = validate_oauth_url(&authorize_url_raw, "authorization")?;
+
+    let code_verifier = generate_oauth_random(32)?;
+    let state = generate_oauth_random(24)?;
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|err| format!("failed to bind OAuth callback listener: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("failed to determine OAuth callback port: {err}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    append_authorize_params(
+        &mut authorize_url,
+        &client_id,
+        &redirect_uri,
+        &code_challenge,
+        &state,
+        scope.as_deref(),
+    );
+
+    let authorization_url = authorize_url.as_str().to_string();
+    {
+        let redactor = Redactor::new(known_values.iter().cloned());
+        eprintln!("{}", redactor.redact(&authorization_url));
+        let _ = std::io::stderr().flush();
+    }
+    known_values.insert(state.clone());
+    known_values.insert(code_verifier.clone());
+    if !no_browser {
+        open_browser(&authorization_url);
+    }
+
+    let code = wait_for_oauth_callback(
+        listener,
+        &state,
+        Duration::from_secs(login_timeout_secs),
+    )?;
+    known_values.insert(code.clone());
+
+    let grant = OAuthGrant::AuthorizationCode {
+        client_id,
+        client_secret,
+        code,
+        redirect_uri,
+        code_verifier: Some(code_verifier),
+        scope,
+    };
+    acquire_cached_oauth_token(
+        token_url.as_str(),
+        &grant,
+        client,
+        timeout,
+        token_cache,
+        known_values,
+    )
+}
+
+fn validate_oauth_url(raw: &str, label: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|_| format!("invalid OAuth {label} URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("OAuth {label} URL must be an absolute http(s) URL"));
+    }
+    Ok(url)
+}
+
+fn append_authorize_params(
+    url: &mut url::Url,
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+    scope: Option<&str>,
+) {
+    let mut pairs = url.query_pairs_mut();
+    pairs.append_pair("response_type", "code");
+    pairs.append_pair("client_id", client_id);
+    pairs.append_pair("redirect_uri", redirect_uri);
+    pairs.append_pair("code_challenge", code_challenge);
+    pairs.append_pair("code_challenge_method", "S256");
+    pairs.append_pair("state", state);
+    if let Some(scope) = scope {
+        pairs.append_pair("scope", scope);
+    }
+}
+
+fn generate_oauth_random(byte_len: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; byte_len];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| format!("failed to generate OAuth PKCE randomness: {err}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    let _ = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn wait_for_oauth_callback(
+    listener: TcpListener,
+    expected_state: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("failed to configure OAuth callback listener: {err}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("OAuth login timed out waiting for callback".to_string());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let read_timeout = remaining
+                    .min(Duration::from_secs(2))
+                    .max(Duration::from_millis(1));
+                let _ = stream.set_read_timeout(Some(read_timeout));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                let Some((method, target)) = read_callback_request(&mut stream) else {
+                    continue;
+                };
+                let path = target.split('?').next().unwrap_or("");
+                if method != "GET" {
+                    write_callback_response(
+                        &mut stream,
+                        405,
+                        "Method Not Allowed",
+                        "Method Not Allowed\n",
+                        "Allow: GET\r\n",
+                    );
+                    continue;
+                }
+                if path != "/callback" {
+                    write_callback_response(&mut stream, 404, "Not Found", "Not Found\n", "");
+                    continue;
+                }
+                let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
+                match validate_oauth_callback_query(query, expected_state) {
+                    Ok(code) => {
+                        write_callback_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "suzi: OAuth login complete. You can close this window.\n",
+                            "",
+                        );
+                        return Ok(code);
+                    }
+                    Err(err) => {
+                        write_callback_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "suzi: OAuth login failed. You can close this window.\n",
+                            "",
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("OAuth callback listener failed: {err}")),
+        }
+    }
+}
+
+fn read_callback_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|window| window == b"\r\n\r\n")
+                    || buf.ends_with(b"\n\n")
+                {
+                    break;
+                }
+                if buf.len() > 16 * 1024 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    Some((method, target))
+}
+
+fn write_callback_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    extra_header: &str,
+) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n{extra_header}\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn validate_oauth_callback_query(query: &str, expected_state: &str) -> Result<String, String> {
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = form_decode(raw_key);
+        let value = form_decode(raw_value);
+        if params.insert(key, value).is_some() {
+            return Err("OAuth callback has duplicate parameters".to_string());
+        }
+    }
+    let error = params.get("error").map(String::as_str).unwrap_or("");
+    let error_description = params
+        .get("error_description")
+        .map(String::as_str)
+        .unwrap_or("");
+    if !error.is_empty() || !error_description.is_empty() {
+        return Err(match (error.is_empty(), error_description.is_empty()) {
+            (false, false) => {
+                format!("OAuth authorization failed: {error}: {error_description}")
+            }
+            (false, true) => format!("OAuth authorization failed: {error}"),
+            (true, false) => format!("OAuth authorization failed: {error_description}"),
+            (true, true) => unreachable!(),
+        });
+    }
+    let state = params.get("state").map(String::as_str).unwrap_or("");
+    if state.is_empty() {
+        return Err("OAuth callback missing `state`".to_string());
+    }
+    if state != expected_state {
+        return Err("OAuth callback state mismatch".to_string());
+    }
+    let code = params.get("code").map(String::as_str).unwrap_or("");
+    if code.is_empty() {
+        return Err("OAuth callback missing `code`".to_string());
+    }
+    Ok(code.to_string())
+}
+
+fn form_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                match (hex_value(bytes[index + 1]), hex_value(bytes[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push((high << 4) | low);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn acquire_cached_oauth_token(
+    token_url: &str,
+    grant: &OAuthGrant,
+    client: &reqwest::blocking::Client,
+    timeout: Option<Duration>,
+    token_cache: &mut BTreeMap<(String, String), String>,
+    known_values: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let form = oauth_form_body(grant);
+    let key = (token_url.to_string(), form);
+    if let Some(token) = token_cache.get(&key) {
+        return Ok(token.clone());
+    }
+    let acquired = acquire_oauth_token(&key.0, &key.1, client, timeout)?;
+    if !acquired.access_token.is_empty() {
+        known_values.insert(acquired.access_token.clone());
+    }
+    if let Some(refresh_token) = acquired.refresh_token {
+        if !refresh_token.is_empty() {
+            known_values.insert(refresh_token);
+        }
+    }
+    token_cache.insert(key, acquired.access_token.clone());
+    Ok(acquired.access_token)
 }
 
 fn resolve_oauth_optional(
@@ -1442,6 +1841,9 @@ fn resolve_oauth_grant(
                 scope,
             })
         }
+        OAuthGrant::Browser { .. } => {
+            Err("browser OAuth flow requires the interactive login path".to_string())
+        }
     }
 }
 
@@ -1506,8 +1908,14 @@ fn oauth_form_body(grant: &OAuthGrant) -> String {
                 push("scope", scope);
             }
         }
+        OAuthGrant::Browser { .. } => unreachable!("browser grant is converted before form encoding"),
     }
     body
+}
+
+struct OAuthTokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
 }
 
 fn acquire_oauth_token(
@@ -1515,7 +1923,7 @@ fn acquire_oauth_token(
     form_body: &str,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-) -> Result<String, String> {
+) -> Result<OAuthTokenResponse, String> {
     let mut builder = client
         .post(token_url)
         .header(
@@ -1548,7 +1956,15 @@ fn acquire_oauth_token(
     if token.trim().is_empty() {
         return Err("OAuth token response has empty `access_token`".to_string());
     }
-    Ok(token.to_string())
+    let refresh_token = value
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    Ok(OAuthTokenResponse {
+        access_token: token.to_string(),
+        refresh_token,
+    })
 }
 
 fn form_encode(input: &str) -> String {
