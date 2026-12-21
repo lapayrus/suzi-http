@@ -7314,3 +7314,955 @@ X-Custom: {{ missing_xyz_68 ?? header-fallback }}
     assert!(text.contains("fallback-val"), "{text}");
     assert!(text.contains("file-value"), "{text}");
 }
+
+#[derive(Clone)]
+enum ScriptReply {
+    Close,
+    Response {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+        delay: Option<Duration>,
+    },
+    Truncated {
+        status: u16,
+        body: String,
+    },
+}
+
+fn script_response(status: u16, body: impl Into<String>) -> ScriptReply {
+    ScriptReply::Response {
+        status,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.into(),
+        delay: None,
+    }
+}
+
+fn delayed_response(status: u16, body: impl Into<String>, delay_ms: u64) -> ScriptReply {
+    ScriptReply::Response {
+        status,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.into(),
+        delay: Some(Duration::from_millis(delay_ms)),
+    }
+}
+
+struct ScriptServer {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ScriptServer {
+    fn start(replies: Vec<ScriptReply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections_thread = Arc::clone(&connections);
+        let requests_thread = Arc::clone(&requests);
+        let stop_thread = Arc::clone(&stop);
+        let mut index = 0usize;
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        connections_thread.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Some(req) = read_request(&mut stream) else {
+                            continue;
+                        };
+                        requests_thread.lock().unwrap().push(req);
+                        let reply = replies.get(index).cloned().unwrap_or(ScriptReply::Close);
+                        index += 1;
+                        match reply {
+                            ScriptReply::Close => {}
+                            ScriptReply::Response {
+                                status,
+                                headers,
+                                body,
+                                delay,
+                            } => {
+                                if let Some(delay) = delay {
+                                    thread::sleep(delay);
+                                }
+                                write_response(
+                                    &mut stream,
+                                    Response {
+                                        status,
+                                        headers,
+                                        body: body.into_bytes(),
+                                    },
+                                );
+                            }
+                            ScriptReply::Truncated { status, body } => {
+                                let declared = body.len() + 16;
+                                let head = format!(
+                                    "HTTP/1.1 {status} OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            connections,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ScriptServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn retry_statuses_are_retried_and_other_statuses_are_final() {
+    let dir = TestDir::new("retry-statuses");
+    for status in [429u16, 500, 502, 503, 504] {
+        let server = ScriptServer::start(vec![
+            script_response(
+                status,
+                format!(r#"{{"attempt":"intermediate","marker":"intermediate-{status}"}}"#),
+            ),
+            script_response(200, r#"{"attempt":"final"}"#),
+        ]);
+        let base = server.base();
+        dir.write(
+            "retry.http",
+            &format!(
+                "# @name retry-{status}\n\
+# @retry 2 delay=1ms\n\
+# @assert status == 200\n\
+# @assert jsonpath $.attempt == \"final\"\n\
+GET {base}/retry\n"
+            ),
+        );
+        let out = suzi(dir.path(), &["run", "retry.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "status {status}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let result = &doc["results"][0];
+        assert_eq!(result["status"], 200, "status {status}: {doc}");
+        assert_eq!(result["error"], Value::Null, "status {status}: {doc}");
+        let assertions = result["assertions"].as_array().unwrap();
+        assert_eq!(assertions.len(), 2, "status {status}: {doc}");
+        assert!(
+            assertions.iter().all(|a| a["passed"] == true),
+            "status {status}: {doc}"
+        );
+        assert!(
+            result["response"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("final"),
+            "status {status}: {doc}"
+        );
+        let text = stdout(&out);
+        assert!(
+            !text.contains(&format!("intermediate-{status}")),
+            "status {status}: {text}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "status {status}: {requests:?}");
+        assert!(
+            requests.iter().all(|r| r.target == "/retry"),
+            "status {status}: {requests:?}"
+        );
+    }
+
+    for status in [400u16, 404, 501] {
+        let server = ScriptServer::start(vec![
+            script_response(status, format!(r#"{{"marker":"final-{status}"}}"#)),
+            script_response(200, r#"{"marker":"should-not-run"}"#),
+        ]);
+        let base = server.base();
+        dir.write(
+            "final.http",
+            &format!(
+                "# @name final-{status}\n\
+# @retry 3 delay=1ms\n\
+GET {base}/final\n"
+            ),
+        );
+        let out = suzi(dir.path(), &["run", "final.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "status {status}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        assert_eq!(doc["results"][0]["status"], status, "{doc}");
+        assert_eq!(doc["results"][0]["error"], Value::Null, "{doc}");
+        assert!(
+            doc["results"][0]["response"]["body"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("final-{status}")),
+            "{doc}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "status {status}: {requests:?}");
+        assert_eq!(requests[0].target, "/final", "status {status}");
+    }
+
+    let server = ScriptServer::start(vec![
+        script_response(503, r#"{"ok":false,"marker":"first-503-body"}"#),
+        script_response(503, r#"{"ok":true,"marker":"last-503-body"}"#),
+    ]);
+    let base = server.base();
+    dir.write(
+        "final-retryable.http",
+        &format!(
+            "# @name final-retryable\n\
+# @retry 2 delay=1ms\n\
+# @assert status == 503\n\
+# @assert jsonpath $.ok == true\n\
+GET {base}/final-503\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "final-retryable.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 503, "{doc}");
+    assert_eq!(result["error"], Value::Null, "{doc}");
+    let assertions = result["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 2, "{doc}");
+    assert!(assertions.iter().all(|a| a["passed"] == true), "{doc}");
+    let body = result["response"]["body"].as_str().unwrap();
+    assert!(body.contains("last-503-body"), "{body}");
+    assert!(!body.contains("first-503-body"), "{body}");
+    assert!(!stdout(&out).contains("first-503-body"), "{}", stdout(&out));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn retry_transport_errors_retry_recover_and_exhaust_with_redaction() {
+    let dir = TestDir::new("retry-transport");
+    let secret = "retry-secret-9f8e7d";
+
+    let server = ScriptServer::start(vec![
+        ScriptReply::Close,
+        script_response(200, r#"{"ok":true}"#),
+    ]);
+    let base = server.base();
+    dir.write(
+        "recover.http",
+        &format!("# @name recover\n# @retry 2 delay=1ms\nGET {base}/recover\n"),
+    );
+    let out = suzi(dir.path(), &["run", "recover.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(doc["results"][0]["error"], Value::Null, "{doc}");
+    assert_eq!(server.requests().len(), 2);
+    drop(server);
+
+    let server = ScriptServer::start(vec![
+        ScriptReply::Truncated {
+            status: 500,
+            body: "partial-body-marker".into(),
+        },
+        script_response(200, r#"{"ok":true}"#),
+    ]);
+    let base = server.base();
+    dir.write(
+        "partial.http",
+        &format!("# @name partial\n# @retry 2 delay=1ms\nGET {base}/partial\n"),
+    );
+    let out = suzi(dir.path(), &["run", "partial.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(doc["results"][0]["error"], Value::Null, "{doc}");
+    assert!(!stdout(&out).contains("partial-body-marker"));
+    assert!(!stderr(&out).contains("partial-body-marker"));
+    assert_eq!(server.requests().len(), 2);
+    drop(server);
+
+    let server = ScriptServer::start(vec![
+        ScriptReply::Close,
+        ScriptReply::Close,
+        ScriptReply::Close,
+    ]);
+    let base = server.base();
+    dir.write(
+        "exhaust.http",
+        &format!(
+            "# @name exhaust\n\
+# @retry 3 delay=1ms\n\
+GET {base}/exhaust?token={{{{secret:api_token}}}}\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "exhaust.http", "--json"],
+        &[("SUZI_SECRET_API_TOKEN", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(!stderr(&out).contains(secret), "{}", stderr(&out));
+    assert!(text.contains("***"), "{text}");
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], Value::Null, "{doc}");
+    assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+    let err = result["error"].as_str().unwrap();
+    assert!(err.contains("after 3 attempts"), "{err}");
+    assert!(err.contains("request failed"), "{err}");
+    assert!(err.contains("***"), "{err}");
+    assert!(!err.contains(secret), "{err}");
+    assert!(result["url"].as_str().unwrap().contains("token=***"), "{doc}");
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn retry_reuses_resolved_request_and_oauth_token_across_attempts() {
+    let dir = TestDir::new("retry-oauth");
+    let client_secret = "retry-client-secret-2b7c";
+    let token = "oauth-retry-token-5d9e";
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            format!(r#"{{"access_token":"{token}","token_type":"Bearer"}}"#),
+        ),
+        script_response(503, r#"{"attempt":"first"}"#),
+        script_response(
+            200,
+            format!(
+                r#"{{"attempt":"second","ok":true,"secret":"{client_secret}","token":"{token}"}}"#
+            ),
+        ),
+    ]);
+    let base = server.base();
+    dir.write(
+        "oauth-retry.http",
+        &format!(
+            "# @name oauth-retry\n\
+# @oauth client_credentials {base}/oauth/token client_id=client client_secret={{{{secret:oauth_secret}}}}\n\
+# @retry 2 delay=1ms\n\
+# @assert status == 200\n\
+POST {base}/protected?secret={{{{secret:oauth_secret}}}}&client=client\n\
+Content-Type: application/json\n\
+X-Client: client\n\
+\n\
+{{\"secret\":\"{{{{secret:oauth_secret}}}}\"}}\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "oauth-retry.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", client_secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(!text.contains(client_secret), "{text}");
+    assert!(!text.contains(token), "{text}");
+    assert!(text.contains("secret=***"), "{text}");
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200, "{doc}");
+    assert_eq!(result["error"], Value::Null, "{doc}");
+    assert_eq!(result["assertions"][0]["passed"], true, "{doc}");
+    assert_eq!(
+        result["url"],
+        format!("{base}/protected?secret=***&client=client"),
+        "{doc}"
+    );
+    assert_eq!(
+        result["response"]["body"],
+        r#"{"attempt":"second","ok":true,"secret":"***","token":"***"}"#,
+        "{doc}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[0].target, "/oauth/token");
+    let form = form_pairs(&requests[0].body);
+    assert_eq!(form.get("grant_type").map(String::as_str), Some("client_credentials"));
+    assert_eq!(form.get("client_id").map(String::as_str), Some("client"));
+    assert_eq!(
+        form.get("client_secret").map(String::as_str),
+        Some(client_secret)
+    );
+    let expected_target = format!("/protected?secret={client_secret}&client=client");
+    let expected_body = format!(r#"{{"secret":"{client_secret}"}}"#);
+    let expected_auth = format!("Bearer {token}");
+    for req in &requests[1..] {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, expected_target);
+        assert_eq!(req.body, expected_body);
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some(expected_auth.as_str())
+        );
+        assert_eq!(
+            req.headers.get("x-client").map(String::as_str),
+            Some("client")
+        );
+    }
+}
+
+#[test]
+fn retry_intermediate_responses_are_not_evaluated_scanned_or_rendered() {
+    let dir = TestDir::new("retry-intermediate");
+    let intermediate_token = "intermediate-token-zzzz";
+    let server = ScriptServer::start(vec![
+        script_response(
+            503,
+            format!(
+                r#"{{"access_token":"{intermediate_token}","marker":"intermediate-marker-only"}}"#
+            ),
+        ),
+        script_response(
+            200,
+            format!(r#"{{"ok":true,"echo":"{intermediate_token}"}}"#),
+        ),
+    ]);
+    let base = server.base();
+    dir.write(
+        "intermediate.http",
+        &format!(
+            "# @name first\n\
+# @retry 2 delay=1ms\n\
+# @assert status == 200\n\
+# @assert jsonpath $.ok == true\n\
+# @capture tok = jsonpath $.token\n\
+GET {base}/first\n\
+###\n\
+# @name second\n\
+GET {base}/second?tok={{{{tok}}}}\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "intermediate.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    let first = &results[0];
+    assert_eq!(first["status"], 200, "{doc}");
+    let assertions = first["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 2, "{doc}");
+    assert!(assertions.iter().all(|a| a["passed"] == true), "{doc}");
+    let first_err = first["error"].as_str().unwrap();
+    assert!(first_err.contains("capture `tok` failed"), "{first_err}");
+    assert!(first_err.contains("matched nothing"), "{first_err}");
+    let body = first["response"]["body"].as_str().unwrap();
+    assert!(
+        body.contains(&format!(r#""echo":"{intermediate_token}""#)),
+        "intermediate response must not have been scanned for redaction: {body}"
+    );
+    assert!(!body.contains("intermediate-marker-only"), "{body}");
+    let second = &results[1];
+    assert_eq!(second["status"], Value::Null, "{doc}");
+    assert!(!second.as_object().unwrap().contains_key("response"), "{doc}");
+    assert!(
+        second["error"].as_str().unwrap().contains("tok"),
+        "{doc}"
+    );
+    assert!(!stdout(&out).contains("intermediate-marker-only"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests.iter().all(|r| r.target == "/first"),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn retry_records_only_final_response_and_replay_performs_no_retries() {
+    let dir = TestDir::new("retry-record-replay");
+    let token = "final-capture-token-4a5b";
+    let server = ScriptServer::start(vec![
+        script_response(
+            503,
+            r#"{"token":"first-attempt-token","marker":"first-attempt-marker"}"#,
+        ),
+        script_response(200, format!(r#"{{"token":"{token}","ok":true}}"#)),
+    ]);
+    let base = server.base();
+    dir.write(
+        "final.http",
+        &format!(
+            "# @name final-only\n\
+# @timeout 1\n\
+# @retry 3 delay=1ms\n\
+# @assert status == 200\n\
+# @capture tok = jsonpath $.token\n\
+GET {base}/final\n"
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "final.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(!text.contains(token), "{text}");
+    assert!(!text.contains("first-attempt-marker"), "{text}");
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200, "{doc}");
+    assert_eq!(result["assertions"][0]["passed"], true, "{doc}");
+    assert_eq!(
+        result["response"]["body"],
+        r#"{"token":"***","ok":true}"#,
+        "{doc}"
+    );
+    assert_eq!(server.requests().len(), 2);
+
+    let fixture_dir = dir.path().join("fixtures");
+    let fixtures: Vec<_> = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(fixtures.len(), 1, "{fixtures:?}");
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(&fixtures[0]).unwrap()).unwrap();
+    assert_eq!(fixture["name"], "final-only");
+    assert_eq!(fixture["status"], 200);
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(fixture_body.contains(token), "{fixture_body}");
+    assert!(!fixture_body.contains("first-attempt-token"), "{fixture_body}");
+    assert!(!fixture_body.contains("first-attempt-marker"), "{fixture_body}");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "final.http", "--replay", "fixtures", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        server.connection_count(),
+        2,
+        "replay must not make network requests"
+    );
+    let replay_text = stdout(&out);
+    assert!(!replay_text.contains(token), "{replay_text}");
+    assert!(!replay_text.contains("first-attempt-marker"), "{replay_text}");
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(doc["results"][0]["assertions"][0]["passed"], true, "{doc}");
+    assert_eq!(
+        doc["results"][0]["response"]["body"],
+        r#"{"token":"***","ok":true}"#,
+        "{doc}"
+    );
+}
+
+#[test]
+fn retry_delay_and_backoff_are_applied() {
+    let dir = TestDir::new("retry-backoff");
+    let server = ScriptServer::start(vec![
+        script_response(503, r#"{"attempt":1}"#),
+        script_response(503, r#"{"attempt":2}"#),
+        script_response(200, r#"{"attempt":3}"#),
+    ]);
+    let base = server.base();
+    dir.write(
+        "backoff.http",
+        &format!(
+            "# @name backoff\n\
+# @retry 3 delay=25ms backoff=3\n\
+# @assert status == 200\n\
+GET {base}/backoff\n"
+        ),
+    );
+    let started = Instant::now();
+    let out = suzi(dir.path(), &["run", "backoff.http", "--json"]);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200, "{doc}");
+    let duration = result["duration_ms"].as_u64().unwrap();
+    // Delays before attempts 2 and 3 are 25ms and 25ms*3 = 75ms (total 100ms).
+    // Use a generous lower bound so unable-to-apply-backoff (50ms) is still caught.
+    assert!(
+        duration >= 75,
+        "expected backoff delays (>=75ms), got duration_ms={duration}, elapsed={elapsed:?}"
+    );
+    assert!(elapsed >= Duration::from_millis(75), "elapsed={elapsed:?}");
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn dry_run_retry_and_timeout_make_no_requests() {
+    let dir = TestDir::new("retry-dry");
+    let server = ScriptServer::start(vec![script_response(500, r#"{"unused":true}"#)]);
+    let base = server.base();
+    let secret = "dry-retry-secret-6c1d";
+    dir.write(
+        "dry.http",
+        &format!(
+            "# @name dry\n\
+# @timeout 1\n\
+# @retry 3 delay=1ms backoff=2\n\
+GET {base}/dry?token={{{{secret:dry_secret}}}}\n\
+Authorization: Bearer {{{{secret:dry_secret}}}}\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "dry.http", "--dry-run", "--json"],
+        &[("SUZI_SECRET_DRY_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(server.connection_count(), 0, "dry-run must not connect");
+    let text = stdout(&out);
+    assert!(!text.contains(secret), "{text}");
+    assert!(text.contains("token=***"), "{text}");
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], Value::Null, "{doc}");
+    assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+    assert_eq!(
+        result["url"],
+        format!("{base}/dry?token=***"),
+        "{doc}"
+    );
+}
+
+#[test]
+fn per_request_timeout_overrides_run_timeout_for_target() {
+    let dir = TestDir::new("timeout-target");
+    {
+        let server = ScriptServer::start(vec![delayed_response(200, r#"{"ok":true}"#, 2000)]);
+        let base = server.base();
+        dir.write(
+            "short.http",
+            &format!("# @name short\n# @timeout 1\nGET {base}/slow\n"),
+        );
+        let out = suzi(
+            dir.path(),
+            &["run", "short.http", "--timeout", "30", "--json"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let result = &doc["results"][0];
+        assert_eq!(result["status"], Value::Null, "{doc}");
+        assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+        assert!(
+            result["error"].as_str().unwrap().contains("request failed"),
+            "{doc}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+    {
+        let server = ScriptServer::start(vec![delayed_response(200, r#"{"ok":true}"#, 2000)]);
+        let base = server.base();
+        dir.write(
+            "long.http",
+            &format!("# @name long\n# @timeout 3\nGET {base}/slow\n"),
+        );
+        let out = suzi(
+            dir.path(),
+            &["run", "long.http", "--timeout", "1", "--json"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+        assert_eq!(doc["results"][0]["error"], Value::Null, "{doc}");
+        assert_eq!(doc["results"][0]["response"]["body"], r#"{"ok":true}"#, "{doc}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn per_request_timeout_overrides_run_timeout_for_oauth_token_acquisition() {
+    let dir = TestDir::new("timeout-oauth");
+    let secret = "oauth-timeout-secret-31ac";
+    let token = "oauth-timeout-token-77dd";
+    let envs = [("SUZI_SECRET_OAUTH_SECRET", secret)];
+    {
+        let server = ScriptServer::start(vec![delayed_response(
+            200,
+            format!(r#"{{"access_token":"{token}","token_type":"Bearer"}}"#),
+            2000,
+        )]);
+        let base = server.base();
+        dir.write(
+            "short.http",
+            &format!(
+                "# @name short-oauth\n\
+# @timeout 1\n\
+# @oauth client_credentials {base}/oauth/token client_id=c client_secret={{{{secret:oauth_secret}}}}\n\
+GET {base}/protected\n"
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "short.http", "--timeout", "30", "--json"],
+            &envs,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(token), "{text}");
+        let doc = json(&out);
+        let result = &doc["results"][0];
+        assert_eq!(result["status"], Value::Null, "{doc}");
+        assert!(!result.as_object().unwrap().contains_key("response"), "{doc}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("OAuth token request failed"),
+            "{doc}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].target, "/oauth/token");
+    }
+    {
+        let server = ScriptServer::start(vec![
+            delayed_response(
+                200,
+                format!(r#"{{"access_token":"{token}","token_type":"Bearer"}}"#),
+                2000,
+            ),
+            script_response(200, format!(r#"{{"ok":true,"token":"{token}"}}"#)),
+        ]);
+        let base = server.base();
+        dir.write(
+            "long.http",
+            &format!(
+                "# @name long-oauth\n\
+# @timeout 3\n\
+# @oauth client_credentials {base}/oauth/token client_id=c client_secret={{{{secret:oauth_secret}}}}\n\
+GET {base}/protected\n"
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "long.http", "--timeout", "1", "--json"],
+            &envs,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(token), "{text}");
+        let doc = json(&out);
+        let result = &doc["results"][0];
+        assert_eq!(result["status"], 200, "{doc}");
+        assert_eq!(result["error"], Value::Null, "{doc}");
+        assert_eq!(
+            result["response"]["body"],
+            r#"{"ok":true,"token":"***"}"#,
+            "{doc}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].target, "/oauth/token");
+        let form = form_pairs(&requests[0].body);
+        assert_eq!(
+            form.get("client_secret").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(requests[1].target, "/protected");
+        let expected_auth = format!("Bearer {token}");
+        assert_eq!(
+            requests[1].headers.get("authorization").map(String::as_str),
+            Some(expected_auth.as_str())
+        );
+    }
+}
+
+#[test]
+fn invalid_retry_and_timeout_directives_exit_2_with_zero_requests() {
+    let dir = TestDir::new("invalid-retry-timeout");
+    let server = ScriptServer::start(vec![script_response(200, r#"{"ok":true}"#)]);
+    let base = server.base();
+    let cases = [
+        (
+            "duplicate-timeout",
+            format!("# @timeout 1\n# @timeout 2\nGET {base}/x\n"),
+            2,
+        ),
+        (
+            "duplicate-retry",
+            format!("# @retry 2\n# @retry 3\nGET {base}/x\n"),
+            2,
+        ),
+        (
+            "attempts-low",
+            format!("# @retry 1\nGET {base}/x\n"),
+            1,
+        ),
+        (
+            "attempts-high",
+            format!("# @retry 11\nGET {base}/x\n"),
+            1,
+        ),
+        (
+            "bad-delay-unit",
+            format!("# @retry 2 delay=2m\nGET {base}/x\n"),
+            1,
+        ),
+        (
+            "zero-delay",
+            format!("# @retry 2 delay=0ms\nGET {base}/x\n"),
+            1,
+        ),
+        (
+            "bad-backoff",
+            format!("# @retry 2 backoff=11\nGET {base}/x\n"),
+            1,
+        ),
+        (
+            "zero-timeout",
+            format!("# @timeout 0\nGET {base}/x\n"),
+            1,
+        ),
+        (
+            "bad-timeout",
+            format!("# @timeout soon\nGET {base}/x\n"),
+            1,
+        ),
+    ];
+    for (name, src, line) in cases {
+        dir.write("bad.http", &src);
+        let out = suzi(dir.path(), &["run", "bad.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{name}: stdout {} stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "{name}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("bad.http:{line}:")),
+            "{name}: {err}"
+        );
+    }
+    assert_eq!(server.connection_count(), 0);
+}
