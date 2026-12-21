@@ -7,7 +7,7 @@ use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, EqOp, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
+use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
 use crate::redact::collect_response_credentials;
 use crate::secrets;
 use crate::vars::Vars;
@@ -654,6 +654,7 @@ fn replay_response(
         fixture.status,
         &fixture.body,
         &fixture.headers,
+        0,
         &request.directives,
         captures,
         known_values,
@@ -1182,6 +1183,7 @@ fn run_live_resolved(
         status,
         &body,
         &headers,
+        duration_ms,
         &request.directives,
         captures,
         known_values,
@@ -1206,13 +1208,21 @@ pub fn evaluate_response(
     status: u16,
     body: &str,
     headers: &BTreeMap<String, String>,
+    duration_ms: u64,
     directives: &Directives,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
 ) -> (Vec<AssertionResult>, Option<String>) {
     collect_response_credentials(body, headers, known_values);
     let json: Result<Value, _> = serde_json::from_str(body);
-    let assertions = evaluate_assertions(status, json.as_ref().ok(), headers, &directives.assertions);
+    let assertions = evaluate_assertions(
+        status,
+        body,
+        json.as_ref().ok(),
+        headers,
+        duration_ms,
+        &directives.assertions,
+    );
 
     let mut capture_error = None;
     for capture in &directives.captures {
@@ -1234,10 +1244,15 @@ pub fn evaluate_response(
 
 pub fn evaluate_assertions(
     status: u16,
+    body: &str,
     json: Option<&Value>,
     headers: &BTreeMap<String, String>,
+    duration_ms: u64,
     assertions: &[Assertion],
 ) -> Vec<AssertionResult> {
+    let match_actual = |passed: bool| {
+        if passed { "match" } else { "no match" }.to_string()
+    };
     assertions
         .iter()
         .map(|assertion| {
@@ -1273,6 +1288,24 @@ pub fn evaluate_assertions(
                     };
                     (passed, actual)
                 }
+                AssertTarget::JsonpathMatches { expr, regex } => {
+                    let Some(json) = json else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "not JSON".to_string(),
+                        };
+                    };
+                    let Some(value) = query_first(json, expr) else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "<missing>".to_string(),
+                        };
+                    };
+                    let passed = regex.is_match(&render_json_value(value));
+                    (passed, match_actual(passed))
+                }
                 AssertTarget::Header { name, op, literal } => {
                     let Some(actual) = header_value(headers, name) else {
                         return AssertionResult {
@@ -1287,6 +1320,34 @@ pub fn evaluate_assertions(
                         JsonOp::Contains => actual.contains(literal),
                     };
                     (passed, actual)
+                }
+                AssertTarget::HeaderMatches { name, regex } => {
+                    let Some(value) = header_value(headers, name) else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "<missing>".to_string(),
+                        };
+                    };
+                    let passed = regex.is_match(&value);
+                    (passed, match_actual(passed))
+                }
+                AssertTarget::BodyContains { literal } => {
+                    let passed = body.contains(literal);
+                    (passed, match_actual(passed))
+                }
+                AssertTarget::BodyMatches { regex } => {
+                    let passed = regex.is_match(body);
+                    (passed, match_actual(passed))
+                }
+                AssertTarget::Duration { op, ms } => {
+                    let passed = match op {
+                        DurationOp::Lt => duration_ms < *ms,
+                        DurationOp::Le => duration_ms <= *ms,
+                        DurationOp::Gt => duration_ms > *ms,
+                        DurationOp::Ge => duration_ms >= *ms,
+                    };
+                    (passed, format!("{duration_ms}ms"))
                 }
             };
             AssertionResult {
@@ -1445,7 +1506,7 @@ GET https://x/ping
 ";
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
-        let results = evaluate_assertions(200, None, &BTreeMap::new(), &d.assertions);
+        let results = evaluate_assertions(200, "", None, &BTreeMap::new(), 0, &d.assertions);
         assert_eq!(results.len(), 3);
         assert!(results[0].passed);
         assert_eq!(results[0].actual, "200");
@@ -1476,7 +1537,7 @@ GET https://x/x
             r#"{"data":[{"id":"u1","n":5,"b":true,"arr":[1,2],"obj":{"k":"v"}}]}"#,
         )
         .unwrap();
-        let results = evaluate_assertions(200, Some(&json), &BTreeMap::new(), &d.assertions);
+        let results = evaluate_assertions(200, "", Some(&json), &BTreeMap::new(), 0, &d.assertions);
         let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
         assert_eq!(checks, vec![true, true, true, false, true, true, true, true, false, false]);
         assert_eq!(results[0].actual, "u1");
@@ -1499,7 +1560,7 @@ GET https://x/x
 ";
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
-        let results = evaluate_assertions(200, None, &BTreeMap::new(), &d.assertions);
+        let results = evaluate_assertions(200, "", None, &BTreeMap::new(), 0, &d.assertions);
         assert!(results[0].passed);
         assert!(!results[1].passed);
         assert_eq!(results[1].actual, "not JSON");
@@ -1524,7 +1585,7 @@ GET https://x/x
         let mut known = BTreeSet::new();
         let body = r#"{"token":"abc","num":42,"flag":false,"arr":[1,2],"obj":{"k":"v"},"nested":{"x":"y"}}"#;
         let (assertions, err) =
-            evaluate_response(200, body, &BTreeMap::new(), d, &mut captures, &mut known);
+            evaluate_response(200, body, &BTreeMap::new(), 0, d, &mut captures, &mut known);
         assert!(assertions.is_empty());
         assert_eq!(err, None);
         assert_eq!(captures.get("token").unwrap(), "abc");
@@ -1553,6 +1614,7 @@ GET https://x/x
                 200,
                 r#"{"token":"abc"}"#,
                 &BTreeMap::new(),
+                0,
                 d,
                 &mut captures,
                 &mut known,
@@ -1579,6 +1641,7 @@ GET https://x/x
                 200,
                 r#"{"a":"one","b":"two"}"#,
                 &BTreeMap::new(),
+                0,
                 d,
                 &mut captures,
                 &mut known,
@@ -1594,7 +1657,7 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let (_, err) =
-            evaluate_response(200, "not json", &BTreeMap::new(), d, &mut captures, &mut known);
+            evaluate_response(200, "not json", &BTreeMap::new(), 0, d, &mut captures, &mut known);
         assert!(err.unwrap().contains("response body is not JSON"));
     }
 
@@ -1614,7 +1677,7 @@ GET https://x/x
             ("x-dup".to_string(), "one, two".to_string()),
             ("x-token".to_string(), "hdr-abc".to_string()),
         ]);
-        let results = evaluate_assertions(200, None, &headers, &d.assertions);
+        let results = evaluate_assertions(200, "", None, &headers, 0, &d.assertions);
         let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
         assert_eq!(checks, vec![true, true, true, false, false]);
         assert_eq!(results[0].actual, "one, two");
@@ -1625,7 +1688,7 @@ GET https://x/x
             ("X-Dup".to_string(), "one".to_string()),
             ("x-dup".to_string(), "two".to_string()),
         ]);
-        let results = evaluate_assertions(200, None, &duplicate_keys, &[d.assertions[0].clone()]);
+        let results = evaluate_assertions(200, "", None, &duplicate_keys, 0, &[d.assertions[0].clone()]);
         assert!(results[0].passed);
         assert_eq!(results[0].actual, "one, two");
     }
@@ -1648,7 +1711,7 @@ GET https://x/x
         let mut captures = BTreeMap::new();
         let mut known = BTreeSet::new();
         let (assertions, err) =
-            evaluate_response(200, "not json", &headers, d, &mut captures, &mut known);
+            evaluate_response(200, "not json", &headers, 0, d, &mut captures, &mut known);
         assert!(assertions[0].passed);
         let err = err.unwrap();
         assert!(err.contains("capture `second` failed"), "{err}");
@@ -1657,6 +1720,106 @@ GET https://x/x
         assert!(!captures.contains_key("second"));
         assert!(!captures.contains_key("third"));
         assert!(known.contains("hdr-abc"));
+    }
+
+    #[test]
+    fn body_and_matches_assertions_render_match_actuals() {
+        let src = r#"
+# @assert body contains "id":"u1"
+# @assert body contains absent
+# @assert body matches ^\{"data":\[\{"id":"u[0-9]"\}\]\}$
+# @assert body matches ^nope
+# @assert jsonpath $.data[0].id matches ^u[0-9]$
+# @assert jsonpath $.data[0].id matches ^x
+# @assert jsonpath $.data[0].id matches ^u1-ish$
+# @assert header X-Dup matches ^one, two$
+# @assert header X-Dup matches ^one$
+# @assert header X-Missing matches .
+GET https://x/x
+"#;
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let json: Value =
+            serde_json::from_str(r#"{"data":[{"id":"u1"}]}"#).unwrap();
+        let body = r#"{"data":[{"id":"u1"}]}"#;
+        let headers = BTreeMap::from([
+            ("x-dup".to_string(), "one, two".to_string()),
+        ]);
+        let results = evaluate_assertions(200, body, Some(&json), &headers, 0, &d.assertions);
+        let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
+        assert_eq!(
+            checks,
+            vec![true, false, true, false, true, false, false, true, false, false]
+        );
+        for index in [0, 2, 4, 7] {
+            assert_eq!(results[index].actual, "match", "assertion {index}");
+        }
+        for index in [1, 3, 5, 6, 8] {
+            assert_eq!(results[index].actual, "no match", "assertion {index}");
+        }
+        assert_eq!(results[9].actual, "<missing>");
+
+        let results = evaluate_assertions(
+            200,
+            "not json",
+            None,
+            &BTreeMap::new(),
+            0,
+            &[d.assertions[4].clone(), d.assertions[5].clone()],
+        );
+        assert!(!results[0].passed);
+        assert_eq!(results[0].actual, "not JSON");
+        assert_eq!(results[1].actual, "not JSON");
+    }
+
+    #[test]
+    fn jsonpath_matches_uses_scalar_rendering_and_missing_actual() {
+        let src = "\
+# @assert jsonpath $.n matches ^5$
+# @assert jsonpath $.b matches ^true$
+# @assert jsonpath $.arr matches ^\\[1,2\\]$
+# @assert jsonpath $.missing matches .
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let json: Value =
+            serde_json::from_str(r#"{"n":5,"b":true,"arr":[1,2]}"#).unwrap();
+        let results = evaluate_assertions(200, "", Some(&json), &BTreeMap::new(), 0, &d.assertions);
+        assert!(results[0].passed);
+        assert!(results[1].passed);
+        assert!(results[2].passed);
+        assert!(!results[3].passed);
+        assert_eq!(results[3].actual, "<missing>");
+    }
+
+    #[test]
+    fn duration_assertions_compare_all_operators_and_report_ms() {
+        let src = "\
+# @assert duration < 43
+# @assert duration < 42
+# @assert duration <= 42
+# @assert duration <= 41
+# @assert duration > 41
+# @assert duration > 42
+# @assert duration >= 42
+# @assert duration >= 43
+GET https://x/x
+";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let results = evaluate_assertions(200, "", None, &BTreeMap::new(), 42, &d.assertions);
+        let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
+        assert_eq!(checks, vec![true, false, true, false, true, false, true, false]);
+        assert!(results.iter().all(|r| r.actual == "42ms"));
+
+        let mut captures = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let (results, err) =
+            evaluate_response(200, "ok", &BTreeMap::new(), 42, d, &mut captures, &mut known);
+        assert_eq!(err, None);
+        assert_eq!(results[2].passed, true);
+        assert_eq!(results[2].actual, "42ms");
     }
 
     #[test]
