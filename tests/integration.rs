@@ -4017,7 +4017,8 @@ fn mcp_stdio_protocol_and_tools() {
             "file": request_file.display().to_string(),
             "name": "ping",
             "method": "GET",
-            "url": "{{base}}/ping?t=***&q={{plain}}"
+            "url": "{{base}}/ping?t=***&q={{plain}}",
+            "tags": []
         }])
     );
 
@@ -4089,7 +4090,8 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
         "file": request_file.display().to_string(),
         "name": "ping",
         "method": "GET",
-        "url": "{{base}}/ping?t=***"
+        "url": "{{base}}/ping?t=***",
+        "tags": []
     }]);
     assert_eq!(list_call["structuredContent"], expected);
     assert_eq!(listed, expected);
@@ -4108,6 +4110,203 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
     );
     assert!(!stdout_text.contains("inline-mcp-secret-456"));
     assert!(!stderr_text.contains("inline-mcp-secret-456"));
+}
+
+#[test]
+fn mcp_stdio_no_argument_defaults_preserve_behavior() {
+    let dir = TestDir::new("mcpdefaults");
+    let server = TestServer::start();
+    dir.write(
+        "one.http",
+        &format!("# @name ping\nGET {}/status/200\n", server.base()),
+    );
+    let input = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_requests", "arguments": {}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {}}}),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let list_call = &responses[&1]["result"];
+    assert_eq!(list_call["isError"], false);
+    let listed: Value = serde_json::from_str(list_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([{
+            "file": "one.http",
+            "name": "ping",
+            "method": "GET",
+            "url": format!("{}/status/200", server.base()),
+            "tags": []
+        }])
+    );
+    assert!(list_call.get("structuredContent").is_none());
+
+    let run_call = &responses[&2]["result"];
+    assert_eq!(run_call["isError"], false);
+    let run_text: Value =
+        serde_json::from_str(run_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_call["structuredContent"], run_text);
+    assert_eq!(run_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(run_text["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
+    let dir = TestDir::new("mcpext");
+    let server = TestServer::start();
+    let base = server.base();
+    let a_file = dir.write(
+        "a.http",
+        &format!(
+            "# @name login\n# @tag smoke\nGET {base}/status/200?t={{{{secret:tok}}}}\n\
+             ###\n# @name me\n# @tag other\nGET {base}/status/200\n"
+        ),
+    );
+    let env_file = dir.write(
+        "env.http",
+        &format!(
+            "# @name envping\n# @tag smoke\nGET {{{{base_url}}}}/status/200?t={{{{secret:tok}}}}\n"
+        ),
+    );
+    dir.write(
+        "suzi.toml",
+        &format!("[environments.dev]\nbase_url = \"{base}\"\n"),
+    );
+    let ff_file = dir.write(
+        "ff.http",
+        &format!(
+            "# @name first\n# @assert status == 200\nGET {base}/status/500\n\
+             ###\n# @name second\n# @assert status == 200\nGET {base}/status/200\n"
+        ),
+    );
+    let a_pattern = a_file.display().to_string();
+    let env_pattern = env_file.display().to_string();
+    let ff_pattern = ff_file.display().to_string();
+    let secrets = [("SUZI_SECRET_TOK", "mcp-ext-secret-9c2d")];
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": a_pattern, "tags": ["smoke"], "request": ["login"]}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": a_pattern, "tags": ["other"], "request": ["login"]}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": a_pattern, "request": ["me"]}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": a_pattern, "tags": "smoke"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": env_pattern, "dry_run": true, "env": "dev", "config": "suzi.toml"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": env_pattern, "dry_run": true, "env": "nope"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": env_pattern, "dry_run": true, "config": "missing.toml"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": a_pattern, "dry_run": true, "tags": ["smoke"], "fail_fast": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": a_pattern, "dry_run": true, "tags": ["nope"]}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": ff_pattern, "fail_fast": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": ff_pattern}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": a_pattern, "dry_run": true, "fail_fast": "yes"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": a_pattern, "dry_run": true}}}),
+    );
+    let before = server.request_count();
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &secrets, &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let list_ok = &responses[&1]["result"];
+    assert_eq!(list_ok["isError"], false);
+    let listed: Value = serde_json::from_str(list_ok["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([{
+            "file": a_pattern,
+            "name": "login",
+            "method": "GET",
+            "url": format!("{base}/status/200?t=***"),
+            "tags": ["smoke"]
+        }])
+    );
+    let list_none = &responses[&2]["result"];
+    assert_eq!(list_none["isError"], false);
+    assert_eq!(list_none["content"][0]["text"], "[]");
+    let list_by_name = &responses[&3]["result"];
+    assert_eq!(list_by_name["isError"], false);
+    let listed_by_name: Value =
+        serde_json::from_str(list_by_name["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(listed_by_name[0]["name"], "me");
+    assert_eq!(listed_by_name[0]["tags"], serde_json::json!(["other"]));
+
+    let bad_type = &responses[&4]["result"];
+    assert_eq!(bad_type["isError"], true);
+    assert!(bad_type.get("structuredContent").is_none());
+    assert!(!bad_type["content"][0]["text"].as_str().unwrap().is_empty());
+
+    let env_run = &responses[&5]["result"];
+    assert_eq!(env_run["isError"], false, "{env_run}");
+    let env_text: Value =
+        serde_json::from_str(env_run["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(env_run["structuredContent"], env_text);
+    assert_eq!(env_text["results"][0]["url"], format!("{base}/status/200?t=***"));
+
+    let unknown_env = &responses[&6]["result"];
+    assert_eq!(unknown_env["isError"], true);
+    assert!(unknown_env["content"][0]["text"].as_str().unwrap().contains("unknown environment"));
+    let missing_config = &responses[&7]["result"];
+    assert_eq!(missing_config["isError"], true);
+    assert!(missing_config["content"][0]["text"].as_str().unwrap().contains("failed to read config"));
+
+    let filtered_run = &responses[&8]["result"];
+    assert_eq!(filtered_run["isError"], false, "{filtered_run}");
+    let filtered_text: Value =
+        serde_json::from_str(filtered_run["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(filtered_text["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    assert_eq!(filtered_text["results"][0]["name"], "login");
+    assert_eq!(filtered_text["results"][0]["url"], format!("{base}/status/200?t=***"));
+
+    let no_match = &responses[&9]["result"];
+    assert_eq!(no_match["isError"], true);
+    assert!(no_match["content"][0]["text"].as_str().unwrap().contains("no requests match selection"));
+
+    let fail_fast = &responses[&10]["result"];
+    assert_eq!(fail_fast["isError"], false, "{fail_fast}");
+    let fail_fast_text: Value =
+        serde_json::from_str(fail_fast["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(fail_fast_text["summary"], serde_json::json!({"total": 1, "passed": 0, "failed": 1}));
+    assert_eq!(fail_fast_text["results"][0]["name"], "first");
+    let continue_run = &responses[&11]["result"];
+    assert_eq!(continue_run["isError"], false, "{continue_run}");
+    let continue_text: Value =
+        serde_json::from_str(continue_run["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(continue_text["summary"], serde_json::json!({"total": 2, "passed": 1, "failed": 1}));
+    assert_eq!(server.request_count() - before, 3);
+
+    let invalid_run = &responses[&12]["result"];
+    assert_eq!(invalid_run["isError"], true);
+    let dry_run = &responses[&13]["result"];
+    assert_eq!(dry_run["isError"], false, "{dry_run}");
+    let dry_text: Value =
+        serde_json::from_str(dry_run["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dry_text["results"][0]["url"], format!("{base}/status/200?t=***"));
+
+    assert!(!stdout_text.contains("mcp-ext-secret-9c2d"));
+    assert!(!stderr_text.contains("mcp-ext-secret-9c2d"));
 }
 
 #[test]
