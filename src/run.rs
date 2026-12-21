@@ -2472,6 +2472,20 @@ enum TargetSendError {
     },
 }
 
+fn request_error_message(err: &reqwest::Error) -> String {
+    let mut message = format!("request failed: {err}");
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        let detail = cause.to_string();
+        if !message.contains(&detail) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        source = std::error::Error::source(cause);
+    }
+    message
+}
+
 fn send_target_request(
     request: &Request,
     resolved: &ResolvedRequest,
@@ -2513,7 +2527,7 @@ fn send_target_request(
         let response = match builder.send() {
             Ok(response) => response,
             Err(err) => {
-                last_error = Some((None, format!("request failed: {err}")));
+                last_error = Some((None, request_error_message(&err)));
                 continue;
             }
         };
