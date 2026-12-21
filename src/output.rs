@@ -24,10 +24,11 @@ impl BodyLimit {
         if value == "full" {
             return Ok(Self::Full);
         }
-        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(bytes) = value.parse::<usize>() {
-                return Ok(Self::Bytes(bytes));
-            }
+        if !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(bytes) = value.parse::<usize>()
+        {
+            return Ok(Self::Bytes(bytes));
         }
         Err(format!(
             "invalid body limit: `{value}` (expected a non-negative integer or `full`)"
@@ -66,10 +67,11 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             }
         } else {
             push_result_lines(&mut lines, result, &redactor);
-            if verbose && !output.dry_run {
-                if let Some(response) = &result.response {
-                    push_verbose_response_lines(&mut lines, response, &redactor, output.body_limit);
-                }
+            if verbose
+                && !output.dry_run
+                && let Some(response) = &result.response
+            {
+                push_verbose_response_lines(&mut lines, response, &redactor, output.body_limit);
             }
         }
     }
@@ -138,10 +140,10 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
             redactor.redact(&download.path),
             download.bytes
         ));
-        if result.status.is_some() {
-            if let Some(error) = &result.error {
-                lines.push(format!("  error: {}", redactor.redact(error)));
-            }
+        if result.status.is_some()
+            && let Some(error) = &result.error
+        {
+            lines.push(format!("  error: {}", redactor.redact(error)));
         }
     }
     for assertion in &result.assertions {
@@ -222,9 +224,7 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                 let headers: serde_json::Map<String, Value> = response
                     .headers
                     .iter()
-                    .map(|(name, value)| {
-                        (name.clone(), json!(redactor.redact(value)))
-                    })
+                    .map(|(name, value)| (name.clone(), json!(redactor.redact(value))))
                     .collect();
                 let (body, truncated, download) = if let Some(download) = &response.download {
                     (
@@ -301,8 +301,7 @@ pub fn render_junit(output: &RunOutput) -> String {
                     ));
                 }
             }
-            let details: Vec<String> =
-                details.iter().map(|line| xml_escape(line)).collect();
+            let details: Vec<String> = details.iter().map(|line| xml_escape(line)).collect();
             let message = details.first().cloned().unwrap_or_default();
             let body = details.join("\n");
             xml.push_str(&format!(
@@ -417,7 +416,11 @@ mod tests {
         });
         let output = RunOutput {
             results: vec![ok, bad],
-            summary: Summary { total: 2, passed: 1, failed: 1 },
+            summary: Summary {
+                total: 2,
+                passed: 1,
+                failed: 1,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
@@ -441,7 +444,11 @@ mod tests {
         capture_failed.error = Some("capture `x` failed: response body is not JSON".into());
         let output = RunOutput {
             results: vec![failed, capture_failed],
-            summary: Summary { total: 2, passed: 0, failed: 2 },
+            summary: Summary {
+                total: 2,
+                passed: 0,
+                failed: 2,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
@@ -465,11 +472,17 @@ mod tests {
         let mut missing = base_result();
         missing.name = "missing".into();
         missing.status = None;
-        missing.error = Some("missing variable `x` (set environment variable `x`; available captures: none)".into());
+        missing.error = Some(
+            "missing variable `x` (set environment variable `x`; available captures: none)".into(),
+        );
         missing.duration_ms = 0;
         let output = RunOutput {
             results: vec![dry, missing],
-            summary: Summary { total: 2, passed: 1, failed: 1 },
+            summary: Summary {
+                total: 2,
+                passed: 1,
+                failed: 1,
+            },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: true,
             body_limit: BodyLimit::default(),
@@ -497,7 +510,11 @@ Summary: 1 passed, 1 failed, 2 total
         no_response.error = Some("missing variable `x`".into());
         let output = RunOutput {
             results: vec![no_response],
-            summary: Summary { total: 1, passed: 0, failed: 1 },
+            summary: Summary {
+                total: 1,
+                passed: 0,
+                failed: 1,
+            },
             known_values: BTreeSet::new(),
             dry_run: true,
             body_limit: BodyLimit::default(),
@@ -545,7 +562,11 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 0, failed: 1 },
+            summary: Summary {
+                total: 1,
+                passed: 0,
+                failed: 1,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
@@ -590,7 +611,11 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 0, failed: 1 },
+            summary: Summary {
+                total: 1,
+                passed: 0,
+                failed: 1,
+            },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
@@ -628,7 +653,11 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 1, failed: 0 },
+            summary: Summary {
+                total: 1,
+                passed: 1,
+                failed: 0,
+            },
             known_values: BTreeSet::from(["s3cr3t".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
@@ -643,13 +672,23 @@ Summary: 1 passed, 1 failed, 2 total
         result.response = Some(response(&"x".repeat(5000)));
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 1, failed: 0 },
+            summary: Summary {
+                total: 1,
+                passed: 1,
+                failed: 0,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
         };
         let value = to_json_value(&output);
-        assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 4096);
+        assert_eq!(
+            value["results"][0]["response"]["body"]
+                .as_str()
+                .unwrap()
+                .len(),
+            4096
+        );
         assert_eq!(value["results"][0]["response"]["truncated"], true);
     }
 
@@ -677,23 +716,23 @@ Summary: 1 passed, 1 failed, 2 total
         bad.error = Some("capture `t` failed: missing".into());
         let output = RunOutput {
             results: vec![ok, bad],
-            summary: Summary { total: 2, passed: 1, failed: 1 },
+            summary: Summary {
+                total: 2,
+                passed: 1,
+                failed: 1,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
         };
         let xml = render_junit(&output);
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
-        assert!(xml.contains(
-            "<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\"1.750\">"
-        ));
+        assert!(
+            xml.contains("<testsuite name=\"suzi\" tests=\"2\" failures=\"1\" time=\"1.750\">")
+        );
         assert_eq!(xml.matches("<testcase ").count(), 2);
-        assert!(xml.contains(
-            "  <testcase name=\"ok\" classname=\"suite.http\" time=\"1.500\"/>"
-        ));
-        assert!(xml.contains(
-            "  <testcase name=\"bad\" classname=\"suite.http\" time=\"0.250\">"
-        ));
+        assert!(xml.contains("  <testcase name=\"ok\" classname=\"suite.http\" time=\"1.500\"/>"));
+        assert!(xml.contains("  <testcase name=\"bad\" classname=\"suite.http\" time=\"0.250\">"));
         assert!(xml.contains("assertion failed: status == 200 (actual: 500)"));
         assert!(!xml.contains("jsonpath $.x == y"));
         assert!(xml.contains("request error: capture `t` failed: missing"));
@@ -715,7 +754,11 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 0, failed: 1 },
+            summary: Summary {
+                total: 1,
+                passed: 0,
+                failed: 1,
+            },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
@@ -724,13 +767,24 @@ Summary: 1 passed, 1 failed, 2 total
         assert!(!xml.contains("s3cr3t"), "{xml}");
         assert!(!xml.contains("cap123"), "{xml}");
         assert!(xml.contains("***"), "{xml}");
-        assert!(xml.contains("classname=\"dir/a&amp;b&lt;c&gt;.http\""), "{xml}");
+        assert!(
+            xml.contains("classname=\"dir/a&amp;b&lt;c&gt;.http\""),
+            "{xml}"
+        );
         assert!(
             xml.contains("name=\"a&amp;b &quot;q&quot; &apos;x&apos; &lt;tag&gt;\""),
             "{xml}"
         );
-        assert!(xml.contains("request error: *** &lt;boom&gt; &amp; &quot;quoted&quot; &apos;apos&apos;"), "{xml}");
-        assert!(xml.contains("assertion failed: jsonpath $.v == *** (actual: &lt;***&amp;&gt;)"), "{xml}");
+        assert!(
+            xml.contains(
+                "request error: *** &lt;boom&gt; &amp; &quot;quoted&quot; &apos;apos&apos;"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("assertion failed: jsonpath $.v == *** (actual: &lt;***&amp;&gt;)"),
+            "{xml}"
+        );
         assert!(!xml.contains("s3cr3t <boom>"), "{xml}");
         assert!(!xml.contains("&amp;amp;"), "{xml}");
     }
@@ -748,21 +802,33 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 0, failed: 1 },
+            summary: Summary {
+                total: 1,
+                passed: 0,
+                failed: 1,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
         };
         let xml = render_junit(&output);
-        for bad in ['\u{0}', '\u{b}', '\u{c}', '\u{1}', '\u{1f}', '\u{fffe}', '\u{ffff}'] {
+        for bad in [
+            '\u{0}', '\u{b}', '\u{c}', '\u{1}', '\u{1f}', '\u{fffe}', '\u{ffff}',
+        ] {
             assert!(!xml.contains(bad), "{xml}");
         }
-        assert!(xml.contains("name=\"a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\""), "{xml}");
+        assert!(
+            xml.contains("name=\"a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\""),
+            "{xml}"
+        );
         assert!(
             xml.contains("err\u{fffd} &amp; &lt;\u{fffd}&gt;\ttab\nline"),
             "{xml}"
         );
-        assert!(xml.contains("(actual: \u{fffd}bad\u{fffd}\u{fffd})"), "{xml}");
+        assert!(
+            xml.contains("(actual: \u{fffd}bad\u{fffd}\u{fffd})"),
+            "{xml}"
+        );
     }
 
     #[test]
@@ -810,7 +876,11 @@ Summary: 1 passed, 1 failed, 2 total
             result.response = Some(response(body));
             RunOutput {
                 results: vec![result],
-                summary: Summary { total: 1, passed: 1, failed: 0 },
+                summary: Summary {
+                    total: 1,
+                    passed: 1,
+                    failed: 0,
+                },
                 known_values: BTreeSet::new(),
                 dry_run: false,
                 body_limit,
@@ -833,7 +903,13 @@ Summary: 1 passed, 1 failed, 2 total
 
         let big = "x".repeat(5000);
         let value = to_json_value(&make(&big, BodyLimit::Full));
-        assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5000);
+        assert_eq!(
+            value["results"][0]["response"]["body"]
+                .as_str()
+                .unwrap()
+                .len(),
+            5000
+        );
         assert_eq!(value["results"][0]["response"]["truncated"], false);
     }
 
@@ -857,7 +933,11 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 0, failed: 1 },
+            summary: Summary {
+                total: 1,
+                passed: 0,
+                failed: 1,
+            },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::Full,
@@ -886,7 +966,11 @@ Summary: 1 passed, 1 failed, 2 total
         result.response = Some(response("abcdef"));
         let output = RunOutput {
             results: vec![result],
-            summary: Summary { total: 1, passed: 1, failed: 0 },
+            summary: Summary {
+                total: 1,
+                passed: 1,
+                failed: 0,
+            },
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::Bytes(3),
@@ -905,7 +989,11 @@ Summary: 1 passed, 1 failed, 2 total
         });
         let dry_output = RunOutput {
             results: vec![dry],
-            summary: Summary { total: 1, passed: 1, failed: 0 },
+            summary: Summary {
+                total: 1,
+                passed: 1,
+                failed: 0,
+            },
             known_values: BTreeSet::new(),
             dry_run: true,
             body_limit: BodyLimit::default(),

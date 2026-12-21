@@ -22,7 +22,10 @@ pub fn check_skill(root: &Path) -> Result<SkillStatus, String> {
         Ok(installed) if installed == SKILL => Ok(SkillStatus::UpToDate),
         Ok(_) => Ok(SkillStatus::Stale),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SkillStatus::Missing),
-        Err(e) => Err(format!("failed to read {}: {e}", dest.display())),
+        Err(e) => Err(format!(
+            "failed to read {}: {e}",
+            crate::run::normalize_display_path(&dest)
+        )),
     }
 }
 
@@ -30,10 +33,19 @@ pub fn check_skill(root: &Path) -> Result<SkillStatus, String> {
 pub fn write_skill(root: &Path) -> Result<PathBuf, String> {
     let dest = root.join(SKILL_REL_PATH);
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create {}: {e}",
+                crate::run::normalize_display_path(parent)
+            )
+        })?;
     }
-    fs::write(&dest, SKILL).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+    fs::write(&dest, SKILL).map_err(|e| {
+        format!(
+            "failed to write {}: {e}",
+            crate::run::normalize_display_path(&dest)
+        )
+    })?;
     Ok(dest)
 }
 

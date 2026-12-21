@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
-use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,7 +24,9 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
         D: serde::Deserializer<'de>,
     {
         let value = serde_json::Value::deserialize(deserializer)?;
-        Ok(Self(serde_json::from_value(value).map_err(|e| e.to_string())))
+        Ok(Self(
+            serde_json::from_value(value).map_err(|e| e.to_string()),
+        ))
     }
 }
 
@@ -89,6 +91,12 @@ impl SuziServer {
     }
 }
 
+impl Default for SuziServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[tool_router]
 impl SuziServer {
     #[tool(
@@ -146,8 +154,8 @@ impl ServerHandler for SuziServer {
 }
 
 fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
-    let entries = glob::glob(pattern)
-        .map_err(|e| format!("invalid glob pattern `{pattern}`: {e}"))?;
+    let entries =
+        glob::glob(pattern).map_err(|e| format!("invalid glob pattern `{pattern}`: {e}"))?;
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for entry in entries {
@@ -169,11 +177,13 @@ fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(files)
 }
 
-fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<(String, parser::Request)>, String> {
+fn parsed_requests(
+    files: Vec<(String, PathBuf)>,
+) -> Result<Vec<(String, parser::Request)>, String> {
     let mut out = Vec::new();
     for (display, path) in files {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read `{display}`: {e}"))?;
+        let content =
+            fs::read_to_string(&path).map_err(|e| format!("failed to read `{display}`: {e}"))?;
         let parsed = parser::parse_str(&display, &content).map_err(|e| e.to_string())?;
         for request in parsed.requests {
             out.push((display.clone(), request));
@@ -247,7 +257,10 @@ fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json
 }
 
 pub fn serve() -> i32 {
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("error: failed to start MCP runtime: {err}");
@@ -277,10 +290,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "suzi-mcp-test-{}-{label}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("suzi-mcp-test-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         dir
@@ -301,7 +312,10 @@ mod tests {
         .unwrap();
         fs::write(dir.join("ignored.txt"), "GET https://x/ignore\n").unwrap();
         let pattern = format!("{}/**/*.http", dir.display());
-        let args = ListRequestsArgs { pattern: Some(pattern.clone()), ..Default::default() };
+        let args = ListRequestsArgs {
+            pattern: Some(pattern.clone()),
+            ..Default::default()
+        };
         let value = list_requests_impl(&args).unwrap();
         let items = value.as_array().unwrap();
         assert_eq!(items.len(), 2);
@@ -318,7 +332,10 @@ mod tests {
         };
         assert_eq!(list_requests_impl(&empty).unwrap(), json!([]));
 
-        let invalid = ListRequestsArgs { pattern: Some("[".into()), ..Default::default() };
+        let invalid = ListRequestsArgs {
+            pattern: Some("[".into()),
+            ..Default::default()
+        };
         assert!(list_requests_impl(&invalid).is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -329,31 +346,47 @@ mod tests {
         let dir = temp_dir("run");
         fs::write(
             dir.join("a.http"),
-            "# @name ping\nGET https://x/ping?t={{secret:mcp_test_tok}}\n",
+            "# @name ping\nGET https://x/ping?t={{secret:mcp_run_tok}}\n",
         )
         .unwrap();
         // SAFETY: unique env var name for this test.
-        unsafe { std::env::set_var("SUZI_SECRET_MCP_TEST_TOK", "secret-val-xyz") };
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_RUN_TOK", "secret-val-xyz") };
         let args = RunRequestsArgs {
             pattern: Some(format!("{}/**/*.http", dir.display())),
             dry_run: Some(true),
             ..Default::default()
         };
         let value = run_requests_impl(&args, dir.clone()).unwrap();
-        assert_eq!(value["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
+        assert_eq!(
+            value["summary"],
+            json!({"total": 1, "passed": 1, "failed": 0})
+        );
         assert!(value["results"][0]["error"].is_null());
-        assert!(value["results"][0]["url"].as_str().unwrap().contains("t=***"));
+        assert!(
+            value["results"][0]["url"]
+                .as_str()
+                .unwrap()
+                .contains("t=***")
+        );
         assert!(value.to_string().contains("***"));
         assert!(!value.to_string().contains("secret-val-xyz"));
-        unsafe { std::env::remove_var("SUZI_SECRET_MCP_TEST_TOK") };
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_RUN_TOK") };
 
         let none = RunRequestsArgs {
             pattern: Some(format!("{}/**/*.none", dir.display())),
             dry_run: None,
             ..Default::default()
         };
-        assert!(run_requests_impl(&none, dir.clone()).unwrap_err().contains("no .http files match"));
-        let bad = RunRequestsArgs { pattern: Some("[".into()), dry_run: None, ..Default::default() };
+        assert!(
+            run_requests_impl(&none, dir.clone())
+                .unwrap_err()
+                .contains("no .http files match")
+        );
+        let bad = RunRequestsArgs {
+            pattern: Some("[".into()),
+            dry_run: None,
+            ..Default::default()
+        };
         assert!(run_requests_impl(&bad, dir.clone()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -389,7 +422,10 @@ mod tests {
             tags: Some(vec!["auth".into()]),
             request: Some(vec!["named".into()]),
         };
-        assert_eq!(list_requests_impl(&both).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            list_requests_impl(&both).unwrap().as_array().unwrap().len(),
+            1
+        );
 
         let by_name = ListRequestsArgs {
             pattern: Some(pattern),
@@ -410,7 +446,14 @@ mod tests {
             tags: Some(vec![]),
             ..Default::default()
         };
-        assert_eq!(list_requests_impl(&no_tags).unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(
+            list_requests_impl(&no_tags)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -424,11 +467,11 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("a.http"),
-            "# @name first\n# @tag smoke\nGET {{base_url}}/one?t={{secret:mcp_test_tok}}\n\
+            "# @name first\n# @tag smoke\nGET {{base_url}}/one?t={{secret:mcp_env_tok}}\n\
              ###\n# @name second\n# @tag other\nGET {{base_url}}/two\n",
         )
         .unwrap();
-        unsafe { std::env::set_var("SUZI_SECRET_MCP_TEST_TOK", "secret-val-xyz") };
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_ENV_TOK", "secret-val-xyz") };
         let pattern = format!("{}/**/*.http", dir.display());
 
         let args = RunRequestsArgs {
@@ -440,11 +483,14 @@ mod tests {
             ..Default::default()
         };
         let value = run_requests_impl(&args, dir.clone()).unwrap();
-        assert_eq!(value["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
+        assert_eq!(
+            value["summary"],
+            json!({"total": 1, "passed": 1, "failed": 0})
+        );
         assert_eq!(value["results"][0]["name"], "first");
         assert_eq!(value["results"][0]["url"], "https://dev.example/one?t=***");
         assert!(!value.to_string().contains("secret-val-xyz"));
-        unsafe { std::env::remove_var("SUZI_SECRET_MCP_TEST_TOK") };
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_ENV_TOK") };
 
         let missing_config = RunRequestsArgs {
             pattern: Some(pattern.clone()),
@@ -452,9 +498,11 @@ mod tests {
             config: Some("missing.toml".into()),
             ..Default::default()
         };
-        assert!(run_requests_impl(&missing_config, dir.clone())
-            .unwrap_err()
-            .contains("failed to read config"));
+        assert!(
+            run_requests_impl(&missing_config, dir.clone())
+                .unwrap_err()
+                .contains("failed to read config")
+        );
 
         let unknown_env = RunRequestsArgs {
             pattern: Some(pattern.clone()),
@@ -462,9 +510,11 @@ mod tests {
             env: Some("nope".into()),
             ..Default::default()
         };
-        assert!(run_requests_impl(&unknown_env, dir.clone())
-            .unwrap_err()
-            .contains("unknown environment"));
+        assert!(
+            run_requests_impl(&unknown_env, dir.clone())
+                .unwrap_err()
+                .contains("unknown environment")
+        );
 
         let no_match = RunRequestsArgs {
             pattern: Some(pattern.clone()),
@@ -472,9 +522,11 @@ mod tests {
             tags: Some(vec!["nope".into()]),
             ..Default::default()
         };
-        assert!(run_requests_impl(&no_match, dir.clone())
-            .unwrap_err()
-            .contains("no requests match selection"));
+        assert!(
+            run_requests_impl(&no_match, dir.clone())
+                .unwrap_err()
+                .contains("no requests match selection")
+        );
 
         let fail_fast = RunRequestsArgs {
             pattern: Some(pattern),
@@ -483,7 +535,10 @@ mod tests {
             ..Default::default()
         };
         let failed = run_requests_impl(&fail_fast, dir.clone()).unwrap();
-        assert_eq!(failed["summary"], json!({"total": 1, "passed": 0, "failed": 1}));
+        assert_eq!(
+            failed["summary"],
+            json!({"total": 1, "passed": 0, "failed": 1})
+        );
         assert_eq!(failed["results"][0]["name"], "first");
 
         let _ = fs::remove_dir_all(&dir);
@@ -496,16 +551,16 @@ mod tests {
         )
         .unwrap();
         assert!(bad.0.is_err());
-        let bad_run = serde_json::from_value::<Lenient<RunRequestsArgs>>(
-            json!({"fail_fast": "yes"}),
-        )
-        .unwrap();
+        let bad_run =
+            serde_json::from_value::<Lenient<RunRequestsArgs>>(json!({"fail_fast": "yes"}))
+                .unwrap();
         assert!(bad_run.0.is_err());
         let ok = serde_json::from_value::<Lenient<RunRequestsArgs>>(json!({})).unwrap();
         assert!(ok.0.is_ok());
     }
 
     #[test]
+    #[cfg(unix)]
     fn matching_files_deduplicates_symlinked_paths() {
         let dir = temp_dir("dedupe");
         fs::write(dir.join("a.http"), "GET https://x/a\n").unwrap();

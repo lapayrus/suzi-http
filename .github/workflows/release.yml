@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          package_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [[ "$version" != "$package_version" ]]; then
+              echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${package_version}" >&2
+              exit 1
+            fi
+          else
+            version="$package_version"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --bin suzi --target "${{ matrix.target }}"
+
+      - name: Verify binary version
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/suzi"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            bin="$bin.exe"
+          fi
+          actual="$("$bin" --version)"
+          expected="suzi ${{ steps.version.outputs.version }}"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "version mismatch: expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+
+      - name: Package archive
+        id: package
+        shell: bash
+        run: |
+          name="suzi-${{ steps.version.outputs.version }}-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/stage/$name"
+          rm -rf "$RUNNER_TEMP/stage"
+          mkdir -p "$stage"
+          bin="target/${{ matrix.target }}/release/suzi"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            cp "$bin.exe" "$stage/suzi.exe"
+          else
+            cp "$bin" "$stage/suzi"
+          fi
+          cp README.md LICENSE "$stage/"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            (cd "$RUNNER_TEMP/stage" && 7z a -tzip "$GITHUB_WORKSPACE/$name.zip" "$name" >/dev/null)
+            echo "archive=$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "$name.tar.gz" -C "$RUNNER_TEMP/stage" "$name"
+            echo "archive=$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: suzi-${{ matrix.target }}
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum suzi-* > SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

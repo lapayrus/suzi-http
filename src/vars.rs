@@ -41,7 +41,9 @@ pub fn parse_env_file(path: &str, content: &str) -> Result<BTreeMap<String, Stri
             continue;
         }
         let rest = match trimmed.strip_prefix("export") {
-            Some(rest) if rest.chars().next().is_some_and(|c| c.is_whitespace()) => rest.trim_start(),
+            Some(rest) if rest.chars().next().is_some_and(|c| c.is_whitespace()) => {
+                rest.trim_start()
+            }
             _ => trimmed,
         };
         let Some((key_part, value_part)) = rest.split_once('=') else {
@@ -80,7 +82,9 @@ pub fn parse_env_file(path: &str, content: &str) -> Result<BTreeMap<String, Stri
                         Some('"') => parsed.push('"'),
                         Some('\\') => parsed.push('\\'),
                         Some(_) => {
-                            return Err(err("unknown escape sequence (supported: \\n, \\r, \\t, \\\", \\\\)"))
+                            return Err(err(
+                                "unknown escape sequence (supported: \\n, \\r, \\t, \\\", \\\\)",
+                            ));
                         }
                         None => return Err(err("unterminated double-quoted value")),
                     },
@@ -202,7 +206,9 @@ impl<'a> Vars<'a> {
                     Some(value) => value,
                     None => {
                         let value = resolve_builtin(inner)?;
-                        self.builtins.borrow_mut().insert(inner.to_string(), value.clone());
+                        self.builtins
+                            .borrow_mut()
+                            .insert(inner.to_string(), value.clone());
                         value
                     }
                 };
@@ -211,7 +217,10 @@ impl<'a> Vars<'a> {
                 let name = name_part.trim();
                 let fallback = fallback_part.trim();
                 if name.is_empty() {
-                    return Err(format!("empty variable name in template `{}`", template_expr(inner)));
+                    return Err(format!(
+                        "empty variable name in template `{}`",
+                        template_expr(inner)
+                    ));
                 }
                 if fallback.contains("{{") || fallback.contains("}}") {
                     return Err(format!(
@@ -281,8 +290,7 @@ fn resolve_builtin(expr: &str) -> Result<String, String> {
         "$isoTimestamp" => current_unix_secs(expr).map(format_iso_timestamp),
         _ => match expr.strip_prefix("$randomInt") {
             Some(rest)
-                if rest.is_empty()
-                    || rest.chars().next().is_some_and(|c| c.is_whitespace()) =>
+                if rest.is_empty() || rest.chars().next().is_some_and(|c| c.is_whitespace()) =>
             {
                 random_int(expr, rest.trim())
             }
@@ -313,7 +321,9 @@ fn current_unix_secs(expr: &str) -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .map_err(|_| format!("failed to generate built-in `{expr}`: system time is before Unix epoch"))
+        .map_err(|_| {
+            format!("failed to generate built-in `{expr}`: system time is before Unix epoch")
+        })
 }
 
 fn format_iso_timestamp(secs: u64) -> String {
@@ -377,7 +387,6 @@ fn random_inclusive(min: u64, max: u64) -> Result<u64, getrandom::Error> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,7 +405,10 @@ mod tests {
         unsafe { env::set_var("SUZI_TEST_PLAIN", "envplain") };
         let mut known = BTreeSet::new();
         let out = vars
-            .resolve("{{ base_url }}/x/{{ SUZI_TEST_PLAIN }}/{{token}}", &mut known)
+            .resolve(
+                "{{ base_url }}/x/{{ SUZI_TEST_PLAIN }}/{{token}}",
+                &mut known,
+            )
             .unwrap_err();
         assert!(out.contains("missing variable `token`"));
         assert!(out.contains("available captures: base_url"));
@@ -406,7 +418,9 @@ mod tests {
         assert_eq!(out, "http://cap.example/x/envplain");
 
         let mut known = BTreeSet::new();
-        let out = vars.resolve("Bearer {{ secret: api_token }}", &mut known).unwrap();
+        let out = vars
+            .resolve("Bearer {{ secret: api_token }}", &mut known)
+            .unwrap();
         assert_eq!(out, "Bearer tok123");
         assert!(known.contains("tok123"));
         unsafe { env::remove_var("SUZI_TEST_BASE_URL") };
@@ -421,7 +435,11 @@ mod tests {
         let vars = Vars::new(&captures, &file_vars, &store);
         unsafe { env::set_var("SUZI_TEST_ENV_ONLY", "yes") };
         let mut known = BTreeSet::new();
-        assert_eq!(vars.resolve("a={{SUZI_TEST_ENV_ONLY}}", &mut known).unwrap(), "a=yes");
+        assert_eq!(
+            vars.resolve("a={{SUZI_TEST_ENV_ONLY}}", &mut known)
+                .unwrap(),
+            "a=yes"
+        );
         unsafe { env::remove_var("SUZI_TEST_ENV_ONLY") };
     }
 
@@ -439,8 +457,11 @@ mod tests {
         unsafe { env::set_var("SUZI_TEST_FILE_Z", "env-z") };
         let mut known = BTreeSet::new();
         assert_eq!(
-            vars.resolve("{{x}}/{{y}}/{{SUZI_TEST_FILE_Y}}/{{SUZI_TEST_FILE_Z}}", &mut known)
-                .unwrap(),
+            vars.resolve(
+                "{{x}}/{{y}}/{{SUZI_TEST_FILE_Y}}/{{SUZI_TEST_FILE_Z}}",
+                &mut known
+            )
+            .unwrap(),
             "cap/filey/env-y/env-z"
         );
         assert!(known.is_empty());
@@ -462,7 +483,9 @@ mod tests {
         assert!(err.contains("`nocapture_xyz`"));
         assert!(err.contains("environment variable `nocapture_xyz`"));
         assert!(err.contains("available captures: a, b"));
-        assert!(!err.contains("nocapture_xyz` (set environment variable `nocapture_xyz`; available captures: none"));
+        assert!(!err.contains(
+            "nocapture_xyz` (set environment variable `nocapture_xyz`; available captures: none"
+        ));
     }
 
     #[test]
@@ -472,14 +495,18 @@ mod tests {
         let store = BTreeMap::from([("testvars_secret".to_string(), "storeval".to_string())]);
         let vars = Vars::new(&captures, &file_vars, &store);
         let mut known = BTreeSet::new();
-        let err = vars.resolve("{{secret:not_there_xyz}}", &mut known).unwrap_err();
+        let err = vars
+            .resolve("{{secret:not_there_xyz}}", &mut known)
+            .unwrap_err();
         assert!(err.contains("missing secret `not_there_xyz`"));
         assert!(err.contains("SUZI_SECRET_NOT_THERE_XYZ"));
         assert!(err.contains("suzi secret set not_there_xyz"));
         assert!(err.contains("available captures: tok"));
 
         unsafe { env::set_var("SUZI_SECRET_TESTVARS_SECRET", "envval") };
-        let out = vars.resolve("{{secret:testvars_secret}}", &mut known).unwrap();
+        let out = vars
+            .resolve("{{secret:testvars_secret}}", &mut known)
+            .unwrap();
         assert_eq!(out, "envval");
         assert!(known.contains("envval"));
         unsafe { env::remove_var("SUZI_SECRET_TESTVARS_SECRET") };
@@ -492,7 +519,10 @@ mod tests {
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
         let mut known = BTreeSet::new();
-        assert_eq!(vars.resolve("{foo} {{unclosed", &mut known).unwrap(), "{foo} {{unclosed");
+        assert_eq!(
+            vars.resolve("{foo} {{unclosed", &mut known).unwrap(),
+            "{foo} {{unclosed"
+        );
     }
 
     #[test]
@@ -529,7 +559,10 @@ UNQUOTED=  trimmed
         let vars = parse_env_file("vars.env", content).unwrap();
         assert_eq!(vars.get("PLAIN").unwrap(), "value with spaces");
         assert_eq!(vars.get("SINGLE").unwrap(), r"keep spaces # and \n literal");
-        assert_eq!(vars.get("DOUBLE").unwrap(), "line\nnext\ttab\r\"quote\"\\slash");
+        assert_eq!(
+            vars.get("DOUBLE").unwrap(),
+            "line\nnext\ttab\r\"quote\"\\slash"
+        );
         assert_eq!(vars.get("EMPTY").unwrap(), "");
         assert_eq!(vars.get("DUP").unwrap(), "second");
         assert_eq!(vars.get("UNQUOTED").unwrap(), "trimmed");
@@ -546,8 +579,14 @@ UNQUOTED=  trimmed
             ("A=\"unterminated\n", "env:1: unterminated double-quoted"),
             ("A='unterminated\n", "env:1: unterminated single-quoted"),
             ("A=\"bad\\qescape\"\n", "env:1: unknown escape sequence"),
-            ("A=\"ok\" trailing\n", "env:1: unexpected characters after closing double quote"),
-            ("A='ok' trailing\n", "env:1: unexpected characters after closing single quote"),
+            (
+                "A=\"ok\" trailing\n",
+                "env:1: unexpected characters after closing double quote",
+            ),
+            (
+                "A='ok' trailing\n",
+                "env:1: unexpected characters after closing single quote",
+            ),
             ("\n# c\nexport\n", "env:3: expected `KEY=VALUE`"),
         ];
         for (content, expected) in cases {
@@ -571,8 +610,14 @@ UNQUOTED=  trimmed
             ("CAP_ONLY".to_string(), "envfile".to_string()),
             ("FILE_WINS".to_string(), "envfile".to_string()),
             ("ENV_WINS".to_string(), "envfile".to_string()),
-            ("SUZI_SECRET_ENV_SECRET".to_string(), "file-secret-value".to_string()),
-            ("PLAIN_NOT_SECRET".to_string(), "plain-env-file-value".to_string()),
+            (
+                "SUZI_SECRET_ENV_SECRET".to_string(),
+                "file-secret-value".to_string(),
+            ),
+            (
+                "PLAIN_NOT_SECRET".to_string(),
+                "plain-env-file-value".to_string(),
+            ),
         ]);
         let vars = Vars::new(&captures, &file_vars, &store).with_env_file(&env_file);
 
@@ -613,7 +658,9 @@ UNQUOTED=  trimmed
         let no_env_file = Vars::new(&captures, &file_vars, &store);
         let mut known = BTreeSet::new();
         assert_eq!(
-            no_env_file.resolve("{{secret:env_secret}}", &mut known).unwrap(),
+            no_env_file
+                .resolve("{{secret:env_secret}}", &mut known)
+                .unwrap(),
             "store-secret"
         );
     }
@@ -627,16 +674,40 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let config_vars = BTreeMap::from([
-            ("SUZI_TEST_CONFIG_ENV_WINS".to_string(), "config".to_string()),
-            ("SUZI_TEST_CONFIG_ONLY".to_string(), "config-only".to_string()),
-            ("SUZI_TEST_CONFIG_OVER_ENVFILE".to_string(), "config".to_string()),
-            ("SUZI_TEST_CONFIG_SECRET".to_string(), "not-a-secret".to_string()),
+            (
+                "SUZI_TEST_CONFIG_ENV_WINS".to_string(),
+                "config".to_string(),
+            ),
+            (
+                "SUZI_TEST_CONFIG_ONLY".to_string(),
+                "config-only".to_string(),
+            ),
+            (
+                "SUZI_TEST_CONFIG_OVER_ENVFILE".to_string(),
+                "config".to_string(),
+            ),
+            (
+                "SUZI_TEST_CONFIG_SECRET".to_string(),
+                "not-a-secret".to_string(),
+            ),
         ]);
         let env_file = BTreeMap::from([
-            ("SUZI_TEST_CONFIG_ENV_WINS".to_string(), "envfile".to_string()),
-            ("SUZI_TEST_CONFIG_ONLY".to_string(), "envfile-only".to_string()),
-            ("SUZI_TEST_CONFIG_OVER_ENVFILE".to_string(), "envfile".to_string()),
-            ("SUZI_TEST_CONFIG_OVER_ENVFILE_ONLY".to_string(), "envfile-wins".to_string()),
+            (
+                "SUZI_TEST_CONFIG_ENV_WINS".to_string(),
+                "envfile".to_string(),
+            ),
+            (
+                "SUZI_TEST_CONFIG_ONLY".to_string(),
+                "envfile-only".to_string(),
+            ),
+            (
+                "SUZI_TEST_CONFIG_OVER_ENVFILE".to_string(),
+                "envfile".to_string(),
+            ),
+            (
+                "SUZI_TEST_CONFIG_OVER_ENVFILE_ONLY".to_string(),
+                "envfile-wins".to_string(),
+            ),
         ]);
         let vars = Vars::new(&captures, &file_vars, &store)
             .with_config_vars(&config_vars)
@@ -656,7 +727,8 @@ UNQUOTED=  trimmed
         unsafe { env::set_var("SUZI_TEST_CONFIG_ENV_WINS", "process") };
         let mut known = BTreeSet::new();
         assert_eq!(
-            vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known).unwrap(),
+            vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known)
+                .unwrap(),
             "process"
         );
         assert!(known.is_empty());
@@ -664,7 +736,8 @@ UNQUOTED=  trimmed
 
         let mut known = BTreeSet::new();
         assert_eq!(
-            vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known).unwrap(),
+            vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known)
+                .unwrap(),
             "config"
         );
         assert!(known.is_empty());
@@ -723,16 +796,29 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let mut known = BTreeSet::new();
         let out = vars
-            .resolve("{{$timestamp}}|{{$timestamp}}|{{$isoTimestamp}}", &mut known)
+            .resolve(
+                "{{$timestamp}}|{{$timestamp}}|{{$isoTimestamp}}",
+                &mut known,
+            )
             .unwrap();
-        let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let parts: Vec<&str> = out.split('|').collect();
         assert_eq!(parts[0], parts[1]);
         let timestamp: u64 = parts[0].parse().unwrap();
-        assert!((before..=after).contains(&timestamp), "{} not in {before}..={after}", parts[0]);
+        assert!(
+            (before..=after).contains(&timestamp),
+            "{} not in {before}..={after}",
+            parts[0]
+        );
         assert!(
             Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
                 .unwrap()
@@ -849,23 +935,37 @@ UNQUOTED=  trimmed
             "cap/file/process/config/envfile/////"
         );
         assert!(known.is_empty());
-        assert_eq!(vars.resolve("{{MISSING ?? fallback}}", &mut known).unwrap(), "fallback");
-        assert_eq!(vars.resolve("{{MISSING??fallback}}", &mut known).unwrap(), "fallback");
         assert_eq!(
-            vars.resolve("{{ MISSING ??   padded value   }}", &mut known).unwrap(),
+            vars.resolve("{{MISSING ?? fallback}}", &mut known).unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            vars.resolve("{{MISSING??fallback}}", &mut known).unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            vars.resolve("{{ MISSING ??   padded value   }}", &mut known)
+                .unwrap(),
             "padded value"
         );
         assert_eq!(vars.resolve("{{MISSING ??}}", &mut known).unwrap(), "");
         assert_eq!(vars.resolve("{{MISSING ??   }}", &mut known).unwrap(), "");
-        assert_eq!(vars.resolve("{{MISSING ?? a??b}}", &mut known).unwrap(), "a??b");
+        assert_eq!(
+            vars.resolve("{{MISSING ?? a??b}}", &mut known).unwrap(),
+            "a??b"
+        );
         assert!(known.is_empty());
 
-        let err = vars.resolve("{{MISSING ?? {{OTHER}}}}", &mut known).unwrap_err();
+        let err = vars
+            .resolve("{{MISSING ?? {{OTHER}}}}", &mut known)
+            .unwrap_err();
         assert!(err.contains("nested templates"), "{err}");
         assert!(err.contains("MISSING ?? {{OTHER"), "{err}");
         let err = vars.resolve("{{ ?? fallback }}", &mut known).unwrap_err();
         assert!(err.contains("empty variable name"), "{err}");
-        let err = vars.resolve("{{$uuid ?? fallback}}", &mut known).unwrap_err();
+        let err = vars
+            .resolve("{{$uuid ?? fallback}}", &mut known)
+            .unwrap_err();
         assert!(err.contains("$uuid ?? fallback"), "{err}");
         unsafe { env::remove_var("SUZI_TEST_DEFAULT_PROCESS") };
         unsafe { env::remove_var("SUZI_TEST_DEFAULT_EMPTY_ENV") };
@@ -886,10 +986,15 @@ UNQUOTED=  trimmed
             let err = vars.resolve(template, &mut known).unwrap_err();
             assert!(err.contains("secret"), "{template}: {err}");
             assert!(err.contains("??"), "{template}: {err}");
-            assert!(err.contains("unsupported secret template"), "{template}: {err}");
+            assert!(
+                err.contains("unsupported secret template"),
+                "{template}: {err}"
+            );
         }
         assert!(known.is_empty());
-        let out = vars.resolve("Bearer {{secret:api_token}}", &mut known).unwrap();
+        let out = vars
+            .resolve("Bearer {{secret:api_token}}", &mut known)
+            .unwrap();
         assert_eq!(out, "Bearer tok123");
         assert!(known.contains("tok123"));
     }

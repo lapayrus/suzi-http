@@ -169,7 +169,8 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse>
     }
     let head = std::str::from_utf8(&buf[..header_end - 4])
         .map_err(|_| HttpResponse::error(400, "request headers are not valid UTF-8"))?;
-    let (method, target, headers) = parse_head(head).map_err(|msg| HttpResponse::error(400, msg))?;
+    let (method, target, headers) =
+        parse_head(head).map_err(|msg| HttpResponse::error(400, msg))?;
     if headers.contains_key("transfer-encoding") {
         return Err(HttpResponse::error(
             400,
@@ -394,7 +395,10 @@ fn route_request(
             if method != "POST" {
                 return HttpResponse::method_not_allowed("POST");
             }
-            let content_type = headers.get("content-type").map(String::as_str).unwrap_or("");
+            let content_type = headers
+                .get("content-type")
+                .map(String::as_str)
+                .unwrap_or("");
             if !is_json_content_type(content_type) {
                 return HttpResponse::error(415, "content type must be application/json");
             }
@@ -410,9 +414,7 @@ fn route_request(
             match run::run_path(path, &options) {
                 Ok(output) => HttpResponse::json(200, output::render_json(&output)),
                 Err(RunFailure::Parse(err)) => HttpResponse::error(400, err.to_string()),
-                Err(RunFailure::Config(err)) => {
-                    HttpResponse::error(path_error_status(&err), err)
-                }
+                Err(RunFailure::Config(err)) => HttpResponse::error(path_error_status(&err), err),
             }
         }
         _ => HttpResponse::error(404, "not found"),
@@ -486,10 +488,8 @@ mod tests {
 
     #[test]
     fn parse_head_accepts_request_line_and_headers() {
-        let (method, target, headers) = parse_head(
-            "GET /api/requests?x=1 HTTP/1.1\r\nHost: localhost\r\nX-Test: a:b",
-        )
-        .unwrap();
+        let (method, target, headers) =
+            parse_head("GET /api/requests?x=1 HTTP/1.1\r\nHost: localhost\r\nX-Test: a:b").unwrap();
         assert_eq!(method, "GET");
         assert_eq!(target, "/api/requests?x=1");
         assert_eq!(headers.get("host").unwrap(), "localhost");
@@ -521,10 +521,7 @@ mod tests {
             parse_run_body(br#"{"dry_run": false}"#).unwrap(),
             default(false)
         );
-        assert_eq!(
-            parse_run_body(br#"{"tags": []}"#).unwrap(),
-            default(false)
-        );
+        assert_eq!(parse_run_body(br#"{"tags": []}"#).unwrap(), default(false));
         assert_eq!(
             parse_run_body(
                 br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "env": "dev", "unknown": 1}"#
@@ -552,7 +549,10 @@ mod tests {
             r#"{"env": ["dev"]}"#,
             "{bad",
         ] {
-            assert!(parse_run_body(bad.as_bytes()).is_err(), "should reject {bad}");
+            assert!(
+                parse_run_body(bad.as_bytes()).is_err(),
+                "should reject {bad}"
+            );
         }
         assert!(parse_run_body(&[0xff]).is_err());
     }
@@ -614,7 +614,12 @@ mod tests {
         ] {
             assert!(is_json_content_type(value), "value: {value}");
         }
-        for value in ["", "text/plain", "application/jsonx", "application/x-www-form-urlencoded"] {
+        for value in [
+            "",
+            "text/plain",
+            "application/jsonx",
+            "application/x-www-form-urlencoded",
+        ] {
             assert!(!is_json_content_type(value), "value: {value}");
         }
 
@@ -712,7 +717,14 @@ mod tests {
         assert_eq!(response.status, 405);
         assert_eq!(response.allow, Some("POST"));
 
-        let response = route_request("GET", "/api/requests", &BTreeMap::new(), b"", &missing, &dir);
+        let response = route_request(
+            "GET",
+            "/api/requests",
+            &BTreeMap::new(),
+            b"",
+            &missing,
+            &dir,
+        );
         assert_eq!(response.status, 404);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert!(parsed["error"].as_str().unwrap().contains("path not found"));
@@ -722,7 +734,14 @@ mod tests {
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert!(parsed["error"].is_string());
 
-        let response = route_request("POST", "/api/run", &json_headers(), br#"{"dry_run":true}"#, &missing, &dir);
+        let response = route_request(
+            "POST",
+            "/api/run",
+            &json_headers(),
+            br#"{"dry_run":true}"#,
+            &missing,
+            &dir,
+        );
         assert_eq!(response.status, 404);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
         assert!(parsed["error"].as_str().unwrap().contains("path not found"));
@@ -744,7 +763,14 @@ mod tests {
         )
         .unwrap();
 
-        let response = route_request("GET", "/api/requests?path=/ignored", &BTreeMap::new(), b"", &dir, &dir);
+        let response = route_request(
+            "GET",
+            "/api/requests?path=/ignored",
+            &BTreeMap::new(),
+            b"",
+            &dir,
+            &dir,
+        );
         assert_eq!(response.status, 200);
         let listed: Value = serde_json::from_str(&response.body).unwrap();
         let items = listed.as_array().unwrap();
@@ -756,13 +782,25 @@ mod tests {
         assert_eq!(items[1]["url"], "https://example.invalid/secret?t=***");
         assert_eq!(items[1]["tags"], json!(["auth", "smoke"]));
 
-        let response = route_request("POST", "/api/run", &json_headers(), br#"{"dry_run":true}"#, &dir, &dir);
+        let response = route_request(
+            "POST",
+            "/api/run",
+            &json_headers(),
+            br#"{"dry_run":true}"#,
+            &dir,
+            &dir,
+        );
         assert_eq!(response.status, 200);
         let run: Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(run["summary"]["total"], 2);
         assert_eq!(run["summary"]["passed"], 1);
         assert_eq!(run["summary"]["failed"], 1);
-        assert!(run["results"][0]["url"].as_str().unwrap().contains("example.invalid/ping"));
+        assert!(
+            run["results"][0]["url"]
+                .as_str()
+                .unwrap()
+                .contains("example.invalid/ping")
+        );
         assert!(run["results"][1]["error"].as_str().unwrap().contains("tok"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -801,11 +839,28 @@ mod tests {
         assert_eq!(response.status, 400);
         assert_eq!(response.content_type, "application/json");
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
-        assert!(parsed["error"].as_str().unwrap().contains("must be a string"));
-        let response = route_request("POST", "/api/run", &json_headers(), br#"{"env":"dev"}"#, &dir, &dir);
+        assert!(
+            parsed["error"]
+                .as_str()
+                .unwrap()
+                .contains("must be a string")
+        );
+        let response = route_request(
+            "POST",
+            "/api/run",
+            &json_headers(),
+            br#"{"env":"dev"}"#,
+            &dir,
+            &dir,
+        );
         assert_eq!(response.status, 400);
         let parsed: Value = serde_json::from_str(&response.body).unwrap();
-        assert!(parsed["error"].as_str().unwrap().contains("must be a string"));
+        assert!(
+            parsed["error"]
+                .as_str()
+                .unwrap()
+                .contains("must be a string")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -824,13 +879,23 @@ mod tests {
         .unwrap();
 
         let run = |body: &str| {
-            route_request("POST", "/api/run", &json_headers(), body.as_bytes(), &dir, &dir)
+            route_request(
+                "POST",
+                "/api/run",
+                &json_headers(),
+                body.as_bytes(),
+                &dir,
+                &dir,
+            )
         };
 
         let response = run(r#"{"dry_run":true,"tags":["smoke"]}"#);
         assert_eq!(response.status, 200, "{}", response.body);
         let doc: Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(doc["summary"], json!({"total": 1, "passed": 1, "failed": 0}));
+        assert_eq!(
+            doc["summary"],
+            json!({"total": 1, "passed": 1, "failed": 0})
+        );
         assert_eq!(doc["results"][0]["name"], "ping");
 
         let response = run(r#"{"dry_run":true,"request":["login"]}"#);
@@ -863,7 +928,10 @@ mod tests {
         let response = run(r#"{"dry_run":true,"request":["env"]}"#);
         assert_eq!(response.status, 200, "{}", response.body);
         let doc: Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(doc["summary"], json!({"total": 1, "passed": 0, "failed": 1}));
+        assert_eq!(
+            doc["summary"],
+            json!({"total": 1, "passed": 0, "failed": 1})
+        );
 
         for body in [
             r#"{"dry_run":true,"env":"missing"}"#,
