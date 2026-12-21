@@ -1,6 +1,9 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
@@ -106,6 +109,7 @@ pub struct Vars<'a> {
     pub store: &'a BTreeMap<String, String>,
     pub config_vars: Option<&'a BTreeMap<String, String>>,
     pub env_file: Option<&'a BTreeMap<String, String>>,
+    builtins: RefCell<BTreeMap<String, String>>,
 }
 
 impl<'a> Vars<'a> {
@@ -120,6 +124,7 @@ impl<'a> Vars<'a> {
             store,
             config_vars: None,
             env_file: None,
+            builtins: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -141,6 +146,12 @@ impl<'a> Vars<'a> {
             out.push_str(&input[last..m.start()]);
             let inner = input[m.start() + 2..m.end() - 2].trim();
             if let Some(secret_rest) = inner.strip_prefix("secret:") {
+                if inner.contains("??") {
+                    return Err(format!(
+                        "unsupported secret template `{}`: defaults (`??`) are not allowed for `{{{{secret:NAME}}}}`",
+                        template_expr(inner)
+                    ));
+                }
                 let name = secret_rest.trim();
                 let value = secrets::resolve_secret_with_env(name, self.store, self.env_file, known).map_err(|e| {
                     if e.starts_with("missing secret") {
@@ -152,23 +163,62 @@ impl<'a> Vars<'a> {
                 out.push_str(&value);
             } else if inner.is_empty() {
                 return Err("empty variable reference `{{}}`".to_string());
-            } else if let Some(v) = self.captures.get(inner) {
-                out.push_str(v);
-            } else if let Some(v) = self.file_vars.get(inner) {
-                out.push_str(v);
-            } else if let Ok(v) = env::var(inner) {
-                out.push_str(&v);
-            } else if let Some(v) = self.config_vars.and_then(|vars| vars.get(inner)) {
-                out.push_str(v);
-            } else if let Some(v) = self.env_file.and_then(|env| env.get(inner)) {
-                out.push_str(v);
+            } else if inner.starts_with('$') {
+                let cached = self.builtins.borrow().get(inner).cloned();
+                let value = match cached {
+                    Some(value) => value,
+                    None => {
+                        let value = resolve_builtin(inner)?;
+                        self.builtins.borrow_mut().insert(inner.to_string(), value.clone());
+                        value
+                    }
+                };
+                out.push_str(&value);
+            } else if let Some((name_part, fallback_part)) = inner.split_once("??") {
+                let name = name_part.trim();
+                let fallback = fallback_part.trim();
+                if name.is_empty() {
+                    return Err(format!("empty variable name in template `{}`", template_expr(inner)));
+                }
+                if fallback.contains("{{") || fallback.contains("}}") {
+                    return Err(format!(
+                        "nested templates are not allowed in fallback for `{}`",
+                        template_expr(inner)
+                    ));
+                }
+                match self.lookup_plain(name) {
+                    Some(value) => out.push_str(&value),
+                    None => out.push_str(fallback),
+                }
             } else {
-                return Err(self.missing_var_message(inner));
+                match self.lookup_plain(inner) {
+                    Some(value) => out.push_str(&value),
+                    None => return Err(self.missing_var_message(inner)),
+                }
             }
             last = m.end();
         }
         out.push_str(&input[last..]);
         Ok(out)
+    }
+
+    fn lookup_plain(&self, name: &str) -> Option<Cow<'a, str>> {
+        if let Some(v) = self.captures.get(name) {
+            return Some(Cow::Borrowed(v));
+        }
+        if let Some(v) = self.file_vars.get(name) {
+            return Some(Cow::Borrowed(v));
+        }
+        if let Ok(v) = env::var(name) {
+            return Some(Cow::Owned(v));
+        }
+        if let Some(v) = self.config_vars.and_then(|vars| vars.get(name)) {
+            return Some(Cow::Borrowed(v));
+        }
+        if let Some(v) = self.env_file.and_then(|env| env.get(name)) {
+            return Some(Cow::Borrowed(v));
+        }
+        None
     }
 
     fn missing_var_message(&self, name: &str) -> String {
@@ -183,6 +233,113 @@ impl<'a> Vars<'a> {
             "none".to_string()
         } else {
             self.captures.keys().cloned().collect::<Vec<_>>().join(", ")
+        }
+    }
+}
+
+fn template_expr(inner: &str) -> String {
+    format!("{{{{{inner}}}}}")
+}
+
+fn resolve_builtin(expr: &str) -> Result<String, String> {
+    match expr {
+        "$uuid" => generate_uuid_v4(expr),
+        "$timestamp" => current_unix_secs(expr).map(|secs| secs.to_string()),
+        "$isoTimestamp" => current_unix_secs(expr).map(format_iso_timestamp),
+        _ => match expr.strip_prefix("$randomInt") {
+            Some(rest)
+                if rest.is_empty()
+                    || rest.chars().next().is_some_and(|c| c.is_whitespace()) =>
+            {
+                random_int(expr, rest.trim())
+            }
+            _ => Err(format!("unknown built-in variable `{expr}`")),
+        },
+    }
+}
+
+fn generate_uuid_v4(expr: &str) -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("failed to generate built-in `{expr}`: {e}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn current_unix_secs(expr: &str) -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| format!("failed to generate built-in `{expr}`: system time is before Unix epoch"))
+}
+
+fn format_iso_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let time = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3600,
+        (time % 3600) / 60,
+        time % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
+}
+
+fn random_int(expr: &str, args: &str) -> Result<String, String> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let decimal = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if parts.len() != 2 || !parts.iter().all(|part| decimal(part)) {
+        return Err(format!(
+            "invalid built-in `{expr}`: expected `$randomInt <min> <max>` with non-negative decimal integers"
+        ));
+    }
+    let min = parts[0]
+        .parse::<u64>()
+        .map_err(|_| format!("invalid built-in `{expr}`: min is out of range"))?;
+    let max = parts[1]
+        .parse::<u64>()
+        .map_err(|_| format!("invalid built-in `{expr}`: max is out of range"))?;
+    if min > max {
+        return Err(format!("invalid built-in `{expr}`: min must be <= max"));
+    }
+    let value = random_inclusive(min, max)
+        .map_err(|e| format!("failed to generate built-in `{expr}`: {e}"))?;
+    Ok(value.to_string())
+}
+
+fn random_inclusive(min: u64, max: u64) -> Result<u64, getrandom::Error> {
+    let span = (max as u128 - min as u128) + 1;
+    let limit = (u128::MAX / span) * span;
+    loop {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)?;
+        let value = u128::from_le_bytes(bytes);
+        if value < limit {
+            return Ok((min as u128 + value % span) as u64);
         }
     }
 }
@@ -485,5 +642,222 @@ UNQUOTED=  trimmed
             .unwrap_err();
         assert!(err.contains("SUZI_SECRET_SUZI_TEST_CONFIG_SECRET"), "{err}");
         assert!(known.is_empty());
+    }
+
+    fn assert_uuid_v4(value: &str) {
+        let bytes = value.as_bytes();
+        assert_eq!(bytes.len(), 36, "{value}");
+        assert!(
+            bytes.iter().enumerate().all(|(index, &byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                }
+            }),
+            "{value}"
+        );
+        assert_eq!(bytes[14], b'4', "{value}");
+        assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'), "{value}");
+    }
+
+    #[test]
+    fn builtin_uuid_formats_caches_and_refreshes_per_resolver() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::new();
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        let out = vars
+            .resolve("{{$uuid}}|{{ $uuid }}|{{$uuid}}", &mut known)
+            .unwrap();
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_uuid_v4(parts[0]);
+        assert_eq!(parts[0], parts[1]);
+        assert_eq!(parts[0], parts[2]);
+        assert!(known.is_empty());
+
+        let next = Vars::new(&captures, &file_vars, &store)
+            .resolve("{{$uuid}}", &mut known)
+            .unwrap();
+        assert_uuid_v4(&next);
+        assert_ne!(parts[0], next);
+    }
+
+    #[test]
+    fn builtin_timestamps_format_and_cache_within_resolver() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::new();
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut known = BTreeSet::new();
+        let out = vars
+            .resolve("{{$timestamp}}|{{$timestamp}}|{{$isoTimestamp}}", &mut known)
+            .unwrap();
+        let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(parts[0], parts[1]);
+        let timestamp: u64 = parts[0].parse().unwrap();
+        assert!((before..=after).contains(&timestamp), "{} not in {before}..={after}", parts[0]);
+        assert!(
+            Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+                .unwrap()
+                .is_match(parts[2]),
+            "{}",
+            parts[2]
+        );
+        assert!(known.is_empty());
+
+        assert_eq!(format_iso_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_iso_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn builtin_random_int_is_inclusive_cached_and_independent() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::new();
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        let out = vars
+            .resolve(
+                "{{$randomInt 0 0}}|{{$randomInt 7 7}}|{{$randomInt 10 20}}|{{ $randomInt 10 20 }}",
+                &mut known,
+            )
+            .unwrap();
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(parts[0], "0");
+        assert_eq!(parts[1], "7");
+        assert_eq!(parts[2], parts[3]);
+        let value: u64 = parts[2].parse().unwrap();
+        assert!((10..=20).contains(&value), "{value}");
+        assert!(known.is_empty());
+
+        for _ in 0..32 {
+            let fresh = Vars::new(&captures, &file_vars, &store)
+                .resolve("{{$randomInt 1 3}}", &mut known)
+                .unwrap();
+            let value: u64 = fresh.parse().unwrap();
+            assert!((1..=3).contains(&value), "{value}");
+        }
+    }
+
+    #[test]
+    fn builtin_errors_name_the_expression_and_fail() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::new();
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        for expr in [
+            "$bogus",
+            "$UUID",
+            "$uuid extra",
+            "$timestamp 1",
+            "$isoTimestamp extra",
+            "$randomInt",
+            "$randomInt 1",
+            "$randomInt 1 2 3",
+            "$randomInt -1 2",
+            "$randomInt 1 -2",
+            "$randomInt a b",
+            "$randomInt 1.0 2",
+            "$randomInt 2 1",
+            "$randomInt 18446744073709551616 1",
+        ] {
+            let template = format!("x{{{{{expr}}}}}");
+            let err = vars.resolve(&template, &mut known).unwrap_err();
+            assert!(err.contains(expr), "{expr:?}: {err}");
+            assert!(!err.contains("missing variable"), "{expr:?}: {err}");
+        }
+        assert!(known.is_empty());
+    }
+
+    #[test]
+    fn plain_defaults_use_fallback_only_when_unavailable_with_existing_precedence() {
+        // SAFETY: unique env var names, sequential within this test.
+        unsafe { env::set_var("SUZI_TEST_DEFAULT_PROCESS", "process") };
+        unsafe { env::set_var("SUZI_TEST_DEFAULT_EMPTY_ENV", "") };
+        let captures = BTreeMap::from([
+            ("CAP".to_string(), "cap".to_string()),
+            ("EMPTY_CAP".to_string(), String::new()),
+        ]);
+        let file_vars = BTreeMap::from([
+            ("CAP".to_string(), "filecap".to_string()),
+            ("FILE".to_string(), "file".to_string()),
+            ("EMPTY_FILE".to_string(), String::new()),
+        ]);
+        let store = BTreeMap::new();
+        let config_vars = BTreeMap::from([
+            ("CAP".to_string(), "configcap".to_string()),
+            ("FILE".to_string(), "configfile".to_string()),
+            ("CONFIG".to_string(), "config".to_string()),
+            ("EMPTY_CONFIG".to_string(), String::new()),
+        ]);
+        let env_file = BTreeMap::from([
+            ("CAP".to_string(), "envfilecap".to_string()),
+            ("FILE".to_string(), "envfilefile".to_string()),
+            ("CONFIG".to_string(), "envfileconfig".to_string()),
+            ("ENVFILE".to_string(), "envfile".to_string()),
+            ("EMPTY_ENVFILE".to_string(), String::new()),
+        ]);
+        let vars = Vars::new(&captures, &file_vars, &store)
+            .with_config_vars(&config_vars)
+            .with_env_file(&env_file);
+        let mut known = BTreeSet::new();
+        assert_eq!(
+            vars.resolve(
+                "{{CAP ?? fallback}}/{{FILE ?? fallback}}/{{SUZI_TEST_DEFAULT_PROCESS ?? fallback}}/{{CONFIG ?? fallback}}/{{ENVFILE ?? fallback}}/{{EMPTY_CAP ?? fallback}}/{{EMPTY_FILE ?? fallback}}/{{SUZI_TEST_DEFAULT_EMPTY_ENV ?? fallback}}/{{EMPTY_CONFIG ?? fallback}}/{{EMPTY_ENVFILE ?? fallback}}",
+                &mut known
+            )
+            .unwrap(),
+            "cap/file/process/config/envfile/////"
+        );
+        assert!(known.is_empty());
+        assert_eq!(vars.resolve("{{MISSING ?? fallback}}", &mut known).unwrap(), "fallback");
+        assert_eq!(vars.resolve("{{MISSING??fallback}}", &mut known).unwrap(), "fallback");
+        assert_eq!(
+            vars.resolve("{{ MISSING ??   padded value   }}", &mut known).unwrap(),
+            "padded value"
+        );
+        assert_eq!(vars.resolve("{{MISSING ??}}", &mut known).unwrap(), "");
+        assert_eq!(vars.resolve("{{MISSING ??   }}", &mut known).unwrap(), "");
+        assert_eq!(vars.resolve("{{MISSING ?? a??b}}", &mut known).unwrap(), "a??b");
+        assert!(known.is_empty());
+
+        let err = vars.resolve("{{MISSING ?? {{OTHER}}}}", &mut known).unwrap_err();
+        assert!(err.contains("nested templates"), "{err}");
+        assert!(err.contains("MISSING ?? {{OTHER"), "{err}");
+        let err = vars.resolve("{{ ?? fallback }}", &mut known).unwrap_err();
+        assert!(err.contains("empty variable name"), "{err}");
+        let err = vars.resolve("{{$uuid ?? fallback}}", &mut known).unwrap_err();
+        assert!(err.contains("$uuid ?? fallback"), "{err}");
+        unsafe { env::remove_var("SUZI_TEST_DEFAULT_PROCESS") };
+        unsafe { env::remove_var("SUZI_TEST_DEFAULT_EMPTY_ENV") };
+    }
+
+    #[test]
+    fn secret_templates_reject_defaults_and_still_resolve_normally() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::from([("api_token".to_string(), "tok123".to_string())]);
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        for template in [
+            "{{secret:api_token ?? fallback}}",
+            "{{ secret: api_token??fallback }}",
+            "{{secret:missing ?? fallback}}",
+        ] {
+            let err = vars.resolve(template, &mut known).unwrap_err();
+            assert!(err.contains("secret"), "{template}: {err}");
+            assert!(err.contains("??"), "{template}: {err}");
+            assert!(err.contains("unsupported secret template"), "{template}: {err}");
+        }
+        assert!(known.is_empty());
+        let out = vars.resolve("Bearer {{secret:api_token}}", &mut known).unwrap();
+        assert_eq!(out, "Bearer tok123");
+        assert!(known.contains("tok123"));
     }
 }

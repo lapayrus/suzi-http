@@ -417,41 +417,43 @@ pub fn run_file_groups(
                     .with_env_file(&env_file);
                 run_dry(file, request, &vars, &mut known_values)
             } else {
-                let resolved = {
+                let prepared = {
                     let vars = Vars::new(&captures, &file.file_vars, &store)
                         .with_config_vars(&config_vars)
                         .with_env_file(&env_file);
-                    resolve_request(request, &vars, &mut known_values)
-                };
-                match resolved {
-                    Ok(mut resolved) => {
-                        let client = client.as_ref().expect("client built for non-dry run");
-                        let oauth_result = if request.directives.oauth.is_some() {
-                            let vars = Vars::new(&captures, &file.file_vars, &store)
-                                .with_config_vars(&config_vars)
-                                .with_env_file(&env_file);
-                            apply_oauth(
-                                request.directives.oauth.as_ref().unwrap(),
-                                &mut resolved,
-                                &vars,
-                                client,
-                                &mut token_cache,
-                                &mut known_values,
-                            )
-                        } else {
-                            Ok(())
-                        };
-                        match oauth_result {
-                            Ok(()) => run_live_resolved(
-                                file,
-                                request,
-                                resolved,
-                                client,
-                                &mut captures,
-                                &mut known_values,
-                            ),
-                            Err(err) => failure_result(&file.path, request, resolved.url, err),
+                    match resolve_request(request, &vars, &mut known_values) {
+                        Ok(mut resolved) => {
+                            let client = client.as_ref().expect("client built for non-dry run");
+                            let oauth_result = match request.directives.oauth.as_ref() {
+                                Some(oauth) => apply_oauth(
+                                    oauth,
+                                    &mut resolved,
+                                    &vars,
+                                    client,
+                                    &mut token_cache,
+                                    &mut known_values,
+                                ),
+                                None => Ok(()),
+                            };
+                            match oauth_result {
+                                Ok(()) => Ok(resolved),
+                                Err(err) => Err((err, resolved.url)),
+                            }
                         }
+                        Err(err) => Err(err),
+                    }
+                };
+                match prepared {
+                    Ok(resolved) => {
+                        let client = client.as_ref().expect("client built for non-dry run");
+                        run_live_resolved(
+                            file,
+                            request,
+                            resolved,
+                            client,
+                            &mut captures,
+                            &mut known_values,
+                        )
                     }
                     Err((err, url)) => failure_result(&file.path, request, url, err),
                 }

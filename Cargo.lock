@@ -2013,6 +2013,7 @@ dependencies = [
  "base64",
  "bytes",
  "clap",
+ "getrandom 0.4.4",
  "glob",
  "h2",
  "http",
