@@ -6,6 +6,7 @@ pub mod parser;
 pub mod redact;
 pub mod run;
 pub mod secrets;
+pub mod session;
 pub mod skill;
 pub mod ui;
 pub mod vars;

@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::run::{self, RunOptions};
 use crate::secrets;
+use crate::session;
 use crate::skill;
 
 #[derive(Debug, Parser)]
@@ -71,6 +72,9 @@ pub enum Command {
         /// Seconds to wait for the OAuth browser callback (default: 300)
         #[arg(long, value_name = "SECS", value_parser = parse_oauth_login_timeout)]
         oauth_login_timeout: Option<u64>,
+        /// Persist cookies and OAuth tokens in session NAME across live runs
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
     },
     /// List matching requests without resolving variables or sending HTTP
     List {
@@ -91,6 +95,11 @@ pub enum Command {
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+    /// Manage opt-in persisted sessions
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
     },
     /// Write the embedded agent skill
     Skill {
@@ -121,6 +130,14 @@ pub enum SecretCommand {
     /// List stored secret names
     List,
     /// Remove a stored secret
+    Rm { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// List session names
+    List,
+    /// Remove a persisted session
     Rm { name: String },
 }
 
@@ -176,6 +193,7 @@ pub fn execute(cli: Cli) -> i32 {
             request,
             no_browser,
             oauth_login_timeout,
+            session,
         } => run_command(
             &path,
             dry_run,
@@ -195,6 +213,7 @@ pub fn execute(cli: Cli) -> i32 {
             request,
             no_browser,
             oauth_login_timeout,
+            session,
         ),
         Command::List {
             path,
@@ -206,6 +225,10 @@ pub fn execute(cli: Cli) -> i32 {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
             SecretCommand::Rm { name } => secret_rm_command(&name),
+        },
+        Command::Session { command } => match command {
+            SessionCommand::List => session_list_command(),
+            SessionCommand::Rm { name } => session_rm_command(&name),
         },
         Command::Skill { stdout, check } => skill_command(stdout, check),
         Command::Mcp => crate::mcp::serve(),
@@ -240,6 +263,7 @@ fn run_command(
     request: Vec<String>,
     no_browser: bool,
     oauth_login_timeout: Option<u64>,
+    session: Option<String>,
 ) -> i32 {
     let root = match current_root() {
         Ok(root) => root,
@@ -262,6 +286,7 @@ fn run_command(
     options.no_browser = no_browser;
     options.oauth_login_timeout_secs =
         oauth_login_timeout.unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
+    options.session_override = session;
     match run::run_path(std::path::Path::new(path), &options) {
         Ok(output) => {
             if let Some(junit_path) = junit {
@@ -402,6 +427,45 @@ fn secret_list_command() -> i32 {
     }
 }
 
+fn session_list_command() -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match session::list(&root) {
+        Ok(names) => {
+            let mut stdout = std::io::stdout();
+            for name in names {
+                if writeln!(stdout, "{name}").is_err() {
+                    return 2;
+                }
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+fn session_rm_command(name: &str) -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match session::remove(&root, name) {
+        Ok(()) => {
+            println!("{name}");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
 fn skill_command(stdout: bool, check: bool) -> i32 {
     if stdout {
         print!("{}", skill::content());
@@ -490,6 +554,7 @@ mod tests {
                 request,
                 no_browser,
                 oauth_login_timeout,
+                session,
             } => {
                 assert_eq!(path, ".");
                 assert!(!dry_run);
@@ -509,6 +574,7 @@ mod tests {
                 assert!(request.is_empty());
                 assert!(!no_browser);
                 assert_eq!(oauth_login_timeout, None);
+                assert_eq!(session, None);
             }
             _ => panic!("expected run"),
         }
@@ -518,7 +584,7 @@ mod tests {
             "--junit", "report.xml", "--env-file", "vars.env",
             "--record", "fixtures", "--config", "suzi.toml", "--env", "dev",
             "--tag", "smoke", "--tag", "auth", "--request", "login", "--request", "me",
-            "--no-browser", "--oauth-login-timeout", "45",
+            "--no-browser", "--oauth-login-timeout", "45", "--session", "ci",
         ])
         .unwrap();
         match cli.command {
@@ -541,6 +607,7 @@ mod tests {
                 request,
                 no_browser,
                 oauth_login_timeout,
+                session,
             } => {
                 assert_eq!(path, "dir");
                 assert!(dry_run);
@@ -560,6 +627,7 @@ mod tests {
                 assert_eq!(request, vec!["login", "me"]);
                 assert!(no_browser);
                 assert_eq!(oauth_login_timeout, Some(45));
+                assert_eq!(session.as_deref(), Some("ci"));
             }
             _ => panic!("expected run"),
         }
@@ -587,6 +655,7 @@ mod tests {
         assert!(help.to_string().contains("--replay <DIR>"));
         assert!(help.to_string().contains("--config <PATH>"));
         assert!(help.to_string().contains("--env <NAME>"));
+        assert!(help.to_string().contains("--session <NAME>"));
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--junit <PATH>"));
         let err = Cli::try_parse_from(["suzi", "run", "--insecure"]).unwrap_err();
@@ -634,6 +703,12 @@ mod tests {
         let cli = Cli::try_parse_from(["suzi", "secret", "rm", "NAME"]).unwrap();
         assert!(matches!(cli.command, Command::Secret { command: SecretCommand::Rm { name } } if name == "NAME"));
         let err = Cli::try_parse_from(["suzi", "secret", "rm"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let cli = Cli::try_parse_from(["suzi", "session", "list"]).unwrap();
+        assert!(matches!(cli.command, Command::Session { command: SessionCommand::List }));
+        let cli = Cli::try_parse_from(["suzi", "session", "rm", "ci"]).unwrap();
+        assert!(matches!(cli.command, Command::Session { command: SessionCommand::Rm { name } } if name == "ci"));
+        let err = Cli::try_parse_from(["suzi", "session", "rm"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
 
         let cli = Cli::try_parse_from(["suzi", "ui"]).unwrap();
