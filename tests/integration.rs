@@ -11902,3 +11902,385 @@ GET {base}/protected
         "401 refresh failure",
     );
 }
+
+#[test]
+fn session_persists_cookies_across_runs_with_permissions_and_gitignore() {
+    let dir = TestDir::new("session-cookies");
+    let server = TestServer::start();
+    let base = server.base();
+    let cookie = "cookie-secret-5a7c";
+    dir.write(
+        "login.http",
+        &format!(
+            "\
+# @name login
+POST {base}/session-login
+Content-Type: application/json
+
+{{}}
+"
+        ),
+    );
+    dir.write(
+        "me.http",
+        &format!(
+            "\
+# @name me
+# @assert status == 200
+# @assert jsonpath $.authorized == true
+GET {base}/session-me
+"
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "login.http", "--session", "dev", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_no_leaks(&out, &[cookie], "session login");
+
+    let out = suzi(dir.path(), &["run", "me.http", "--session", "dev", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_no_leaks(&out, &[cookie], "session me");
+    let doc = json(&out);
+    assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+    let seen = doc["results"][0]["response"]["headers"]["x-session-seen"]
+        .as_str()
+        .unwrap();
+    assert!(seen.contains("sid=***"), "{seen}");
+    assert_eq!(
+        server.requests().last().unwrap().headers.get("cookie").map(String::as_str),
+        Some("sid=cookie-secret-5a7c")
+    );
+
+    let session_dir = dir.path().join(".suzi/sessions/dev");
+    let state_file = session_dir.join("state.json");
+    assert!(state_file.is_file());
+    assert_eq!(fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&state_file).unwrap().permissions().mode() & 0o777, 0o600);
+    let state = fs::read_to_string(&state_file).unwrap();
+    assert!(state.contains(cookie), "session state should persist the cookie");
+    let gitignore = fs::read_to_string(dir.path().join(".suzi/.gitignore")).unwrap();
+    assert!(gitignore.lines().any(|line| line.trim() == "secrets.local.toml"), "{gitignore}");
+    assert!(gitignore.lines().any(|line| line.trim() == "sessions/"), "{gitignore}");
+}
+
+#[test]
+fn session_reuses_oauth_token_across_runs_and_redacts_loaded_values() {
+    let dir = TestDir::new("session-oauth-reuse");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "session-oauth-secret-4e2f";
+    let token = "oauth-bearer-token-7c3d";
+    dir.write(
+        "oauth.http",
+        &format!(
+            "\
+# @oauth client_credentials {base}/oauth/token client_id=session-client client_secret={{{{secret:session_oauth_secret}}}} scope=read
+# @assert status == 200
+GET {base}/oauth/protected
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_SESSION_OAUTH_SECRET", secret)];
+    for run in 0..2 {
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "oauth.http", "--session", "oauth", "--json"],
+            &envs,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "run {run} stderr: {}",
+            stderr(&out)
+        );
+        assert_no_leaks(&out, &[secret, token], &format!("session oauth run {run}"));
+        let doc = json(&out);
+        assert_eq!(doc["summary"], serde_json::json!({"total": 1, "passed": 1, "failed": 0}));
+        let body = doc["results"][0]["response"]["body"].as_str().unwrap();
+        assert!(body.contains("Bearer ***"), "{body}");
+    }
+    let requests = server.requests();
+    assert_eq!(requests.iter().filter(|r| r.target == "/oauth/token").count(), 1);
+    let protected: Vec<_> = requests
+        .iter()
+        .filter(|r| r.target.starts_with("/oauth/protected"))
+        .collect();
+    assert_eq!(protected.len(), 2);
+    for request in protected {
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer oauth-bearer-token-7c3d")
+        );
+    }
+}
+
+#[test]
+fn session_oauth_refreshes_from_persisted_state_and_rotates_refresh_token() {
+    let dir = TestDir::new("session-oauth-refresh");
+    let server = ScriptServer::start(vec![
+        script_response(
+            200,
+            r#"{"access_token":"session-access-one-a1","refresh_token":"session-refresh-one-b1","expires_in":1}"#,
+        ),
+        script_response(200, r#"{"seen":"ok"}"#),
+        script_response(
+            200,
+            r#"{"access_token":"session-access-two-c2","refresh_token":"session-refresh-two-d2","expires_in":3600}"#,
+        ),
+        script_response(200, r#"{"ok":true}"#),
+    ]);
+    let base = server.base();
+    let initial_refresh = "session-initial-refresh-e0";
+    let secret = "session-refresh-secret-f3";
+    dir.write(
+        "refresh.http",
+        &format!(
+            "\
+@refresh = {initial_refresh}
+# @oauth refresh_token {base}/token refresh_token={{{{refresh}}}} client_id=session-client client_secret={{{{secret:session_refresh_secret}}}} scope=read
+# @assert status == 200
+GET {base}/protected
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_SESSION_REFRESH_SECRET", secret)];
+    let leaks = [
+        initial_refresh,
+        secret,
+        "session-access-one-a1",
+        "session-refresh-one-b1",
+        "session-access-two-c2",
+        "session-refresh-two-d2",
+    ];
+    for run in 0..2 {
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "refresh.http", "--session", "oauth", "--json"],
+            &envs,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "run {run} stderr: {}",
+            stderr(&out)
+        );
+        assert_no_leaks(&out, &leaks, &format!("session oauth refresh run {run}"));
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    let initial_form = form_pairs(&requests[0].body);
+    assert_eq!(initial_form.get("grant_type").map(String::as_str), Some("refresh_token"));
+    assert_eq!(
+        initial_form.get("refresh_token").map(String::as_str),
+        Some(initial_refresh)
+    );
+    assert_eq!(
+        requests[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer session-access-one-a1")
+    );
+    assert_eq!(requests[2].target, "/token");
+    let refresh_form = form_pairs(&requests[2].body);
+    assert_eq!(refresh_form.get("grant_type").map(String::as_str), Some("refresh_token"));
+    assert_eq!(
+        refresh_form.get("refresh_token").map(String::as_str),
+        Some("session-refresh-one-b1")
+    );
+    assert_eq!(
+        refresh_form.get("client_id").map(String::as_str),
+        Some("session-client")
+    );
+    assert_eq!(
+        refresh_form.get("client_secret").map(String::as_str),
+        Some(secret)
+    );
+    assert_eq!(refresh_form.get("scope").map(String::as_str), Some("read"));
+    assert_eq!(
+        requests[3].headers.get("authorization").map(String::as_str),
+        Some("Bearer session-access-two-c2")
+    );
+
+    let state = fs::read_to_string(dir.path().join(".suzi/sessions/oauth/state.json")).unwrap();
+    assert!(state.contains("session-access-two-c2"), "{state}");
+    assert!(state.contains("session-refresh-two-d2"), "{state}");
+    assert!(!state.contains("session-refresh-one-b1"), "{state}");
+}
+
+#[test]
+fn session_corrupt_invalid_and_symlinked_names_are_config_errors_before_requests() {
+    let dir = TestDir::new("session-errors");
+    let server = TestServer::start();
+    dir.write(
+        "ok.http",
+        &format!("# @name ok\nGET {}/me\n", server.base()),
+    );
+    dir.write(".suzi/sessions/corrupt/state.json", "{ not valid json");
+    dir.write("outside/state.json", r#"{"oauth":{},"cookies":[]}"#);
+    fs::create_dir_all(dir.path().join(".suzi/sessions")).unwrap();
+    symlink(
+        dir.path().join("outside"),
+        dir.path().join(".suzi/sessions/link"),
+    )
+    .unwrap();
+
+    for (args, needle) in [
+        (vec!["run", "ok.http", "--session", "corrupt"], "corrupt"),
+        (vec!["run", "ok.http", "--session", "link"], "symlink"),
+        (vec!["run", "ok.http", "--session", "bad/name"], "invalid session name"),
+    ] {
+        let out = suzi(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} stdout: {} stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("error:"), "{args:?} stderr: {err}");
+        assert!(err.contains(needle), "{args:?} stderr: {err}");
+    }
+    assert_eq!(server.request_count(), 0);
+
+    dir.write("suzi.toml", "[defaults]\nsession = \"bad name\"\n");
+    let out = suzi(dir.path(), &["run", "ok.http"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("invalid session name"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn session_config_default_and_cli_override_select_session() {
+    let dir = TestDir::new("session-config");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write("suzi.toml", "[defaults]\nsession = \"cfg\"\n");
+    dir.write(
+        "login.http",
+        &format!("POST {base}/session-login\nContent-Type: application/json\n\n{{}}\n"),
+    );
+    dir.write(
+        "me.http",
+        &format!("# @name me\n# @assert status == 200\nGET {base}/session-me\n"),
+    );
+
+    let out = suzi(dir.path(), &["run", "login.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(dir.path().join(".suzi/sessions/cfg/state.json").is_file());
+
+    let out = suzi(dir.path(), &["run", "me.http", "--session", "cli", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["results"][0]["status"], 401);
+    assert!(dir.path().join(".suzi/sessions/cli/state.json").is_file());
+
+    let out = suzi(dir.path(), &["run", "me.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let out = suzi(dir.path(), &["run", "me.http", "--session", "cfg", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn session_list_and_rm_are_names_only_sorted_and_idempotent() {
+    let dir = TestDir::new("session-list-rm");
+    let marker = "session-content-marker-77aa";
+    dir.write(
+        ".suzi/sessions/beta/state.json",
+        &format!(r#"{{"oauth":{{}},"cookies":[],"marker":"{marker}"}}"#),
+    );
+    dir.write(".suzi/sessions/alpha/state.json", r#"{"oauth":{},"cookies":[]}"#);
+
+    let out = suzi(dir.path(), &["session", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "alpha\nbeta\n");
+    assert!(!stdout(&out).contains(marker));
+
+    let out = suzi(dir.path(), &["session", "rm", "alpha"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "alpha");
+    assert!(!stdout(&out).contains(marker));
+    assert!(!dir.path().join(".suzi/sessions/alpha").exists());
+
+    let out = suzi(dir.path(), &["session", "rm", "missing"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "missing");
+
+    let out = suzi(dir.path(), &["session", "rm", "../escape"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+    assert!(stderr(&out).contains("invalid session name"), "{}", stderr(&out));
+
+    let out = suzi(dir.path(), &["session", "rm", "beta"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "beta");
+    assert!(!stdout(&out).contains(marker));
+    let out = suzi(dir.path(), &["session", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+
+    let empty = TestDir::new("session-list-empty");
+    let out = suzi(empty.path(), &["session", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+}
+
+#[test]
+fn session_dry_run_and_replay_do_not_read_or_write_session_state() {
+    let dir = TestDir::new("session-dry-replay");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "ping.http",
+        &format!("# @name ping\n# @assert status == 200\nGET {base}/me\n"),
+    );
+    let corrupt_path = dir.write(".suzi/sessions/ghost/state.json", "not-json");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ping.http", "--dry-run", "--session", "ghost"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+    assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "not-json");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ping.http", "--dry-run", "--session", "fresh"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!dir.path().join(".suzi/sessions/fresh").exists());
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ping.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let before = server.request_count();
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ping.http", "--replay", "fixtures", "--session", "ghost", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), before);
+    assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "not-json");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "ping.http", "--replay", "fixtures", "--session", "fresh2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!dir.path().join(".suzi/sessions/fresh2").exists());
+}

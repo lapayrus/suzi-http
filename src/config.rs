@@ -12,6 +12,7 @@ pub const CONFIG_FILE: &str = "suzi.toml";
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSettings {
     pub timeout_secs: Option<u64>,
+    pub session: Option<String>,
     pub env_file: Option<PathBuf>,
     pub cacert: Option<PathBuf>,
     pub client_cert: Option<PathBuf>,
@@ -32,6 +33,7 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
     timeout_secs: Option<u64>,
+    session: Option<String>,
     env_file: Option<String>,
     cacert: Option<String>,
     client_cert: Option<String>,
@@ -96,6 +98,14 @@ pub fn load(
             "config `{display}`: [defaults] timeout_secs must be greater than 0 seconds"
         ));
     }
+    if let Some(session) = raw.defaults.session.as_deref() {
+        if !crate::session::is_valid_name(session) {
+            return Err(format!(
+                "config `{display}`: {}",
+                crate::session::invalid_name_message(session)
+            ));
+        }
+    }
 
     let mut environments = BTreeMap::new();
     for (name, env) in raw.environments {
@@ -119,6 +129,7 @@ pub fn load(
     let base_dir = config_path.parent().unwrap_or(root);
     let mut settings = ConfigSettings {
         timeout_secs: raw.defaults.timeout_secs,
+        session: raw.defaults.session,
         env_file: raw
             .defaults
             .env_file

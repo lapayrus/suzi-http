@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -163,6 +163,8 @@ pub struct RunOptions {
     pub no_browser: bool,
     /// Seconds to wait for the browser OAuth callback.
     pub oauth_login_timeout_secs: u64,
+    /// Explicit session name from `--session`; precedes `[defaults] session`.
+    pub session_override: Option<String>,
 }
 
 impl RunOptions {
@@ -187,6 +189,7 @@ impl RunOptions {
             request_names: Vec::new(),
             no_browser: false,
             oauth_login_timeout_secs: DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS,
+            session_override: None,
         }
     }
 }
@@ -333,6 +336,15 @@ pub fn run_file_groups(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    let session_name = options.session_override.clone().or(config.session.clone());
+    if let Some(name) = session_name.as_deref() {
+        if !crate::session::is_valid_name(name) {
+            return Err(RunFailure::Config(
+                crate::session::invalid_name_message(name),
+            ));
+        }
+    }
+    let live_session = !options.dry_run && options.replay.is_none();
     let client_identity_paths = resolve_client_identity_paths(options, &config)?;
     if options.record.is_some() && options.replay.is_some() {
         return Err(RunFailure::Config(
@@ -425,7 +437,18 @@ pub fn run_file_groups(
 
     let store = secrets::load_store(&options.root).map_err(RunFailure::Config)?;
     let replay_dir = options.replay.as_deref();
-    let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+    let loaded_session = match (&session_name, live_session) {
+        (Some(name), true) => Some(
+            crate::session::load(&options.root, name).map_err(RunFailure::Config)?,
+        ),
+        _ => None,
+    };
+    let cookie_jar = Arc::new(match &loaded_session {
+        Some(state) => {
+            crate::session::SessionCookieJar::from_cookies(state.cookies.clone())
+        }
+        None => crate::session::SessionCookieJar::new(),
+    });
     let mut clients: Option<BTreeMap<u8, reqwest::blocking::Client>> =
         if options.dry_run || replay_dir.is_some() {
             if options.dry_run && client_identity.is_some() {
@@ -455,7 +478,49 @@ pub fn run_file_groups(
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
     let mut known_values: BTreeSet<String> = BTreeSet::new();
-    let mut token_cache: BTreeMap<(String, String), CachedOAuthToken> = BTreeMap::new();
+    let mut token_cache: BTreeMap<String, CachedOAuthToken> = BTreeMap::new();
+    if let Some(state) = &loaded_session {
+        cookie_jar.add_known_values(&mut known_values);
+        for (key, entry) in &state.oauth {
+            if !entry.access_token.is_empty() {
+                known_values.insert(entry.access_token.clone());
+            }
+            if let Some(refresh_token) = &entry.refresh_token {
+                if !refresh_token.is_empty() {
+                    known_values.insert(refresh_token.clone());
+                }
+            }
+            let grant = cached_grant_from_session(&entry.grant);
+            match &grant {
+                CachedOAuthGrant::ClientCredentials { client_secret, .. } => {
+                    if !client_secret.is_empty() {
+                        known_values.insert(client_secret.clone());
+                    }
+                }
+                CachedOAuthGrant::Refreshable {
+                    client_secret: Some(client_secret),
+                    ..
+                } => {
+                    if !client_secret.is_empty() {
+                        known_values.insert(client_secret.clone());
+                    }
+                }
+                CachedOAuthGrant::Refreshable {
+                    client_secret: None, ..
+                } => {}
+            }
+            token_cache.insert(
+                key.clone(),
+                CachedOAuthToken {
+                    access_token: entry.access_token.clone(),
+                    expires_at: entry.expires_at,
+                    refresh_token: entry.refresh_token.clone(),
+                    token_url: entry.token_url.clone(),
+                    grant,
+                },
+            );
+        }
+    }
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
@@ -551,6 +616,7 @@ pub fn run_file_groups(
                             target_client,
                             oauth_client,
                             oauth,
+                            &cookie_jar,
                             &mut token_cache,
                             &mut captures,
                             &mut known_values,
@@ -595,6 +661,28 @@ pub fn run_file_groups(
         }
     }
 
+    if let (Some(name), true) = (&session_name, live_session) {
+        let oauth = token_cache
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    key.clone(),
+                    crate::session::SessionOAuthEntry {
+                        access_token: entry.access_token.clone(),
+                        expires_at: entry.expires_at,
+                        refresh_token: entry.refresh_token.clone(),
+                        token_url: entry.token_url.clone(),
+                        grant: session_grant_from_cached(&entry.grant),
+                    },
+                )
+            })
+            .collect();
+        let state = crate::session::SessionState {
+            oauth,
+            cookies: cookie_jar.snapshot(),
+        };
+        crate::session::save(&options.root, name, &state).map_err(RunFailure::Config)?;
+    }
     if let (Some(dir), false) = (&options.record, options.dry_run) {
         write_fixtures(dir, &fixtures)?;
     }
@@ -943,7 +1031,7 @@ fn build_client(
     cacerts: &[reqwest::Certificate],
     identity: Option<&ClientIdentity>,
     redirect_limit: u8,
-    cookie_jar: &Arc<reqwest::cookie::Jar>,
+    cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<reqwest::blocking::Client, RunFailure> {
     let policy = if redirect_limit == 0 {
         reqwest::redirect::Policy::none()
@@ -1331,13 +1419,13 @@ fn resolve_request(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OAuthSession {
-    cache_key: (String, String),
+    cache_key: String,
 }
 
 #[derive(Debug, Clone)]
 struct CachedOAuthToken {
     access_token: String,
-    expires_at: Option<Instant>,
+    expires_at: Option<u64>,
     refresh_token: Option<String>,
     token_url: String,
     grant: CachedOAuthGrant,
@@ -1357,9 +1445,79 @@ enum CachedOAuthGrant {
     },
 }
 
+fn cached_grant_from_session(
+    grant: &crate::session::SessionOAuthGrant,
+) -> CachedOAuthGrant {
+    match grant {
+        crate::session::SessionOAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => CachedOAuthGrant::ClientCredentials {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        },
+        crate::session::SessionOAuthGrant::Refreshable {
+            client_id,
+            client_secret,
+            scope,
+        } => CachedOAuthGrant::Refreshable {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        },
+    }
+}
+
+fn session_grant_from_cached(
+    grant: &CachedOAuthGrant,
+) -> crate::session::SessionOAuthGrant {
+    match grant {
+        CachedOAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => crate::session::SessionOAuthGrant::ClientCredentials {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        },
+        CachedOAuthGrant::Refreshable {
+            client_id,
+            client_secret,
+            scope,
+        } => crate::session::SessionOAuthGrant::Refreshable {
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+            scope: scope.clone(),
+        },
+    }
+}
+
+fn oauth_cache_key(token_url: &str, form_body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token_url.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(form_body.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn unix_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl CachedOAuthToken {
     fn is_expired(&self) -> bool {
-        self.expires_at.is_some_and(|expires_at| Instant::now() >= expires_at)
+        self.expires_at
+            .is_some_and(|expires_at| unix_millis_now() >= expires_at)
     }
 
     fn can_refresh(&self) -> bool {
@@ -1379,7 +1537,7 @@ fn apply_oauth(
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
@@ -1440,11 +1598,11 @@ fn acquire_browser_oauth_token(
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
-) -> Result<(String, (String, String)), String> {
+) -> Result<(String, String), String> {
     let authorize_url_raw = vars.resolve(authorize_url, known_values)?;
     let client_id = vars.resolve(client_id, known_values)?;
     let client_secret = resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
@@ -1864,10 +2022,10 @@ fn apply_refreshed_oauth_token(entry: &mut CachedOAuthToken, response: OAuthToke
 }
 
 fn refresh_cached_oauth_token(
-    key: &(String, String),
+    key: &str,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
 ) -> Result<String, String> {
     let (token_url, grant, refresh_token) = {
@@ -1900,11 +2058,11 @@ fn acquire_cached_oauth_token(
     grant: &OAuthGrant,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
-    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
-) -> Result<(String, (String, String)), String> {
+) -> Result<(String, String), String> {
     let form = oauth_form_body(grant);
-    let key = (token_url.to_string(), form);
+    let key = oauth_cache_key(token_url, &form);
     if let Some(entry) = token_cache.get(&key) {
         if !entry.is_expired() {
             return Ok((entry.access_token.clone(), key));
@@ -1926,7 +2084,7 @@ fn acquire_cached_oauth_token(
         OAuthGrant::RefreshToken { refresh_token, .. } => Some(refresh_token.clone()),
         _ => None,
     };
-    let acquired = acquire_oauth_token(&key.0, &key.1, client, timeout)?;
+    let acquired = acquire_oauth_token(token_url, &form, client, timeout)?;
     register_oauth_token_values(&acquired, known_values);
     let access_token = acquired.access_token.clone();
     let refresh_token = acquired.refresh_token.or(initial_refresh_token);
@@ -2115,20 +2273,22 @@ fn oauth_form_body(grant: &OAuthGrant) -> String {
 struct OAuthTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
-    expires_at: Option<Instant>,
+    expires_at: Option<u64>,
 }
 
-fn oauth_expires_at(value: &Value) -> Option<Instant> {
+fn oauth_expires_at(value: &Value) -> Option<u64> {
     let seconds = value.get("expires_in")?.as_f64()?;
     if !seconds.is_finite() {
         return None;
     }
     let remaining = seconds - 30.0;
+    let now = unix_millis_now();
     if remaining <= 0.0 {
-        return Some(Instant::now());
+        return Some(now);
     }
     const MAX_AGE_SECS: f64 = 100.0 * 365.0 * 24.0 * 60.0 * 60.0;
-    Some(Instant::now() + Duration::from_secs_f64(remaining.min(MAX_AGE_SECS)))
+    let millis = (remaining.min(MAX_AGE_SECS) * 1000.0) as u64;
+    Some(now.saturating_add(millis))
 }
 
 fn acquire_oauth_token(
@@ -2383,7 +2543,8 @@ fn run_live_resolved(
     client: &reqwest::blocking::Client,
     oauth_client: &reqwest::blocking::Client,
     oauth: Option<OAuthSession>,
-    token_cache: &mut BTreeMap<(String, String), CachedOAuthToken>,
+    cookie_jar: &crate::session::SessionCookieJar,
+    token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
     root: &Path,
@@ -2410,6 +2571,7 @@ fn run_live_resolved(
         let pass_start = Instant::now();
         let sent = send_target_request(request, &resolved, client, request_timeout);
         elapsed += pass_start.elapsed();
+        cookie_jar.add_known_values(known_values);
 
         let response = match sent {
             Ok(response) => response,
