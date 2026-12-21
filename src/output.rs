@@ -1,12 +1,47 @@
 use serde_json::{Value, json};
 
 use crate::redact::Redactor;
-use crate::run::{ListedRequest, RequestResult, RunOutput};
+use crate::run::{ListedRequest, RequestResult, ResponseResult, RunOutput};
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
 
+/// Maximum response body bytes shown in JSON and verbose human output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyLimit {
+    Bytes(usize),
+    Full,
+}
+
+impl Default for BodyLimit {
+    fn default() -> Self {
+        Self::Bytes(BODY_LIMIT_BYTES)
+    }
+}
+
+impl BodyLimit {
+    /// Parse a non-negative decimal byte count or `full`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        if value == "full" {
+            return Ok(Self::Full);
+        }
+        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(bytes) = value.parse::<usize>() {
+                return Ok(Self::Bytes(bytes));
+            }
+        }
+        Err(format!(
+            "invalid body limit: `{value}` (expected a non-negative integer or `full`)"
+        ))
+    }
+}
+
 /// Render human-readable output. Ends with a newline.
 pub fn render_human(output: &RunOutput) -> String {
+    render_human_verbose(output, false)
+}
+
+/// Render human-readable output, optionally with indented response details.
+pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
     let redactor = Redactor::new(output.known_values.iter().cloned());
     let mut lines: Vec<String> = Vec::new();
     for result in &output.results {
@@ -31,6 +66,11 @@ pub fn render_human(output: &RunOutput) -> String {
             }
         } else {
             push_result_lines(&mut lines, result, &redactor);
+            if verbose && !output.dry_run {
+                if let Some(response) = &result.response {
+                    push_verbose_response_lines(&mut lines, response, &redactor, output.body_limit);
+                }
+            }
         }
     }
     lines.push(format!(
@@ -115,6 +155,30 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     }
 }
 
+fn push_verbose_response_lines(
+    lines: &mut Vec<String>,
+    response: &ResponseResult,
+    redactor: &Redactor,
+    limit: BodyLimit,
+) {
+    lines.push(format!("  status: {}", response.status));
+    for (name, value) in &response.headers {
+        lines.push(format!(
+            "  {}: {}",
+            name.to_ascii_lowercase(),
+            redactor.redact(value)
+        ));
+    }
+    let redacted_body = redactor.redact(&response.body);
+    let (body, _) = truncate_body_with_limit(&redacted_body, limit);
+    if !body.is_empty() {
+        lines.push(String::new());
+        for body_line in body.split('\n') {
+            lines.push(format!("  {body_line}"));
+        }
+    }
+}
+
 /// Build the JSON document value with all known values redacted and bodies truncated.
 pub fn to_json_value(output: &RunOutput) -> Value {
     let redactor = Redactor::new(output.known_values.iter().cloned());
@@ -173,7 +237,8 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                     )
                 } else {
                     let redacted_body = redactor.redact(&response.body);
-                    let (body, truncated) = truncate_body(&redacted_body);
+                    let (body, truncated) =
+                        truncate_body_with_limit(&redacted_body, output.body_limit);
                     (body, truncated, None)
                 };
                 let mut response_obj = serde_json::Map::new();
@@ -276,10 +341,19 @@ fn xml_escape(text: &str) -> String {
 
 /// Truncate to at most `BODY_LIMIT_BYTES` at a UTF-8 char boundary.
 pub fn truncate_body(body: &str) -> (String, bool) {
-    if body.len() <= BODY_LIMIT_BYTES {
+    truncate_body_with_limit(body, BodyLimit::default())
+}
+
+/// Truncate according to `limit` at a UTF-8 char boundary.
+pub fn truncate_body_with_limit(body: &str, limit: BodyLimit) -> (String, bool) {
+    let max = match limit {
+        BodyLimit::Full => return (body.to_string(), false),
+        BodyLimit::Bytes(max) => max,
+    };
+    if body.len() <= max {
         return (body.to_string(), false);
     }
-    let mut end = BODY_LIMIT_BYTES;
+    let mut end = max;
     while end > 0 && !body.is_char_boundary(end) {
         end -= 1;
     }
@@ -346,6 +420,7 @@ mod tests {
             summary: Summary { total: 2, passed: 1, failed: 1 },
             known_values: BTreeSet::new(),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let human = render_human(&output);
         assert_eq!(
@@ -369,6 +444,7 @@ mod tests {
             summary: Summary { total: 2, passed: 0, failed: 2 },
             known_values: BTreeSet::new(),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let human = render_human(&output);
         assert!(human.starts_with("FAIL  ping  request failed: connection refused  5ms\n"));
@@ -396,6 +472,7 @@ mod tests {
             summary: Summary { total: 2, passed: 1, failed: 1 },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: true,
+            body_limit: BodyLimit::default(),
         };
         let human = render_human(&output);
         let expected = "\
@@ -423,6 +500,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 0, failed: 1 },
             known_values: BTreeSet::new(),
             dry_run: true,
+            body_limit: BodyLimit::default(),
         };
         let value = to_json_value(&output);
         assert_eq!(
@@ -470,6 +548,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 0, failed: 1 },
             known_values: BTreeSet::new(),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let value = to_json_value(&output);
         assert_eq!(
@@ -514,6 +593,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 0, failed: 1 },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let json_text = render_json(&output);
         assert!(!json_text.contains("s3cr3t"));
@@ -551,6 +631,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 1, failed: 0 },
             known_values: BTreeSet::from(["s3cr3t".to_string()]),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let value = to_json_value(&output);
         let body = value["results"][0]["response"]["body"].as_str().unwrap();
@@ -565,6 +646,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 1, failed: 0 },
             known_values: BTreeSet::new(),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let value = to_json_value(&output);
         assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 4096);
@@ -598,6 +680,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 2, passed: 1, failed: 1 },
             known_values: BTreeSet::new(),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let xml = render_junit(&output);
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
@@ -635,6 +718,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 0, failed: 1 },
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let xml = render_junit(&output);
         assert!(!xml.contains("s3cr3t"), "{xml}");
@@ -667,6 +751,7 @@ Summary: 1 passed, 1 failed, 2 total
             summary: Summary { total: 1, passed: 0, failed: 1 },
             known_values: BTreeSet::new(),
             dry_run: false,
+            body_limit: BodyLimit::default(),
         };
         let xml = render_junit(&output);
         for bad in ['\u{0}', '\u{b}', '\u{c}', '\u{1}', '\u{1f}', '\u{fffe}', '\u{ffff}'] {
@@ -678,5 +763,156 @@ Summary: 1 passed, 1 failed, 2 total
             "{xml}"
         );
         assert!(xml.contains("(actual: \u{fffd}bad\u{fffd}\u{fffd})"), "{xml}");
+    }
+
+    #[test]
+    fn body_limit_truncation_boundaries_zero_and_full() {
+        assert_eq!(
+            truncate_body_with_limit("", BodyLimit::Bytes(0)),
+            (String::new(), false)
+        );
+        assert_eq!(
+            truncate_body_with_limit("abc", BodyLimit::Bytes(0)),
+            (String::new(), true)
+        );
+        assert_eq!(
+            truncate_body_with_limit("ab", BodyLimit::Bytes(2)),
+            ("ab".to_string(), false)
+        );
+        assert_eq!(
+            truncate_body_with_limit("abc", BodyLimit::Bytes(2)),
+            ("ab".to_string(), true)
+        );
+        assert_eq!(
+            truncate_body_with_limit("aéé", BodyLimit::Bytes(3)),
+            ("aé".to_string(), true)
+        );
+        assert_eq!(
+            truncate_body_with_limit("aéé", BodyLimit::Bytes(4)),
+            ("aé".to_string(), true)
+        );
+        assert_eq!(
+            truncate_body_with_limit("abc", BodyLimit::Full),
+            ("abc".to_string(), false)
+        );
+        assert_eq!(BodyLimit::parse("0"), Ok(BodyLimit::Bytes(0)));
+        assert_eq!(BodyLimit::parse("full"), Ok(BodyLimit::Full));
+        assert!(BodyLimit::parse("-1").is_err());
+        assert!(BodyLimit::parse("1.5").is_err());
+        assert!(BodyLimit::parse("").is_err());
+        assert!(BodyLimit::parse("FULL").is_err());
+    }
+
+    #[test]
+    fn json_body_limit_zero_custom_and_full() {
+        let make = |body: &str, body_limit: BodyLimit| {
+            let mut result = base_result();
+            result.response = Some(response(body));
+            RunOutput {
+                results: vec![result],
+                summary: Summary { total: 1, passed: 1, failed: 0 },
+                known_values: BTreeSet::new(),
+                dry_run: false,
+                body_limit,
+            }
+        };
+
+        let value = to_json_value(&make("abc", BodyLimit::Bytes(0)));
+        assert_eq!(value["results"][0]["response"]["body"], "");
+        assert_eq!(value["results"][0]["response"]["truncated"], true);
+        let value = to_json_value(&make("", BodyLimit::Bytes(0)));
+        assert_eq!(value["results"][0]["response"]["body"], "");
+        assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+        let value = to_json_value(&make("abcdef", BodyLimit::Bytes(4)));
+        assert_eq!(value["results"][0]["response"]["body"], "abcd");
+        assert_eq!(value["results"][0]["response"]["truncated"], true);
+        let value = to_json_value(&make("abcd", BodyLimit::Bytes(4)));
+        assert_eq!(value["results"][0]["response"]["body"], "abcd");
+        assert_eq!(value["results"][0]["response"]["truncated"], false);
+
+        let big = "x".repeat(5000);
+        let value = to_json_value(&make(&big, BodyLimit::Full));
+        assert_eq!(value["results"][0]["response"]["body"].as_str().unwrap().len(), 5000);
+        assert_eq!(value["results"][0]["response"]["truncated"], false);
+    }
+
+    #[test]
+    fn verbose_human_prints_redacted_status_headers_and_body() {
+        let mut result = base_result();
+        result.status = Some(500);
+        result.assertions.push(AssertionResult {
+            expr: "status == 200".into(),
+            passed: false,
+            actual: "500".into(),
+        });
+        result.response = Some(ResponseResult {
+            status: 500,
+            headers: BTreeMap::from([
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Auth".into(), "s3cr3t cap123".into()),
+            ]),
+            body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
+            download: None,
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 0, failed: 1 },
+            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            dry_run: false,
+            body_limit: BodyLimit::Full,
+        };
+        let human = render_human_verbose(&output, true);
+        let expected = [
+            "FAIL  ping  500  5ms\n",
+            "  status == 200 (actual: 500)\n",
+            "  status: 500\n",
+            "  content-type: application/json\n",
+            "  x-auth: *** ***\n",
+            "\n",
+            "  {\"a\":\"***\",\"b\":\"***\"}\n",
+            "Summary: 0 passed, 1 failed, 1 total\n",
+        ]
+        .concat();
+        assert_eq!(human, expected);
+        assert!(!human.contains("s3cr3t"));
+        assert!(!human.contains("cap123"));
+        assert_eq!(render_human_verbose(&output, false), render_human(&output));
+    }
+
+    #[test]
+    fn verbose_human_applies_body_limit_and_dry_run_ignores_verbose() {
+        let mut result = base_result();
+        result.response = Some(response("abcdef"));
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary { total: 1, passed: 1, failed: 0 },
+            known_values: BTreeSet::new(),
+            dry_run: false,
+            body_limit: BodyLimit::Bytes(3),
+        };
+        let human = render_human_verbose(&output, true);
+        assert!(human.contains("  status: 200\n"));
+        assert!(human.contains("  content-type: application/json\n"));
+        assert!(human.contains("\n  abc\n"));
+        assert!(!human.contains("abcdef"));
+
+        let mut dry = base_result();
+        dry.status = None;
+        dry.dry_run_request = Some(DryRunRequest {
+            headers: vec![("X-Test".into(), "value".into())],
+            body: None,
+        });
+        let dry_output = RunOutput {
+            results: vec![dry],
+            summary: Summary { total: 1, passed: 1, failed: 0 },
+            known_values: BTreeSet::new(),
+            dry_run: true,
+            body_limit: BodyLimit::default(),
+        };
+        assert_eq!(
+            render_human_verbose(&dry_output, true),
+            render_human(&dry_output)
+        );
     }
 }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::output::BodyLimit;
 use crate::parser::{AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, FormPart, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile};
 use crate::redact::{collect_response_credentials, Redactor};
 use crate::secrets;
@@ -101,6 +102,8 @@ pub struct RunOutput {
     /// Resolved secret values and captured values known to this run, for redaction.
     pub known_values: BTreeSet<String>,
     pub dry_run: bool,
+    /// Resolved response body limit (CLI override > config > default).
+    pub body_limit: BodyLimit,
 }
 
 #[derive(Debug)]
@@ -147,6 +150,8 @@ pub struct RunOptions {
     pub env: Option<String>,
     /// CLI timeout override; precedes config and `timeout_secs`.
     pub timeout_override: Option<u64>,
+    /// CLI body-limit override; precedes config and the 4096-byte default.
+    pub body_limit_override: Option<BodyLimit>,
     /// CLI env-file override; precedes config and `env_file`.
     pub env_file_override: Option<PathBuf>,
     /// CLI cacert override; precedes config and `cacert`.
@@ -181,6 +186,7 @@ impl RunOptions {
             config: None,
             env: None,
             timeout_override: None,
+            body_limit_override: None,
             env_file_override: None,
             cacert_override: None,
             client_cert_override: None,
@@ -327,6 +333,10 @@ pub fn run_file_groups(
         options.env.as_deref(),
     )
     .map_err(RunFailure::Config)?;
+    let body_limit = options
+        .body_limit_override
+        .or(config.body_limit)
+        .unwrap_or_default();
     let timeout_secs = options
         .timeout_override
         .or(config.timeout_secs)
@@ -700,6 +710,7 @@ pub fn run_file_groups(
         summary,
         known_values,
         dry_run: options.dry_run,
+        body_limit,
     })
 }
 

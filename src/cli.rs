@@ -2,6 +2,7 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use clap::{Parser, Subcommand};
 
+use crate::output::BodyLimit;
 use crate::run::{self, RunOptions};
 use crate::secrets;
 use crate::session;
@@ -30,6 +31,12 @@ pub enum Command {
         /// Stop after the first failed request
         #[arg(long)]
         fail_fast: bool,
+        /// Print indented response status, headers, and body (human output; ignored with --json)
+        #[arg(long)]
+        verbose: bool,
+        /// Maximum response body bytes: non-negative integer or `full` (default: 4096)
+        #[arg(long, value_name = "BYTES|full", value_parser = parse_body_limit)]
+        body_limit: Option<BodyLimit>,
         /// HTTP timeout in seconds (default: 30)
         #[arg(long, value_parser = parse_timeout)]
         timeout: Option<u64>,
@@ -151,6 +158,10 @@ fn parse_oauth_login_timeout(value: &str) -> Result<u64, String> {
     Ok(secs)
 }
 
+fn parse_body_limit(value: &str) -> Result<BodyLimit, String> {
+    BodyLimit::parse(value)
+}
+
 fn parse_timeout(value: &str) -> Result<u64, String> {
     let secs: u64 = value
         .parse()
@@ -179,6 +190,8 @@ pub fn execute(cli: Cli) -> i32 {
             dry_run,
             json,
             fail_fast,
+            verbose,
+            body_limit,
             timeout,
             cacert,
             client_cert,
@@ -199,6 +212,8 @@ pub fn execute(cli: Cli) -> i32 {
             dry_run,
             json,
             fail_fast,
+            verbose,
+            body_limit,
             timeout,
             cacert,
             client_cert,
@@ -249,6 +264,8 @@ fn run_command(
     dry_run: bool,
     json: bool,
     fail_fast: bool,
+    verbose: bool,
+    body_limit: Option<BodyLimit>,
     timeout: Option<u64>,
     cacert: Option<std::path::PathBuf>,
     client_cert: Option<std::path::PathBuf>,
@@ -273,6 +290,7 @@ fn run_command(
     options.dry_run = dry_run;
     options.fail_fast = fail_fast;
     options.timeout_override = timeout;
+    options.body_limit_override = body_limit;
     options.cacert_override = cacert;
     options.client_cert_override = client_cert;
     options.client_key_override = client_key;
@@ -302,7 +320,7 @@ fn run_command(
             if json {
                 println!("{}", crate::output::render_json(&output));
             } else {
-                print!("{}", crate::output::render_human(&output));
+                print!("{}", crate::output::render_human_verbose(&output, verbose));
             }
             if output.summary.failed > 0 { 1 } else { 0 }
         }
@@ -523,6 +541,12 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "run", "--timeout", "abc"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--body-limit", "abc"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--body-limit=-1"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--body-limit", "1.5"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "0"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let err =
@@ -540,6 +564,8 @@ mod tests {
                 dry_run,
                 json,
                 fail_fast,
+                verbose,
+                body_limit,
                 timeout,
                 cacert,
                 client_cert,
@@ -560,6 +586,8 @@ mod tests {
                 assert!(!dry_run);
                 assert!(!json);
                 assert!(!fail_fast);
+                assert!(!verbose);
+                assert_eq!(body_limit, None);
                 assert_eq!(timeout, None);
                 assert_eq!(cacert, None);
                 assert_eq!(client_cert, None);
@@ -579,7 +607,8 @@ mod tests {
             _ => panic!("expected run"),
         }
         let cli = Cli::try_parse_from([
-            "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
+            "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--verbose",
+            "--body-limit", "full", "--timeout", "5",
             "--cacert", "ca.pem", "--client-cert", "client.pem", "--client-key", "key.pem",
             "--junit", "report.xml", "--env-file", "vars.env",
             "--record", "fixtures", "--config", "suzi.toml", "--env", "dev",
@@ -593,6 +622,8 @@ mod tests {
                 dry_run,
                 json,
                 fail_fast,
+                verbose,
+                body_limit,
                 timeout,
                 cacert,
                 client_cert,
@@ -613,6 +644,8 @@ mod tests {
                 assert!(dry_run);
                 assert!(json);
                 assert!(fail_fast);
+                assert!(verbose);
+                assert_eq!(body_limit, Some(BodyLimit::Full));
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
                 assert_eq!(client_cert, Some(std::path::PathBuf::from("client.pem")));
@@ -652,6 +685,8 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--record <DIR>"));
+        assert!(help.to_string().contains("--verbose"));
+        assert!(help.to_string().contains("--body-limit <BYTES|full>"));
         assert!(help.to_string().contains("--replay <DIR>"));
         assert!(help.to_string().contains("--config <PATH>"));
         assert!(help.to_string().contains("--env <NAME>"));
