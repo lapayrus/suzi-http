@@ -34,6 +34,8 @@ pub struct Directives {
     pub graphql_operation: Option<String>,
     /// Per-request timeout override in seconds (`# @timeout`).
     pub timeout: Option<u64>,
+    /// Per-request redirect limit (`# @redirects`), 0 disables following.
+    pub redirects: Option<u8>,
     /// Retry policy (`# @retry`).
     pub retry: Option<RetryDirective>,
     /// Raw request body file (`# @body-file`), relative to the `.http` file.
@@ -581,6 +583,13 @@ fn parse_directive(
             let timeout = parse_timeout(rest).map_err(|message| (line_no, message))?;
             directives.timeout = Some(timeout);
         }
+        "redirects" => {
+            if directives.redirects.is_some() {
+                return Err((line_no, "duplicate @redirects directive".to_string()));
+            }
+            let redirects = parse_redirects(rest).map_err(|message| (line_no, message))?;
+            directives.redirects = Some(redirects);
+        }
         "retry" => {
             if directives.retry.is_some() {
                 return Err((line_no, "duplicate @retry directive".to_string()));
@@ -738,6 +747,19 @@ fn parse_timeout(rest: &str) -> Result<u64, String> {
         return Err(malformed());
     }
     Ok(secs)
+}
+
+fn parse_redirects(rest: &str) -> Result<u8, String> {
+    let malformed = || format!("malformed @redirects directive: `{rest}`");
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() != 1 || !tokens[0].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let limit: u8 = tokens[0].parse().map_err(|_| malformed())?;
+    if limit > 100 {
+        return Err(malformed());
+    }
+    Ok(limit)
 }
 
 fn parse_retry(rest: &str) -> Result<RetryDirective, String> {
@@ -2110,6 +2132,54 @@ GET https://x/three
             ("# @retry 2 extra\nGET https://x\n", 1, "@retry"),
             ("# @retry 2\n# @retry 3\nGET https://x\n", 2, "duplicate @retry"),
             ("GET https://x\n###\n# @retry 0\nGET https://x\n", 3, "@retry"),
+        ] {
+            let err = parse_str("bad.http", src).unwrap_err();
+            assert_eq!(err.line, line, "{src:?} -> {err}");
+            assert!(err.message.contains(needle), "{src:?} -> {err}");
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("bad.http:{line}: ")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirects_directives_parse() {
+        let src = "\
+# @redirects 0
+GET https://x/zero
+
+###
+# @redirects 1
+GET https://x/one
+
+###
+# @redirects 100
+GET https://x/hundred
+
+###
+GET https://x/default
+";
+        let file = parse_str("redirects.http", src).unwrap();
+        assert_eq!(file.requests[0].directives.redirects, Some(0));
+        assert_eq!(file.requests[1].directives.redirects, Some(1));
+        assert_eq!(file.requests[2].directives.redirects, Some(100));
+        assert_eq!(file.requests[3].directives.redirects, None);
+    }
+
+    #[test]
+    fn invalid_redirects_directives_are_parse_errors() {
+        for (src, line, needle) in [
+            ("# @redirects\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects -1\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects 1.5\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects x\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects 101\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects 999\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects 1 extra\nGET https://x\n", 1, "@redirects"),
+            ("# @redirects 1\n# @redirects 2\nGET https://x\n", 2, "duplicate @redirects"),
+            ("GET https://x\n###\n# @redirects 101\nGET https://x\n", 3, "@redirects"),
         ] {
             let err = parse_str("bad.http", src).unwrap_err();
             assert_eq!(err.line, line, "{src:?} -> {err}");

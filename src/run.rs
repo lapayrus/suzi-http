@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -15,6 +16,7 @@ use crate::secrets;
 use crate::vars::Vars;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_REDIRECTS: u8 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Summary {
@@ -142,6 +144,10 @@ pub struct RunOptions {
     pub env_file_override: Option<PathBuf>,
     /// CLI cacert override; precedes config and `cacert`.
     pub cacert_override: Option<PathBuf>,
+    /// CLI client certificate override; must be paired with `client_key_override`.
+    pub client_cert_override: Option<PathBuf>,
+    /// CLI client private key override; must be paired with `client_cert_override`.
+    pub client_key_override: Option<PathBuf>,
     /// Only run requests matching any of these tags; empty means no tag filter.
     pub tags: Vec<String>,
     /// Only run requests matching any of these names; empty means no name filter.
@@ -164,6 +170,8 @@ impl RunOptions {
             timeout_override: None,
             env_file_override: None,
             cacert_override: None,
+            client_cert_override: None,
+            client_key_override: None,
             tags: Vec::new(),
             request_names: Vec::new(),
         }
@@ -312,6 +320,7 @@ pub fn run_file_groups(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    let client_identity_paths = resolve_client_identity_paths(options, &config)?;
     if options.record.is_some() && options.replay.is_some() {
         return Err(RunFailure::Config(
             "--record and --replay cannot be combined".to_string(),
@@ -351,6 +360,14 @@ pub fn run_file_groups(
         match &cacert_path {
             Some(path) => load_cacerts(path)?,
             None => Vec::new(),
+        }
+    };
+    let client_identity = if options.replay.is_some() {
+        None
+    } else {
+        match client_identity_paths.as_ref() {
+            Some((cert_path, key_path)) => Some(load_client_identity(cert_path, key_path)?),
+            None => None,
         }
     };
     let config_vars = config.env_vars;
@@ -395,11 +412,33 @@ pub fn run_file_groups(
 
     let store = secrets::load_store(&options.root).map_err(RunFailure::Config)?;
     let replay_dir = options.replay.as_deref();
-    let client = if options.dry_run || replay_dir.is_some() {
-        None
-    } else {
-        Some(build_client(timeout_secs, cacerts)?)
-    };
+    let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+    let mut clients: Option<BTreeMap<u8, reqwest::blocking::Client>> =
+        if options.dry_run || replay_dir.is_some() {
+            if options.dry_run && client_identity.is_some() {
+                build_client(
+                    timeout_secs,
+                    &cacerts,
+                    client_identity.as_ref(),
+                    DEFAULT_REDIRECTS,
+                    &cookie_jar,
+                )?;
+            }
+            None
+        } else {
+            let mut map = BTreeMap::new();
+            map.insert(
+                DEFAULT_REDIRECTS,
+                build_client(
+                    timeout_secs,
+                    &cacerts,
+                    client_identity.as_ref(),
+                    DEFAULT_REDIRECTS,
+                    &cookie_jar,
+                )?,
+            );
+            Some(map)
+        };
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
     let mut known_values: BTreeSet<String> = BTreeSet::new();
@@ -443,13 +482,17 @@ pub fn run_file_groups(
                         .with_env_file(&env_file);
                     match resolve_request(request, &file.base_dir, &vars, &mut known_values, BodyMode::Live) {
                         Ok(mut resolved) => {
-                            let client = client.as_ref().expect("client built for non-dry run");
+                            let oauth_client = clients
+                                .as_ref()
+                                .expect("clients built for non-dry run")
+                                .get(&DEFAULT_REDIRECTS)
+                                .expect("default redirect client built");
                             let oauth_result = match request.directives.oauth.as_ref() {
                                 Some(oauth) => apply_oauth(
                                     oauth,
                                     &mut resolved,
                                     &vars,
-                                    client,
+                                    oauth_client,
                                     request.directives.timeout.map(Duration::from_secs),
                                     &mut token_cache,
                                     &mut known_values,
@@ -466,12 +509,28 @@ pub fn run_file_groups(
                 };
                 match prepared {
                     Ok(resolved) => {
-                        let client = client.as_ref().expect("client built for non-dry run");
+                        let redirect_limit =
+                            request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
+                        let all_clients =
+                            clients.as_mut().expect("clients built for non-dry run");
+                        if !all_clients.contains_key(&redirect_limit) {
+                            let client = build_client(
+                                timeout_secs,
+                                &cacerts,
+                                client_identity.as_ref(),
+                                redirect_limit,
+                                &cookie_jar,
+                            )?;
+                            all_clients.insert(redirect_limit, client);
+                        }
+                        let target_client = all_clients
+                            .get(&redirect_limit)
+                            .expect("redirect client built");
                         run_live_resolved(
                             file,
                             request,
                             resolved,
-                            client,
+                            target_client,
                             &mut captures,
                             &mut known_values,
                             &options.root,
@@ -758,20 +817,139 @@ fn load_cacerts(path: &Path) -> Result<Vec<reqwest::Certificate>, RunFailure> {
     Ok(certs)
 }
 
+struct ClientIdentity {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    identity: reqwest::Identity,
+}
+
+fn resolve_client_identity_paths(
+    options: &RunOptions,
+    config: &crate::config::ConfigSettings,
+) -> Result<Option<(PathBuf, PathBuf)>, RunFailure> {
+    if options.client_cert_override.is_some() || options.client_key_override.is_some() {
+        return match (&options.client_cert_override, &options.client_key_override) {
+            (Some(cert), Some(key)) => Ok(Some((cert.clone(), key.clone()))),
+            (Some(cert), None) => Err(RunFailure::Config(format!(
+                "--client-cert and --client-key must be provided together: missing --client-key for `{}`",
+                normalize_display_path(cert)
+            ))),
+            (None, Some(key)) => Err(RunFailure::Config(format!(
+                "--client-cert and --client-key must be provided together: missing --client-cert for `{}`",
+                normalize_display_path(key)
+            ))),
+            (None, None) => unreachable!(),
+        };
+    }
+    match (&config.client_cert, &config.client_key) {
+        (Some(cert), Some(key)) => Ok(Some((cert.clone(), key.clone()))),
+        (Some(cert), None) => Err(RunFailure::Config(format!(
+            "config client_cert and client_key must be set together: missing client_key for `{}`",
+            normalize_display_path(cert)
+        ))),
+        (None, Some(key)) => Err(RunFailure::Config(format!(
+            "config client_cert and client_key must be set together: missing client_cert for `{}`",
+            normalize_display_path(key)
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn load_client_identity(cert_path: &Path, key_path: &Path) -> Result<ClientIdentity, RunFailure> {
+    let cert_display = normalize_display_path(cert_path);
+    let key_display = normalize_display_path(key_path);
+    let cert_pem = fs::read(cert_path).map_err(|e| {
+        RunFailure::Config(format!(
+            "failed to read client certificate `{cert_display}`: {e}"
+        ))
+    })?;
+    if cert_pem.is_empty() {
+        return Err(RunFailure::Config(format!(
+            "invalid client certificate `{cert_display}`: file is empty"
+        )));
+    }
+    let key_pem = fs::read(key_path).map_err(|e| {
+        RunFailure::Config(format!(
+            "failed to read client private key `{key_display}`: {e}"
+        ))
+    })?;
+    if key_pem.is_empty() {
+        return Err(RunFailure::Config(format!(
+            "invalid client private key `{key_display}`: file is empty"
+        )));
+    }
+    let certs = reqwest::Certificate::from_pem_bundle(&cert_pem).map_err(|e| {
+        RunFailure::Config(format!(
+            "invalid client certificate `{cert_display}`: {e}"
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(RunFailure::Config(format!(
+            "invalid client certificate `{cert_display}`: no certificates found"
+        )));
+    }
+    let key_text = String::from_utf8_lossy(&key_pem);
+    if ![
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+    ]
+    .iter()
+    .any(|label| key_text.contains(label))
+    {
+        return Err(RunFailure::Config(format!(
+            "invalid client private key `{key_display}`: no supported private key PEM block found"
+        )));
+    }
+    let mut combined = Vec::with_capacity(cert_pem.len() + key_pem.len() + 1);
+    combined.extend_from_slice(&cert_pem);
+    combined.push(b'\n');
+    combined.extend_from_slice(&key_pem);
+    let identity = reqwest::Identity::from_pem(&combined).map_err(|e| {
+        RunFailure::Config(format!(
+            "invalid client certificate/key identity (`{cert_display}` / `{key_display}`): {e}"
+        ))
+    })?;
+    Ok(ClientIdentity {
+        cert_path: cert_path.to_path_buf(),
+        key_path: key_path.to_path_buf(),
+        identity,
+    })
+}
+
 fn build_client(
     timeout_secs: u64,
-    cacerts: Vec<reqwest::Certificate>,
+    cacerts: &[reqwest::Certificate],
+    identity: Option<&ClientIdentity>,
+    redirect_limit: u8,
+    cookie_jar: &Arc<reqwest::cookie::Jar>,
 ) -> Result<reqwest::blocking::Client, RunFailure> {
+    let policy = if redirect_limit == 0 {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::limited(redirect_limit as usize)
+    };
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .cookie_store(true)
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .cookie_provider(Arc::clone(cookie_jar))
+        .redirect(policy);
     for cert in cacerts {
-        builder = builder.add_root_certificate(cert);
+        builder = builder.add_root_certificate(cert.clone());
     }
-    builder
-        .build()
-        .map_err(|e| RunFailure::Config(format!("failed to build HTTP client: {e}")))
+    if let Some(identity) = identity {
+        builder = builder.identity(identity.identity.clone());
+    }
+    builder.build().map_err(|e| {
+        if let Some(identity) = identity {
+            RunFailure::Config(format!(
+                "invalid client certificate/key identity (`{}` / `{}`): {e}",
+                normalize_display_path(&identity.cert_path),
+                normalize_display_path(&identity.key_path)
+            ))
+        } else {
+            RunFailure::Config(format!("failed to build HTTP client: {e}"))
+        }
+    })
 }
 
 struct ResolvedRequest {

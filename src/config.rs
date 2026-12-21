@@ -14,6 +14,8 @@ pub struct ConfigSettings {
     pub timeout_secs: Option<u64>,
     pub env_file: Option<PathBuf>,
     pub cacert: Option<PathBuf>,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
     pub env_vars: BTreeMap<String, String>,
 }
 
@@ -32,6 +34,8 @@ struct RawDefaults {
     timeout_secs: Option<u64>,
     env_file: Option<String>,
     cacert: Option<String>,
+    client_cert: Option<String>,
+    client_key: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -123,6 +127,16 @@ pub fn load(
         cacert: raw
             .defaults
             .cacert
+            .as_deref()
+            .map(|value| resolve_relative(base_dir, value)),
+        client_cert: raw
+            .defaults
+            .client_cert
+            .as_deref()
+            .map(|value| resolve_relative(base_dir, value)),
+        client_key: raw
+            .defaults
+            .client_key
             .as_deref()
             .map(|value| resolve_relative(base_dir, value)),
         env_vars: BTreeMap::new(),

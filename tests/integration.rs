@@ -170,6 +170,11 @@ fn route(req: &Recorded) -> Response {
             200,
             r#"{"access_token":"oauth-bearer-token-7c3d","token_type":"Bearer"}"#,
         ),
+        "/oauth/token/redirect" => Response {
+            status: 302,
+            headers: vec![("Location".into(), "/oauth/token".into())],
+            body: Vec::new(),
+        },
         "/oauth/token/denied" => json_response(
             400,
             serde_json::json!({
@@ -421,6 +426,18 @@ fn route(req: &Recorded) -> Response {
         _ if path.starts_with("/status/") => {
             let code: u16 = path.trim_start_matches("/status/").parse().unwrap_or(200);
             json_response(code, format!(r#"{{"code":{code}}}"#))
+        }
+        _ if path.starts_with("/redirect/") => {
+            let remaining: u32 = path.trim_start_matches("/redirect/").parse().unwrap_or(0);
+            if remaining == 0 {
+                json_response(200, r#"{"data":[{"id":"u1"}]}"#)
+            } else {
+                Response {
+                    status: 302,
+                    headers: vec![("Location".into(), format!("/redirect/{}", remaining - 1))],
+                    body: Vec::new(),
+                }
+            }
         }
         _ => json_response(200, r#"{"data":[{"id":"u1"}]}"#),
     }
@@ -3255,6 +3272,7 @@ fn clap_usage_errors_exit_2() {
 struct TlsServer {
     addr: SocketAddr,
     ca_pem: String,
+    client_identity: Option<(String, String)>,
     connections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -3284,10 +3302,66 @@ fn generate_tls_config(alpn: Vec<Vec<u8>>) -> (String, Arc<ServerConfig>) {
     (ca_cert.pem(), Arc::new(config))
 }
 
+fn generate_mtls_config(alpn: Vec<Vec<u8>>) -> (String, String, String, Arc<ServerConfig>) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let server_key = KeyPair::generate().unwrap();
+    let server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let server_cert = server_params
+        .signed_by(&server_key, &Issuer::from_params(&ca_params, &ca_key))
+        .unwrap();
+    let client_key = KeyPair::generate().unwrap();
+    let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let client_cert = client_params
+        .signed_by(&client_key, &Issuer::from_params(&ca_params, &ca_key))
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![server_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        )
+        .unwrap();
+    config.alpn_protocols = alpn;
+    (
+        ca_cert.pem(),
+        client_cert.pem(),
+        client_key.serialize_pem(),
+        Arc::new(config),
+    )
+}
+
 impl TlsServer {
     fn start() -> Self {
         let (ca_pem, config) = generate_tls_config(Vec::new());
+        Self::start_with(ca_pem, config, None)
+    }
 
+    fn start_mtls() -> Self {
+        let (ca_pem, client_cert_pem, client_key_pem, config) =
+            generate_mtls_config(Vec::new());
+        Self::start_with(ca_pem, config, Some((client_cert_pem, client_key_pem)))
+    }
+
+    fn start_with(
+        ca_pem: String,
+        config: Arc<ServerConfig>,
+        client_identity: Option<(String, String)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3327,10 +3401,19 @@ impl TlsServer {
         Self {
             addr,
             ca_pem,
+            client_identity,
             connections,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn client_cert_pem(&self) -> &str {
+        &self.client_identity.as_ref().unwrap().0
+    }
+
+    fn client_key_pem(&self) -> &str {
+        &self.client_identity.as_ref().unwrap().1
     }
 
     fn request_count(&self) -> usize {
@@ -9489,4 +9572,572 @@ GET {base}/download-binary\n"
     );
     assert!(!text.contains(token), "{text}");
     assert!(!stderr(&human).contains(token));
+}
+
+#[test]
+fn mtls_client_identity_flags_config_and_oauth() {
+    let dir = TestDir::new("mtls");
+    let tls = TlsServer::start_mtls();
+    dir.write("ca.pem", &tls.ca_pem);
+    dir.write("client.pem", tls.client_cert_pem());
+    dir.write("client.key", tls.client_key_pem());
+    dir.write(
+        "https.http",
+        &format!(
+            "\
+# @name secure
+# @assert status == 200
+# @assert jsonpath $.data[0].id == \"u1\"
+GET https://{}/secure
+",
+            tls.addr
+        ),
+    );
+    let key_body = tls.client_key_pem().lines().nth(1).unwrap().to_string();
+
+    let out = suzi(
+        dir.path(),
+        &["run", "https.http", "--cacert", "ca.pem", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert!(doc["results"][0]["error"].is_string(), "{doc}");
+    assert!(!stdout(&out).contains(&key_body));
+    assert!(!stderr(&out).contains(&key_body));
+    assert!(tls.request_count() >= 1);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "https.http",
+            "--cacert",
+            "ca.pem",
+            "--client-cert",
+            "client.pem",
+            "--client-key",
+            "client.key",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(
+        doc["results"][0]["response"]["body"],
+        r#"{"data":[{"id":"u1"}]}"#
+    );
+    assert!(!stdout(&out).contains(&key_body));
+
+    dir.write("cfg/ca.pem", &tls.ca_pem);
+    dir.write("cfg/client.pem", tls.client_cert_pem());
+    dir.write("cfg/client.key", tls.client_key_pem());
+    dir.write(
+        "cfg/suzi.toml",
+        "[defaults]\ncacert = \"ca.pem\"\nclient_cert = \"client.pem\"\nclient_key = \"client.key\"\n",
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "https.http", "--config", "cfg/suzi.toml", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(json(&out)["results"][0]["status"], 200);
+
+    dir.write(
+        "cfg/bad-pair.toml",
+        "[defaults]\ncacert = \"ca.pem\"\nclient_cert = \"missing-cert.pem\"\nclient_key = \"missing-key.pem\"\n",
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "https.http",
+            "--config",
+            "cfg/bad-pair.toml",
+            "--cacert",
+            "ca.pem",
+            "--client-cert",
+            "client.pem",
+            "--client-key",
+            "client.key",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(json(&out)["results"][0]["status"], 200);
+
+    dir.write(
+        "oauth.http",
+        &format!(
+            "\
+# @oauth client_credentials https://{0}/oauth/token client_id=id client_secret=sec
+# @assert status == 200
+# @assert jsonpath $.data.id == \"u1\"
+GET https://{0}/oauth/protected
+",
+            tls.addr
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "oauth.http",
+            "--cacert",
+            "ca.pem",
+            "--client-cert",
+            "client.pem",
+            "--client-key",
+            "client.key",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(doc["results"][0]["assertions"][1]["passed"], true);
+    assert!(!stdout(&out).contains(&key_body));
+
+    let out = suzi(
+        dir.path(),
+        &["run", "oauth.http", "--cacert", "ca.pem", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert!(doc["results"][0]["error"].is_string(), "{doc}");
+}
+
+#[test]
+fn mtls_client_identity_validation_and_replay_skip_loading() {
+    let dir = TestDir::new("mtls-validation");
+    let server = TestServer::start();
+    let mtls = TlsServer::start_mtls();
+    dir.write("plain.http", &format!("# @assert status == 200\nGET {}/secure\n", server.base()));
+    dir.write("client.pem", mtls.client_cert_pem());
+    dir.write("client.key", mtls.client_key_pem());
+    dir.write("empty.pem", "");
+    dir.write("bad-cert.pem", "not a certificate\n");
+    dir.write("bad-key.pem", "not a key\n");
+    dir.write(
+        "garbage-key.pem",
+        "-----BEGIN PRIVATE KEY-----\nnotbase64\n-----END PRIVATE KEY-----\n",
+    );
+    let mismatch_key_pem = KeyPair::generate().unwrap().serialize_pem();
+    dir.write("mismatch.key", &mismatch_key_pem);
+    dir.write(
+        "cfg/single-cert.toml",
+        "[defaults]\nclient_cert = \"client.pem\"\n",
+    );
+    dir.write(
+        "cfg/single-key.toml",
+        "[defaults]\nclient_key = \"client.key\"\n",
+    );
+    dir.write(
+        "cfg/cli-single.toml",
+        "[defaults]\nclient_key = \"client.key\"\n",
+    );
+
+    let sensitive = [
+        mtls.client_key_pem().lines().nth(1).unwrap().to_string(),
+        mismatch_key_pem.lines().nth(1).unwrap().to_string(),
+    ];
+    let assert_no_key_leak = |out: &Output| {
+        let combined = format!("{}{}", stdout(out), stderr(out));
+        for part in &sensitive {
+            assert!(!combined.contains(part), "key material leaked: {combined}");
+        }
+    };
+
+    let out = suzi(
+        dir.path(),
+        &["run", "plain.http", "--client-cert", "client.pem"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+    assert!(
+        stderr(&out).contains("--client-cert and --client-key must be provided together"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("client.pem"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "plain.http", "--client-key", "client.key"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--client-cert and --client-key must be provided together"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("client.key"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--config",
+            "cfg/cli-single.toml",
+            "--client-cert",
+            "client.pem",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--client-cert and --client-key must be provided together"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("client.pem"), "{}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+
+    for cfg in ["cfg/single-cert.toml", "cfg/single-key.toml"] {
+        let out = suzi(dir.path(), &["run", "plain.http", "--config", cfg]);
+        assert_eq!(out.status.code(), Some(2), "cfg {cfg}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty());
+        assert!(
+            stderr(&out).contains("client_cert and client_key must be set together"),
+            "cfg {cfg}: {}",
+            stderr(&out)
+        );
+        let needle = if cfg.ends_with("single-cert.toml") {
+            "client.pem"
+        } else {
+            "client.key"
+        };
+        assert!(stderr(&out).contains(needle), "cfg {cfg}: {}", stderr(&out));
+        assert_eq!(server.request_count(), 0);
+        assert_no_key_leak(&out);
+    }
+
+    let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (
+            vec!["--client-cert", "missing.pem", "--client-key", "client.key"],
+            "failed to read client certificate",
+            "missing.pem",
+        ),
+        (
+            vec!["--client-cert", "client.pem", "--client-key", "missing.key"],
+            "failed to read client private key",
+            "missing.key",
+        ),
+        (
+            vec!["--client-cert", "empty.pem", "--client-key", "client.key"],
+            "invalid client certificate",
+            "empty.pem",
+        ),
+        (
+            vec!["--client-cert", "client.pem", "--client-key", "empty.pem"],
+            "invalid client private key",
+            "empty.pem",
+        ),
+        (
+            vec!["--client-cert", "bad-cert.pem", "--client-key", "client.key"],
+            "invalid client certificate",
+            "bad-cert.pem",
+        ),
+        (
+            vec!["--client-cert", "client.pem", "--client-key", "bad-key.pem"],
+            "invalid client private key",
+            "bad-key.pem",
+        ),
+        (
+            vec!["--client-cert", "client.pem", "--client-key", "garbage-key.pem"],
+            "invalid client certificate/key identity",
+            "garbage-key.pem",
+        ),
+        (
+            vec!["--client-cert", "client.pem", "--client-key", "mismatch.key"],
+            "invalid client certificate/key identity",
+            "mismatch.key",
+        ),
+    ];
+    for (flags, expected, needle) in &cases {
+        for dry_run in [false, true] {
+            let mut args = vec!["run", "plain.http"];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            args.extend(flags.iter().copied());
+            let out = suzi(dir.path(), &args);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "flags {flags:?} dry_run={dry_run}: stdout {}, stderr {}",
+                stdout(&out),
+                stderr(&out)
+            );
+            assert!(stdout(&out).is_empty(), "flags {flags:?}");
+            let err = stderr(&out);
+            assert!(err.contains(expected), "flags {flags:?}: {err}");
+            assert!(err.contains(needle), "flags {flags:?}: {err}");
+            assert_eq!(server.request_count(), 0, "flags {flags:?}");
+            assert_no_key_leak(&out);
+        }
+    }
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--dry-run",
+            "--client-cert",
+            "client.pem",
+            "--client-key",
+            "client.key",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_no_key_leak(&out);
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(dir.path(), &["run", "plain.http", "--record", "fixtures"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let requests_before_replay = server.request_count();
+    assert_eq!(requests_before_replay, 1);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--replay",
+            "fixtures",
+            "--cacert",
+            "missing-ca.pem",
+            "--client-cert",
+            "missing.pem",
+            "--client-key",
+            "missing.key",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(json(&out)["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), requests_before_replay);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--replay",
+            "fixtures",
+            "--client-cert",
+            "client.pem",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--client-cert and --client-key must be provided together"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), requests_before_replay);
+
+    for cfg in ["cfg/single-cert.toml", "cfg/single-key.toml"] {
+        let out = suzi(
+            dir.path(),
+            &["run", "plain.http", "--replay", "fixtures", "--config", cfg],
+        );
+        assert_eq!(out.status.code(), Some(2), "cfg {cfg}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("client_cert and client_key must be set together"),
+            "cfg {cfg}: {}",
+            stderr(&out)
+        );
+        assert_eq!(server.request_count(), requests_before_replay);
+    }
+}
+
+#[test]
+fn redirect_directives_control_redirect_limit() {
+    let dir = TestDir::new("redirects");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "redirects.http",
+        &format!(
+            "\
+# @name zero
+# @redirects 0
+# @assert status == 302
+GET {base}/redirect/1
+
+###
+# @name one
+# @redirects 1
+# @assert status == 200
+GET {base}/redirect/1
+
+###
+# @name default-ten
+# @assert status == 200
+GET {base}/redirect/10
+
+###
+# @name raised
+# @redirects 11
+# @assert status == 200
+GET {base}/redirect/11
+"
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "redirects.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "{doc}");
+    assert_eq!(results[0]["name"], "zero");
+    assert_eq!(results[0]["status"], 302, "{doc}");
+    assert_eq!(
+        results[0]["response"]["headers"]["location"], "/redirect/0",
+        "{doc}"
+    );
+    assert_eq!(results[1]["name"], "one");
+    assert_eq!(results[1]["status"], 200, "{doc}");
+    assert_eq!(results[2]["name"], "default-ten");
+    assert_eq!(results[2]["status"], 200, "{doc}");
+    assert_eq!(results[3]["name"], "raised");
+    assert_eq!(results[3]["status"], 200, "{doc}");
+    assert_eq!(server.request_count(), 1 + 2 + 11 + 12);
+
+    let before = server.request_count();
+    dir.write(
+        "over-limit.http",
+        &format!("# @assert status == 200\nGET {base}/redirect/11\n"),
+    );
+    let out = suzi(dir.path(), &["run", "over-limit.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], Value::Null, "{doc}");
+    assert!(doc["results"][0]["error"].is_string(), "{doc}");
+    assert_eq!(server.request_count(), before + 11);
+}
+
+#[test]
+fn oauth_token_redirects_use_default_policy_while_target_uses_directive() {
+    let dir = TestDir::new("redirects-oauth");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "oauth.http",
+        &format!(
+            "\
+# @oauth client_credentials {base}/oauth/token/redirect client_id=id client_secret=sec
+# @redirects 0
+# @assert status == 302
+GET {base}/redirect/1
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oauth.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 302, "{doc}");
+    let targets: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    assert_eq!(
+        targets,
+        vec!["/oauth/token/redirect", "/oauth/token", "/redirect/1"]
+    );
+}
+
+#[test]
+fn invalid_or_duplicate_redirect_directives_exit_2_before_http() {
+    let dir = TestDir::new("redirects-invalid");
+    let server = TestServer::start();
+    let base = server.base();
+    let cases = [
+        ("# @redirects 101\n", 1, "malformed @redirects"),
+        ("# @redirects -1\n", 1, "malformed @redirects"),
+        ("# @redirects 1.5\n", 1, "malformed @redirects"),
+        ("# @redirects\n", 1, "malformed @redirects"),
+        ("# @redirects nope\n", 1, "malformed @redirects"),
+        ("# @redirects 1\n# @redirects 2\n", 2, "duplicate @redirects"),
+    ];
+    for (directives, line, needle) in cases {
+        dir.write(
+            "bad.http",
+            &format!("{directives}# @assert status == 200\nGET {base}/secure\n"),
+        );
+        let out = suzi(dir.path(), &["run", "bad.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "directives {directives:?}: stdout {}, stderr {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "directives {directives:?}");
+        let err = stderr(&out);
+        assert!(err.contains(&format!("bad.http:{line}:")), "{directives:?}: {err}");
+        assert!(err.contains(needle), "{directives:?}: {err}");
+        assert_eq!(server.request_count(), 0, "directives {directives:?}");
+    }
 }

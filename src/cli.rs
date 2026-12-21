@@ -35,6 +35,12 @@ pub enum Command {
         /// PEM CA certificate bundle to trust for HTTPS requests
         #[arg(long, value_name = "PATH")]
         cacert: Option<std::path::PathBuf>,
+        /// PEM client certificate chain for mutual TLS (requires --client-key)
+        #[arg(long, value_name = "PEM")]
+        client_cert: Option<std::path::PathBuf>,
+        /// PEM client private key for mutual TLS (requires --client-cert)
+        #[arg(long, value_name = "PEM")]
+        client_key: Option<std::path::PathBuf>,
         /// Write a JUnit XML report to PATH after the run
         #[arg(long, value_name = "PATH")]
         junit: Option<std::path::PathBuf>,
@@ -142,6 +148,8 @@ pub fn execute(cli: Cli) -> i32 {
             fail_fast,
             timeout,
             cacert,
+            client_cert,
+            client_key,
             junit,
             env_file,
             record,
@@ -157,6 +165,8 @@ pub fn execute(cli: Cli) -> i32 {
             fail_fast,
             timeout,
             cacert,
+            client_cert,
+            client_key,
             junit,
             env_file,
             record,
@@ -198,6 +208,8 @@ fn run_command(
     fail_fast: bool,
     timeout: Option<u64>,
     cacert: Option<std::path::PathBuf>,
+    client_cert: Option<std::path::PathBuf>,
+    client_key: Option<std::path::PathBuf>,
     junit: Option<std::path::PathBuf>,
     env_file: Option<std::path::PathBuf>,
     record: Option<std::path::PathBuf>,
@@ -216,6 +228,8 @@ fn run_command(
     options.fail_fast = fail_fast;
     options.timeout_override = timeout;
     options.cacert_override = cacert;
+    options.client_cert_override = client_cert;
+    options.client_key_override = client_key;
     options.env_file_override = env_file;
     options.record = record;
     options.replay = replay;
@@ -434,6 +448,8 @@ mod tests {
                 fail_fast,
                 timeout,
                 cacert,
+                client_cert,
+                client_key,
                 junit,
                 env_file,
                 record,
@@ -449,6 +465,8 @@ mod tests {
                 assert!(!fail_fast);
                 assert_eq!(timeout, None);
                 assert_eq!(cacert, None);
+                assert_eq!(client_cert, None);
+                assert_eq!(client_key, None);
                 assert_eq!(junit, None);
                 assert_eq!(env_file, None);
                 assert_eq!(record, None);
@@ -462,7 +480,8 @@ mod tests {
         }
         let cli = Cli::try_parse_from([
             "suzi", "run", "dir", "--dry-run", "--json", "--fail-fast", "--timeout", "5",
-            "--cacert", "ca.pem", "--junit", "report.xml", "--env-file", "vars.env",
+            "--cacert", "ca.pem", "--client-cert", "client.pem", "--client-key", "key.pem",
+            "--junit", "report.xml", "--env-file", "vars.env",
             "--record", "fixtures", "--config", "suzi.toml", "--env", "dev",
             "--tag", "smoke", "--tag", "auth", "--request", "login", "--request", "me",
         ])
@@ -475,6 +494,8 @@ mod tests {
                 fail_fast,
                 timeout,
                 cacert,
+                client_cert,
+                client_key,
                 junit,
                 env_file,
                 record,
@@ -490,6 +511,8 @@ mod tests {
                 assert!(fail_fast);
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
+                assert_eq!(client_cert, Some(std::path::PathBuf::from("client.pem")));
+                assert_eq!(client_key, Some(std::path::PathBuf::from("key.pem")));
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));
                 assert_eq!(record, Some(std::path::PathBuf::from("fixtures")));
@@ -532,6 +555,8 @@ mod tests {
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert_eq!(help.exit_code(), 0);
         assert!(help.to_string().contains("--cacert"));
+        assert!(help.to_string().contains("--client-cert <PEM>"));
+        assert!(help.to_string().contains("--client-key <PEM>"));
         assert!(!help.to_string().contains("--insecure"));
         assert!(help.to_string().contains("--tag <TAG>"));
         assert!(help.to_string().contains("--request <NAME>"));
