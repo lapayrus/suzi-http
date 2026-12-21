@@ -5607,3 +5607,521 @@ fn record_then_replay_preserves_entropy_and_base64_response_redaction() {
         "***"
     );
 }
+
+#[test]
+fn config_named_environment_precedence_dry_run_redaction_and_scope() {
+    let dir = TestDir::new("config-env-precedence");
+    let server = TestServer::start();
+    dir.write(
+        "suzi.toml",
+        &format!(
+            r#"[defaults]
+timeout_secs = 5
+env_file = "defaults.env"
+
+[environments.dev]
+env_file = "dev.env"
+base_url = "{}"
+SUZI_IT_CFG_OVERRIDE = "from-config"
+SUZI_IT_CFG_SHARED = "from-config"
+SUZI_IT_CFG_FILE = "from-config"
+SUZI_IT_CFG_PLAIN = "config-plain-value"
+"#,
+            server.base()
+        ),
+    );
+    dir.write(
+        "defaults.env",
+        "SUZI_IT_CFG_DEFAULT=from-default-env\nSUZI_IT_CFG_OVERRIDE=from-default-env\nSUZI_IT_CFG_PLAIN=from-default-env\n",
+    );
+    dir.write(
+        "dev.env",
+        "SUZI_IT_CFG_ENVFILE=from-dev-env\nSUZI_IT_CFG_OVERRIDE=from-dev-env\nSUZI_IT_CFG_SHARED=from-dev-env\nSUZI_IT_CFG_FILE=from-dev-env\nSUZI_IT_CFG_PLAIN=from-dev-env\nSUZI_SECRET_API_TOKEN=cfg-secret-token-4d9a\n",
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            r#"@token = from-file
+@SUZI_IT_CFG_FILE = from-file
+
+###
+# @name login
+# @capture token = jsonpath $.access_token
+# @assert status == 200
+GET {}/login
+
+###
+# @name echo
+# @assert status == 200
+GET {}/redact-echo?token={{{{token}}}}&override={{{{SUZI_IT_CFG_OVERRIDE}}}}&shared={{{{SUZI_IT_CFG_SHARED}}}}&file={{{{SUZI_IT_CFG_FILE}}}}&envfile={{{{SUZI_IT_CFG_ENVFILE}}}}&plain={{{{SUZI_IT_CFG_PLAIN}}}}&tok={{{{secret:api_token}}}}
+"#,
+            server.base(),
+            server.base()
+        ),
+    );
+    let process_env = [
+        ("SUZI_IT_CFG_SHARED", "from-process"),
+        ("SUZI_IT_CFG_FILE", "from-process"),
+    ];
+
+    let dry = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--env", "dev", "--dry-run", "--json"],
+        &process_env,
+    );
+    assert_eq!(dry.status.code(), Some(0), "stderr: {}", stderr(&dry));
+    assert_eq!(server.request_count(), 0);
+    let dry_doc = json(&dry);
+    let dry_url = dry_doc["results"][1]["url"].as_str().unwrap();
+    assert!(dry_url.contains("override=from-config"), "{dry_url}");
+    assert!(dry_url.contains("shared=from-process"), "{dry_url}");
+    assert!(dry_url.contains("file=from-file"), "{dry_url}");
+    assert!(dry_url.contains("envfile=from-dev-env"), "{dry_url}");
+    assert!(dry_url.contains("plain=config-plain-value"), "{dry_url}");
+    assert!(dry_url.contains("token=from-file"), "{dry_url}");
+    assert!(dry_url.contains("tok=***"), "{dry_url}");
+    assert!(!stdout(&dry).contains("cfg-secret-token-4d9a"));
+    assert!(!stdout(&dry).contains("from-default-env"));
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--env", "dev", "--json"],
+        &process_env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    let url = doc["results"][1]["url"].as_str().unwrap();
+    assert!(url.contains("token=***"), "{url}");
+    assert!(url.contains("override=from-config"), "{url}");
+    assert!(url.contains("shared=from-process"), "{url}");
+    assert!(url.contains("file=from-file"), "{url}");
+    assert!(url.contains("envfile=from-dev-env"), "{url}");
+    assert!(url.contains("plain=config-plain-value"), "{url}");
+    assert!(url.contains("tok=***"), "{url}");
+    assert!(text.contains("plain=config-plain-value"), "{text}");
+    for absent in ["cfg-secret-token-4d9a", "tok-secret-9f3a", "from-default-env"] {
+        assert!(!text.contains(absent), "{absent} leaked in {text}");
+        assert!(!stderr(&out).contains(absent), "{absent} leaked in stderr");
+    }
+    assert_eq!(server.request_count(), 2);
+    let requests = server.requests();
+    assert!(
+        requests[1].target.contains("tok=cfg-secret-token-4d9a"),
+        "{}",
+        requests[1].target
+    );
+    assert!(
+        requests[1].target.contains("token=tok-secret-9f3a"),
+        "{}",
+        requests[1].target
+    );
+
+    dir.write(
+        "secret_scope.http",
+        &format!(
+            "# @name missing-secret\nGET {}/redact-echo?x={{{{secret:SUZI_IT_CFG_PLAIN}}}}\n",
+            server.base()
+        ),
+    );
+    let scoped = suzi_with_env(
+        dir.path(),
+        &["run", "secret_scope.http", "--env", "dev", "--json"],
+        &process_env,
+    );
+    assert_eq!(scoped.status.code(), Some(1), "stderr: {}", stderr(&scoped));
+    assert_eq!(server.request_count(), 2);
+    let scoped_text = stdout(&scoped);
+    assert!(
+        scoped_text.contains("SUZI_SECRET_SUZI_IT_CFG_PLAIN"),
+        "{scoped_text}"
+    );
+    assert!(!scoped_text.contains("config-plain-value"), "{scoped_text}");
+}
+
+#[test]
+fn config_defaults_env_file_selected_env_and_cli_env_file_override() {
+    let dir = TestDir::new("config-envfile");
+    let server = TestServer::start();
+    dir.write(
+        "suzi.toml",
+        &format!(
+            r#"[defaults]
+env_file = "defaults.env"
+
+[environments.dev]
+env_file = "dev.env"
+base_url = "{}"
+"#,
+            server.base()
+        ),
+    );
+    dir.write(
+        "defaults.env",
+        "SUZI_IT_CFG_DEFAULT=from-defaults-env\nSUZI_IT_CFG_OVERRIDE=from-defaults-env\n",
+    );
+    dir.write(
+        "dev.env",
+        "SUZI_IT_CFG_DEV=from-dev-env\nSUZI_IT_CFG_OVERRIDE=from-dev-env\n",
+    );
+    dir.write(
+        "cli.env",
+        "SUZI_IT_CFG_DEV=from-cli-env\nSUZI_IT_CFG_OVERRIDE=from-cli-env\n",
+    );
+    dir.write(
+        "default.http",
+        &format!(
+            "GET {}/redact-echo?d={{{{SUZI_IT_CFG_DEFAULT}}}}&o={{{{SUZI_IT_CFG_OVERRIDE}}}}\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "env.http",
+        "GET {{base_url}}/redact-echo?d={{SUZI_IT_CFG_DEV}}&o={{SUZI_IT_CFG_OVERRIDE}}\n",
+    );
+
+    let out = suzi(dir.path(), &["run", "default.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("d=from-defaults-env"), "{url}");
+    assert!(url.contains("o=from-defaults-env"), "{url}");
+    assert_eq!(server.request_count(), 1);
+
+    let out = suzi(dir.path(), &["run", "default.http", "--env", "dev", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 1);
+
+    let out = suzi(dir.path(), &["run", "env.http", "--env", "dev", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("d=from-dev-env"), "{url}");
+    assert!(url.contains("o=from-dev-env"), "{url}");
+    assert_eq!(server.request_count(), 2);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run", "env.http", "--env", "dev", "--env-file", "cli.env", "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("d=from-cli-env"), "{url}");
+    assert!(url.contains("o=from-cli-env"), "{url}");
+    assert_eq!(server.request_count(), 3);
+}
+
+#[test]
+fn config_relative_env_file_and_cacert_resolve_from_config_dir_and_cli_overrides() {
+    let dir = TestDir::new("config-relative");
+    let tls = TlsServer::start();
+    dir.write("cfg/ca.pem", &tls.ca_pem);
+    dir.write("cfg/bad.pem", "not a certificate\n");
+    dir.write(
+        ".suzi/secrets.local.toml",
+        "[secrets]\nstore_secret = \"root-store-secret-77c1\"\n",
+    );
+    dir.write(
+        "cfg/dev.env",
+        "SUZI_IT_REL_ENV=from-cfg-dir-env\nSUZI_IT_REL_OVERRIDE=from-cfg-dev-env\n",
+    );
+    dir.write(
+        "cfg/defaults.env",
+        "SUZI_IT_REL_ENV=from-cfg-defaults\n",
+    );
+    dir.write(
+        "cfg/suzi.toml",
+        &format!(
+            r#"[defaults]
+env_file = "defaults.env"
+cacert = "ca.pem"
+
+[environments.dev]
+env_file = "dev.env"
+base_url = "https://{}"
+SUZI_IT_REL_OVERRIDE = "from-config"
+"#,
+            tls.addr
+        ),
+    );
+    dir.write(
+        "cfg/suzi-bad.toml",
+        &format!(
+            r#"[defaults]
+cacert = "bad.pem"
+
+[environments.dev]
+env_file = "dev.env"
+base_url = "https://{}"
+"#,
+            tls.addr
+        ),
+    );
+    dir.write(
+        "https.http",
+        "# @assert status == 200\nGET {{base_url}}/secure?env={{SUZI_IT_REL_ENV}}&override={{SUZI_IT_REL_OVERRIDE}}&store={{secret:store_secret}}\n",
+    );
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "https.http",
+            "--config",
+            "cfg/suzi.toml",
+            "--env",
+            "dev",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    let url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("env=from-cfg-dir-env"), "{url}");
+    assert!(url.contains("override=from-config"), "{url}");
+    assert!(url.contains("store=***"), "{url}");
+    assert!(!stdout(&out).contains("root-store-secret-77c1"));
+    assert_eq!(tls.request_count(), 1);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "https.http",
+            "--config",
+            "cfg/suzi-bad.toml",
+            "--env",
+            "dev",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("invalid CA certificate bundle"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(tls.request_count(), 1);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "https.http",
+            "--config",
+            "cfg/suzi-bad.toml",
+            "--env",
+            "dev",
+            "--cacert",
+            "cfg/ca.pem",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(json(&out)["results"][0]["status"], 200);
+    assert!(!stdout(&out).contains("root-store-secret-77c1"));
+    assert_eq!(tls.request_count(), 2);
+}
+
+#[test]
+fn config_errors_exit_2_before_any_request_and_unknown_env() {
+    let dir = TestDir::new("config-errors");
+    let server = TestServer::start();
+    let good = format!("GET {}/redact-echo\n", server.base());
+    dir.write("good.http", &good);
+
+    let cases = [
+        ("unknown_field", "bogus = true\n", "unknown field"),
+        (
+            "unknown_default_key",
+            "[defaults]\nunknown = 1\n",
+            "unknown field",
+        ),
+        ("malformed", "[defaults\n", "failed to parse config"),
+        (
+            "zero_timeout",
+            "[defaults]\ntimeout_secs = 0\n",
+            "timeout_secs",
+        ),
+        (
+            "bad_value_type",
+            "[environments.dev]\nbase_url = 5\n",
+            "must be a string",
+        ),
+        (
+            "bad_var_name",
+            "[environments.dev]\nbad-key = \"x\"\n",
+            "not a valid variable name",
+        ),
+    ];
+    for (label, config, expected) in cases {
+        let subdir = format!("case-{label}");
+        dir.write(&format!("{subdir}/suzi.toml"), config);
+        dir.write(&format!("{subdir}/good.http"), &good);
+        let out = suzi(&dir.path().join(&subdir), &["run", "good.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "case {label}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "case {label}: {}", stdout(&out));
+        assert!(
+            stderr(&out).contains(expected),
+            "case {label}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &["run", "good.http", "--config", "missing.toml", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("failed to read config"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
+
+    dir.write("envcase/suzi.toml", "[environments.dev]\nbase_url = \"http://x\"\n");
+    dir.write("envcase/good.http", &good);
+    let out = suzi(
+        &dir.path().join("envcase"),
+        &["run", "good.http", "--env", "nope", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("unknown environment `nope`"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(dir.path(), &["run", "good.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn config_applies_to_record_and_replay_without_network() {
+    let dir = TestDir::new("config-replay");
+    let server = TestServer::start();
+    dir.write(
+        "suzi.toml",
+        &format!(
+            r#"[environments.dev]
+env_file = "dev.env"
+base_url = "{}"
+SUZI_IT_REPLAY_VALUE = "cfg-replay-value"
+"#,
+            server.base()
+        ),
+    );
+    dir.write("dev.env", "SUZI_SECRET_API_TOKEN=cfg-replay-secret-8e2b\n");
+    dir.write(
+        "replay.http",
+        "# @assert status == 200\nGET {{base_url}}/redact-echo?x={{SUZI_IT_REPLAY_VALUE}}&t={{secret:api_token}}\n",
+    );
+
+    let record = suzi(
+        dir.path(),
+        &[
+            "run",
+            "replay.http",
+            "--env",
+            "dev",
+            "--record",
+            "fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(record.status.code(), Some(0), "stderr: {}", stderr(&record));
+    let record_text = stdout(&record);
+    assert!(
+        record_text.contains("x=cfg-replay-value"),
+        "{record_text}"
+    );
+    assert!(!record_text.contains("cfg-replay-secret-8e2b"));
+    assert_eq!(server.request_count(), 1);
+
+    let replay = suzi(
+        dir.path(),
+        &[
+            "run",
+            "replay.http",
+            "--env",
+            "dev",
+            "--replay",
+            "fixtures",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        replay.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&replay),
+        stderr(&replay)
+    );
+    let replay_text = stdout(&replay);
+    let doc = json(&replay);
+    assert_eq!(doc["results"][0]["status"], 200);
+    let url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(url.contains("x=cfg-replay-value"), "{url}");
+    assert!(url.contains("t=***"), "{url}");
+    assert!(!replay_text.contains("cfg-replay-secret-8e2b"));
+    assert_eq!(server.request_count(), 1);
+
+    dir.write("bad.toml", "[defaults]\nbogus = 1\n");
+    let bad = suzi(
+        dir.path(),
+        &[
+            "run",
+            "replay.http",
+            "--env",
+            "dev",
+            "--replay",
+            "fixtures",
+            "--config",
+            "bad.toml",
+            "--json",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2), "stderr: {}", stderr(&bad));
+    assert!(stdout(&bad).is_empty(), "{}", stdout(&bad));
+    assert_eq!(server.request_count(), 1);
+}

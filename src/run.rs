@@ -120,6 +120,16 @@ pub struct RunOptions {
     pub record: Option<PathBuf>,
     /// Replay saved response fixtures from this directory without network calls.
     pub replay: Option<PathBuf>,
+    /// Explicit project config path from `--config`; None loads `<root>/suzi.toml` if present.
+    pub config: Option<PathBuf>,
+    /// Selected `[environments.<NAME>]` from `--env`.
+    pub env: Option<String>,
+    /// CLI timeout override; precedes config and `timeout_secs`.
+    pub timeout_override: Option<u64>,
+    /// CLI env-file override; precedes config and `env_file`.
+    pub env_file_override: Option<PathBuf>,
+    /// CLI cacert override; precedes config and `cacert`.
+    pub cacert_override: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -133,6 +143,11 @@ impl RunOptions {
             env_file: None,
             record: None,
             replay: None,
+            config: None,
+            env: None,
+            timeout_override: None,
+            env_file_override: None,
+            cacert_override: None,
         }
     }
 }
@@ -209,7 +224,17 @@ pub fn run_file_groups(
     files: Vec<(String, PathBuf)>,
     options: &RunOptions,
 ) -> Result<RunOutput, RunFailure> {
-    if options.timeout_secs == 0 {
+    let config = crate::config::load(
+        options.config.as_deref(),
+        &options.root,
+        options.env.as_deref(),
+    )
+    .map_err(RunFailure::Config)?;
+    let timeout_secs = options
+        .timeout_override
+        .or(config.timeout_secs)
+        .unwrap_or(options.timeout_secs);
+    if timeout_secs == 0 {
         return Err(RunFailure::Config(
             "timeout must be greater than 0 seconds".to_string(),
         ));
@@ -227,24 +252,35 @@ pub fn run_file_groups(
     if let Some(dir) = &options.replay {
         validate_replay_dir(dir)?;
     }
-    let env_file = match &options.env_file {
+    let env_file = match options
+        .env_file_override
+        .clone()
+        .or(config.env_file)
+        .or_else(|| options.env_file.clone())
+    {
         Some(path) => {
-            let display = normalize_display_path(path);
-            let content = fs::read_to_string(path).map_err(|e| {
+            let display = normalize_display_path(&path);
+            let content = fs::read_to_string(&path).map_err(|e| {
                 RunFailure::Config(format!("failed to read env file `{display}`: {e}"))
             })?;
             crate::vars::parse_env_file(&display, &content).map_err(RunFailure::Config)?
         }
         None => BTreeMap::new(),
     };
+    let cacert_path = options
+        .cacert_override
+        .clone()
+        .or(config.cacert)
+        .or_else(|| options.cacert.clone());
     let cacerts = if options.replay.is_some() {
         Vec::new()
     } else {
-        match &options.cacert {
+        match &cacert_path {
             Some(path) => load_cacerts(path)?,
             None => Vec::new(),
         }
     };
+    let config_vars = config.env_vars;
 
     // Read and parse all files up front so parse errors abort before any request is sent.
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -270,7 +306,7 @@ pub fn run_file_groups(
     let client = if options.dry_run || replay_dir.is_some() {
         None
     } else {
-        Some(build_client(options.timeout_secs, cacerts)?)
+        Some(build_client(timeout_secs, cacerts)?)
     };
 
     let mut captures: BTreeMap<String, String> = BTreeMap::new();
@@ -284,7 +320,9 @@ pub fn run_file_groups(
         for request in &file.requests {
             let result = if let Some(replay_dir) = replay_dir {
                 let resolved = {
-                    let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
+                    let vars = Vars::new(&captures, &file.file_vars, &store)
+                        .with_config_vars(&config_vars)
+                        .with_env_file(&env_file);
                     resolve_request(request, &vars, &mut known_values)
                 };
                 match resolved {
@@ -299,19 +337,24 @@ pub fn run_file_groups(
                     Err((err, url)) => failure_result(&file.path, request, url, err),
                 }
             } else if options.dry_run {
-                let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
+                let vars = Vars::new(&captures, &file.file_vars, &store)
+                    .with_config_vars(&config_vars)
+                    .with_env_file(&env_file);
                 run_dry(file, request, &vars, &mut known_values)
             } else {
                 let resolved = {
-                    let vars = Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
+                    let vars = Vars::new(&captures, &file.file_vars, &store)
+                        .with_config_vars(&config_vars)
+                        .with_env_file(&env_file);
                     resolve_request(request, &vars, &mut known_values)
                 };
                 match resolved {
                     Ok(mut resolved) => {
                         let client = client.as_ref().expect("client built for non-dry run");
                         let oauth_result = if request.directives.oauth.is_some() {
-                            let vars =
-                                Vars::new(&captures, &file.file_vars, &store).with_env_file(&env_file);
+                            let vars = Vars::new(&captures, &file.file_vars, &store)
+                                .with_config_vars(&config_vars)
+                                .with_env_file(&env_file);
                             apply_oauth(
                                 request.directives.oauth.as_ref().unwrap(),
                                 &mut resolved,
