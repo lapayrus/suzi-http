@@ -174,10 +174,16 @@ pub struct RunOptions {
     pub request_names: Vec<String>,
     /// Print OAuth authorization URLs without launching a browser.
     pub no_browser: bool,
+    /// Allow interactive browser OAuth flows to wait for a callback.
+    pub allow_interactive_oauth: bool,
     /// Seconds to wait for the browser OAuth callback.
     pub oauth_login_timeout_secs: u64,
     /// Explicit session name from `--session`; precedes `[defaults] session`.
     pub session_override: Option<String>,
+    /// Reject live non-GET requests and `@download` writes unless explicitly allowed (MCP safety guard).
+    pub mutation_guard: bool,
+    /// Keep caller-supplied paths and `@download` destinations inside `root` (MCP safety guard).
+    pub confine_paths_to_root: bool,
 }
 
 impl RunOptions {
@@ -202,8 +208,11 @@ impl RunOptions {
             tags: Vec::new(),
             request_names: Vec::new(),
             no_browser: false,
+            allow_interactive_oauth: true,
             oauth_login_timeout_secs: DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS,
             session_override: None,
+            mutation_guard: false,
+            confine_paths_to_root: false,
         }
     }
 }
@@ -335,12 +344,135 @@ pub fn run_file_groups(
     files: Vec<(String, PathBuf)>,
     options: &RunOptions,
 ) -> Result<RunOutput, RunFailure> {
+    run_file_groups_with_cancel(files, options, || false)
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn confine_path_to_root(root: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {
+    let display = normalize_display_path(path);
+    let outside = || format!("{label} `{display}` is outside the server root");
+    let canonical_root = fs::canonicalize(root).map_err(|err| {
+        format!(
+            "failed to resolve server root `{}`: {err}",
+            normalize_display_path(root)
+        )
+    })?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonical_root.join(path)
+    };
+    let candidate = lexical_normalize_path(&candidate);
+    match fs::canonicalize(&candidate) {
+        Ok(canonical) => {
+            if canonical.starts_with(&canonical_root) {
+                Ok(canonical)
+            } else {
+                Err(outside())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut existing = candidate;
+            let mut missing = Vec::new();
+            loop {
+                match fs::canonicalize(&existing) {
+                    Ok(canonical) => {
+                        if !canonical.starts_with(&canonical_root) {
+                            return Err(outside());
+                        }
+                        let mut resolved = canonical;
+                        for component in missing.iter().rev() {
+                            resolved.push(component);
+                        }
+                        return Ok(resolved);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(name) = existing.file_name() else {
+                            return Err(outside());
+                        };
+                        missing.push(name.to_os_string());
+                        if !existing.pop() {
+                            return Err(outside());
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!("failed to resolve {label} `{display}`: {err}"));
+                    }
+                }
+            }
+        }
+        Err(err) => Err(format!("failed to resolve {label} `{display}`: {err}")),
+    }
+}
+
+/// Like [`run_file_groups`], checking `is_cancelled` before each live/dry/replay request.
+pub fn run_file_groups_with_cancel(
+    files: Vec<(String, PathBuf)>,
+    options: &RunOptions,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<RunOutput, RunFailure> {
+    let confine = options.confine_paths_to_root;
+    let confine_option = |path: &Path, label: &str| -> Result<PathBuf, RunFailure> {
+        if confine {
+            confine_path_to_root(&options.root, path, label).map_err(RunFailure::Config)
+        } else {
+            Ok(path.to_path_buf())
+        }
+    };
+    let config_path = match options.config.as_deref() {
+        Some(path) => Some(confine_option(path, "--config")?),
+        None => {
+            if confine {
+                let implicit = options.root.join(crate::config::CONFIG_FILE);
+                match fs::canonicalize(&implicit) {
+                    Ok(canonical) => {
+                        let canonical_root = fs::canonicalize(&options.root).map_err(|err| {
+                            RunFailure::Config(format!(
+                                "failed to resolve server root `{}`: {err}",
+                                normalize_display_path(&options.root)
+                            ))
+                        })?;
+                        if !canonical.starts_with(&canonical_root) {
+                            return Err(RunFailure::Config(format!(
+                                "config `{}` is outside the server root",
+                                normalize_display_path(&implicit)
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {}
+                }
+            }
+            None
+        }
+    };
     let config = crate::config::load(
-        options.config.as_deref(),
+        config_path.as_deref(),
         &options.root,
         options.env.as_deref(),
     )
     .map_err(RunFailure::Config)?;
+    let record = match options.record.as_deref() {
+        Some(dir) => Some(confine_option(dir, "--record")?),
+        None => None,
+    };
+    let replay = match options.replay.as_deref() {
+        Some(dir) => Some(confine_option(dir, "--replay")?),
+        None => None,
+    };
     let secret_backend = config.secret_backend;
     let body_limit = options
         .body_limit_override
@@ -363,28 +495,36 @@ pub fn run_file_groups(
             name,
         )));
     }
-    let live_session = !options.dry_run && options.replay.is_none();
+    let live_session = !options.dry_run && replay.is_none();
     let client_identity_paths = resolve_client_identity_paths(options, &config)?;
-    if options.record.is_some() && options.replay.is_some() {
+    let client_identity_paths = match client_identity_paths {
+        Some((cert, key)) => Some((
+            confine_option(&cert, "--client-cert")?,
+            confine_option(&key, "--client-key")?,
+        )),
+        None => None,
+    };
+    if record.is_some() && replay.is_some() {
         return Err(RunFailure::Config(
             "--record and --replay cannot be combined".to_string(),
         ));
     }
-    if options.replay.is_some() && options.dry_run {
+    if replay.is_some() && options.dry_run {
         return Err(RunFailure::Config(
             "--replay and --dry-run cannot be combined".to_string(),
         ));
     }
-    if let Some(dir) = &options.replay {
+    if let Some(dir) = &replay {
         validate_replay_dir(dir)?;
     }
-    let env_file = match options
+    let env_file_path = options
         .env_file_override
         .clone()
         .or(config.env_file)
-        .or_else(|| options.env_file.clone())
-    {
+        .or_else(|| options.env_file.clone());
+    let env_file = match env_file_path {
         Some(path) => {
+            let path = confine_option(&path, "--env-file")?;
             let display = normalize_display_path(&path);
             let content = fs::read_to_string(&path).map_err(|e| {
                 RunFailure::Config(format!("failed to read env file `{display}`: {e}"))
@@ -398,7 +538,11 @@ pub fn run_file_groups(
         .clone()
         .or(config.cacert)
         .or_else(|| options.cacert.clone());
-    let cacerts = if options.replay.is_some() {
+    let cacert_path = match cacert_path {
+        Some(path) => Some(confine_option(&path, "--cacert")?),
+        None => None,
+    };
+    let cacerts = if replay.is_some() {
         Vec::new()
     } else {
         match &cacert_path {
@@ -406,7 +550,7 @@ pub fn run_file_groups(
             None => Vec::new(),
         }
     };
-    let client_identity = if options.replay.is_some() {
+    let client_identity = if replay.is_some() {
         None
     } else {
         match client_identity_paths.as_ref() {
@@ -449,10 +593,57 @@ pub fn run_file_groups(
         }
     }
 
-    if options.record.is_some() || options.replay.is_some() {
+    if !options.dry_run && replay.is_none() {
+        for file in &parsed_files {
+            for request in &file.requests {
+                if options.mutation_guard
+                    && (!request.method.eq_ignore_ascii_case("GET")
+                        || request.directives.download.is_some())
+                {
+                    let message = if request.method.eq_ignore_ascii_case("GET") {
+                        format!(
+                            "live request with @download `{}` is blocked; pass allow_mutating=true or use dry_run=true",
+                            request.name
+                        )
+                    } else {
+                        format!(
+                            "live non-GET request `{}` ({}) is blocked; pass allow_mutating=true or use dry_run=true",
+                            request.name, request.method
+                        )
+                    };
+                    return Err(RunFailure::Config(message));
+                }
+                let has_auth = request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+                if !options.allow_interactive_oauth
+                    && !has_auth
+                    && request
+                        .directives
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|oauth| matches!(&oauth.grant, OAuthGrant::Browser { .. }))
+                {
+                    return Err(RunFailure::Config(
+                        "interactive browser OAuth is disabled; pass no_browser=false to allow it"
+                            .to_string(),
+                    ));
+                }
+                if options.mutation_guard && !has_auth && request.directives.oauth.is_some() {
+                    return Err(RunFailure::Config(format!(
+                        "live request with OAuth token exchange `{}` is blocked; pass allow_mutating=true or use dry_run=true",
+                        request.name
+                    )));
+                }
+            }
+        }
+    }
+
+    if record.is_some() || replay.is_some() {
         validate_fixture_keys(&parsed_files)?;
     }
-    if let Some(dir) = &options.record
+    if let Some(dir) = &record
         && !options.dry_run
     {
         ensure_fixture_dir(dir)?;
@@ -476,7 +667,7 @@ pub fn run_file_groups(
     let store = file_store.as_ref().unwrap_or(&empty_store);
     let keyring_root =
         (secret_backend == crate::config::SecretBackend::Keyring).then_some(options.root.as_path());
-    let replay_dir = options.replay.as_deref();
+    let replay_dir = replay.as_deref();
     let loaded_session = match (&session_name, live_session) {
         (Some(name), true) => {
             Some(crate::session::load(&options.root, name).map_err(RunFailure::Config)?)
@@ -566,6 +757,9 @@ pub fn run_file_groups(
 
     for file in &parsed_files {
         for request in &file.requests {
+            if is_cancelled() {
+                return Err(RunFailure::Config("run cancelled".to_string()));
+            }
             let (result, raw_body) = if let Some(replay_dir) = replay_dir {
                 let (resolved, fatal) = {
                     let vars = Vars::new(&captures, &file.file_vars, store)
@@ -700,13 +894,14 @@ pub fn run_file_groups(
                             &mut captures,
                             &mut known_values,
                             &options.root,
-                            options.record.is_some(),
+                            record.is_some(),
+                            confine,
                         )
                     }
                     Err((err, url)) => (failure_result(&file.path, request, url, err), None),
                 }
             };
-            if options.record.is_some()
+            if record.is_some()
                 && !options.dry_run
                 && replay_dir.is_none()
                 && let Some(response) = &result.response
@@ -764,7 +959,7 @@ pub fn run_file_groups(
         };
         crate::session::save(&options.root, name, &state).map_err(RunFailure::Config)?;
     }
-    if let (Some(dir), false) = (&options.record, options.dry_run) {
+    if let (Some(dir), false) = (&record, options.dry_run) {
         write_fixtures(dir, &fixtures)?;
     }
 
@@ -2533,6 +2728,7 @@ fn run_dry(
 struct DownloadSpec<'a> {
     root: &'a Path,
     raw_path: &'a str,
+    confine: bool,
 }
 
 struct TargetResponse {
@@ -2589,7 +2785,7 @@ fn read_download_body(
 ) -> Result<(Vec<u8>, usize, DownloadOutcome), BodyReadError> {
     let mut prefix = Vec::new();
     let mut total = 0usize;
-    let mut sink = match prepare_download(download.root, download.raw_path) {
+    let mut sink = match prepare_download(download.root, download.raw_path, download.confine) {
         Ok(staged) => DownloadSink::Active(staged),
         Err(err) => DownloadSink::Failed(err),
     };
@@ -2809,6 +3005,7 @@ fn run_live_resolved(
     known_values: &mut BTreeSet<String>,
     root: &Path,
     record: bool,
+    confine_download: bool,
 ) -> (RequestResult, Option<Vec<u8>>) {
     let base = |url: String| RequestResult {
         file: file.path.clone(),
@@ -2839,7 +3036,11 @@ fn run_live_resolved(
             .directives
             .download
             .as_deref()
-            .map(|raw_path| DownloadSpec { root, raw_path });
+            .map(|raw_path| DownloadSpec {
+                root,
+                raw_path,
+                confine: confine_download,
+            });
         let sent = send_target_request(
             request,
             &resolved,
@@ -2996,9 +3197,25 @@ impl Drop for StagedDownload {
     }
 }
 
-fn prepare_download(root: &Path, raw_path: &str) -> Result<StagedDownload, String> {
+fn prepare_download(root: &Path, raw_path: &str, confine: bool) -> Result<StagedDownload, String> {
     let display = normalize_display_path(Path::new(raw_path));
-    let destination = {
+    let destination = if confine {
+        let confined = confine_path_to_root(root, Path::new(raw_path), "download destination")
+            .map_err(|err| format!("failed to download `{display}`: {err}"))?;
+        let canonical_root = fs::canonicalize(root).map_err(|err| {
+            format!("failed to download `{display}`: failed to resolve server root: {err}")
+        })?;
+        if confined == canonical_root
+            || !confined
+                .parent()
+                .is_some_and(|parent| parent.starts_with(&canonical_root))
+        {
+            return Err(format!(
+                "failed to download `{display}`: download destination must be inside the server root"
+            ));
+        }
+        confined
+    } else {
         let path = Path::new(raw_path);
         if path.is_absolute() {
             path.to_path_buf()

@@ -328,6 +328,18 @@ fn route(req: &Recorded) -> Response {
             ],
             body: "x".repeat(5000).into_bytes(),
         },
+        "/slow" => {
+            let delay = req
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query.split('&').find_map(|part| part.strip_prefix("ms="))
+                })
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            thread::sleep(Duration::from_millis(delay.min(5000)));
+            json_response(200, r#"{"slow":true}"#)
+        }
         "/unknown" => json_response(200, r#"{"cred":"raw-unknown-secret-999"}"#),
         "/empty" => Response {
             status: 200,
@@ -5033,6 +5045,526 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
 
     assert!(!stdout_text.contains("mcp-ext-secret-9c2d"));
     assert!(!stderr_text.contains("mcp-ext-secret-9c2d"));
+}
+
+#[test]
+fn mcp_confines_files_guards_mutations_and_wires_run_options() {
+    let dir = TestDir::new("mcphardening");
+    let outside = TestDir::new("mcphardening-outside");
+    let server = TestServer::start();
+    let base = server.base();
+    outside.write(
+        "outside.http",
+        "GET https://outside.example/leak?m=outside-marker-8e2a\n",
+    );
+    dir.write("inside.http", &format!("GET {base}/status/200\n"));
+    dir.write(
+        "mutate.http",
+        &format!(
+            "# @name mutate\nPOST {base}/redact-echo\nContent-Type: text/plain\n\nchanged-by-mcp\n"
+        ),
+    );
+    dir.write(
+        "vars.env",
+        "MCP_ENV_PLAIN=from-env-mcp\nSUZI_SECRET_MCP_TOK=mcp-opt-secret-3f2a\n",
+    );
+    dir.write(
+        "opts.http",
+        &format!(
+            "# @name opts\nGET {base}/redact-echo?p={{{{MCP_ENV_PLAIN}}}}&t={{{{secret:mcp_tok}}}}\n"
+        ),
+    );
+    dir.write(
+        "browser.http",
+        &format!(
+            "# @name browser\n# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"
+        ),
+    );
+    dir.write("big.http", &format!("GET {base}/big\n"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("outside.http"),
+        dir.path().join("link.http"),
+    )
+    .unwrap();
+
+    let outside_abs = format!("{}/**/*.http", outside.path().display());
+    let outside_rel = format!(
+        "{}/../{}/**/*.http",
+        dir.path().display(),
+        outside.path().file_name().unwrap().to_string_lossy()
+    );
+    let env_file = dir.path().join("vars.env").display().to_string();
+    let in_root = format!("{}/**/*.http", dir.path().display());
+    let mutate = format!("{}/mutate.http", dir.path().display());
+    let opts = format!("{}/opts.http", dir.path().display());
+    let browser = format!("{}/browser.http", dir.path().display());
+    let big = format!("{}/big.http", dir.path().display());
+
+    let messages = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": outside_abs}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": outside_rel}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": in_root}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_abs, "dry_run": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": mutate}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": mutate, "dry_run": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": mutate, "allow_mutating": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": opts, "dry_run": true, "env_file": env_file, "session": "mcp-opt-session", "timeout": 5, "body_limit": "20", "oauth_login_timeout": 5}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": browser}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": browser, "dry_run": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": opts, "dry_run": true, "body_limit": "lots"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": opts, "dry_run": true, "client_cert": "only.pem"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": opts, "dry_run": true, "timeout": 0}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": opts, "dry_run": true, "oauth_login_timeout": 0}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": opts, "env_file": env_file, "session": "mcp-live-session"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": big, "body_limit": "10"}}}),
+    ];
+    let mut input = messages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    input.push('\n');
+    let before = server.request_count();
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    for id in [1, 2] {
+        let call = &responses[&id]["result"];
+        assert_eq!(call["content"][0]["text"], "[]", "id {id}");
+        assert!(!call.to_string().contains("outside-marker-8e2a"));
+    }
+    let listed = responses[&3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(listed.contains("inside.http"), "{listed}");
+    assert!(!listed.contains("link.http"), "{listed}");
+    assert!(!listed.contains("outside-marker-8e2a"), "{listed}");
+
+    let outside_run = &responses[&4]["result"];
+    assert_eq!(outside_run["isError"], true);
+    assert!(
+        outside_run["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no .http files match")
+    );
+
+    let blocked = &responses[&5]["result"];
+    assert_eq!(blocked["isError"], true);
+    let blocked_text = blocked["content"][0]["text"].as_str().unwrap();
+    assert!(
+        blocked_text.contains("allow_mutating=true"),
+        "{blocked_text}"
+    );
+    assert!(blocked_text.contains("dry_run=true"), "{blocked_text}");
+
+    let dry = &responses[&6]["result"];
+    assert_eq!(dry["isError"], false, "{dry}");
+    let dry_doc: Value = serde_json::from_str(dry["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dry_doc["results"][0]["method"], "POST");
+
+    let mutated = &responses[&7]["result"];
+    assert_eq!(mutated["isError"], false, "{mutated}");
+    let mutated_doc: Value =
+        serde_json::from_str(mutated["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mutated_doc["results"][0]["method"], "POST");
+    assert_eq!(mutated_doc["results"][0]["status"], 200);
+
+    let dry_opts = &responses[&8]["result"];
+    assert_eq!(dry_opts["isError"], false, "{dry_opts}");
+    let dry_opts_doc: Value =
+        serde_json::from_str(dry_opts["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        dry_opts_doc["results"][0]["url"],
+        format!("{base}/redact-echo?p=from-env-mcp&t=***")
+    );
+    assert!(!dir.path().join(".suzi/sessions/mcp-opt-session").exists());
+
+    let browser_blocked = &responses[&9]["result"];
+    assert_eq!(browser_blocked["isError"], true);
+    let browser_error = browser_blocked["content"][0]["text"].as_str().unwrap();
+    assert!(
+        browser_error.contains("interactive browser OAuth is disabled"),
+        "{browser_error}"
+    );
+    assert!(
+        browser_error.contains("no_browser=false"),
+        "{browser_error}"
+    );
+    let browser_dry = &responses[&10]["result"];
+    assert_eq!(browser_dry["isError"], false, "{browser_dry}");
+
+    for (id, needle) in [
+        (11, "invalid body limit"),
+        (
+            12,
+            "--client-cert and --client-key must be provided together",
+        ),
+        (13, "timeout must be greater than 0 seconds"),
+        (14, "oauth login timeout must be greater than 0 seconds"),
+    ] {
+        let call = &responses[&id]["result"];
+        assert_eq!(call["isError"], true, "id {id}: {call}");
+        assert!(
+            call["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(needle),
+            "id {id}: {call}"
+        );
+    }
+
+    let live_opts = &responses[&15]["result"];
+    assert_eq!(live_opts["isError"], false, "{live_opts}");
+    let live_opts_doc: Value =
+        serde_json::from_str(live_opts["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(live_opts_doc["results"][0]["status"], 200);
+    assert!(
+        dir.path()
+            .join(".suzi/sessions/mcp-live-session/state.json")
+            .is_file()
+    );
+
+    let big_call = &responses[&16]["result"];
+    assert_eq!(big_call["isError"], false, "{big_call}");
+    let big_doc: Value =
+        serde_json::from_str(big_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(big_doc["results"][0]["response"]["truncated"], true);
+    assert_eq!(big_doc["results"][0]["response"]["body"], "xxxxxxxxxx");
+
+    assert_eq!(server.request_count() - before, 3);
+    assert!(!stdout_text.contains("mcp-opt-secret-3f2a"));
+    assert!(!stderr_text.contains("mcp-opt-secret-3f2a"));
+
+    let fixture_dir = dir.path().join("mcp-fixtures");
+    let record_file = format!("{}/big.http", dir.path().display());
+    let record_input = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {
+                "pattern": record_file,
+                "record": fixture_dir.display().to_string()
+            }}
+        }),
+    );
+    let before_record = server.request_count();
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &record_input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    assert_eq!(
+        responses[&1]["result"]["isError"], false,
+        "{:?}",
+        responses[&1]
+    );
+    assert_eq!(server.request_count(), before_record + 1);
+    assert!(fs::read_dir(&fixture_dir).unwrap().next().is_some());
+
+    let replay_input = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {
+                "pattern": record_file,
+                "replay": fixture_dir.display().to_string()
+            }}
+        }),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &replay_input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    let replay_call = &responses[&1]["result"];
+    assert_eq!(replay_call["isError"], false, "{replay_call}");
+    let replay_doc: Value =
+        serde_json::from_str(replay_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(replay_doc["results"][0]["status"], 200);
+    assert_eq!(server.request_count(), before_record + 1);
+}
+
+#[test]
+fn mcp_handles_concurrent_calls_and_cancels_between_requests() {
+    let dir = TestDir::new("mcpconcurrent");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write("one.http", &format!("GET {base}/status/200\n"));
+    let pattern = format!("{}/one.http", dir.path().display());
+    let messages = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": pattern}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": pattern, "dry_run": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": pattern}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": pattern}}}),
+    ];
+    let mut input = messages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    input.push('\n');
+    let before = server.request_count();
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    for id in [1, 2, 3, 4] {
+        assert_eq!(
+            responses[&id]["result"]["isError"], false,
+            "id {id}: {:?}",
+            responses[&id]
+        );
+    }
+    assert_eq!(server.request_count() - before, 1);
+
+    dir.write(
+        "cancel.http",
+        &format!(
+            "# @name slow\nGET {base}/slow?ms=500\n###\n# @name second\nGET {base}/status/200\n"
+        ),
+    );
+    let cancel_pattern = format!("{}/cancel.http", dir.path().display());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    cmd.current_dir(dir.path())
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut child_stdout = child.stdout.take().unwrap();
+    let mut child_stderr = child.stderr.take().unwrap();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+    for msg in [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ] {
+        writeln!(stdin, "{msg}").unwrap();
+    }
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(5_200));
+    let before_cancel = server.request_count();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {"pattern": cancel_pattern, "timeout": 5}}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.request_count() == before_cancel {
+        assert!(Instant::now() < deadline, "slow request was never sent");
+        thread::sleep(Duration::from_millis(10));
+    }
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": "test cancellation"}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("suzi mcp did not exit after cancellation and stdin close");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stdout_bytes = out_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stderr_bytes = err_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).to_string();
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    assert_eq!(responses[&0]["error"], Value::Null);
+    assert_eq!(
+        server.request_count() - before_cancel,
+        1,
+        "cancelled run must not send the second request"
+    );
+}
+
+#[test]
+fn mcp_blocks_downloads_by_default_and_confines_download_destinations() {
+    let dir = TestDir::new("mcpdownload");
+    let outside = TestDir::new("mcpdownload-outside");
+    let server = TestServer::start();
+    let base = server.base();
+    let outside_path = outside.path().join("escape.bin");
+    dir.write(
+        "outside.http",
+        &format!(
+            "# @name escape\n# @download {}\nGET {base}/download-binary\n",
+            outside_path.display()
+        ),
+    );
+    dir.write(
+        "inside.http",
+        &format!("# @name inside\n# @download downloads/out.bin\nGET {base}/download-binary\n"),
+    );
+    dir.write(
+        "dot.http",
+        &format!("# @name dot\n# @download .\nGET {base}/download-binary\n"),
+    );
+    let outside_pattern = format!("{}/outside.http", dir.path().display());
+    let inside_pattern = format!("{}/inside.http", dir.path().display());
+    let dot_pattern = format!("{}/dot.http", dir.path().display());
+    let messages = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_pattern}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_pattern, "allow_mutating": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": inside_pattern, "allow_mutating": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": dot_pattern, "allow_mutating": true}}}),
+    ];
+    let mut input = messages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    input.push('\n');
+    let before = server.request_count();
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let blocked = &responses[&1]["result"];
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    let blocked_text = blocked["content"][0]["text"].as_str().unwrap();
+    assert!(blocked_text.contains("@download"), "{blocked_text}");
+    assert!(
+        blocked_text.contains("allow_mutating=true"),
+        "{blocked_text}"
+    );
+    assert!(blocked_text.contains("dry_run=true"), "{blocked_text}");
+
+    let escaped = &responses[&2]["result"];
+    assert_eq!(escaped["isError"], false, "{escaped}");
+    let escaped_doc: Value =
+        serde_json::from_str(escaped["content"][0]["text"].as_str().unwrap()).unwrap();
+    let escaped_error = escaped_doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        escaped_error.contains("outside the server root"),
+        "{escaped_doc}"
+    );
+    assert!(!outside_path.exists());
+
+    let inside = &responses[&3]["result"];
+    assert_eq!(inside["isError"], false, "{inside}");
+    let inside_doc: Value =
+        serde_json::from_str(inside["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(inside_doc["results"][0]["error"].is_null(), "{inside_doc}");
+    assert_eq!(
+        inside_doc["results"][0]["response"]["download"]["path"],
+        "downloads/out.bin"
+    );
+    let expected = b"\x00\xff\xfePK\x03\x04binary-download-71-marker\x80\xfftail\r\n";
+    let bytes = fs::read(dir.path().join("downloads/out.bin")).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(
+        inside_doc["results"][0]["response"]["download"]["bytes"],
+        expected.len()
+    );
+
+    let dot = &responses[&4]["result"];
+    assert_eq!(dot["isError"], false, "{dot}");
+    let dot_doc: Value = serde_json::from_str(dot["content"][0]["text"].as_str().unwrap()).unwrap();
+    let dot_error = dot_doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        dot_error.contains("must be inside the server root"),
+        "{dot_doc}"
+    );
+    assert_eq!(server.request_count() - before, 3);
 }
 
 #[test]
