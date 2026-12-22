@@ -17409,6 +17409,82 @@ base_url = "http://mcp-dev-only.example"
 }
 
 #[test]
+fn discovery_malformed_config_errors_do_not_leak_values() {
+    let dir = TestDir::new("discovery-redact-errors");
+    let secret = "super-secret-config-value-110";
+    dir.write(
+        "bad-type.toml",
+        &format!("[defaults]\ntimeout_secs = \"{secret}\"\n"),
+    );
+    for args in [
+        &["config", "show", "--json", "--config", "bad-type.toml"][..],
+        &["env", "list", "--config", "bad-type.toml"][..],
+    ] {
+        let out = suzi(dir.path(), args);
+        assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("failed to parse config"), "{err}");
+        assert!(err.contains("bad-type.toml"), "{err}");
+        assert!(err.contains("invalid TOML"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+        assert_no_leaks(&out, &[secret], "bad-type config");
+    }
+
+    let unterminated = "unterminated-secret-110";
+    dir.write(
+        "unterminated.toml",
+        &format!("[defaults]\nbase_url = \"{unterminated}\n"),
+    );
+    let out = suzi(
+        dir.path(),
+        &["env", "list", "--json", "--config", "unterminated.toml"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_no_leaks(&out, &[unterminated], "unterminated config");
+    assert!(stderr(&out).contains("invalid TOML"), "{}", stderr(&out));
+
+    dir.write("unknown.toml", "[defaults]\nunknown_setting = true\n");
+    let out = suzi(
+        dir.path(),
+        &["config", "show", "--json", "--config", "unknown.toml"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("failed to parse config"), "{err}");
+    assert!(err.contains("unknown field"), "{err}");
+    assert!(err.contains("unknown_setting"), "{err}");
+
+    let bad = TestDir::new("discovery-redact-mcp");
+    bad.write(
+        "suzi.toml",
+        &format!("[defaults]\ntimeout_secs = \"{secret}\"\n"),
+    );
+    let input = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "0.1.0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(&bad, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    assert!(
+        !stdout_text.contains(secret),
+        "stdout leaked secret: {stdout_text}"
+    );
+    assert!(
+        !stderr_text.contains(secret),
+        "stderr leaked secret: {stderr_text}"
+    );
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    let call = &responses[&2]["result"];
+    assert_eq!(call["isError"], true, "{call}");
+    let text = call["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("failed to parse config"), "{text}");
+    assert!(text.contains("invalid TOML"), "{text}");
+}
+
+#[test]
 fn mcp_discover_config_does_not_read_parent_of_server_root() {
     let dir = TestDir::new("mcp-discovery-confined");
     dir.write(

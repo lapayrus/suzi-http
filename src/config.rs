@@ -255,6 +255,43 @@ fn resolve_location(
     })
 }
 
+fn config_parse_error(display: &str, content: &str, err: &toml::de::Error) -> String {
+    let location = err
+        .span()
+        .map(|span| {
+            let (line, column) = line_column(content, span.start);
+            format!(" at line {line}, column {column}")
+        })
+        .unwrap_or_default();
+    // TOML's Display embeds the source line and typed value; keep only location, and the
+    // unknown-field name when present (serde's deny_unknown_fields message has no values).
+    let detail = if err.message().starts_with("unknown field") {
+        format!(": {}", err.message())
+    } else {
+        ": invalid TOML".to_string()
+    };
+    format!("failed to parse config `{display}`{location}{detail}")
+}
+
+fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    let mut consumed = 0;
+    for ch in content.chars() {
+        if consumed >= byte_index {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+        consumed += ch.len_utf8();
+    }
+    (line, column)
+}
+
 fn read_raw_with_options(
     explicit: Option<&Path>,
     root: &Path,
@@ -271,8 +308,9 @@ fn read_raw_with_options(
         None => None,
     };
     let raw: RawConfig = match content {
-        Some(content) => toml::from_str(&content)
-            .map_err(|err| format!("failed to parse config `{display}`: {err}"))?,
+        Some(content) => {
+            toml::from_str(&content).map_err(|err| config_parse_error(display, &content, &err))?
+        }
         None => RawConfig::default(),
     };
     if raw.defaults.timeout_secs == Some(0) {
