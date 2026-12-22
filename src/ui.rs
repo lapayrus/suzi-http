@@ -1,21 +1,25 @@
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use crate::config;
 use crate::mcp;
 use crate::output;
-use crate::run::{self, RunFailure, RunOptions};
+use crate::run::{self, RequestTarget, RunFailure, RunOptions};
 
 pub const INDEX_HTML: &str = include_str!("ui/index.html");
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
@@ -23,6 +27,15 @@ struct ServerConfig {
     path: PathBuf,
     root: PathBuf,
     port: u16,
+    token: String,
+}
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct Request {
@@ -70,6 +83,12 @@ impl HttpResponse {
     }
 }
 
+fn generate_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| format!("failed to generate access token: {err}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub fn serve(path: &str, port: u16) -> i32 {
     let root = match std::env::current_dir() {
         Ok(root) => root,
@@ -92,7 +111,14 @@ pub fn serve(path: &str, port: u16) -> i32 {
             return 2;
         }
     };
-    println!("http://127.0.0.1:{}", local_addr.port());
+    let token = match generate_token() {
+        Ok(token) => token,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 2;
+        }
+    };
+    println!("http://127.0.0.1:{}/?token={token}", local_addr.port());
     if let Err(err) = std::io::stdout().flush() {
         eprintln!("error: failed to print listening URL: {err}");
         return 2;
@@ -101,16 +127,54 @@ pub fn serve(path: &str, port: u16) -> i32 {
         path: PathBuf::from(path),
         root,
         port: local_addr.port(),
+        token,
     };
+    let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         match incoming {
             Ok(mut stream) => {
+                let current = active.fetch_add(1, Ordering::AcqRel);
+                if current >= MAX_CONCURRENT_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    if write_response(
+                        &mut stream,
+                        &HttpResponse::error(503, "too many concurrent connections"),
+                    )
+                    .is_ok()
+                    {
+                        // Flush the 503 to the client and consume its request so closing does not
+                        // reset the connection before the response is read. Bounded so rejections
+                        // cannot stall the accept loop.
+                        let _ = stream.shutdown(Shutdown::Write);
+                        let deadline = Instant::now() + Duration::from_millis(100);
+                        let mut scratch = [0u8; 4096];
+                        loop {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let _ = stream.set_read_timeout(Some(remaining));
+                            match stream.read(&mut scratch) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let config = config.clone();
-                thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                    let _ = handle_connection(&mut stream, &config);
-                });
+                let guard = ConnectionGuard(Arc::clone(&active));
+                let spawned = thread::Builder::new()
+                    .name("suzi-ui-connection".to_string())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                        let _ = handle_connection(&mut stream, &config);
+                    });
+                if let Err(err) = spawned {
+                    eprintln!("error: ui connection thread failed: {err}");
+                }
             }
             Err(err) => eprintln!("error: ui accept failed: {err}"),
         }
@@ -131,6 +195,10 @@ fn handle_connection(stream: &mut TcpStream, config: &ServerConfig) -> std::io::
         write_response(stream, &response)?;
         return Ok(());
     }
+    if let Err(response) = validate_token(&request.headers, &request.target, &config.token) {
+        write_response(stream, &response)?;
+        return Ok(());
+    }
     let response = route_request(
         &request.method,
         &request.target,
@@ -144,6 +212,7 @@ fn handle_connection(stream: &mut TcpStream, config: &ServerConfig) -> std::io::
 
 fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse> {
     let mut buf = Vec::new();
+    let header_deadline = Instant::now() + HEADER_READ_TIMEOUT;
     let header_end = loop {
         if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
             break pos + 4;
@@ -151,6 +220,11 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse>
         if buf.len() > MAX_HEADER_BYTES {
             return Err(HttpResponse::error(400, "request headers too large"));
         }
+        let remaining = header_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(HttpResponse::error(408, "request header timeout"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let mut chunk = [0u8; 4096];
         let n = match stream.read(&mut chunk) {
             Ok(0) => {
@@ -160,6 +234,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse>
                 return Err(HttpResponse::error(400, "incomplete HTTP request"));
             }
             Ok(n) => n,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(HttpResponse::error(408, "request header timeout"));
+            }
             Err(_) => return Ok(None),
         };
         buf.extend_from_slice(&chunk[..n]);
@@ -186,6 +263,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse>
     if content_length > MAX_BODY_BYTES {
         return Err(HttpResponse::error(413, "request body too large"));
     }
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let mut body = Vec::new();
     let available = buf.len().saturating_sub(header_end);
     let initial = available.min(content_length);
@@ -231,6 +309,40 @@ fn validate_host_and_origin(
         }
     }
     Ok(())
+}
+
+fn request_token<'a>(headers: &'a BTreeMap<String, String>, target: &'a str) -> Option<&'a str> {
+    if let Some(token) = headers.get("x-suzi-token") {
+        return Some(token.as_str());
+    }
+    target.split_once('?').and_then(|(_, query)| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("token="))
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn validate_token(
+    headers: &BTreeMap<String, String>,
+    target: &str,
+    expected: &str,
+) -> Result<(), HttpResponse> {
+    match request_token(headers, target) {
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
+        Some(_) => Err(HttpResponse::error(401, "invalid token")),
+        None => Err(HttpResponse::error(401, "missing token")),
+    }
 }
 
 fn is_json_content_type(value: &str) -> bool {
@@ -295,6 +407,7 @@ struct RunBody {
     dry_run: bool,
     tags: Vec<String>,
     request_names: Vec<String>,
+    request_targets: Vec<RequestTarget>,
     env: Option<String>,
 }
 
@@ -318,6 +431,39 @@ fn parse_string_array(
     }
 }
 
+fn parse_request_targets(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<RequestTarget>, String> {
+    let Some(value) = object.get("targets") else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| "`targets` must be an array of {file, index} objects".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let target = item
+            .as_object()
+            .ok_or_else(|| "`targets` entries must be {file, index} objects".to_string())?;
+        let file = match target.get("file") {
+            Some(serde_json::Value::String(file)) if !file.is_empty() => file.clone(),
+            _ => return Err("`targets` entries must have a non-empty string `file`".to_string()),
+        };
+        let index = match target.get("index") {
+            Some(serde_json::Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    "`targets` entries must have a positive integer `index`".to_string()
+                })?,
+            _ => return Err("`targets` entries must have a positive integer `index`".to_string()),
+        };
+        out.push(RequestTarget { file, index });
+    }
+    Ok(out)
+}
+
 fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
     let text = std::str::from_utf8(body)
         .map_err(|_| "request body must be valid UTF-8 JSON".to_string())?;
@@ -326,6 +472,7 @@ fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
             dry_run: false,
             tags: Vec::new(),
             request_names: Vec::new(),
+            request_targets: Vec::new(),
             env: None,
         });
     }
@@ -341,6 +488,7 @@ fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
     };
     let tags = parse_string_array(object, "tags")?;
     let request_names = parse_string_array(object, "request")?;
+    let request_targets = parse_request_targets(object)?;
     let env = match object.get("env") {
         None => None,
         Some(serde_json::Value::String(value)) => Some(value.clone()),
@@ -350,6 +498,7 @@ fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
         dry_run,
         tags,
         request_names,
+        request_targets,
         env,
     })
 }
@@ -410,6 +559,7 @@ fn route_request(
             options.dry_run = body.dry_run;
             options.tags = body.tags;
             options.request_names = body.request_names;
+            options.request_targets = body.request_targets;
             options.env = body.env;
             match run::run_path(path, &options) {
                 Ok(output) => HttpResponse::json(200, output::render_json(&output)),
@@ -436,6 +586,15 @@ fn path_error_status(message: &str) -> u16 {
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        401 => "Unauthorized",
+        408 => "Request Timeout",
+        503 => "Service Unavailable",
+        _ => reason_phrase_common(status),
+    }
+}
+
+fn reason_phrase_common(status: u16) -> &'static str {
+    match status {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -450,7 +609,7 @@ fn reason_phrase(status: u16) -> &'static str {
 fn format_response(response: &HttpResponse) -> Vec<u8> {
     let body = response.body.as_bytes();
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n",
         response.status,
         reason_phrase(response.status),
         response.content_type,
@@ -508,6 +667,7 @@ mod tests {
             dry_run,
             tags: Vec::new(),
             request_names: Vec::new(),
+            request_targets: Vec::new(),
             env: None,
         };
         assert_eq!(parse_run_body(b"").unwrap(), default(false));
@@ -524,13 +684,17 @@ mod tests {
         assert_eq!(parse_run_body(br#"{"tags": []}"#).unwrap(), default(false));
         assert_eq!(
             parse_run_body(
-                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "env": "dev", "unknown": 1}"#
+                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "targets": [{"file": "a.http", "index": 2}], "env": "dev", "unknown": 1}"#
             )
             .unwrap(),
             RunBody {
                 dry_run: true,
                 tags: vec!["smoke".to_string(), "auth".to_string()],
                 request_names: vec!["login".to_string()],
+                request_targets: vec![RequestTarget {
+                    file: "a.http".to_string(),
+                    index: 2,
+                }],
                 env: Some("dev".to_string()),
             }
         );
@@ -544,6 +708,16 @@ mod tests {
             r#"{"tags": ["ok", 2]}"#,
             r#"{"request": "login"}"#,
             r#"{"request": [null]}"#,
+            r#"{"targets": "a.http"}"#,
+            r#"{"targets": [null]}"#,
+            r#"{"targets": [1]}"#,
+            r#"{"targets": [{}]}"#,
+            r#"{"targets": [{"file": "", "index": 1}]}"#,
+            r#"{"targets": [{"file": 1, "index": 1}]}"#,
+            r#"{"targets": [{"file": "a.http", "index": 0}]}"#,
+            r#"{"targets": [{"file": "a.http", "index": -1}]}"#,
+            r#"{"targets": [{"file": "a.http", "index": "1"}]}"#,
+            r#"{"targets": [{"file": "a.http", "index": 1.5}]}"#,
             r#"{"env": 5}"#,
             r#"{"env": null}"#,
             r#"{"env": ["dev"]}"#,
@@ -605,6 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn validate_token_requires_matching_header_or_query_token() {
+        let expected = "abc123";
+        let mut headers = BTreeMap::new();
+        let response = validate_token(&headers, "/api/requests", expected).unwrap_err();
+        assert_eq!(response.status, 401);
+        let response = validate_token(&headers, "/api/requests?token=wrong", expected).unwrap_err();
+        assert_eq!(response.status, 401);
+        let response =
+            validate_token(&headers, "/api/requests?x=token=abc123", expected).unwrap_err();
+        assert_eq!(response.status, 401);
+        assert!(validate_token(&headers, "/api/requests?token=abc123", expected).is_ok());
+        assert!(validate_token(&headers, "/?x=1&token=abc123", expected).is_ok());
+        headers.insert("x-suzi-token".to_string(), "wrong".to_string());
+        let response = validate_token(&headers, "/?token=abc123", expected).unwrap_err();
+        assert_eq!(response.status, 401);
+        headers.insert("x-suzi-token".to_string(), expected.to_string());
+        assert!(validate_token(&headers, "/", expected).is_ok());
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"", b"a"));
+    }
+
+    #[test]
     fn json_content_type_ignores_parameters_and_case() {
         for value in [
             "application/json",
@@ -651,6 +849,8 @@ mod tests {
         assert!(text.contains("Content-Length: 9\r\n"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(text.contains("X-Frame-Options: DENY\r\n"));
+        assert!(text.contains("Content-Security-Policy: frame-ancestors 'none'\r\n"));
         assert!(!text.to_ascii_lowercase().contains("access-control"));
         assert!(!text.contains("Allow:"));
         assert!(text.ends_with("\r\n\r\n<p>hi</p>"));
@@ -681,6 +881,9 @@ mod tests {
             "/api/environments",
             "/api/run",
             "textContent",
+            "X-Suzi-Token",
+            "sessionStorage",
+            "payload.targets",
         ] {
             assert!(INDEX_HTML.contains(needle), "index.html missing `{needle}`");
         }
@@ -776,9 +979,11 @@ mod tests {
         let items = listed.as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["name"], "ping");
+        assert_eq!(items[0]["index"], 1);
         assert_eq!(items[0]["url"], "https://example.invalid/ping");
         assert_eq!(items[0]["tags"], json!(["smoke"]));
         assert_eq!(items[1]["name"], "secret");
+        assert_eq!(items[1]["index"], 2);
         assert_eq!(items[1]["url"], "https://example.invalid/secret?t=***");
         assert_eq!(items[1]["tags"], json!(["auth", "smoke"]));
 

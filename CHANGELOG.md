@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Comprehensive documentation site under `docs/` (GitHub Pages) covering installation, `.http` files, CLI, configuration, coding-agent integration, local UI, versions, contributing, and the full reference, built from Markdown sources in `docs-src/`.
 
+### Changed
+
+- Hardened `suzi ui`: the startup URL now carries a per-start token required on `/` and all `/api/*` routes (`X-Suzi-Token` header or `token` query parameter), `/api/requests` includes each request's 1-based `index`, `/api/run` accepts exact `targets` (`file` + `index`) so duplicate request names across files are distinct, every response sends framing-protection headers, concurrent connections are capped at 32, and request-header reads time out after 5 seconds.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added

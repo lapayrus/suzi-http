@@ -236,14 +236,14 @@ fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, 
 
 fn parsed_requests(
     files: Vec<(String, PathBuf)>,
-) -> Result<Vec<(String, parser::Request)>, String> {
+) -> Result<Vec<(String, usize, parser::Request)>, String> {
     let mut out = Vec::new();
     for (display, path) in files {
         let content =
             fs::read_to_string(&path).map_err(|e| format!("failed to read `{display}`: {e}"))?;
         let parsed = parser::parse_str(&display, &content).map_err(|e| e.to_string())?;
-        for request in parsed.requests {
-            out.push((display.clone(), request));
+        for (index, request) in parsed.requests.into_iter().enumerate() {
+            out.push((display.clone(), index + 1, request));
         }
     }
     Ok(out)
@@ -255,7 +255,7 @@ fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json
     let tags = args.tags.as_deref().unwrap_or(&[]);
     let names = args.request.as_deref().unwrap_or(&[]);
     let mut out = Vec::new();
-    for (display, request) in parsed_requests(files)? {
+    for (display, _, request) in parsed_requests(files)? {
         if !run::selection_matches(&request, tags, names) {
             continue;
         }
@@ -281,9 +281,10 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
         .collect();
     let out = parsed_requests(files)?
         .into_iter()
-        .map(|(display, request)| {
+        .map(|(display, index, request)| {
             json!({
                 "file": display,
+                "index": index,
                 "name": request.name,
                 "method": request.method,
                 "url": vars::mask_secret_refs(&request.url_template),

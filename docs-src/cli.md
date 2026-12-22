@@ -214,7 +214,7 @@ suzi install --harness cursor --skill
 suzi ui [PATH] [--port <PORT>]
 ```
 
-Serves the embedded, loopback-only UI at `http://127.0.0.1:<port>` (default port `0` picks an ephemeral port); prints the URL and serves until terminated. Invalid ports and bind errors exit `2` with no URL on stdout. See [Local UI](ui.html) for features and the JSON API.
+Serves the embedded, loopback-only UI at `http://127.0.0.1:<port>/?token=<token>` (default port `0` picks an ephemeral port); prints the URL containing the per-start access token and serves until terminated. Invalid ports and bind errors exit `2` with no URL on stdout. `/` and every API route require that token (as `X-Suzi-Token` header or `token` query parameter) in addition to Host/Origin checks. See [Local UI](ui.html) for features and the JSON API.
 
 ## suzi completions
 

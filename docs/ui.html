@@ -60,11 +60,12 @@
 <pre><code class="language-bash">suzi ui
 suzi ui api/ --port 8080
 </code></pre>
-<p>On success suzi prints <code>http://127.0.0.1:&lt;port&gt;</code> to stdout and serves until terminated. Invalid port arguments and bind/listen errors exit <code>2</code> with no URL on stdout.</p>
+<p>On success suzi prints <code>http://127.0.0.1:&lt;port&gt;/?token=&lt;token&gt;</code> to stdout and serves until terminated. Each startup generates a fresh 64-character hex access token and includes it in that startup URL. Invalid port arguments and bind/listen errors exit <code>2</code> with no URL on stdout.</p>
 <h2 id="what-the-page-supports">What the page supports</h2>
-<p>The page at <code>/</code> is embedded and self-contained: inline HTML, CSS, and JavaScript with no external resources, fonts, or scripts. Server-provided data is rendered as text rather than HTML.</p>
+<p>The page at <code>/</code> is embedded and self-contained: inline HTML, CSS, and JavaScript with no external resources, fonts, or scripts. Server-provided data is rendered as text rather than HTML. Opening the printed startup URL gives the page its per-start access token; the page keeps the token for the tab session and sends it on API requests. Keep the startup URL (or token) available to reload the page, since <code>/</code> itself also requires the token.</p>
 <ul>
 <li>Lists each request with its file, name, method, URL, and tags.</li>
+<li>Targets individual rows and filtered selections by exact request identity (<code>file</code> + 1-based <code>index</code>), so duplicate request names across files stay distinct.</li>
 <li>Filters by text and by tag, and provides Dry-run and Run actions for an individual request or for the current filtered selection.</li>
 <li>Environment selector populated from the working directory&#39;s <code>suzi.toml</code> via <code>/api/environments</code>.</li>
 <li>Redacted JSON result panel using the same output document as <code>suzi run --json</code>.</li>
@@ -72,12 +73,13 @@ suzi ui api/ --port 8080
 <li>Runs use the normal parser, runner, config, secrets, assertions, captures, and redaction pipeline. <code>--dry-run</code> behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server.</li>
 </ul>
 <h2 id="local-json-api">Local JSON API</h2>
-<p>All API routes share the loopback origin printed by <code>suzi ui</code>. The path served by <code>suzi ui</code> is fixed at startup; query parameters cannot change it.</p>
+<p>All API routes — and <code>GET /</code> — require the per-start token from the startup URL. Send the token in an <code>X-Suzi-Token</code> header or as a <code>token</code> query parameter. A missing token returns <code>401</code> JSON with <code>{&quot;error&quot;:&quot;missing token&quot;}</code>; an incorrect token returns <code>401</code> JSON with <code>{&quot;error&quot;:&quot;invalid token&quot;}</code>. The path served by <code>suzi ui</code> is fixed at startup; query parameters cannot change it.</p>
 <h3 id="get-apirequests"><code>GET /api/requests</code></h3>
 <p>Returns the requests under the configured path as a JSON array:</p>
 <pre><code class="language-json">[
   {
     &quot;file&quot;: &quot;api.http&quot;,
+    &quot;index&quot;: 1,
     &quot;name&quot;: &quot;login&quot;,
     &quot;method&quot;: &quot;POST&quot;,
     &quot;url&quot;: &quot;http://localhost:3000/auth/login&quot;,
@@ -85,7 +87,7 @@ suzi ui api/ --port 8080
   }
 ]
 </code></pre>
-<p><code>tags</code> is <code>[]</code> for untagged requests. <code>{{secret:NAME}}</code> placeholders are shown as <code>***</code>; other placeholders stay literal. The file paths returned are the display paths for the configured <code>PATH</code>.</p>
+<p><code>index</code> is the request&#39;s 1-based position within its file, even when names repeat across files. Use <code>file</code> and <code>index</code> together to target an exact request. <code>tags</code> is <code>[]</code> for untagged requests. <code>{{secret:NAME}}</code> placeholders are shown as <code>***</code>; other placeholders stay literal. The file paths returned are the display paths for the configured <code>PATH</code>.</p>
 <h3 id="get-apienvironments"><code>GET /api/environments</code></h3>
 <p>Returns the sorted <code>[environments.&lt;name&gt;]</code> names from the working directory&#39;s <code>suzi.toml</code>:</p>
 <pre><code class="language-json">{&quot;environments&quot;: [&quot;dev&quot;, &quot;prod&quot;]}
@@ -93,7 +95,7 @@ suzi ui api/ --port 8080
 <p>A missing config returns an empty array. Config errors return <code>400</code> JSON.</p>
 <h3 id="post-apirun"><code>POST /api/run</code></h3>
 <p>Runs selected requests through the normal run pipeline and returns the same JSON document as <code>suzi run --json</code>, including known-value redaction.</p>
-<p>The request <strong>must</strong> have <code>Content-Type: application/json</code> (media type matched case-insensitively; parameters are ignored). A missing or different media type returns <code>415</code> JSON.</p>
+<p>The request <strong>must</strong> have an <code>X-Suzi-Token</code> header or <code>token</code> query parameter and <code>Content-Type: application/json</code> (media type matched case-insensitively; parameters are ignored). A missing or different media type returns <code>415</code> JSON.</p>
 <p>The optional JSON body accepts:</p>
 <table>
 <thead>
@@ -119,27 +121,38 @@ suzi ui api/ --port 8080
 <td>OR within the list; empty or omitted means no name filter.</td>
 </tr>
 <tr>
+<td><code>targets</code></td>
+<td>array of <code>{&quot;file&quot;: string, &quot;index&quot;: positive integer}</code> objects</td>
+<td>OR within the list; each pair selects the exact request at that 1-based index within its file; empty or omitted means no target filter.</td>
+</tr>
+<tr>
 <td><code>env</code></td>
 <td>string</td>
 <td>Environment from <code>suzi.toml</code>.</td>
 </tr>
 </tbody></table>
-<p>When both <code>tags</code> and <code>request</code> are present, a request must match both groups. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.</p>
-<p>Malformed JSON, non-object bodies, wrong field types, an unknown environment, or a selection matching no requests return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>.</p>
-<pre><code class="language-bash">curl -sS \
+<p>When multiple selection fields (<code>tags</code>, <code>request</code>, <code>targets</code>) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.</p>
+<p>Malformed JSON, non-object bodies, wrong field types, an invalid target (<code>file</code> missing/empty or <code>index</code> missing/non-positive), an unknown environment, or a selection matching no requests return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>.</p>
+<p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active.</p>
+<pre><code class="language-bash">TOKEN=&lt;token-from-startup-url&gt;
+curl -sS \
+  -H &quot;X-Suzi-Token: $TOKEN&quot; \
   -H &#39;Content-Type: application/json&#39; \
-  -d &#39;{&quot;dry_run&quot;: true, &quot;request&quot;: [&quot;login&quot;]}&#39; \
+  -d &#39;{&quot;dry_run&quot;: true, &quot;targets&quot;: [{&quot;file&quot;: &quot;api.http&quot;, &quot;index&quot;: 1}]}&#39; \
   http://127.0.0.1:8080/api/run | jq .
 </code></pre>
 <h2 id="host-and-origin-checks">Host and origin checks</h2>
 <p>Every request must send a <code>Host</code> header matching the listener: <code>127.0.0.1:&lt;port&gt;</code> or <code>localhost:&lt;port&gt;</code> (host comparison is case-insensitive; trailing dot is not accepted). A missing or mismatched <code>Host</code> returns <code>403</code> JSON before routing.</p>
-<p>If an <code>Origin</code> header is present, its scheme and host must match <code>http://127.0.0.1:&lt;port&gt;</code> or <code>http://localhost:&lt;port&gt;</code> (case-insensitive, with no path). Any other origin — including <code>null</code>, another port, <code>https</code>, or a path — returns <code>403</code> JSON. An absent <code>Origin</code> is allowed for same-origin navigation. Rejected requests never start a run.</p>
+<p>If an <code>Origin</code> header is present, its scheme and host must match <code>http://127.0.0.1:&lt;port&gt;</code> or <code>http://localhost:&lt;port&gt;</code> (case-insensitive, with no path). Any other origin — including <code>null</code>, another port, <code>https</code>, or a path — returns <code>403</code> JSON. An absent <code>Origin</code> is allowed for same-origin navigation, but the token check still applies. Host/origin checks run before token validation, and rejected requests never start a run.</p>
 <h2 id="errors-and-limits">Errors and limits</h2>
 <ul>
 <li>Top-level errors are JSON objects <code>{&quot;error&quot;: &quot;...&quot;}</code> with an appropriate 4xx/5xx status.</li>
 <li>Unknown routes return <code>404</code>. Wrong methods return <code>405</code> with an <code>Allow</code> header.</li>
 <li>There are no CORS headers.</li>
-<li><strong>No authentication.</strong> The UI is loopback-only by design; do not bind it to another interface, proxy it, or forward its port. Any process or page that can reach the loopback listener with the right <code>Host</code>/<code>Origin</code> can read request listings and trigger runs (including live <code>POST /api/run</code>), so run it only on a trusted machine and terminate it when done.</li>
+<li>Every response includes <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code>, and <code>Content-Security-Policy: frame-ancestors &#39;none&#39;</code> to block framing.</li>
+<li>The listener handles at most 32 concurrent connections. Additional connections receive <code>503</code> JSON <code>{&quot;error&quot;:&quot;too many concurrent connections&quot;}</code> without spawning request work.</li>
+<li>Request headers must complete within 5 seconds; a slow or stalled header read returns <code>408</code> JSON. Request body and response I/O use a 30-second timeout.</li>
+<li><strong>Loopback access control, not network exposure.</strong> The per-start token is a local access guard and is not a substitute for isolating the loopback listener; do not bind it to another interface, proxy it, port-forward it, or paste the startup URL/token into shared logs. The token appears in the startup URL (and in a query parameter if you choose that form), so any process that can read stdout or observe the browser URL can use it. Run the UI only on a trusted machine and terminate it when done.</li>
 <li>Results are redacted with the same known-value rules as CLI output. Request listing hides <code>{{secret:NAME}}</code> placeholders as <code>***</code>; actual secret values are resolved only during runs and never rendered.</li>
 </ul>
 <p>Next: <a href="versions.html">Versions</a> or the full <a href="reference.html#local-browser-ui">UI API reference</a>.</p>
