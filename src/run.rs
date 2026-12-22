@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -27,6 +29,9 @@ use crate::vars::Vars;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
+/// Maximum response bytes buffered in memory per request. Larger bodies fail
+/// unless `@download` streams them to disk.
+pub const MAX_IN_MEMORY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_REDIRECTS: u8 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -853,23 +858,65 @@ fn fixture_file_name(file: &str, name: &str) -> String {
     )
 }
 
+fn random_temp_suffix() -> std::io::Result<String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn preserve_restrictive_mode(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    let Ok(metadata) = fs::symlink_metadata(destination) else {
+        return Ok(());
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(());
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 == 0 {
+        fs::set_permissions(temp, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn preserve_restrictive_mode(_temp: &Path, _destination: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn write_fixtures(dir: &Path, fixtures: &[Fixture]) -> Result<(), RunFailure> {
-    for (index, fixture) in fixtures.iter().enumerate() {
+    for fixture in fixtures {
         let file_name = fixture_file_name(&fixture.file, &fixture.name);
         let final_path = dir.join(&file_name);
         let display = normalize_display_path(&final_path);
-        let tmp_path = dir.join(format!(".{file_name}.{}.{index}.tmp", std::process::id()));
         let mut data = serde_json::to_string_pretty(fixture).map_err(|err| {
             RunFailure::Config(format!("failed to serialize fixture `{display}`: {err}"))
         })?;
         data.push('\n');
-        if let Err(err) = fs::write(&tmp_path, data) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(RunFailure::Config(format!(
-                "failed to write fixture `{display}`: {err}"
-            )));
-        }
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let suffix = random_temp_suffix().map_err(|err| {
+            RunFailure::Config(format!("failed to write fixture `{display}`: {err}"))
+        })?;
+        let tmp_path = dir.join(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = create_private_file(&tmp_path)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            preserve_restrictive_mode(&tmp_path, &final_path)?;
+            fs::rename(&tmp_path, &final_path)
+        })();
+        if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(RunFailure::Config(format!(
                 "failed to write fixture `{display}`: {err}"
@@ -1158,6 +1205,7 @@ enum ResolvedFormPart {
         path: String,
         filename: String,
         bytes: Option<Vec<u8>>,
+        size: u64,
     },
 }
 
@@ -1187,7 +1235,11 @@ fn set_content_type(headers: &mut Vec<(String, String)>, value: String) {
     }
 }
 
-fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Vec<u8>, String> {
+fn confined_file_metadata(
+    base_dir: &Path,
+    relative: &str,
+    label: &str,
+) -> Result<(PathBuf, u64), String> {
     let base = fs::canonicalize(base_dir)
         .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
     let joined = base_dir.join(relative);
@@ -1203,6 +1255,11 @@ fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Ve
     if !metadata.is_file() {
         return Err(format!("{label} `{relative}` is not a regular file"));
     }
+    Ok((target, metadata.len()))
+}
+
+fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Vec<u8>, String> {
+    let (target, _) = confined_file_metadata(base_dir, relative, label)?;
     fs::read(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
 }
 
@@ -1350,9 +1407,9 @@ fn resolve_request(
                 body = Some(bytes);
             }
             BodyMode::DryRun => {
-                let bytes = read_confined_file(base_dir, path, "body file")
+                let (_, size) = confined_file_metadata(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
-                dry_body = Some(format!("@body-file {path} ({} bytes)", bytes.len()));
+                dry_body = Some(format!("@body-file {path} ({size} bytes)"));
             }
             BodyMode::Replay => {}
         }
@@ -1379,18 +1436,26 @@ fn resolve_request(
                 }
                 FormPart::File { name, path } => {
                     let filename = sanitize_form_filename(path);
-                    let bytes = match mode {
-                        BodyMode::Replay => None,
-                        BodyMode::Live | BodyMode::DryRun => Some(
-                            read_confined_file(base_dir, path, "form file")
-                                .map_err(|err| (err, url.clone()))?,
-                        ),
+                    let (bytes, size) = match mode {
+                        BodyMode::Live => {
+                            let bytes = read_confined_file(base_dir, path, "form file")
+                                .map_err(|err| (err, url.clone()))?;
+                            let size = bytes.len() as u64;
+                            (Some(bytes), size)
+                        }
+                        BodyMode::DryRun => {
+                            let (_, size) = confined_file_metadata(base_dir, path, "form file")
+                                .map_err(|err| (err, url.clone()))?;
+                            (None, size)
+                        }
+                        BodyMode::Replay => (None, 0),
                     };
                     parts.push(ResolvedFormPart::File {
                         name: name.clone(),
                         path: path.clone(),
                         filename,
                         bytes,
+                        size,
                     });
                 }
             }
@@ -1414,9 +1479,8 @@ fn resolve_request(
                             lines.push(format!("@form-field {name}={value}"));
                         }
                         ResolvedFormPart::File {
-                            name, path, bytes, ..
+                            name, path, size, ..
                         } => {
-                            let size = bytes.as_ref().map_or(0, Vec::len);
                             lines.push(format!("@form-file {name}={path} ({size} bytes)"));
                         }
                     }
@@ -2465,11 +2529,97 @@ fn run_dry(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DownloadSpec<'a> {
+    root: &'a Path,
+    raw_path: &'a str,
+}
+
 struct TargetResponse {
     status: u16,
     headers: BTreeMap<String, String>,
     set_cookies: Vec<String>,
     bytes: Vec<u8>,
+    body_len: usize,
+    download: Option<DownloadOutcome>,
+}
+
+enum DownloadOutcome {
+    Staged(StagedDownload),
+    Failed(String),
+}
+
+enum BodyReadError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+fn body_too_large_message() -> String {
+    format!("response body exceeds maximum in-memory size of {MAX_IN_MEMORY_BODY_BYTES} bytes")
+}
+
+fn read_capped_body(
+    response: &mut reqwest::blocking::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match response.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => n,
+            Err(err) => return Err(BodyReadError::Io(err)),
+        };
+        if bytes.len().saturating_add(n) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
+
+enum DownloadSink {
+    Active(StagedDownload),
+    Failed(String),
+}
+
+fn read_download_body(
+    response: &mut reqwest::blocking::Response,
+    download: DownloadSpec<'_>,
+    record: bool,
+) -> Result<(Vec<u8>, usize, DownloadOutcome), BodyReadError> {
+    let mut prefix = Vec::new();
+    let mut total = 0usize;
+    let mut sink = match prepare_download(download.root, download.raw_path) {
+        Ok(staged) => DownloadSink::Active(staged),
+        Err(err) => DownloadSink::Failed(err),
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match response.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => return Err(BodyReadError::Io(err)),
+        };
+        if record && total.saturating_add(n) > MAX_IN_MEMORY_BODY_BYTES {
+            return Err(BodyReadError::TooLarge);
+        }
+        total = total.saturating_add(n);
+        let keep = n.min(MAX_IN_MEMORY_BODY_BYTES.saturating_sub(prefix.len()));
+        prefix.extend_from_slice(&chunk[..keep]);
+        let write_error = match &mut sink {
+            DownloadSink::Active(staged) => staged.write_all(&chunk[..n]).err(),
+            DownloadSink::Failed(_) => None,
+        };
+        if let Some(err) = write_error {
+            let failed = std::mem::replace(&mut sink, DownloadSink::Failed(err));
+            drop(failed);
+        }
+    }
+    let outcome = match sink {
+        DownloadSink::Active(staged) => DownloadOutcome::Staged(staged),
+        DownloadSink::Failed(err) => DownloadOutcome::Failed(err),
+    };
+    Ok((prefix, total, outcome))
 }
 
 enum TargetSendError {
@@ -2499,6 +2649,9 @@ fn send_target_request(
     resolved: &ResolvedRequest,
     client: &reqwest::blocking::Client,
     request_timeout: Option<Duration>,
+    download: Option<DownloadSpec<'_>>,
+    record: bool,
+    skip_unauthorized_body: bool,
 ) -> Result<TargetResponse, TargetSendError> {
     let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
@@ -2532,7 +2685,7 @@ fn send_target_request(
             }
         }
         let builder = make_request().map_err(TargetSendError::Build)?;
-        let response = match builder.send() {
+        let mut response = match builder.send() {
             Ok(response) => response,
             Err(err) => {
                 last_error = Some((None, request_error_message(&err)));
@@ -2542,6 +2695,16 @@ fn send_target_request(
         let status = response.status().as_u16();
         if attempt < attempts && is_retryable_status(status) {
             continue;
+        }
+        if status == 401 && skip_unauthorized_body {
+            return Ok(TargetResponse {
+                status,
+                headers: BTreeMap::new(),
+                set_cookies: Vec::new(),
+                bytes: Vec::new(),
+                body_len: 0,
+                download: None,
+            });
         }
 
         let mut set_cookies = Vec::new();
@@ -2564,11 +2727,38 @@ fn send_target_request(
                 .or_insert(value);
         }
 
-        let bytes = match response.bytes() {
-            Ok(bytes) => bytes.to_vec(),
-            Err(err) => {
-                last_error = Some((Some(status), format!("failed to read response body: {err}")));
-                continue;
+        let (bytes, body_len, download_outcome) = if let Some(download) = download {
+            match read_download_body(&mut response, download, record) {
+                Ok((bytes, body_len, outcome)) => (bytes, body_len, Some(outcome)),
+                Err(BodyReadError::Io(err)) => {
+                    last_error =
+                        Some((Some(status), format!("failed to read response body: {err}")));
+                    continue;
+                }
+                Err(BodyReadError::TooLarge) => {
+                    return Err(TargetSendError::Final {
+                        status: Some(status),
+                        message: body_too_large_message(),
+                    });
+                }
+            }
+        } else {
+            match read_capped_body(&mut response, MAX_IN_MEMORY_BODY_BYTES) {
+                Ok(bytes) => {
+                    let body_len = bytes.len();
+                    (bytes, body_len, None)
+                }
+                Err(BodyReadError::Io(err)) => {
+                    last_error =
+                        Some((Some(status), format!("failed to read response body: {err}")));
+                    continue;
+                }
+                Err(BodyReadError::TooLarge) => {
+                    return Err(TargetSendError::Final {
+                        status: Some(status),
+                        message: body_too_large_message(),
+                    });
+                }
             }
         };
         return Ok(TargetResponse {
@@ -2576,6 +2766,8 @@ fn send_target_request(
             headers,
             set_cookies,
             bytes,
+            body_len,
+            download: download_outcome,
         });
     }
 
@@ -2637,11 +2829,30 @@ fn run_live_resolved(
 
     loop {
         let pass_start = Instant::now();
-        let sent = send_target_request(request, &resolved, client, request_timeout);
+        let can_refresh_401 = !retried_after_401
+            && oauth.as_ref().is_some_and(|session| {
+                token_cache
+                    .get(&session.cache_key)
+                    .is_some_and(CachedOAuthToken::can_refresh)
+            });
+        let download_spec = request
+            .directives
+            .download
+            .as_deref()
+            .map(|raw_path| DownloadSpec { root, raw_path });
+        let sent = send_target_request(
+            request,
+            &resolved,
+            client,
+            request_timeout,
+            download_spec,
+            record,
+            can_refresh_401,
+        );
         elapsed += pass_start.elapsed();
         cookie_jar.add_known_values(known_values);
 
-        let response = match sent {
+        let mut response = match sent {
             Ok(response) => response,
             Err(TargetSendError::Build(err)) => {
                 return (failure_result(&file.path, request, resolved.url, err), None);
@@ -2703,10 +2914,16 @@ fn run_live_resolved(
         if let Some(raw_path) = request.directives.download.as_deref() {
             download = Some(DownloadResult {
                 path: normalize_display_path(Path::new(raw_path)),
-                bytes: response.bytes.len(),
+                bytes: response.body_len,
             });
-            if let Err(err) = save_download(root, raw_path, &response.bytes) {
-                download_error = Some(err);
+            match response.download.take() {
+                Some(DownloadOutcome::Staged(staged)) => {
+                    if let Err(err) = staged.finish() {
+                        download_error = Some(err);
+                    }
+                }
+                Some(DownloadOutcome::Failed(err)) => download_error = Some(err),
+                None => {}
             }
         }
         let error = match (capture_error, download_error) {
@@ -2719,6 +2936,7 @@ fn run_live_resolved(
             body
         };
 
+        let record_body = record.then_some(response.bytes);
         let mut result = base(resolved.url);
         result.status = Some(response.status);
         result.duration_ms = duration_ms;
@@ -2730,11 +2948,55 @@ fn run_live_resolved(
             body: response_body,
             download,
         });
-        return (result, record.then_some(response.bytes));
+        return (result, record_body);
     }
 }
 
-fn save_download(root: &Path, raw_path: &str, bytes: &[u8]) -> Result<(), String> {
+struct StagedDownload {
+    destination: PathBuf,
+    temp: PathBuf,
+    display: String,
+    file: Option<fs::File>,
+    committed: bool,
+}
+
+impl StagedDownload {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .as_mut()
+            .expect("staged download file is open")
+            .write_all(bytes)
+            .map_err(|err| format!("failed to write download `{}`: {err}", self.display))
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()
+                .map_err(|err| format!("failed to write download `{}`: {err}", self.display))?;
+        }
+        preserve_restrictive_mode(&self.temp, &self.destination)
+            .map_err(|err| format!("failed to write download `{}`: {err}", self.display))?;
+        if let Err(err) = fs::rename(&self.temp, &self.destination) {
+            return Err(format!(
+                "failed to replace download `{}`: {err}",
+                self.display
+            ));
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.file.take();
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+fn prepare_download(root: &Path, raw_path: &str) -> Result<StagedDownload, String> {
     let display = normalize_display_path(Path::new(raw_path));
     let destination = {
         let path = Path::new(raw_path);
@@ -2755,28 +3017,23 @@ fn save_download(root: &Path, raw_path: &str, bytes: &[u8]) -> Result<(), String
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("download");
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random)
+    let suffix = random_temp_suffix()
         .map_err(|err| format!("failed to name temporary file for download `{display}`: {err}"))?;
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let temp = parent.join(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("failed to write download `{display}`: {err}"));
-    }
-    if let Err(err) = fs::rename(&temp, &destination) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("failed to replace download `{display}`: {err}"));
-    }
-    Ok(())
+    let file = match create_private_file(&temp) {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("failed to write download `{display}`: {err}"));
+        }
+    };
+    Ok(StagedDownload {
+        destination,
+        temp,
+        display,
+        file: Some(file),
+        committed: false,
+    })
 }
 
 const MAX_RETRY_DELAY_MS: u64 = 60_000;

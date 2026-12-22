@@ -149,7 +149,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--body-limit &lt;BYTES|full&gt;</code></td>
-<td>Cap response bodies for JSON <code>response.body</code> and human <code>--verbose</code>. Default <code>4096</code> bytes, or <code>[defaults] body_limit</code>. Non-negative integer limits bytes; <code>full</code> disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. <code>truncated</code> is <code>true</code> iff bytes were removed (<code>false</code> for <code>full</code>). Invalid values exit <code>2</code> before any request.</td>
+<td>Cap response bodies for JSON <code>response.body</code> and human <code>--verbose</code>. Default <code>4096</code> bytes, or <code>[defaults] body_limit</code>. Non-negative integer limits bytes; <code>full</code> disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. <code>truncated</code> is <code>true</code> iff bytes were removed (<code>false</code> for <code>full</code>). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit <code>2</code> before any request.</td>
 </tr>
 <tr>
 <td><code>--junit &lt;path&gt;</code></td>
@@ -185,7 +185,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--record &lt;dir&gt;</code></td>
-<td>Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under <code>&lt;dir&gt;</code>, creating it if needed. Conflicts with <code>--replay</code> (exit <code>2</code>). <code>--dry-run --record</code> sends nothing and writes no fixtures.</td>
+<td>Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under <code>&lt;dir&gt;</code>, creating it if needed. Fixtures are written via a random <code>create_new(true)</code> temp file with mode <code>0600</code> on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with <code>--replay</code> (exit <code>2</code>). <code>--dry-run --record</code> sends nothing and writes no fixtures.</td>
 </tr>
 <tr>
 <td><code>--replay &lt;dir&gt;</code></td>
@@ -240,7 +240,7 @@ suzi run api.http --tag smoke --request get-users
 <li><code>response</code> is omitted unless the HTTP call completed.</li>
 <li>Response header names are lowercased; duplicate values are joined with <code>, </code>.</li>
 <li>Bodies are redacted then truncated to the effective body limit; <code>truncated</code> is <code>true</code> iff bytes were removed.</li>
-<li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded).</li>
+<li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded). Downloads stream to a private random temp file (<code>0600</code> on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures see up to the first 4 MiB.</li>
 <li>URLs and errors use the same redaction as human output.</li>
 </ul>
 <p>Example pipeline:</p>

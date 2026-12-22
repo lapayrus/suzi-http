@@ -197,7 +197,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Payloads</td>
-<td>JSON, GraphQL, raw binary <code>@body-file</code>, <code>multipart/form-data</code> fields and files, atomic <code>@download</code> responses</td>
+<td>JSON, GraphQL, raw binary <code>@body-file</code>, <code>multipart/form-data</code> fields and files, streamed private-temp <code>@download</code> responses</td>
 </tr>
 <tr>
 <td>Output and CI</td>
@@ -205,7 +205,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Fixtures and replay</td>
-<td><code>--record</code> writes response fixtures; <code>--replay</code> evaluates assertions and captures offline with no network calls</td>
+<td><code>--record</code> writes private-temp response fixtures; <code>--replay</code> evaluates assertions and captures offline with no network calls</td>
 </tr>
 <tr>
 <td>Secrets</td>
@@ -227,7 +227,7 @@ Authorization: Bearer {{token}}
 </ol>
 <h2 id="secrets-and-safety">Secrets and safety</h2>
 <p>Secret values never belong in <code>.http</code> files, <code>suzi.toml</code>, git, or agent chat. Use <code>{{secret:NAME}}</code> references, <code>SUZI_SECRET_NAME</code> environment variables, or a dotenv file, and let the <a href="configuration.html">configuration guide</a> handle secret backends and precedence.</p>
-<p><strong>Raw artifacts are opt-in:</strong> <code># @download</code> files, <code>--record</code> fixtures, and <code>--session</code> directories intentionally hold raw response or token data. Treat them as sensitive: do not commit, share, or print them. Normal human, JSON, JUnit, MCP, and UI output still applies known-value redaction.</p>
+<p><strong>Raw artifacts are opt-in:</strong> <code># @download</code> files, <code>--record</code> fixtures, and <code>--session</code> directories intentionally hold raw response or token data. Treat them as sensitive: do not commit, share, or print them. Fixture and download temp files use mode <code>0600</code> on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request. Normal human, JSON, JUnit, MCP, and UI output still applies known-value redaction.</p>
 <h2 id="project">Project</h2>
 <ul>
 <li><a href="versions.html">Versions</a> — release history, versioning policy, assets, and supported platforms.</li>
