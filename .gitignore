@@ -1,2 +1,3 @@
 /target
 .suzi/secrets.local.toml
+/docs-src/node_modules/

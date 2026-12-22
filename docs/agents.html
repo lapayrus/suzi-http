@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Coding agents — suzi docs</title>
+<meta name="description" content="Install the suzi skill and MCP server into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, Copilot, Cline, and Devin.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body data-page="agents">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="header-inner">
+<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
+<div class="header-actions">
+<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="header-link docs-link" href="reference.html">Reference</a>
+<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
+<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
+</div>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar">
+<nav aria-label="Documentation">
+<div class="nav-group">
+<p class="nav-label">Guide</p>
+<ul>
+<li><a class="nav-link" href="index.html">Overview</a></li>
+<li><a class="nav-link" href="install.html">Install</a></li>
+<li><a class="nav-link" href="http-files.html">.http files</a></li>
+<li><a class="nav-link" href="cli.html">CLI</a></li>
+<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Agents &amp; UI</p>
+<ul>
+<li><a class="nav-link" href="agents.html" aria-current="page">Coding agents</a></li>
+<li><a class="nav-link" href="ui.html">Local UI</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Project</p>
+<ul>
+<li><a class="nav-link" href="versions.html">Versions</a></li>
+<li><a class="nav-link" href="contributing.html">Contributing</a></li>
+<li><a class="nav-link" href="reference.html">Reference</a></li>
+</ul>
+</div>
+</nav>
+</aside>
+<main id="main">
+<h1 id="coding-agents">Coding agents</h1>
+<p><code>suzi</code> gives coding agents two ways to work with your <code>.http</code> files:</p>
+<ul>
+<li><strong>The embedded skill</strong> teaches an agent the <code>.http</code> syntax, directives, and workflow. It is procedural knowledge, not an executable.</li>
+<li><strong>The stdio MCP server</strong> (<code>suzi mcp</code>) exposes <code>list_requests</code> and <code>run_requests</code> as tools the agent can call directly.</li>
+</ul>
+<p>Both paths use the same parser, runner, output, and redaction code as the CLI. An agent sees redacted results with known secret values replaced by <code>***</code>, not the values themselves.</p>
+<h2 id="install-with-suzi-install">Install with <code>suzi install</code></h2>
+<p><code>suzi install</code> sets up the embedded skill, the MCP server entry, or both in one or more agent harnesses. It works interactively on a terminal and non-interactively with flags for scripts.</p>
+<pre><code class="language-bash"># Interactive prompt: choose scope, harnesses, and skill/MCP/both
+suzi install
+
+# Non-interactive: Claude Code + Codex, project scope, skill and MCP
+suzi install --harness claude,codex
+
+# Skill only, global scope
+suzi install --harness omp --global --skill --mcp
+
+# Cline MCP settings are global-only
+suzi install --harness cline --mcp --global
+</code></pre>
+<h3 id="flags-and-prompts">Flags and prompts</h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>--harness &lt;NAME&gt;</code></td>
+<td>Harness to configure. Accepts comma-separated and/or repeated names; case-insensitive; aliases are accepted, duplicates deduplicated. Required for non-interactive runs.</td>
+</tr>
+<tr>
+<td><code>--project</code></td>
+<td>Install into the current project directory. Default when <code>--harness</code> is given. Conflicts with <code>--global</code>.</td>
+</tr>
+<tr>
+<td><code>--global</code></td>
+<td>Install into the user&#39;s home-directory config root.</td>
+</tr>
+<tr>
+<td><code>--skill</code></td>
+<td>Install only the embedded skill.</td>
+</tr>
+<tr>
+<td><code>--mcp</code></td>
+<td>Install only the MCP server entry.</td>
+</tr>
+</tbody></table>
+<ul>
+<li>Without <code>--harness</code> on a TTY, suzi prompts for scope (project or global), harnesses (numbers or <code>all</code>), and component (skill only, MCP only, or both).</li>
+<li>Without a TTY and without <code>--harness</code>, installation fails with exit <code>2</code> and tells you to pass <code>--harness</code> or run in a terminal.</li>
+<li>With <code>--harness</code>, omitted scope defaults to the current project and omitted <code>--skill</code>/<code>--mcp</code> installs both components.</li>
+<li>An unknown harness is a usage error that lists the valid harnesses.</li>
+</ul>
+<h3 id="harness-support">Harness support</h3>
+<table>
+<thead>
+<tr>
+<th>Harness</th>
+<th>CLI name (aliases)</th>
+<th>Project skill</th>
+<th>Project MCP config</th>
+<th>Global skill</th>
+<th>Global MCP config</th>
+<th>MCP config style</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Claude Code</td>
+<td><code>claude</code> (<code>claude-code</code>)</td>
+<td><code>.claude/skills/suzi/SKILL.md</code></td>
+<td><code>.mcp.json</code></td>
+<td><code>~/.claude/skills/suzi/SKILL.md</code></td>
+<td><code>~/.claude.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;stdio&quot;</code></td>
+</tr>
+<tr>
+<td>Codex</td>
+<td><code>codex</code> (<code>codex-cli</code>)</td>
+<td><code>.agents/skills/suzi/SKILL.md</code></td>
+<td><code>.codex/config.toml</code></td>
+<td><code>~/.agents/skills/suzi/SKILL.md</code></td>
+<td><code>~/.codex/config.toml</code></td>
+<td>TOML <code>mcp_servers.suzi</code></td>
+</tr>
+<tr>
+<td>OpenCode</td>
+<td><code>opencode</code> (<code>open-code</code>)</td>
+<td><code>.opencode/skills/suzi/SKILL.md</code></td>
+<td>First existing of <code>opencode.json</code>, <code>opencode.jsonc</code>, <code>.opencode/opencode.json</code>, <code>.opencode/opencode.jsonc</code>; otherwise <code>opencode.json</code></td>
+<td><code>~/.config/opencode/skills/suzi/SKILL.md</code></td>
+<td>First existing <code>~/.config/opencode/opencode.json</code> or <code>.jsonc</code>; otherwise <code>opencode.json</code></td>
+<td>JSON <code>mcp.servers.suzi</code>, <code>&quot;type&quot;:&quot;local&quot;</code></td>
+</tr>
+<tr>
+<td>omp</td>
+<td><code>omp</code></td>
+<td><code>.omp/skills/suzi/SKILL.md</code></td>
+<td><code>.omp/mcp.json</code></td>
+<td><code>~/.omp/agent/skills/suzi/SKILL.md</code></td>
+<td><code>~/.omp/agent/mcp.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
+</tr>
+<tr>
+<td>Pi</td>
+<td><code>pi</code></td>
+<td><code>.pi/skills/suzi/SKILL.md</code></td>
+<td><code>.pi/mcp.json</code></td>
+<td><code>~/.pi/agent/skills/suzi/SKILL.md</code></td>
+<td><code>~/.pi/agent/mcp.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
+</tr>
+<tr>
+<td>Cursor</td>
+<td><code>cursor</code></td>
+<td><code>.cursor/skills/suzi/SKILL.md</code></td>
+<td><code>.cursor/mcp.json</code></td>
+<td><code>~/.cursor/skills/suzi/SKILL.md</code></td>
+<td><code>~/.cursor/mcp.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;stdio&quot;</code></td>
+</tr>
+<tr>
+<td>Gemini CLI</td>
+<td><code>gemini</code> (<code>gemini-cli</code>)</td>
+<td><code>.gemini/skills/suzi/SKILL.md</code></td>
+<td><code>.gemini/settings.json</code></td>
+<td><code>~/.gemini/skills/suzi/SKILL.md</code></td>
+<td><code>~/.gemini/settings.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
+</tr>
+<tr>
+<td>GitHub Copilot CLI</td>
+<td><code>copilot</code> (<code>github-copilot</code>, <code>copilot-cli</code>)</td>
+<td><code>.github/skills/suzi/SKILL.md</code></td>
+<td><code>.github/mcp.json</code></td>
+<td><code>~/.copilot/skills/suzi/SKILL.md</code></td>
+<td><code>~/.copilot/mcp-config.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;local&quot;</code></td>
+</tr>
+<tr>
+<td>Cline</td>
+<td><code>cline</code></td>
+<td><code>.cline/skills/suzi/SKILL.md</code></td>
+<td>Not supported (global only)</td>
+<td><code>~/.cline/skills/suzi/SKILL.md</code></td>
+<td><code>~/.cline/data/settings/cline_mcp_settings.json</code> (override with <code>CLINE_MCP_SETTINGS_PATH</code>)</td>
+<td>JSON <code>mcpServers.suzi</code>, Cline entry</td>
+</tr>
+<tr>
+<td>Devin</td>
+<td><code>devin</code> (<code>windsurf</code>)</td>
+<td><code>.devin/skills/suzi/SKILL.md</code></td>
+<td><code>.devin/mcp_config.json</code></td>
+<td><code>~/.config/devin/skills/suzi/SKILL.md</code></td>
+<td><code>~/.config/devin/mcp_config.json</code></td>
+<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
+</tr>
+</tbody></table>
+<p>Cline MCP settings are global-only: requesting <code>--harness cline --mcp</code> in project scope is an error, and the error tells you to rerun with <code>--global</code> or select only the skill.</p>
+<h3 id="config-formats-written">Config formats written</h3>
+<ul>
+<li><strong>Claude Code and Cursor</strong> add a <code>mcpServers.suzi</code> entry:<pre><code class="language-json">{
+  &quot;mcpServers&quot;: {
+    &quot;suzi&quot;: {
+      &quot;type&quot;: &quot;stdio&quot;,
+      &quot;command&quot;: &quot;suzi&quot;,
+      &quot;args&quot;: [&quot;mcp&quot;]
+    }
+  }
+}
+</code></pre>
+</li>
+<li><strong>GitHub Copilot CLI</strong> uses <code>&quot;type&quot;: &quot;local&quot;</code> with <code>command: &quot;suzi&quot;</code>, <code>args: [&quot;mcp&quot;]</code> under <code>mcpServers.suzi</code>.</li>
+<li><strong>Cline</strong> writes <code>{&quot;command&quot;:&quot;suzi&quot;,&quot;args&quot;:[&quot;mcp&quot;],&quot;disabled&quot;:false,&quot;autoApprove&quot;:[]}</code> under <code>mcpServers.suzi</code>.</li>
+<li><strong>omp, Pi, Gemini CLI, and Devin</strong> use <code>mcpServers.suzi</code> with <code>command: &quot;suzi&quot;</code> and <code>args: [&quot;mcp&quot;]</code>.</li>
+<li><strong>OpenCode</strong> writes <code>mcp.servers.suzi = {&quot;type&quot;:&quot;local&quot;,&quot;command&quot;:[&quot;suzi&quot;,&quot;mcp&quot;]}</code> in JSON.</li>
+<li><strong>Codex</strong> writes <code>[mcp_servers.suzi]</code> with <code>command = &quot;suzi&quot;</code> and <code>args = [&quot;mcp&quot;]</code> in TOML.</li>
+</ul>
+<h3 id="merge-errors-and-output">Merge, errors, and output</h3>
+<p>Config writes are atomic (temp file + rename), create missing parent directories, and preserve existing file permissions. Existing JSON/TOML files are merged: other servers and settings are preserved, and only the <code>suzi</code> entry is added or updated. Malformed or non-object configs are left untouched and reported, for example:</p>
+<ul>
+<li><code>&lt;path&gt;: mcpServers must be a JSON object</code></li>
+<li><code>&lt;path&gt;: mcp must be a JSON object</code></li>
+<li><code>&lt;path&gt;: mcp.servers must be a JSON object</code></li>
+<li><code>&lt;path&gt;: mcp_servers must be a TOML table</code></li>
+</ul>
+<p>Each installed item prints <code>installed &lt;component&gt; for &lt;harness&gt;: &lt;path&gt;</code>. Failures print <code>error: &lt;message&gt;</code> to stderr and make the command exit <code>2</code>; complete success exits <code>0</code>.</p>
+<h2 id="embedded-skill">Embedded skill</h2>
+<p><code>suzi skill</code> manages the embedded agent contract on its own, without the installer:</p>
+<pre><code class="language-bash">suzi skill            # write .claude/skills/suzi/SKILL.md (overwrites stale copies)
+suzi skill --stdout   # print the embedded skill
+suzi skill --check    # compare installed copy with embedded skill
+</code></pre>
+<ul>
+<li><code>suzi skill</code> writes <code>SKILL.md</code> under <code>.claude/skills/suzi/</code> in the working directory, creating directories as needed. Use <code>suzi install</code> to target other harnesses or global scope.</li>
+<li><code>--stdout</code> prints the embedded Markdown to stdout and is useful for piping into custom agents or prompts.</li>
+<li><code>--check</code> exits <code>0</code> when the installed file matches the embedded skill, <code>1</code> when it is missing or stale (stderr names the path and says to run <code>suzi skill</code>), and <code>2</code> for usage errors such as <code>--stdout --check</code> or read/config errors. Use it in CI or before relying on the skill.</li>
+<li>The embedded skill carries portable frontmatter (<code>name: suzi</code>, <code>description: ...</code>), the <code>.http</code> syntax and directive reference, command rules, redaction limits, and the agent workflow.</li>
+<li>The canonical source is <a href="https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md"><code>src/skill/skill.md</code></a>. <code>suzi skill --stdout</code> is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.</li>
+</ul>
+<h2 id="mcp-server">MCP server</h2>
+<p><code>suzi mcp</code> runs a stdio Model Context Protocol server from the working directory. It exposes two tools:</p>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Behavior</th>
+<th>Annotations</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>list_requests(pattern?, tags?, request?)</code></td>
+<td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td>
+<td>Read-only, non-destructive, idempotent, closed-world</td>
+</tr>
+<tr>
+<td><code>run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?)</code></td>
+<td>Runs matching requests through the normal pipeline and returns the same JSON document as <code>suzi run --json</code>. <code>dry_run=true</code> resolves variables and prints requests without sending HTTP or mutating anything. <code>env</code> selects a <code>suzi.toml</code> environment; <code>config</code> is an explicit config path relative to the server&#39;s working directory; <code>fail_fast</code> defaults to <code>false</code>.</td>
+<td>Mutating/destructive, open-world — prefer <code>dry_run=true</code> when unsure</td>
+</tr>
+</tbody></table>
+<p>Missing or malformed config, an unknown <code>env</code>, invalid argument types, or a selection matching no requests return a tool error without running requests. <code>list_requests</code> and <code>run_requests</code> return their JSON payload as text content and carry the same value in <code>structuredContent</code>.</p>
+<h3 id="examples">Examples</h3>
+<pre><code class="language-json">{&quot;name&quot;: &quot;list_requests&quot;, &quot;arguments&quot;: {&quot;tags&quot;: [&quot;smoke&quot;], &quot;request&quot;: [&quot;login&quot;]}}
+</code></pre>
+<pre><code class="language-json">{&quot;name&quot;: &quot;run_requests&quot;, &quot;arguments&quot;: {&quot;pattern&quot;: &quot;api/**/*.http&quot;, &quot;tags&quot;: [&quot;smoke&quot;], &quot;env&quot;: &quot;dev&quot;, &quot;dry_run&quot;: true}}
+</code></pre>
+<h3 id="protocol-compatibility">Protocol compatibility</h3>
+<p>Peers negotiating an MCP protocol version before <code>2026-07-28</code> do not receive <code>structuredContent</code> for <code>list_requests</code>, because the SDK strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using <code>2026-07-28</code> or newer receive the array in <code>structuredContent</code> too. <code>run_requests</code> returns an object, so its <code>structuredContent</code> is available to both legacy and newer peers.</p>
+<h2 id="security-model-for-agents">Security model for agents</h2>
+<ul>
+<li><strong>Same core, same redaction.</strong> The MCP server and installed skill direct agents to run suzi, not to reimplement HTTP calls. Known secret values are redacted from list results, run results, JSON, human output, JUnit, and errors; response credential scanning adds discovered credentials to the known set before rendering.</li>
+<li><strong>Never expose raw artifacts.</strong> <code>--record</code> fixtures, <code># @download</code> files, and <code>.suzi/sessions/</code> directories hold raw data. Keep them out of prompts, PRs, agent context, and git. The embedded skill instructs agents not to print or commit them.</li>
+<li><strong>Treat remote runs as mutating.</strong> <code>run_requests</code> and <code>suzi run</code> can change state on the target server. Prefer <code>dry_run=true</code> or <code>list_requests</code> while authoring; run live requests only when intended.</li>
+<li><strong>Local surfaces are unauthenticated.</strong> <code>suzi ui</code> is loopback-only and has no authentication; do not expose it through proxies or port forwarding. <code>suzi mcp</code> speaks stdio and has the same file and network reach as the process that launches it.</li>
+</ul>
+<p>Next: <a href="ui.html">Local UI</a> or the complete <a href="reference.html">MCP and skill reference</a>.</p>
+
+</main>
+</div>
+<footer class="site-footer">
+<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>HTTP requests as code. Secrets stay secrets.</p>
+</footer>
+</body>
+</html>

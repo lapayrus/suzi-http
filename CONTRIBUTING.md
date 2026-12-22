@@ -46,8 +46,11 @@ cargo run -- --help
 | `src/skill.rs`, `src/skill/skill.md` | Embedded agent skill |
 | `src/mcp.rs` | Stdio MCP server |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
+| `src/install.rs` | Agent harness installer (`suzi install`) |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
+| `docs-src/` | Markdown sources, build script, and package manifest for the documentation site |
+| `docs/` | Built documentation site, assets, demo media, and `.nojekyll` for GitHub Pages |
 
 Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 
@@ -58,10 +61,11 @@ Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 3. Redaction changes must preserve the core promise: no resolved secret or captured value in rendered output. Check raw, URL-encoded, JSON-escaped, and Base64 forms where relevant, and keep the documented limits in sync.
 4. Update documentation when user-visible behavior changes:
    - `docs/REFERENCE.md` for CLI flags, config, directives, transport, output, and redaction details.
+   - `docs-src/*.md` for guides, examples, agent integration, UI, and version notes; rebuild the site with `npm --prefix docs-src ci && npm --prefix docs-src run build`. See `docs-src/README.md` for previewing and adding pages.
    - `src/skill/skill.md` for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by `suzi skill` and checked with `suzi skill --check`.
    - `README.md` for high-level positioning and examples.
    - `CHANGELOG.md` when preparing a release.
-5. Run formatting, clippy, and tests locally before opening a pull request.
+5. Run formatting, clippy, and tests locally before opening a pull request, and rebuild the docs site if you changed documentation.
 6. Keep commits focused and write an imperative subject line. Conventional prefixes such as `feat:`, `fix:`, `test:`, `docs:`, and `chore:` are used in history.
 
 ## Pull requests

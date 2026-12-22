@@ -120,7 +120,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check`), stdio MCP server with `list_requests`/`run_requests`, modern loopback-only `suzi ui` |
 
-The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md).
+The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 
 ## How it works
 
@@ -177,7 +177,9 @@ cargo test --locked
 
 ## Documentation
 
+- **Documentation site:** [lapayrus.github.io/suzi-http](https://lapayrus.github.io/suzi-http/) — guides for installation, `.http` files, CLI, configuration, coding agents, local UI, versions, and contributing.
 - [docs/REFERENCE.md](docs/REFERENCE.md): complete CLI, config, file format, transport, secrets/redaction, MCP, and UI reference.
+- [docs-src/](docs-src/): Markdown sources for the documentation site; build with `npm --prefix docs-src ci && npm --prefix docs-src run build`.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and project layout.
 - [CHANGELOG.md](CHANGELOG.md): release history.
 - [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).

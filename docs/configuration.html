@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Configuration — suzi docs</title>
+<meta name="description" content="Configure suzi.toml, environments, env files, secret backends, sessions, redaction, transport, TLS, and fixtures.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body data-page="configuration">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="header-inner">
+<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
+<div class="header-actions">
+<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="header-link docs-link" href="reference.html">Reference</a>
+<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
+<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
+</div>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar">
+<nav aria-label="Documentation">
+<div class="nav-group">
+<p class="nav-label">Guide</p>
+<ul>
+<li><a class="nav-link" href="index.html">Overview</a></li>
+<li><a class="nav-link" href="install.html">Install</a></li>
+<li><a class="nav-link" href="http-files.html">.http files</a></li>
+<li><a class="nav-link" href="cli.html">CLI</a></li>
+<li><a class="nav-link" href="configuration.html" aria-current="page">Configuration</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Agents &amp; UI</p>
+<ul>
+<li><a class="nav-link" href="agents.html">Coding agents</a></li>
+<li><a class="nav-link" href="ui.html">Local UI</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Project</p>
+<ul>
+<li><a class="nav-link" href="versions.html">Versions</a></li>
+<li><a class="nav-link" href="contributing.html">Contributing</a></li>
+<li><a class="nav-link" href="reference.html">Reference</a></li>
+</ul>
+</div>
+</nav>
+</aside>
+<main id="main">
+<h1 id="configuration">Configuration</h1>
+<p><code>suzi</code> discovers project settings in <code>suzi.toml</code> in the working directory. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of <code>.http</code> files so they can differ per machine and never enter git.</p>
+<h2 id="suzitoml">suzi.toml</h2>
+<p><code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default. <code>--config &lt;path&gt;</code> overrides it and <code>--env &lt;name&gt;</code> selects a <code>[environments.&lt;name&gt;]</code> table. The config also applies to <code>--dry-run</code>, <code>--replay</code>, <code>--record</code>, JSON/human/JUnit output, MCP <code>run_requests</code>, and UI runs.</p>
+<p>A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown <code>--env</code> is a config error (exit <code>2</code>) before any request or network call.</p>
+<pre><code class="language-toml">[defaults]
+timeout_secs = 30
+body_limit = 4096
+session = &quot;dev&quot;
+env_file = &quot;.env.local&quot;
+cacert = &quot;ca.pem&quot;
+client_cert = &quot;client.pem&quot;
+client_key = &quot;client.key&quot;
+
+[secrets]
+backend = &quot;keyring&quot;
+
+[environments.dev]
+env_file = &quot;.env.dev&quot;
+base_url = &quot;http://localhost:3000&quot;
+
+[environments.prod]
+env_file = &quot;.env.prod&quot;
+base_url = &quot;https://api.example.com&quot;
+</code></pre>
+<h3 id="allowed-keys">Allowed keys</h3>
+<table>
+<thead>
+<tr>
+<th>Table</th>
+<th>Keys</th>
+<th>Rules</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>[defaults]</code></td>
+<td><code>timeout_secs</code>, <code>body_limit</code>, <code>session</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>, <code>client_key</code></td>
+<td><code>body_limit</code> is a non-negative integer or <code>&quot;full&quot;</code>. <code>session</code> must match <code>[A-Za-z0-9_.-]+</code>. <code>client_cert</code> and <code>client_key</code> must be set together; setting only one is a config error.</td>
+</tr>
+<tr>
+<td><code>[secrets]</code></td>
+<td><code>backend</code></td>
+<td><code>&quot;file&quot;</code> (default) or <code>&quot;keyring&quot;</code>. Non-strings, other values, and unknown keys are config errors naming the config path.</td>
+</tr>
+<tr>
+<td><code>[environments.&lt;name&gt;]</code></td>
+<td><code>env_file</code> plus arbitrary plain string variables</td>
+<td>Variables must be valid identifiers such as <code>base_url</code>. They are plain <code>{{name}}</code> values, never secrets and never redacted. Never put secret values in <code>suzi.toml</code>.</td>
+</tr>
+</tbody></table>
+<h3 id="precedence-and-paths">Precedence and paths</h3>
+<p>Effective settings precedence:</p>
+<ol>
+<li>CLI flags (<code>--timeout</code>, <code>--body-limit</code>, <code>--env-file</code>, <code>--cacert</code>, <code>--client-cert</code>, <code>--client-key</code>, <code>--session</code>)</li>
+<li>Selected environment (<code>env_file</code>)</li>
+<li><code>[defaults]</code></li>
+<li>Built-in defaults (<code>timeout_secs = 30</code>, <code>body_limit = 4096</code>, file secret backend, <code>cacert</code>/client identity none, no session)</li>
+</ol>
+<p>Relative <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>, and <code>client_key</code> paths in the config resolve from the config file&#39;s directory. CLI paths and the secret store root (<code>.suzi/</code> under the working directory, or the keyring project scope) stay relative to the working directory — even when <code>--config</code> points elsewhere.</p>
+<p>Example:</p>
+<pre><code class="language-bash">suzi run api.http --env dev --config config/dev-suzi.toml
+</code></pre>
+<h2 id="env-files">Env files</h2>
+<p><code>--env-file &lt;path&gt;</code> or <code>env_file</code> in <code>suzi.toml</code> loads a dotenv-style file into a per-run map without modifying the process environment. The CLI <code>--env-file</code> overrides the selected environment&#39;s <code>env_file</code> and <code>[defaults] env_file</code>.</p>
+<p>Syntax rules:</p>
+<ul>
+<li>Blank lines and full-line <code>#</code> comments are ignored.</li>
+<li>An optional leading <code>export </code> is allowed.</li>
+<li>Keys must match <code>[A-Za-z_][A-Za-z0-9_]*</code>; <code>=</code> is required.</li>
+<li>Single-quoted values are literal.</li>
+<li>Double-quoted values support <code>\n</code>, <code>\r</code>, <code>\t</code>, <code>\&quot;</code>, and <code>\\</code>.</li>
+<li>Unquoted values are trimmed; <code>KEY=</code> is allowed.</li>
+<li>Duplicate keys: last wins.</li>
+<li>Only trailing whitespace is allowed after a closing quote.</li>
+</ul>
+<p>Malformed lines report <code>path:line: message</code>; missing/unreadable files report <code>failed to read env file</code>. Both are config errors (exit <code>2</code>) before any request.</p>
+<pre><code class="language-dotenv"># .env.local
+export base_url=http://localhost:3000
+SUZI_SECRET_api_token=demo-token-value
+PLAIN_NOTE=&quot;hello\nworld&quot;
+EMPTY=
+</code></pre>
+<p><code>SUZI_SECRET_*</code> entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted.</p>
+<h2 id="variable-precedence">Variable precedence</h2>
+<h3 id="plain-name-variables">Plain <code>{{name}}</code> variables</h3>
+<ol>
+<li>Captures from earlier requests in the current run</li>
+<li>File-level <code>@name = value</code> variables</li>
+<li>Process environment</li>
+<li>Selected <code>[environments.&lt;name&gt;]</code> variables in <code>suzi.toml</code></li>
+<li>Effective env-file values (<code>--env-file</code> &gt; environment <code>env_file</code> &gt; <code>[defaults] env_file</code>)</li>
+</ol>
+<p>Missing plain variables fail the request before any HTTP call.</p>
+<h3 id="secrets-secretname">Secrets <code>{{secret:NAME}}</code></h3>
+<ol>
+<li>Process environment <code>SUZI_SECRET_&lt;NAME&gt;</code> (uppercase)</li>
+<li>Effective env-file <code>SUZI_SECRET_&lt;NAME&gt;</code></li>
+<li>Configured backend — file store (default) or project-scoped OS keyring</li>
+<li>Missing</li>
+</ol>
+<p><code>suzi.toml</code> is never a secret source. With keyring mode, access is lazy: runs with no secret references, or references satisfied by env/env-file, never touch the keyring.</p>
+<h2 id="secrets-and-redaction">Secrets and redaction</h2>
+<h3 id="file-backend">File backend</h3>
+<p><code>[secrets] backend = &quot;file&quot;</code> (the default) stores secrets in <code>.suzi/secrets.local.toml</code> relative to the working directory. Writes are atomic with mode <code>0600</code>, and <code>.suzi/.gitignore</code> is created to ignore the store. The root <code>.suzi/</code> remains the working directory even with <code>--config</code> elsewhere.</p>
+<pre><code class="language-bash">suzi secret set api_token       # hidden prompt on a TTY; one line on piped stdin
+suzi secret list                # sorted names only
+suzi secret rm api_token        # idempotent; prints only the name
+</code></pre>
+<p><code>secret rm</code> rewrites the store atomically without that entry (or does nothing if absent). The file backend is plaintext on disk: restrict permissions, never commit it, and prefer <code>keyring</code> where an OS credential store is available.</p>
+<h3 id="keyring-backend">Keyring backend</h3>
+<p>Set <code>[secrets] backend = &quot;keyring&quot;</code> in <code>suzi.toml</code>. <code>secret set</code>, <code>secret list</code>, <code>secret rm</code>, and run-time resolution then use the OS credential store scoped to the canonicalized project root. Keyring mode never reads or creates <code>.suzi/secrets.local.toml</code> and leaves the existing file store untouched.</p>
+<ul>
+<li>Each project stores its own name index in the keyring; <code>secret list</code> returns only that project&#39;s names sorted, and removing the last name clears the index entry.</li>
+<li>Platforms: macOS Keychain, Windows Credential Manager, and Linux kernel keyutils session/persistent keyring via the <code>keyring</code> crate (no DBus/libsecret service required).</li>
+<li>Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable. Use <code>SUZI_SECRET_&lt;NAME&gt;</code>, <code>--env-file</code>, or switch to <code>backend = &quot;file&quot;</code> there.</li>
+<li>Keyring failures are config errors (exit <code>2</code>) with redacted messages; secret values never print, including on <code>secret set</code> failure.</li>
+</ul>
+<h3 id="what-gets-redacted">What gets redacted</h3>
+<p>Known values are replaced with <code>***</code> in every string suzi renders: URLs, request headers/body, response headers/body, <code>--dry-run</code> output, JSON output, JUnit XML, error messages, MCP results, and UI results. Known values include:</p>
+<ul>
+<li>Resolved secret values (including env-file <code>SUZI_SECRET_&lt;NAME&gt;</code> values) and captured values.</li>
+<li>Cookie values received via <code>Set-Cookie</code>, loaded from a session, or sent in explicit <code>Cookie</code> request headers.</li>
+<li>OAuth sensitive inputs (<code>client_secret</code>, <code>refresh_token</code>, authorization <code>code</code>, PKCE <code>code_verifier</code>, generated verifier/state), acquired and refreshed access tokens, and returned or rotated refresh tokens.</li>
+<li>Credentials discovered by response scanning.</li>
+</ul>
+<p>Known values are matched in <strong>raw</strong>, <strong>URL-percent-encoded</strong>, <strong>JSON-string-escaped</strong>, and <strong>standard/URL-safe Base64 (padded and unpadded)</strong> forms.</p>
+<pre><code class="language-text">$ suzi run api.http --dry-run --request login
+POST http://localhost:3000/auth/login
+content-type: application/json
+body: {&quot;user&quot;:&quot;me&quot;,&quot;api_key&quot;:&quot;***&quot;}
+</code></pre>
+<h3 id="response-credential-scanning">Response credential scanning</h3>
+<p>After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run&#39;s known values <strong>before</strong> rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output.</p>
+<p>Sensitive headers (case-insensitive):</p>
+<ul>
+<li><code>authorization</code> and <code>proxy-authorization</code> — the credential after the scheme</li>
+<li><code>set-cookie</code> — cookie values</li>
+<li><code>x-api-key</code></li>
+<li><code>x-auth-token</code></li>
+</ul>
+<p>Body patterns:</p>
+<ul>
+<li><code>Bearer &lt;token&gt;</code> values of at least 8 characters</li>
+<li>GitHub tokens: <code>ghp_</code>/<code>gho_</code>/<code>ghu_</code>/<code>ghs_</code>/<code>ghr_</code>, <code>github_pat_</code></li>
+<li>AWS access key IDs: <code>AKIA</code>/<code>ASIA</code> plus 16 uppercase alphanumerics</li>
+<li>Slack tokens: <code>xox[baprs]-...</code></li>
+<li>JWTs: <code>eyJ...</code> with three dot-separated segments</li>
+<li>JSON string values under sensitive keys (case-insensitive): <code>password</code>, <code>passwd</code>, <code>secret</code>, <code>client_secret</code>, <code>access_token</code>, <code>refresh_token</code>, <code>id_token</code>, <code>api_key</code>, <code>apikey</code>, <code>authorization</code>, <code>private_key</code>, <code>token</code></li>
+<li>Form <code>key=value</code> pairs for those same keys, including percent-decoded values</li>
+</ul>
+<p>JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of <code>[A-Za-z0-9+/=_-]</code>, with at least one ASCII letter and one digit and Shannon entropy of at least 4.0 bits/char. Skipped by this rule: pure ASCII hex, canonical UUIDs, <code>***</code>, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes.</p>
+<p>Base64/Base64url-decoded credentials: JSON string values of 24–512 bytes in that token charset (including low-entropy ones) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with the existing heuristics above only (token patterns, sensitive form pairs + percent-decoded values, JSON string values under sensitive keys; <strong>no</strong> recursive entropy or Base64 scanning). If anything matches, the original Base64 string and every decoded matched value are added as known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path.</p>
+<p>Small or ordinary values are not added: empty values, values shorter than 6 characters for generic JSON/form/header findings, values with no ASCII alphanumeric, and <code>***</code> are ignored so short words are not redacted.</p>
+<h3 id="limits-and-raw-artifacts">Limits and raw artifacts</h3>
+<p>JSON key, entropy, and Base64 scanning requires a valid JSON body (trimmed starts with <code>{</code> or <code>[</code> and parses). Non-JSON bodies receive only token patterns and form pairs. Unknown low-entropy tokens, pure hex hashes, UUIDs, Base64 of non-sensitive payloads, and other sensitive content are not added; an arbitrary-key value can still match the entropy rule. Base64 of larger payloads that embed a known value, hashing, and double encoding are not detected.</p>
+<p><strong>Sensitive raw artifacts:</strong></p>
+<ul>
+<li><code># @download</code> writes exact raw response bytes with no redaction or scrubbing; paths/metadata in output are redacted, but the saved file may contain sensitive data.</li>
+<li><code>--record</code> fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or sensitive response content. Do not commit, publish, or paste them.</li>
+<li><code>--session</code> directories contain raw tokens and cookies. Never commit, copy, or print them.</li>
+</ul>
+<h2 id="sessions">Sessions</h2>
+<p>Live runs persist cookies and OAuth tokens only when you opt in with <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code> in <code>suzi.toml</code>. CLI <code>--session</code> overrides config. Names must match <code>[A-Za-z0-9_.-]+</code>; invalid names are config errors (exit <code>2</code>).</p>
+<ul>
+<li>State lives under <code>.suzi/sessions/&lt;NAME&gt;/</code>; directories are mode <code>0700</code> and files mode <code>0600</code> on Unix. <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code>.</li>
+<li>A live run loads state before any request. A missing session is empty; malformed or corrupt state is a config error (exit <code>2</code>) before any request.</li>
+<li>Runs reuse valid cached OAuth tokens and matching cookies, and can refresh expired tokens with persisted refresh tokens.</li>
+<li>Updated state is saved after the run even when requests or assertions fail or <code>--fail-fast</code> stops early. Save failures are config errors (exit <code>2</code>).</li>
+<li><code>--dry-run</code> and <code>--replay</code> do not mutate network-side state; replay skips OAuth token acquisition. With no session, cookies are in-memory only for that run.</li>
+<li>OAuth cache entries persist access token, expiry metadata, refresh token where present, token URL, and grant inputs needed to refresh, keyed opaquely by resolved token URL plus grant form (raw secrets are not used in the key).</li>
+</ul>
+<pre><code class="language-bash">suzi run api.http --session dev
+suzi session list
+suzi session rm dev
+</code></pre>
+<p><code>session list</code> prints names sorted, one per line, without reading contents. <code>session rm</code> removes the directory and prints only the name; removing a missing session is idempotent (exit <code>0</code>); invalid names exit <code>2</code>. Never print, copy, or commit session contents.</p>
+<h2 id="record-and-replay">Record and replay</h2>
+<p><code>--record &lt;dir&gt;</code> saves each completed HTTP response after a live run as a deterministic JSON fixture under <code>&lt;dir&gt;</code>. <code>--replay &lt;dir&gt;</code> loads those fixtures by request file display path + request name and evaluates them with no network calls.</p>
+<pre><code class="language-json">{
+  &quot;file&quot;: &quot;api.http&quot;,
+  &quot;name&quot;: &quot;login&quot;,
+  &quot;method&quot;: &quot;POST&quot;,
+  &quot;url&quot;: &quot;http://localhost:3000/auth/login&quot;,
+  &quot;status&quot;: 200,
+  &quot;headers&quot;: {&quot;content-type&quot;: &quot;application/json&quot;},
+  &quot;body&quot;: &quot;{\&quot;token\&quot;:\&quot;...\&quot;}&quot;,
+  &quot;body_base64&quot;: &quot;&lt;optional: base64 of exact raw response bytes&gt;&quot;
+}
+</code></pre>
+<ul>
+<li><strong>Key:</strong> <code>(file, name)</code>, where <code>file</code> is the request file display path passed to <code>run</code> and <code>name</code> is <code># @name</code> or the default <code>&lt;file-stem&gt;#&lt;n&gt;</code>. Duplicate keys in selected requests are a config error (exit <code>2</code>) for both record and replay before any request runs.</li>
+<li><strong>Filenames:</strong> deterministic and safe, derived from the request key with no path separators or <code>..</code>.</li>
+<li><strong>Recording:</strong> fixtures are written atomically (temp file + rename) after the live run. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit <code>2</code>.</li>
+<li><strong>Binary/download responses:</strong> <code>@download</code> responses and any non-UTF-8/binary response store exact raw bytes base64-encoded in <code>body_base64</code> with <code>body: &quot;&quot;</code>. Text responses recorded without <code>@download</code> keep the legacy <code>body</code> string; legacy fixtures without <code>body_base64</code> remain valid. Replay decodes <code>body_base64</code> when present and asserts/captures against a lossy UTF-8 view.</li>
+<li><strong>Replay behavior:</strong> resolves variables/secrets, evaluates assertions, captures, cookie handling, response credential scanning, and known-value redaction against saved status/headers/body. It sends no HTTP, skips OAuth token acquisition, and never reads body or form files (saved fixtures still replay after files are deleted; resolved form field secrets remain known and redacted). For <code>@download</code>, replay reports <code>download: {path, bytes}</code> from the saved raw bytes but never writes a file.</li>
+<li><strong>Errors:</strong> missing or malformed fixtures (including invalid <code>body_base64</code>) are per-request failures naming the fixture path (exit <code>1</code>); other requests still run unless <code>--fail-fast</code>. Conflicting flags (<code>--record</code> + <code>--replay</code>, or <code>--replay</code> + <code>--dry-run</code>) are config errors (exit <code>2</code>).</li>
+</ul>
+<pre><code class="language-bash">suzi run api.http --record fixtures
+suzi run api.http --replay fixtures
+suzi run api.http --tag smoke --record fixtures/smoke
+suzi run api.http --tag smoke --replay fixtures/smoke --json
+</code></pre>
+<blockquote>
+<p><strong>Warning:</strong> Fixtures contain raw responses and resolved request metadata that may include secrets, captured tokens, cookies, or sensitive response content. Do not commit, publish, or paste fixtures from production or authenticated runs. Normal suzi output still redacts known values while replaying.</p>
+</blockquote>
+<h2 id="transport-and-tls">Transport and TLS</h2>
+<ul>
+<li><strong>HTTP/2:</strong> negotiated via ALPN over TLS when the server supports it; otherwise HTTP/1.1.</li>
+<li><strong>Compression:</strong> <code>Content-Encoding: gzip</code>, <code>deflate</code>, and <code>brotli</code> responses are decoded automatically.</li>
+<li><strong>Proxies:</strong> standard <code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code> (via HTTP <code>CONNECT</code>), and <code>NO_PROXY</code> environment variables are honored; <code>ALL_PROXY</code> is also supported by reqwest&#39;s system proxy support.</li>
+<li><strong>Bodies:</strong> decoded as lossy UTF-8; no charset transcoding is performed.</li>
+<li><strong>Redirects:</strong> default limit <code>10</code>; override per request with <code># @redirects &lt;N&gt;</code> (<code>0..=100</code>). OAuth token acquisition/refresh always uses the default limit of <code>10</code>.</li>
+<li><strong>Timeouts:</strong> default <code>30</code> seconds, configurable via <code>--timeout &lt;secs&gt;</code> or <code>[defaults] timeout_secs</code>; a per-request <code># @timeout &lt;secs&gt;</code> overrides both for that request (and its OAuth acquisition/refresh).</li>
+<li><strong>Retries:</strong> per-request <code># @retry</code>; semantics and retryable statuses are in <a href="http-files.html#retries"><code>.http</code> files</a>.</li>
+</ul>
+<h3 id="custom-ca-bundle">Custom CA bundle</h3>
+<p><code>--cacert &lt;path&gt;</code> or <code>[defaults] cacert = &quot;ca.pem&quot;</code> trusts a custom PEM CA bundle for HTTPS requests. A missing, unreadable, or invalid bundle is a config error (exit <code>2</code>) before any request, including <code>--dry-run</code>. There is <strong>no <code>--insecure</code> flag</strong> and TLS verification cannot be disabled; for local or self-signed servers, pass the CA bundle with <code>--cacert</code>. <code>--replay</code> skips reading the bundle.</p>
+<h3 id="mutual-tls">Mutual TLS</h3>
+<p><code>--client-cert &lt;PEM&gt;</code> and <code>--client-key &lt;PEM&gt;</code> (or <code>[defaults] client_cert</code>/<code>client_key</code>) present a client certificate identity on every live request, including <code>@oauth</code> token acquisition and refresh.</p>
+<ul>
+<li>Both must be provided together; supplying only one is a config error (exit <code>2</code>) even when the other comes from config. The CLI pair overrides the config pair.</li>
+<li>CLI paths resolve from the working directory; config paths resolve from the config file&#39;s directory.</li>
+<li>Validation happens before any request: both files must be readable, non-empty, valid PEM, and form a matching certificate chain + private key identity. Failures name the affected path(s), exit <code>2</code>, and never print key contents.</li>
+<li>Certificate file holds one or more PEM <code>CERTIFICATE</code> blocks (leaf first, then chain). Private key file holds one unencrypted private key block accepted by reqwest/rustls <code>Identity::from_pem</code>: PKCS#1 RSA (<code>RSA PRIVATE KEY</code>), SEC1 EC (<code>EC PRIVATE KEY</code>), or PKCS#8 (<code>PRIVATE KEY</code>, algorithm supported by rustls provider). Other PEM section kinds are rejected; key must match the leaf certificate.</li>
+<li><code>--dry-run</code> validates the certificate/key files; <code>--replay</code> skips reading them like <code>--cacert</code> (structural pairing errors still exit <code>2</code>).</li>
+</ul>
+<pre><code class="language-bash">suzi run api.http --cacert ca.pem
+suzi run api.http --cacert ca.pem --client-cert client.pem --client-key client.key
+</code></pre>
+<p>Next: <a href="agents.html">Coding agents</a> to connect suzi to your harness, or <a href="reference.html">Reference</a> for complete error and config rules.</p>
+
+</main>
+</div>
+<footer class="site-footer">
+<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>HTTP requests as code. Secrets stay secrets.</p>
+</footer>
+</body>
+</html>

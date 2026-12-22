@@ -1,0 +1,139 @@
+# Coding agents
+
+`suzi` gives coding agents two ways to work with your `.http` files:
+
+- **The embedded skill** teaches an agent the `.http` syntax, directives, and workflow. It is procedural knowledge, not an executable.
+- **The stdio MCP server** (`suzi mcp`) exposes `list_requests` and `run_requests` as tools the agent can call directly.
+
+Both paths use the same parser, runner, output, and redaction code as the CLI. An agent sees redacted results with known secret values replaced by `***`, not the values themselves.
+
+## Install with `suzi install`
+
+`suzi install` sets up the embedded skill, the MCP server entry, or both in one or more agent harnesses. It works interactively on a terminal and non-interactively with flags for scripts.
+
+```bash
+# Interactive prompt: choose scope, harnesses, and skill/MCP/both
+suzi install
+
+# Non-interactive: Claude Code + Codex, project scope, skill and MCP
+suzi install --harness claude,codex
+
+# Skill only, global scope
+suzi install --harness omp --global --skill --mcp
+
+# Cline MCP settings are global-only
+suzi install --harness cline --mcp --global
+```
+
+### Flags and prompts
+
+| Option | Effect |
+| --- | --- |
+| `--harness <NAME>` | Harness to configure. Accepts comma-separated and/or repeated names; case-insensitive; aliases are accepted, duplicates deduplicated. Required for non-interactive runs. |
+| `--project` | Install into the current project directory. Default when `--harness` is given. Conflicts with `--global`. |
+| `--global` | Install into the user's home-directory config root. |
+| `--skill` | Install only the embedded skill. |
+| `--mcp` | Install only the MCP server entry. |
+
+- Without `--harness` on a TTY, suzi prompts for scope (project or global), harnesses (numbers or `all`), and component (skill only, MCP only, or both).
+- Without a TTY and without `--harness`, installation fails with exit `2` and tells you to pass `--harness` or run in a terminal.
+- With `--harness`, omitted scope defaults to the current project and omitted `--skill`/`--mcp` installs both components.
+- An unknown harness is a usage error that lists the valid harnesses.
+
+### Harness support
+
+| Harness | CLI name (aliases) | Project skill | Project MCP config | Global skill | Global MCP config | MCP config style |
+| --- | --- | --- | --- | --- | --- | --- |
+| Claude Code | `claude` (`claude-code`) | `.claude/skills/suzi/SKILL.md` | `.mcp.json` | `~/.claude/skills/suzi/SKILL.md` | `~/.claude.json` | JSON `mcpServers.suzi`, `"type":"stdio"` |
+| Codex | `codex` (`codex-cli`) | `.agents/skills/suzi/SKILL.md` | `.codex/config.toml` | `~/.agents/skills/suzi/SKILL.md` | `~/.codex/config.toml` | TOML `mcp_servers.suzi` |
+| OpenCode | `opencode` (`open-code`) | `.opencode/skills/suzi/SKILL.md` | First existing of `opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`; otherwise `opencode.json` | `~/.config/opencode/skills/suzi/SKILL.md` | First existing `~/.config/opencode/opencode.json` or `.jsonc`; otherwise `opencode.json` | JSON `mcp.servers.suzi`, `"type":"local"` |
+| omp | `omp` | `.omp/skills/suzi/SKILL.md` | `.omp/mcp.json` | `~/.omp/agent/skills/suzi/SKILL.md` | `~/.omp/agent/mcp.json` | JSON `mcpServers.suzi`, `command`/`args` |
+| Pi | `pi` | `.pi/skills/suzi/SKILL.md` | `.pi/mcp.json` | `~/.pi/agent/skills/suzi/SKILL.md` | `~/.pi/agent/mcp.json` | JSON `mcpServers.suzi`, `command`/`args` |
+| Cursor | `cursor` | `.cursor/skills/suzi/SKILL.md` | `.cursor/mcp.json` | `~/.cursor/skills/suzi/SKILL.md` | `~/.cursor/mcp.json` | JSON `mcpServers.suzi`, `"type":"stdio"` |
+| Gemini CLI | `gemini` (`gemini-cli`) | `.gemini/skills/suzi/SKILL.md` | `.gemini/settings.json` | `~/.gemini/skills/suzi/SKILL.md` | `~/.gemini/settings.json` | JSON `mcpServers.suzi`, `command`/`args` |
+| GitHub Copilot CLI | `copilot` (`github-copilot`, `copilot-cli`) | `.github/skills/suzi/SKILL.md` | `.github/mcp.json` | `~/.copilot/skills/suzi/SKILL.md` | `~/.copilot/mcp-config.json` | JSON `mcpServers.suzi`, `"type":"local"` |
+| Cline | `cline` | `.cline/skills/suzi/SKILL.md` | Not supported (global only) | `~/.cline/skills/suzi/SKILL.md` | `~/.cline/data/settings/cline_mcp_settings.json` (override with `CLINE_MCP_SETTINGS_PATH`) | JSON `mcpServers.suzi`, Cline entry |
+| Devin | `devin` (`windsurf`) | `.devin/skills/suzi/SKILL.md` | `.devin/mcp_config.json` | `~/.config/devin/skills/suzi/SKILL.md` | `~/.config/devin/mcp_config.json` | JSON `mcpServers.suzi`, `command`/`args` |
+
+Cline MCP settings are global-only: requesting `--harness cline --mcp` in project scope is an error, and the error tells you to rerun with `--global` or select only the skill.
+
+### Config formats written
+
+- **Claude Code and Cursor** add a `mcpServers.suzi` entry:
+  ```json
+  {
+    "mcpServers": {
+      "suzi": {
+        "type": "stdio",
+        "command": "suzi",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+- **GitHub Copilot CLI** uses `"type": "local"` with `command: "suzi"`, `args: ["mcp"]` under `mcpServers.suzi`.
+- **Cline** writes `{"command":"suzi","args":["mcp"],"disabled":false,"autoApprove":[]}` under `mcpServers.suzi`.
+- **omp, Pi, Gemini CLI, and Devin** use `mcpServers.suzi` with `command: "suzi"` and `args: ["mcp"]`.
+- **OpenCode** writes `mcp.servers.suzi = {"type":"local","command":["suzi","mcp"]}` in JSON.
+- **Codex** writes `[mcp_servers.suzi]` with `command = "suzi"` and `args = ["mcp"]` in TOML.
+
+### Merge, errors, and output
+
+Config writes are atomic (temp file + rename), create missing parent directories, and preserve existing file permissions. Existing JSON/TOML files are merged: other servers and settings are preserved, and only the `suzi` entry is added or updated. Malformed or non-object configs are left untouched and reported, for example:
+
+- `<path>: mcpServers must be a JSON object`
+- `<path>: mcp must be a JSON object`
+- `<path>: mcp.servers must be a JSON object`
+- `<path>: mcp_servers must be a TOML table`
+
+Each installed item prints `installed <component> for <harness>: <path>`. Failures print `error: <message>` to stderr and make the command exit `2`; complete success exits `0`.
+
+## Embedded skill
+
+`suzi skill` manages the embedded agent contract on its own, without the installer:
+
+```bash
+suzi skill            # write .claude/skills/suzi/SKILL.md (overwrites stale copies)
+suzi skill --stdout   # print the embedded skill
+suzi skill --check    # compare installed copy with embedded skill
+```
+
+- `suzi skill` writes `SKILL.md` under `.claude/skills/suzi/` in the working directory, creating directories as needed. Use `suzi install` to target other harnesses or global scope.
+- `--stdout` prints the embedded Markdown to stdout and is useful for piping into custom agents or prompts.
+- `--check` exits `0` when the installed file matches the embedded skill, `1` when it is missing or stale (stderr names the path and says to run `suzi skill`), and `2` for usage errors such as `--stdout --check` or read/config errors. Use it in CI or before relying on the skill.
+- The embedded skill carries portable frontmatter (`name: suzi`, `description: ...`), the `.http` syntax and directive reference, command rules, redaction limits, and the agent workflow.
+- The canonical source is [`src/skill/skill.md`](https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md). `suzi skill --stdout` is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.
+
+## MCP server
+
+`suzi mcp` runs a stdio Model Context Protocol server from the working directory. It exposes two tools:
+
+| Tool | Behavior | Annotations |
+| --- | --- | --- |
+| `list_requests(pattern?, tags?, request?)` | Lists matching requests as `[{file,name,method,url,tags}]`. Default `pattern` is `**/*.http`. `tags` matches any listed tag (OR); `request` matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report `tags: []`. `{{secret:NAME}}` placeholders become `***`; other placeholders stay literal. | Read-only, non-destructive, idempotent, closed-world |
+| `run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?)` | Runs matching requests through the normal pipeline and returns the same JSON document as `suzi run --json`. `dry_run=true` resolves variables and prints requests without sending HTTP or mutating anything. `env` selects a `suzi.toml` environment; `config` is an explicit config path relative to the server's working directory; `fail_fast` defaults to `false`. | Mutating/destructive, open-world — prefer `dry_run=true` when unsure |
+
+Missing or malformed config, an unknown `env`, invalid argument types, or a selection matching no requests return a tool error without running requests. `list_requests` and `run_requests` return their JSON payload as text content and carry the same value in `structuredContent`.
+
+### Examples
+
+```json
+{"name": "list_requests", "arguments": {"tags": ["smoke"], "request": ["login"]}}
+```
+
+```json
+{"name": "run_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"], "env": "dev", "dry_run": true}}
+```
+
+### Protocol compatibility
+
+Peers negotiating an MCP protocol version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because the SDK strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using `2026-07-28` or newer receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both legacy and newer peers.
+
+## Security model for agents
+
+- **Same core, same redaction.** The MCP server and installed skill direct agents to run suzi, not to reimplement HTTP calls. Known secret values are redacted from list results, run results, JSON, human output, JUnit, and errors; response credential scanning adds discovered credentials to the known set before rendering.
+- **Never expose raw artifacts.** `--record` fixtures, `# @download` files, and `.suzi/sessions/` directories hold raw data. Keep them out of prompts, PRs, agent context, and git. The embedded skill instructs agents not to print or commit them.
+- **Treat remote runs as mutating.** `run_requests` and `suzi run` can change state on the target server. Prefer `dry_run=true` or `list_requests` while authoring; run live requests only when intended.
+- **Local surfaces are unauthenticated.** `suzi ui` is loopback-only and has no authentication; do not expose it through proxies or port forwarding. `suzi mcp` speaks stdio and has the same file and network reach as the process that launches it.
+
+Next: [Local UI](ui.html) or the complete [MCP and skill reference](reference.html).

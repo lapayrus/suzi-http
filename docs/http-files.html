@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>.http files — suzi docs</title>
+<meta name="description" content="Write .http request files with variables, assertions, captures, OAuth, GraphQL, multipart uploads, downloads, retries, and cookies.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body data-page="http-files">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="header-inner">
+<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
+<div class="header-actions">
+<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="header-link docs-link" href="reference.html">Reference</a>
+<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
+<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
+</div>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar">
+<nav aria-label="Documentation">
+<div class="nav-group">
+<p class="nav-label">Guide</p>
+<ul>
+<li><a class="nav-link" href="index.html">Overview</a></li>
+<li><a class="nav-link" href="install.html">Install</a></li>
+<li><a class="nav-link" href="http-files.html" aria-current="page">.http files</a></li>
+<li><a class="nav-link" href="cli.html">CLI</a></li>
+<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Agents &amp; UI</p>
+<ul>
+<li><a class="nav-link" href="agents.html">Coding agents</a></li>
+<li><a class="nav-link" href="ui.html">Local UI</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Project</p>
+<ul>
+<li><a class="nav-link" href="versions.html">Versions</a></li>
+<li><a class="nav-link" href="contributing.html">Contributing</a></li>
+<li><a class="nav-link" href="reference.html">Reference</a></li>
+</ul>
+</div>
+</nav>
+</aside>
+<main id="main">
+<h1 id="http-files"><code>.http</code> files</h1>
+<p><code>suzi</code> executes plain-text <code>.http</code> request files committed next to your code. Requests are authored and reviewed like any other source file: one file can contain file variables, multiple requests separated by <code>###</code>, request-level directives, headers, and bodies.</p>
+<h2 id="a-complete-example">A complete example</h2>
+<pre><code class="language-http">@base = http://localhost:3000
+
+# @name login
+# @tag smoke
+# @tag auth
+# @assert status == 200
+# @assert header content-type contains json
+# @capture csrf = header x-csrf-token
+# @capture token = jsonpath $.access_token
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{&quot;user&quot;: &quot;me&quot;, &quot;api_key&quot;: &quot;{{secret:api_token}}&quot;}
+
+###
+# @name get-users
+# @tag smoke
+# @assert status == 200
+# @assert jsonpath $.data[0].id != &quot;&quot;
+# @assert duration &lt;= 2000
+GET {{base}}/api/users
+Authorization: Bearer {{token}}
+X-CSRF-Token: {{csrf}}
+</code></pre>
+<h2 id="file-structure">File structure</h2>
+<ul>
+<li><strong>File variables:</strong> <code>@name = value</code> lines at the very top of the file, before the first request and before any <code>###</code>. Names match <code>[A-Za-z_][A-Za-z0-9_]*</code>; duplicate names last wins; values are literal (no <code>{{...}}</code> expansion). They apply to every request in the file. Invalid names, malformed lines, or variables placed after the first request/separator are parse errors.</li>
+<li><strong>Request separators:</strong> a line starting <code>###</code> separates requests. <code>### name</code> names the next request unless <code># @name</code> is present (<code># @name</code> wins). The first request starts at the top of the file.</li>
+<li><strong>Request line:</strong> <code>METHOD URL</code>, with an uppercase RFC token method such as <code>GET</code>, <code>POST</code>, or <code>M-SEARCH</code>. It is required.</li>
+<li><strong>Headers:</strong> <code>Name: value</code> lines follow the request line until a blank line. Header names must be valid RFC tokens; values accept visible ASCII and tab.</li>
+<li><strong>Body:</strong> runs from the line after the blank line until the next <code>###</code> or EOF. Leading and trailing blank body lines are trimmed. A method-looking line inside a body is body text.</li>
+<li><strong>Comments:</strong> other <code>#</code> lines are ignored, except <code># @...</code> directives before the request line.</li>
+<li><strong>Parse errors</strong> report <code>file:line</code> and exit <code>2</code> before any request is sent.</li>
+</ul>
+<h2 id="request-directives">Request directives</h2>
+<p>Directives go before a request line:</p>
+<table>
+<thead>
+<tr>
+<th>Directive</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code># @name &lt;name&gt;</code></td>
+<td>Display name. Default is <code>&lt;file-stem&gt;#&lt;n&gt;</code>.</td>
+</tr>
+<tr>
+<td><code># @tag &lt;name&gt;</code></td>
+<td>Repeatable tag. Names match <code>[A-Za-z0-9_.-]+</code>; duplicates are deduplicated; empty/invalid tags are parse errors.</td>
+</tr>
+<tr>
+<td><code># @timeout &lt;secs&gt;</code></td>
+<td>Positive integer seconds, overriding <code>--timeout</code>/config for this request, its <code>@oauth</code> token acquisition, and refreshes. Duplicate directives are parse errors.</td>
+</tr>
+<tr>
+<td><code># @redirects &lt;N&gt;</code></td>
+<td>Integer <code>0..=100</code>, overriding the default limit of <code>10</code>. <code>0</code> disables redirect following and returns the redirect response; <code>N &gt; 0</code> follows up to <code>N</code> redirects. OAuth token acquisition always uses <code>10</code>.</td>
+</tr>
+<tr>
+<td><code># @retry &lt;attempts&gt; [delay=&lt;duration&gt;] [backoff=&lt;factor&gt;]</code></td>
+<td>Retries transient failures. Attempts <code>2..=10</code> total including the first; duration is positive integer plus <code>ms</code> or <code>s</code> (default <code>250ms</code>); backoff factor is integer <code>1..=10</code> (default <code>1</code>).</td>
+</tr>
+</tbody></table>
+<h3 id="retries">Retries</h3>
+<p>Delay before attempt N is <code>delay * backoff^(N-2)</code>, capped at 60 seconds, with no jitter:</p>
+<pre><code class="language-http"># @retry 3 delay=250ms backoff=2
+# @timeout 5
+GET {{base}}/flaky
+</code></pre>
+<p><code>suzi</code> retries only transport errors and HTTP statuses <code>429</code>, <code>500</code>, <code>502</code>, <code>503</code>, and <code>504</code>. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. <code>--dry-run</code> and <code>--replay</code> perform no retries; <code>--record</code> stores only the final target response.</p>
+<h2 id="assertions">Assertions</h2>
+<p>Assertions run in order against each response. A failed assertion marks the request failed (exit <code>1</code>) and appears in human, JSON, and JUnit output. Literals are the trimmed rest of the line, with one surrounding pair of double quotes stripped if present.</p>
+<table>
+<thead>
+<tr>
+<th>Form</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code># @assert status == &lt;int&gt;</code> / <code>!=</code></td>
+<td>Compares the HTTP status. Works on non-JSON responses.</td>
+</tr>
+<tr>
+<td><code># @assert jsonpath &lt;expr&gt; == &lt;literal&gt;</code> / <code>!=</code> / <code>contains</code></td>
+<td>Compares the first JSONPath match. Strings are compared raw; numbers/booleans use JSON text; arrays/objects compact JSON. Missing path fails with actual <code>&quot;&lt;missing&gt;&quot;</code>; non-JSON fails with <code>&quot;not JSON&quot;</code>.</td>
+</tr>
+<tr>
+<td><code># @assert jsonpath &lt;expr&gt; matches &lt;regex&gt;</code></td>
+<td>Regex match against the same scalar rendering. Actual is <code>&quot;match&quot;</code> or <code>&quot;no match&quot;</code>; regex compiles at parse time.</td>
+</tr>
+<tr>
+<td><code># @assert header &lt;name&gt; == &lt;literal&gt;</code> / <code>!=</code> / <code>contains</code></td>
+<td>Case-insensitive header lookup; duplicates joined with <code>, </code>. Missing header fails with <code>&quot;&lt;missing&gt;&quot;</code>. Does not require JSON.</td>
+</tr>
+<tr>
+<td><code># @assert header &lt;name&gt; matches &lt;regex&gt;</code></td>
+<td>Matches the full header value case-insensitively. Actual is <code>&quot;match&quot;</code>/<code>&quot;no match&quot;</code>, never the header value.</td>
+</tr>
+<tr>
+<td><code># @assert body contains &lt;literal&gt;</code></td>
+<td>Substring match against the body. Actual is <code>&quot;match&quot;</code>/<code>&quot;no match&quot;</code>, never echoes the body.</td>
+</tr>
+<tr>
+<td><code># @assert body matches &lt;regex&gt;</code></td>
+<td>Regex match against the body. Actual is <code>&quot;match&quot;</code>/<code>&quot;no match&quot;</code>, never echoes the body.</td>
+</tr>
+<tr>
+<td><code># @assert duration &lt;op&gt; &lt;ms&gt;</code></td>
+<td>Compares reported <code>duration_ms</code> with a non-negative integer threshold. <code>&lt;op&gt;</code> is <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Actual is <code>&lt;N&gt;ms</code>.</td>
+</tr>
+</tbody></table>
+<p>An invalid regex in <code>body</code>, <code>jsonpath</code>, or <code>header</code> <code>matches</code> is a parse error (<code>file:line</code>, exit <code>2</code>).</p>
+<h2 id="captures">Captures</h2>
+<p>Captures store values in a run-scoped map for use as <code>{{name}}</code> in later requests. A capture failure marks the request failed with an <code>error</code>, stops later captures while keeping earlier captures, and never echoes the response body.</p>
+<table>
+<thead>
+<tr>
+<th>Form</th>
+<th>Captures</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code># @capture &lt;ident&gt; = status</code></td>
+<td>Response status code as decimal text.</td>
+</tr>
+<tr>
+<td><code># @capture &lt;ident&gt; = body regex &lt;pattern&gt;</code></td>
+<td>First regex match; if the pattern has capture groups, group 1 is captured (a non-participating group 1 is an error), otherwise the full match.</td>
+</tr>
+<tr>
+<td><code># @capture &lt;ident&gt; = jsonpath &lt;expr&gt;</code></td>
+<td>First match: strings raw, numbers/booleans JSON text, arrays/objects compact JSON.</td>
+</tr>
+<tr>
+<td><code># @capture &lt;ident&gt; = header &lt;name&gt;</code></td>
+<td>Header value (case-insensitive, duplicates joined with <code>, </code>). Missing header is a capture error.</td>
+</tr>
+</tbody></table>
+<p>Assertions still run when captures fail; failed assertions still allow captures to run.</p>
+<h2 id="variables-and-templates">Variables and templates</h2>
+<p><code>{{name}}</code> (plain variable) and <code>{{secret:NAME}}</code> (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth directive values, and form field values.</p>
+<h3 id="plain-variable-precedence">Plain variable precedence</h3>
+<ol>
+<li>Earlier captures from the current run</li>
+<li>File-level <code>@name = value</code> variables</li>
+<li>Process environment</li>
+<li>Variables from the selected <code>suzi.toml</code> environment</li>
+<li>Values from the effective env file (<code>--env-file</code> overrides environment/config <code>env_file</code>)</li>
+</ol>
+<p>Missing plain variables fail the request before any HTTP call.</p>
+<h3 id="secret-precedence">Secret precedence</h3>
+<ol>
+<li>Process environment <code>SUZI_SECRET_&lt;NAME&gt;</code> (uppercase name)</li>
+<li>Effective env file <code>SUZI_SECRET_&lt;NAME&gt;</code></li>
+<li>Configured secret backend — file store or project-scoped OS keyring (<code>suzi.toml</code> is never a secret source)</li>
+</ol>
+<p>Missing secrets fail the request before any HTTP call. Keyring availability is lazy: runs that never resolve a keyring-backed secret do not touch it. See <a href="configuration.html">Configuration</a> for backends, env files, and redaction.</p>
+<h3 id="built-ins-and-defaults">Built-ins and defaults</h3>
+<p>Wherever <code>{{name}}</code> resolves, you can also use:</p>
+<table>
+<thead>
+<tr>
+<th>Template</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>{{$uuid}}</code></td>
+<td>Lowercase hyphenated UUID v4.</td>
+</tr>
+<tr>
+<td><code>{{$timestamp}}</code></td>
+<td>Unix epoch seconds as decimal text.</td>
+</tr>
+<tr>
+<td><code>{{$isoTimestamp}}</code></td>
+<td>UTC RFC 3339 timestamp, <code>YYYY-MM-DDTHH:MM:SSZ</code>.</td>
+</tr>
+<tr>
+<td><code>{{$randomInt &lt;min&gt; &lt;max&gt;}}</code></td>
+<td>Inclusive non-negative decimal integer range (<code>min &lt;= max</code>).</td>
+</tr>
+<tr>
+<td><code>{{name ?? &lt;fallback&gt;}}</code></td>
+<td>Trimmed literal fallback used only when <code>name</code> is unavailable; spaces around <code>??</code> are optional.</td>
+</tr>
+</tbody></table>
+<p>Repeated identical built-in expressions within one request share one value; the next request gets fresh values, and different expressions resolve independently. Unknown <code>$name</code>, malformed built-ins, or invalid bounds fail before any HTTP call. Fallbacks cannot contain nested templates; an empty fallback is allowed.</p>
+<pre><code class="language-http"># @name create-session
+# @capture id = jsonpath $.id
+POST {{base}}/sessions?request_id={{$uuid}}&amp;ts={{$timestamp}}
+Content-Type: application/json
+X-Request-Id: {{$uuid}}
+X-Retry: {{retry_token ?? none}}
+
+{&quot;owner&quot;: &quot;{{$isoTimestamp}}&quot;, &quot;port&quot;: {{$randomInt 8000 8999}}}
+</code></pre>
+<h2 id="oauth-2">OAuth 2</h2>
+<p>Declare a grant before the request line. Options may appear in any order after the flow and token URL; values support <code>{{name}}</code> and <code>{{secret:NAME}}</code>. Unless the request already has an explicit <code>Authorization</code> header (case-insensitive), suzi adds <code>Authorization: Bearer &lt;token&gt;</code> and refreshes on expiry or a <code>401</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Grant</th>
+<th>Required fields</th>
+<th>Optional fields</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>client_credentials</code></td>
+<td><code>client_id</code>, <code>client_secret</code></td>
+<td><code>scope</code></td>
+</tr>
+<tr>
+<td><code>refresh_token</code></td>
+<td><code>client_id</code>, <code>refresh_token</code></td>
+<td><code>client_secret</code>, <code>scope</code></td>
+</tr>
+<tr>
+<td><code>authorization_code</code></td>
+<td><code>client_id</code>, <code>code</code>, <code>redirect_uri</code></td>
+<td><code>client_secret</code>, <code>code_verifier</code>, <code>scope</code></td>
+</tr>
+<tr>
+<td><code>browser</code></td>
+<td><code>authorize_url</code>, <code>client_id</code></td>
+<td><code>client_secret</code>, <code>scope</code></td>
+</tr>
+</tbody></table>
+<p>Syntax examples:</p>
+<pre><code class="language-http"># @oauth client_credentials {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} scope=api.read
+GET {{base}}/api/profile
+
+###
+# @oauth refresh_token {{base}}/oauth/token client_id={{oauth_client}} refresh_token={{secret:oauth_refresh_token}} scope=offline_access
+GET {{base}}/api/protected
+
+###
+# @oauth authorization_code {{base}}/oauth/token client_id={{oauth_client}} code={{auth_code}} redirect_uri=https://app.example/callback code_verifier={{secret:pkce_verifier}}
+GET {{base}}/api/protected
+
+###
+# @oauth browser {{base}}/oauth/token authorize_url={{base}}/oauth/authorize client_id={{oauth_client}} scope=openid profile
+GET {{base}}/api/profile
+</code></pre>
+<p>How it works:</p>
+<ul>
+<li>Token requests are <code>application/x-www-form-urlencoded</code> POSTs to <code>&lt;token-url&gt;</code> using the request&#39;s effective timeout, <code>--cacert</code>, and any configured client certificate/key identity. Token acquisition/refresh redirects always use the default limit of <code>10</code>.</li>
+<li>A non-2xx response, transport error, invalid JSON, or missing/empty <code>access_token</code> fails the request (exit <code>1</code>). Token response bodies are never printed.</li>
+<li>Tokens are cached per run by resolved <code>(token-url, form body)</code>, so repeated matching requests make one token call; differing grant inputs make separate calls. With <code>--session</code>, entries persist across live runs.</li>
+<li>A numeric <code>expires_in</code> sets an absolute expiry 30 seconds early. Expired tokens are renewed in place; a target <code>401</code> triggers one refresh/retry when a refresh path exists. A retried <code>401</code> is returned normally for assertions; the intermediate response is not evaluated, captured, downloaded, scanned, or recorded.</li>
+<li><strong>Browser login (PKCE):</strong> generates a 43-character URL-safe <code>code_verifier</code> from 32 random bytes, its S256 <code>code_challenge</code>, and a random <code>state</code>; binds a loopback listener on <code>127.0.0.1</code> at an ephemeral port; prints the authorization URL alone on stderr; opens the browser unless <code>--no-browser</code> is set. The callback listens only on <code>GET /callback</code> and validates <code>state</code>, duplicate params, and error fields. <code>--oauth-login-timeout &lt;secs&gt;</code> sets the callback wait timeout (default <code>300</code>; <code>0</code> or non-integer is exit <code>2</code>).</li>
+<li><strong>Browser URL safety:</strong> the printed authorization URL deliberately carries <code>state</code>/<code>code_challenge</code> for manual login; existing known secrets in it are redacted, and <code>client_secret</code>, callback code, verifier, and tokens never appear elsewhere. Treat stderr authorisation URLs as sensitive in shared logs.</li>
+<li><strong>Explicit <code>Authorization</code>:</strong> skips token acquisition, browser login/listener, and placeholder resolution for the <code>@oauth</code> directive.</li>
+<li><code>--dry-run</code> and <code>--replay</code> skip token acquisition and browser flow (no listener, no URL, no automatic <code>Authorization</code> header; explicit headers are kept).</li>
+<li>Generated <code>code_verifier</code>, <code>state</code>, callback code, access/refresh tokens, client secrets, and grant inputs are known values and redacted from all output, headers, response bodies, and errors. Token response bodies never appear in output or errors.</li>
+<li>Unsupported flows, unknown/duplicate keys, missing/empty values, malformed URLs, or duplicate <code>@oauth</code> directives are parse errors.</li>
+</ul>
+<p>For persisted sessions and cookie reuse across runs, see <a href="configuration.html#sessions">Sessions</a>.</p>
+<h2 id="graphql">GraphQL</h2>
+<p>Mark the request body as raw GraphQL with <code># @graphql</code>. Optional <code># @graphql-variables &lt;json&gt;</code> and <code># @graphql-operation &lt;name&gt;</code> attach variables and operation name:</p>
+<pre><code class="language-http"># @graphql
+# @graphql-variables {&quot;id&quot;: &quot;{{user_id}}&quot;, &quot;token&quot;: &quot;{{secret:api_token}}&quot;}
+# @graphql-operation GetUser
+POST {{base}}/graphql
+
+query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
+</code></pre>
+<p>At execution, suzi resolves and trims the body and sends compact JSON with top-level keys in order: <code>{&quot;query&quot;: ..., &quot;variables&quot;: ..., &quot;operationName&quot;: ...}</code>. <code>variables</code> and <code>operationName</code> are omitted when absent. If no explicit <code>Content-Type</code> header exists, suzi adds <code>Content-Type: application/json</code>; explicit headers are preserved.</p>
+<p>Parse errors (<code>file:line</code>, exit <code>2</code>): arguments after <code># @graphql</code>, missing arguments to the other two, supporting directives without <code># @graphql</code>, duplicate directives, and an empty raw query body. Request errors (exit <code>1</code>, before HTTP): empty query after substitution, invalid resolved variables JSON, or variables that are not a JSON object. Errors never include resolved variables or secret values. Resolved secrets stay known values and are redacted (including JSON-escaped forms). <code>--dry-run</code> shows the transformed JSON body and headers, with secrets redacted.</p>
+<h2 id="body-files-and-multipart-forms">Body files and multipart forms</h2>
+<h3 id="raw-body-file">Raw body file</h3>
+<pre><code class="language-http"># @body-file payload.bin
+POST {{base}}/upload
+</code></pre>
+<p><code>&lt;path&gt;</code> is relative to the <code>.http</code> file&#39;s directory, regardless of the process working directory. Empty, absolute, or escaping paths are parse errors. Missing/unreadable/non-file files fail the request before HTTP (exit <code>1</code>). The file is sent as exact raw bytes (binary and NUL-safe); without an explicit <code>Content-Type</code> header, suzi adds <code>application/octet-stream</code>. File contents are never printed. <code>@body-file</code> cannot combine with a literal body or form directives; duplicates are parse errors.</p>
+<h3 id="multipart-form">Multipart form</h3>
+<pre><code class="language-http"># @form-field title=report
+# @form-field token={{secret:api_token}}
+# @form-file upload=assets/chart.png
+POST {{base}}/upload
+</code></pre>
+<ul>
+<li><code># @form-field &lt;name&gt;=&lt;value&gt;</code>: repeatable UTF-8 text field split on the first <code>=</code>. Field names must be valid header-token tokens; duplicate names are allowed. Values support templates.</li>
+<li><code># @form-file &lt;name&gt;=&lt;path&gt;</code>: same relative/confined path rules as <code>@body-file</code>; sends raw bytes with <code>filename</code> set to the basename sanitized to <code>[A-Za-z0-9._-]</code> (fallback <code>file</code>).</li>
+<li>Directive order is preserved across fields and files. Form directives cannot combine with a literal body or <code>@body-file</code>; at least one form directive is required.</li>
+<li>Suzi builds standards-compliant <code>multipart/form-data</code> with CRLF endings, per-part <code>Content-Disposition</code>, random boundary regenerated on collision, and sets/overrides <code>Content-Type</code> to <code>multipart/form-data; boundary=&lt;boundary&gt;</code>.</li>
+<li>Missing/unreadable/non-file/escaping files fail before HTTP (exit <code>1</code>) naming the path; contents never print. <code>--dry-run</code> reads/validates files and prints resolved/redacted placeholders (JSON output never includes request bodies). <code>--replay</code> skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.</li>
+</ul>
+<h2 id="downloads">Downloads</h2>
+<pre><code class="language-http"># @download artifacts/report.pdf
+GET {{base}}/reports/latest
+</code></pre>
+<p><code>&lt;path&gt;</code> is literal (no templates); relative paths resolve from the working directory, absolute paths are allowed. After a completed response, suzi creates missing parent directories and writes the exact raw response bytes atomically (temp + sync + rename, overwriting existing files). Write errors are per-request failures naming the path; HTTP has already been sent.</p>
+<p>Assertions/captures still evaluate status, headers, and the lossy UTF-8 body view. Normal output never embeds raw downloaded bytes:</p>
+<ul>
+<li>JSON response: <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, plus <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code>.</li>
+<li>Human output: <code>  download: &lt;path&gt; (&lt;N&gt; bytes)</code> under the result line.</li>
+</ul>
+<p><code>--dry-run</code> writes nothing. <code>--replay</code> never writes download files but still reports <code>download: {path, bytes}</code> from saved raw bytes. <strong>Downloaded files are raw response bytes and are not redacted</strong> — treat them as sensitive. See <a href="configuration.html#secrets-and-redaction">Configuration</a>.</p>
+<h2 id="cookies-and-sessions">Cookies and sessions</h2>
+<p>When a response sends <code>Set-Cookie</code>, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit <code>Cookie</code> header is needed. Without a session, the jar is in-memory only and is not persisted across runs.</p>
+<p>With <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code>, accepted cookies and OAuth token cache entries persist under <code>.suzi/sessions/&lt;NAME&gt;/</code> and are reused by later live runs. Session directories are <code>0700</code> and files <code>0600</code> on Unix; <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code>. Session files hold raw tokens and cookies — never commit, copy, or print them. See <a href="configuration.html#sessions">Sessions</a> for lifecycle and commands.</p>
+<h2 id="fixtures-and-replay">Fixtures and replay</h2>
+<p><code>--record &lt;dir&gt;</code> runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically. <code>--replay &lt;dir&gt;</code> evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition. Missing/malformed fixtures are per-request failures naming the path; other requests still run unless <code>--fail-fast</code>.</p>
+<p><strong>Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.</strong> Do not commit, share, or print them. See <a href="configuration.html#record-and-replay">Record and replay</a> for the fixture format and rules.</p>
+<pre><code class="language-bash">suzi run api.http --record fixtures
+suzi run api.http --replay fixtures
+</code></pre>
+<p>Next: <a href="cli.html">CLI</a> for all commands and flags, or <a href="reference.html">Reference</a> for the complete contract.</p>
+
+</main>
+</div>
+<footer class="site-footer">
+<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>HTTP requests as code. Secrets stay secrets.</p>
+</footer>
+</body>
+</html>

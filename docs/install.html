@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Install — suzi docs</title>
+<meta name="description" content="Install prebuilt suzi binaries for Linux, macOS, or Windows, verify checksums, build from source, and set up shell completions.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body data-page="install">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="header-inner">
+<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
+<div class="header-actions">
+<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="header-link docs-link" href="reference.html">Reference</a>
+<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
+<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
+</div>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar">
+<nav aria-label="Documentation">
+<div class="nav-group">
+<p class="nav-label">Guide</p>
+<ul>
+<li><a class="nav-link" href="index.html">Overview</a></li>
+<li><a class="nav-link" href="install.html" aria-current="page">Install</a></li>
+<li><a class="nav-link" href="http-files.html">.http files</a></li>
+<li><a class="nav-link" href="cli.html">CLI</a></li>
+<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Agents &amp; UI</p>
+<ul>
+<li><a class="nav-link" href="agents.html">Coding agents</a></li>
+<li><a class="nav-link" href="ui.html">Local UI</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Project</p>
+<ul>
+<li><a class="nav-link" href="versions.html">Versions</a></li>
+<li><a class="nav-link" href="contributing.html">Contributing</a></li>
+<li><a class="nav-link" href="reference.html">Reference</a></li>
+</ul>
+</div>
+</nav>
+</aside>
+<main id="main">
+<h1 id="install-suzi">Install suzi</h1>
+<p><code>suzi</code> ships as a single self-contained binary for Linux, macOS, and Windows. Prebuilt archives are attached to every <a href="https://github.com/lapayrus/suzi-http/releases/latest">GitHub Release</a> together with a <code>SHA256SUMS</code> file. The binary uses <code>rustls</code>, so OpenSSL is not required.</p>
+<h2 id="prebuilt-binaries">Prebuilt binaries</h2>
+<table>
+<thead>
+<tr>
+<th>Platform</th>
+<th>Rust target</th>
+<th>Archive (v2.1.0)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Linux x86_64</td>
+<td><code>x86_64-unknown-linux-gnu</code></td>
+<td><code>suzi-2.1.0-x86_64-unknown-linux-gnu.tar.gz</code></td>
+</tr>
+<tr>
+<td>macOS Intel</td>
+<td><code>x86_64-apple-darwin</code></td>
+<td><code>suzi-2.1.0-x86_64-apple-darwin.tar.gz</code></td>
+</tr>
+<tr>
+<td>macOS Apple Silicon</td>
+<td><code>aarch64-apple-darwin</code></td>
+<td><code>suzi-2.1.0-aarch64-apple-darwin.tar.gz</code></td>
+</tr>
+<tr>
+<td>Windows x86_64</td>
+<td><code>x86_64-pc-windows-msvc</code></td>
+<td><code>suzi-2.1.0-x86_64-pc-windows-msvc.zip</code></td>
+</tr>
+</tbody></table>
+<p>Every archive contains the <code>suzi</code> binary (or <code>suzi.exe</code>), <code>README.md</code>, and <code>LICENSE</code>. Download the archive and <code>SHA256SUMS</code> from the same release, verify the checksum, then put the binary on your <code>PATH</code>.</p>
+<h3 id="linux">Linux</h3>
+<pre><code class="language-bash">version=2.1.0
+target=x86_64-unknown-linux-gnu
+curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
+curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf &quot;suzi-${version}-${target}.tar.gz&quot;
+install -m 755 &quot;suzi-${version}-${target}/suzi&quot; ~/.local/bin/suzi
+suzi --version
+</code></pre>
+<p><code>sha256sum -c --ignore-missing</code> reports <code>OK</code> for the archive you downloaded and ignores the other platform entries in <code>SHA256SUMS</code>. Make sure <code>~/.local/bin</code> is on your <code>PATH</code>.</p>
+<h3 id="macos">macOS</h3>
+<pre><code class="language-bash">version=2.1.0
+# Use x86_64-apple-darwin on Intel Macs.
+target=aarch64-apple-darwin
+curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
+curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
+grep &quot;suzi-${version}-${target}.tar.gz&quot; SHA256SUMS | shasum -a 256 -c -
+tar -xzf &quot;suzi-${version}-${target}.tar.gz&quot;
+install -m 755 &quot;suzi-${version}-${target}/suzi&quot; ~/.local/bin/suzi
+suzi --version
+</code></pre>
+<p>On macOS, verify with <code>shasum -a 256</code> against the matching line in <code>SHA256SUMS</code> rather than <code>sha256sum</code>.</p>
+<h3 id="windows-powershell">Windows (PowerShell)</h3>
+<pre><code class="language-powershell">$version = &quot;2.1.0&quot;
+$target = &quot;x86_64-pc-windows-msvc&quot;
+$zip = &quot;suzi-$version-$target.zip&quot;
+Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot; -OutFile $zip
+Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS&quot; -OutFile SHA256SUMS
+$expected = ((Get-Content SHA256SUMS | Where-Object { $_ -like &quot;*$zip&quot; }) -split &#39;\s+&#39;)[0]
+$actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+if ($actual -ne $expected) { throw &quot;SHA-256 mismatch&quot; }
+Expand-Archive $zip -DestinationPath .
+# Move suzi-$version-$target\suzi.exe into a directory on PATH.
+suzi --version
+</code></pre>
+<h2 id="build-from-source">Build from source</h2>
+<p>You need a stable Rust toolchain with edition 2024 support and <code>git</code>:</p>
+<pre><code class="language-bash">git clone https://github.com/lapayrus/suzi-http.git
+cd suzi-http
+cargo build --release --locked
+# binary: target/release/suzi (target\release\suzi.exe on Windows)
+</code></pre>
+<p>Copy <code>target/release/suzi</code> to a directory on your <code>PATH</code>, or run it directly with <code>cargo run -- --help</code>. The test suite and release build work offline against loopback servers; see <a href="contributing.html">Contributing</a> for the full check list.</p>
+<p>Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.</p>
+<h2 id="shell-completions">Shell completions</h2>
+<p><code>suzi completions &lt;SHELL&gt;</code> prints a completion script to stdout and exits. Supported shells are <code>bash</code>, <code>zsh</code>, <code>fish</code>, <code>powershell</code>, and <code>elvish</code> (exact lowercase):</p>
+<pre><code class="language-bash"># bash: install for future shells
+mkdir -p ~/.local/share/bash-completion/completions
+suzi completions bash &gt; ~/.local/share/bash-completion/completions/suzi
+# or enable in the current shell only
+source &lt;(suzi completions bash)
+
+# zsh (ensure ~/.zfunc is in your fpath)
+mkdir -p ~/.zfunc
+suzi completions zsh &gt; ~/.zfunc/_suzi
+
+# fish
+mkdir -p ~/.config/fish/completions
+suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
+</code></pre>
+<p>PowerShell and Elvish users can write the output of <code>suzi completions powershell</code> or <code>suzi completions elvish</code> to their shell&#39;s completion location.</p>
+<h2 id="update-or-remove">Update or remove</h2>
+<ul>
+<li><strong>Update:</strong> download the newer archive and <code>SHA256SUMS</code>, verify, and replace the binary on your <code>PATH</code>. Project data (<code>.suzi/</code> secret stores and sessions) stays in your projects; check <a href="versions.html">Versions</a> and <code>CHANGELOG.md</code> for user-visible changes.</li>
+<li><strong>Uninstall:</strong> remove the <code>suzi</code> binary and any completion script you installed. Remove <code>.suzi/</code> directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.</li>
+</ul>
+<h2 id="next-steps">Next steps</h2>
+<ul>
+<li><a href="agents.html">Coding agents</a>: run <code>suzi install</code> to add the skill and MCP server to your harness.</li>
+<li><a href="http-files.html">.http files</a>: write requests, assertions, captures, and auth flows.</li>
+<li><a href="cli.html">CLI</a>: run, select, list, record, and report results.</li>
+<li><a href="reference.html">Reference</a>: the complete command, format, and redaction contract.</li>
+</ul>
+
+</main>
+</div>
+<footer class="site-footer">
+<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>HTTP requests as code. Secrets stay secrets.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Contributing — suzi docs</title>
+<meta name="description" content="Develop suzi locally, run format/clippy/tests, understand the project layout, and update the docs or reference.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body data-page="contributing">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="header-inner">
+<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
+<div class="header-actions">
+<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="header-link docs-link" href="reference.html">Reference</a>
+<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
+<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
+</div>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar">
+<nav aria-label="Documentation">
+<div class="nav-group">
+<p class="nav-label">Guide</p>
+<ul>
+<li><a class="nav-link" href="index.html">Overview</a></li>
+<li><a class="nav-link" href="install.html">Install</a></li>
+<li><a class="nav-link" href="http-files.html">.http files</a></li>
+<li><a class="nav-link" href="cli.html">CLI</a></li>
+<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Agents &amp; UI</p>
+<ul>
+<li><a class="nav-link" href="agents.html">Coding agents</a></li>
+<li><a class="nav-link" href="ui.html">Local UI</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Project</p>
+<ul>
+<li><a class="nav-link" href="versions.html">Versions</a></li>
+<li><a class="nav-link" href="contributing.html" aria-current="page">Contributing</a></li>
+<li><a class="nav-link" href="reference.html">Reference</a></li>
+</ul>
+</div>
+</nav>
+</aside>
+<main id="main">
+<h1 id="contributing">Contributing</h1>
+<p>Thanks for helping improve <code>suzi</code>. This project values small reviewable changes, deterministic tests, and a simple repo-native workflow. Contributions are welcome under the <a href="https://github.com/lapayrus/suzi-http/blob/master/LICENSE">MIT License</a>.</p>
+<p>All participants must follow the <a href="https://github.com/lapayrus/suzi-http/blob/master/CODE_OF_CONDUCT.md">Code of Conduct</a>. Report security vulnerabilities privately as described in <a href="https://github.com/lapayrus/suzi-http/blob/master/SECURITY.md">SECURITY.md</a>, not in public issues.</p>
+<h2 id="before-you-start">Before you start</h2>
+<ul>
+<li>Open an issue for a larger feature, grammar change, new CLI flag, or redaction rule change so the behavior can be discussed before implementation.</li>
+<li>Small bug fixes, documentation improvements, and tests can go straight to a pull request.</li>
+<li>Never commit real secrets, production <code>.http</code> files, fixtures, downloads, or session files. Use dummy values in tests and examples.</li>
+</ul>
+<h2 id="development-setup">Development setup</h2>
+<p>You need a stable Rust toolchain (edition 2024) and git. Building the documentation site additionally needs Node.js 20+ and npm.</p>
+<pre><code class="language-bash">cargo build --locked
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+</code></pre>
+<p>The test suite is offline. Integration tests start loopback HTTP/TLS servers on ephemeral ports and exercise the built binary end to end. CI runs the same checks on Linux, macOS, and Windows for every push and pull request.</p>
+<p>To exercise the binary directly:</p>
+<pre><code class="language-bash">cargo run -- run api.http
+cargo run -- --help
+</code></pre>
+<h2 id="project-layout">Project layout</h2>
+<table>
+<thead>
+<tr>
+<th>Path</th>
+<th>Responsibility</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>src/parser.rs</code></td>
+<td><code>.http</code> parsing, directives, request model</td>
+</tr>
+<tr>
+<td><code>src/vars.rs</code></td>
+<td>Template scanning and variable resolution</td>
+</tr>
+<tr>
+<td><code>src/secrets.rs</code></td>
+<td>File/keyring secret backends and precedence</td>
+</tr>
+<tr>
+<td><code>src/redact.rs</code></td>
+<td>Known-value redaction and response credential scanning</td>
+</tr>
+<tr>
+<td><code>src/run.rs</code></td>
+<td>Execution pipeline: HTTP, OAuth, retries, cookies, assertions, captures, sessions, replay</td>
+</tr>
+<tr>
+<td><code>src/output.rs</code></td>
+<td>Human, JSON, and JUnit output</td>
+</tr>
+<tr>
+<td><code>src/config.rs</code></td>
+<td><code>suzi.toml</code> loading and environment merge</td>
+</tr>
+<tr>
+<td><code>src/session.rs</code></td>
+<td>Persisted cookie/OAuth session storage</td>
+</tr>
+<tr>
+<td><code>src/cli.rs</code></td>
+<td>CLI commands, exit codes, and report wiring</td>
+</tr>
+<tr>
+<td><code>src/skill.rs</code>, <code>src/skill/skill.md</code></td>
+<td>Embedded agent skill</td>
+</tr>
+<tr>
+<td><code>src/install.rs</code></td>
+<td>Agent harness installer (<code>suzi install</code>)</td>
+</tr>
+<tr>
+<td><code>src/mcp.rs</code></td>
+<td>Stdio MCP server</td>
+</tr>
+<tr>
+<td><code>src/ui.rs</code>, <code>src/ui/index.html</code></td>
+<td>Loopback-only browser UI</td>
+</tr>
+<tr>
+<td><code>tests/integration.rs</code></td>
+<td>End-to-end tests against in-process loopback servers</td>
+</tr>
+<tr>
+<td><code>docs/REFERENCE.md</code></td>
+<td>Full CLI, config, format, redaction, and integration reference</td>
+</tr>
+<tr>
+<td><code>docs-src/</code></td>
+<td>Markdown sources, build script (<code>build.mjs</code>), and package manifest for the documentation site</td>
+</tr>
+<tr>
+<td><code>docs/</code></td>
+<td>Built documentation site, assets, demo video/poster, <code>REFERENCE.md</code>, and <code>.nojekyll</code> for GitHub Pages</td>
+</tr>
+</tbody></table>
+<p>Module-level unit tests live next to their implementations under <code>#[cfg(test)]</code>.</p>
+<h2 id="documentation-workflow">Documentation workflow</h2>
+<p>The published documentation site lives in <code>docs/</code> and is built from <code>docs-src/*.md</code> with <a href="https://marked.js.org/">Marked</a>. Generated HTML in <code>docs/</code> is committed; do not edit those generated <code>.html</code> files by hand.</p>
+<pre><code class="language-bash">npm --prefix docs-src ci        # install Marked (once; node_modules is gitignored)
+npm --prefix docs-src run build # build docs-src/*.md -&gt; docs/*.html
+npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
+</code></pre>
+<ul>
+<li><strong>Page content:</strong> edit the relevant Markdown file in <code>docs-src/</code> (for example <code>http-files.md</code>, <code>configuration.md</code>, or <code>agents.md</code>). Add a page by creating <code>docs-src/&lt;key&gt;.md</code> and registering it in <code>navGroups</code> and <code>pageMeta</code> in <code>docs-src/build.mjs</code>, then rebuild.</li>
+<li><strong>Reference page:</strong> edit <code>docs/REFERENCE.md</code> and rebuild; <code>build.mjs</code> generates <code>docs/reference.html</code> from it and rewrites its <code>../README.md</code> link to the GitHub copy. Do not maintain a separate copy of the reference in <code>docs-src/</code>.</li>
+<li><strong>Styling and behavior:</strong> <code>docs/assets/docs.css</code> and <code>docs/assets/docs.js</code> hold the shared theme toggle, copy buttons, table wrapping, and video controls. The theme script is inlined early by the layout template in <code>build.mjs</code> to avoid a flash of the wrong color scheme.</li>
+<li><strong>Check the built output:</strong> inspect the affected pages in light and dark themes, verify keyboard navigation and copy buttons, and confirm links and headings work. <code>docs-src/README.md</code> covers previewing new pages and adding sidebar entries.</li>
+<li><strong>Never commit</strong> <code>docs-src/node_modules/</code> or local build output outside the expected <code>docs/</code> files.</li>
+</ul>
+<p>See <a href="https://github.com/lapayrus/suzi-http/blob/master/docs-src/README.md"><code>docs-src/README.md</code></a> for the full docs-source workflow and page-addition steps.</p>
+<h2 id="change-checklist">Change checklist</h2>
+<ol>
+<li>Keep the shared pipeline shared. The CLI, MCP server, installer, and UI should call the same parser/run/output code rather than duplicating behavior.</li>
+<li>Add or update tests for observable behavior, edge cases, and error paths. Prefer a narrow unit test for parser/resolver/redaction logic and an integration test for flags, output, and wire behavior.</li>
+<li>Redaction changes must preserve the core promise: no resolved secret or captured value in rendered output. Check raw, URL-encoded, JSON-escaped, and Base64 forms where relevant, and keep the documented limits in sync.</li>
+<li>Update documentation when user-visible behavior changes:<ul>
+<li><code>docs/REFERENCE.md</code> for CLI flags, config, directives, transport, output, and redaction details.</li>
+<li><code>docs-src/</code> pages for guides, examples, agent integration, UI, and version notes; rebuild with <code>npm --prefix docs-src run build</code>.</li>
+<li><code>src/skill/skill.md</code> for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by <code>suzi skill</code> / <code>suzi install</code> and checked with <code>suzi skill --check</code>.</li>
+<li><code>README.md</code> for high-level positioning and examples.</li>
+<li><code>CHANGELOG.md</code> when preparing a release.</li>
+</ul>
+</li>
+<li>Run formatting, clippy, and tests locally before opening a pull request, and rebuild the docs site if you changed documentation.</li>
+<li>Keep commits focused and write an imperative subject line. Conventional prefixes such as <code>feat:</code>, <code>fix:</code>, <code>test:</code>, <code>docs:</code>, and <code>chore:</code> are used in history.</li>
+</ol>
+<h2 id="pull-requests">Pull requests</h2>
+<p>Use the pull request template. Include:</p>
+<ul>
+<li>what changed and why;</li>
+<li>user-visible behavior or breaking changes;</li>
+<li>tests run and their result;</li>
+<li>any documentation updated.</li>
+</ul>
+<p>CI must be green before merge. Small, well-tested pull requests are easier to review and ship.</p>
+<h2 id="license">License</h2>
+<p>By contributing, you agree that your contributions are licensed under the <a href="https://github.com/lapayrus/suzi-http/blob/master/LICENSE">MIT License</a>, the same license as the project.</p>
+
+</main>
+</div>
+<footer class="site-footer">
+<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>HTTP requests as code. Secrets stay secrets.</p>
+</footer>
+</body>
+</html>

@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Comprehensive documentation site under `docs/` (GitHub Pages) covering installation, `.http` files, CLI, configuration, coding-agent integration, local UI, versions, contributing, and the full reference, built from Markdown sources in `docs-src/`.
+
+## [2.1.0] - 2026-12-22
+
+### Added
+
+- Agent-first `suzi install` command for installing the embedded skill and/or stdio MCP server entry into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, and Devin, with project/global scopes, interactive or scriptable flags, aliases, and atomic config merges that preserve existing settings.
+- Portable agent skill frontmatter (`name`, `description`) and updated embedded skill guidance for `suzi install`.
+
+### Changed
+
+- Redesigned `suzi ui` with light/dark themes, method/tag badges, accessible labels and table headers, text/tag filtering, per-request and filtered Run/Dry-run actions, environment selection, responsive mobile cards, and a redacted JSON result panel.
+- Updated README and `docs/REFERENCE.md` for the installer and UI redesign; bumped to 2.1.0.
+
 ## [2.0.0] - 2026-12-22
 
 Initial public release.
@@ -19,4 +37,6 @@ Initial public release.
 - Embedded agent skill (`suzi skill`), stdio MCP server (`suzi mcp`), and loopback-only browser UI (`suzi ui`).
 - Cross-platform CI (Linux, macOS, Windows) and tag-driven release workflow producing prebuilt archives and `SHA256SUMS`.
 
+[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.1.0...master
+[2.1.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.1.0
 [2.0.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.0.0

@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>CLI — suzi docs</title>
+<meta name="description" content="suzi command-line reference: run, list, secret, session, skill, install, mcp, ui, completions, output formats, and exit codes.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body data-page="cli">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="header-inner">
+<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
+<div class="header-actions">
+<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="header-link docs-link" href="reference.html">Reference</a>
+<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
+<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
+</div>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar">
+<nav aria-label="Documentation">
+<div class="nav-group">
+<p class="nav-label">Guide</p>
+<ul>
+<li><a class="nav-link" href="index.html">Overview</a></li>
+<li><a class="nav-link" href="install.html">Install</a></li>
+<li><a class="nav-link" href="http-files.html">.http files</a></li>
+<li><a class="nav-link" href="cli.html" aria-current="page">CLI</a></li>
+<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Agents &amp; UI</p>
+<ul>
+<li><a class="nav-link" href="agents.html">Coding agents</a></li>
+<li><a class="nav-link" href="ui.html">Local UI</a></li>
+</ul>
+</div>
+<div class="nav-group">
+<p class="nav-label">Project</p>
+<ul>
+<li><a class="nav-link" href="versions.html">Versions</a></li>
+<li><a class="nav-link" href="contributing.html">Contributing</a></li>
+<li><a class="nav-link" href="reference.html">Reference</a></li>
+</ul>
+</div>
+</nav>
+</aside>
+<main id="main">
+<h1 id="cli">CLI</h1>
+<p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
+<pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout &lt;secs&gt;] [--verbose]
+         [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
+         [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
+         [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
+         [--config &lt;path&gt;] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
+         [--no-browser] [--oauth-login-timeout &lt;secs&gt;]
+         [--tag &lt;tag&gt;]... [--request &lt;name&gt;]...
+
+suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]
+
+suzi secret set NAME
+suzi secret list
+suzi secret rm NAME
+
+suzi session list
+suzi session rm NAME
+
+suzi skill [--stdout] [--check]
+suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]
+suzi completions &lt;SHELL&gt;
+suzi mcp
+suzi ui [PATH] [--port &lt;PORT&gt;]
+</code></pre>
+<h2 id="exit-codes">Exit codes</h2>
+<table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>0</code></td>
+<td>All requests passed, or the command succeeded. <code>list</code> exits <code>0</code> even when no request matches a filter.</td>
+</tr>
+<tr>
+<td><code>1</code></td>
+<td>Any request, assertion, capture, or variable/secret lookup failed; a fixture is missing/malformed during replay; or <code>suzi skill --check</code> found a missing/stale skill.</td>
+</tr>
+<tr>
+<td><code>2</code></td>
+<td>Usage, parse, or config error — unknown flags, invalid values, malformed <code>.http</code>/<code>suzi.toml</code>/env file/fixtures, unknown environment, bind error, or no requests matched selection.</td>
+</tr>
+</tbody></table>
+<p><code>run</code> parses every selected <code>.http</code> file and validates configuration before sending any request. Parse errors report <code>file:line</code>; config errors name the affected path; nothing goes on the wire.</p>
+<h2 id="suzi-run">suzi run</h2>
+<p><code>PATH</code> is a single <code>.http</code> file or a directory (default <code>.</code>). A directory runs all <code>**/*.http</code> recursively in sorted order.</p>
+<h3 id="selection">Selection</h3>
+<ul>
+<li><code>--tag &lt;tag&gt;</code> (repeatable) selects requests having <strong>any</strong> listed tag (OR).</li>
+<li><code>--request &lt;name&gt;</code> (repeatable) selects requests whose exact name equals <strong>any</strong> listed name (OR).</li>
+<li>With both flags, a request must match at least one tag <strong>and</strong> at least one name (AND between groups).</li>
+<li>Selection is applied after all files parse; parse errors still abort before any HTTP call.</li>
+<li>If nothing matches, suzi exits <code>2</code> naming the filters before any HTTP call.</li>
+<li>Selection does <strong>not</strong> auto-run capture dependencies. A selected request depending on an earlier capture fails with the usual missing-variable error.</li>
+<li>With <code>--record</code>/<code>--replay</code>, duplicate-key validation and recording/replaying apply only to selected requests.</li>
+<li>Without selection flags, <code>run</code> runs everything.</li>
+</ul>
+<pre><code class="language-bash">suzi run . --tag smoke
+suzi run api.http --request login --request get-users
+suzi run api.http --tag smoke --request get-users
+</code></pre>
+<h3 id="flags">Flags</h3>
+<table>
+<thead>
+<tr>
+<th>Flag</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>--dry-run</code></td>
+<td>Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow.</td>
+</tr>
+<tr>
+<td><code>--json</code></td>
+<td>Print one JSON document on stdout (shape below). <code>--verbose</code> is ignored with <code>--json</code>.</td>
+</tr>
+<tr>
+<td><code>--fail-fast</code></td>
+<td>Stop after the first failed request.</td>
+</tr>
+<tr>
+<td><code>--verbose</code></td>
+<td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering.</td>
+</tr>
+<tr>
+<td><code>--timeout &lt;secs&gt;</code></td>
+<td>Request timeout in seconds. Default <code>30</code>; overrides <code>[defaults] timeout_secs</code>. A request&#39;s <code># @timeout</code> overrides both.</td>
+</tr>
+<tr>
+<td><code>--body-limit &lt;BYTES|full&gt;</code></td>
+<td>Cap response bodies for JSON <code>response.body</code> and human <code>--verbose</code>. Default <code>4096</code> bytes, or <code>[defaults] body_limit</code>. Non-negative integer limits bytes; <code>full</code> disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. <code>truncated</code> is <code>true</code> iff bytes were removed (<code>false</code> for <code>full</code>). Invalid values exit <code>2</code> before any request.</td>
+</tr>
+<tr>
+<td><code>--junit &lt;path&gt;</code></td>
+<td>Write a JUnit XML report to <code>&lt;path&gt;</code> after the run (never stdout). Existing stdout and exit codes are unchanged. One <code>&lt;testcase&gt;</code> per request, testsuite <code>tests</code>/<code>failures</code> counts, durations in seconds, failed cases include the request error and failed assertions (<code>expr</code> + actual), redacted and XML-escaped. Works with or without <code>--json</code>. Unwritable path exits <code>2</code> with no normal output; parse/config errors write no report.</td>
+</tr>
+<tr>
+<td><code>--cacert &lt;path&gt;</code></td>
+<td>Trust a custom PEM CA certificate bundle for HTTPS requests. Missing/unreadable/invalid bundle exits <code>2</code> before any request (including <code>--dry-run</code>). Overrides <code>[defaults] cacert</code>. There is <strong>no</strong> <code>--insecure</code> flag.</td>
+</tr>
+<tr>
+<td><code>--client-cert &lt;PEM&gt;</code></td>
+<td>Present a client certificate chain for mutual TLS on every live request, including OAuth token acquisition/refresh. Must be paired with <code>--client-key</code> (CLI pair overrides config pair). Read/validate before any request (including <code>--dry-run</code>).</td>
+</tr>
+<tr>
+<td><code>--client-key &lt;PEM&gt;</code></td>
+<td>Matching private key for <code>--client-cert</code>. Invalid, mismatched, or unreadable identity files are config errors (exit <code>2</code>); key contents never print. <code>--replay</code> skips reading certificate/key files (structural pairing still validated).</td>
+</tr>
+<tr>
+<td><code>--env-file &lt;path&gt;</code></td>
+<td>Load a dotenv-style file into a per-run variable map without modifying the process environment. Overrides environment/config <code>env_file</code>. Format and errors are described in <a href="configuration.html#env-files">Configuration</a>.</td>
+</tr>
+<tr>
+<td><code>--config &lt;path&gt;</code></td>
+<td>Load project config from <code>&lt;path&gt;</code> instead of <code>./suzi.toml</code>. Relative paths resolve from the current directory.</td>
+</tr>
+<tr>
+<td><code>--env &lt;name&gt;</code></td>
+<td>Select <code>[environments.&lt;name&gt;]</code> from the project config. Unknown environment exits <code>2</code> before any request.</td>
+</tr>
+<tr>
+<td><code>--session &lt;NAME&gt;</code></td>
+<td>Persist cookies and OAuth tokens across live runs under <code>.suzi/sessions/&lt;NAME&gt;/</code>. Name must match <code>[A-Za-z0-9_.-]+</code>; CLI overrides <code>[defaults] session</code>. State loads before any request; corrupt state exits <code>2</code>; updated state is saved even when requests fail or <code>--fail-fast</code> stops. See <a href="configuration.html#sessions">Sessions</a>.</td>
+</tr>
+<tr>
+<td><code>--record &lt;dir&gt;</code></td>
+<td>Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under <code>&lt;dir&gt;</code>, creating it if needed. Conflicts with <code>--replay</code> (exit <code>2</code>). <code>--dry-run --record</code> sends nothing and writes no fixtures.</td>
+</tr>
+<tr>
+<td><code>--replay &lt;dir&gt;</code></td>
+<td>Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with <code>--record</code> and <code>--dry-run</code> (exit <code>2</code>). Missing/malformed fixture fails that request naming the path (exit <code>1</code>); other requests still run unless <code>--fail-fast</code>.</td>
+</tr>
+<tr>
+<td><code>--tag &lt;tag&gt;</code></td>
+<td>Repeatable tag selection (see above).</td>
+</tr>
+<tr>
+<td><code>--request &lt;name&gt;</code></td>
+<td>Repeatable exact-name selection (see above).</td>
+</tr>
+<tr>
+<td><code>--no-browser</code></td>
+<td>For browser OAuth, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. See OAuth in <a href="http-files.html#oauth-2"><code>.http</code> files</a>.</td>
+</tr>
+<tr>
+<td><code>--oauth-login-timeout &lt;secs&gt;</code></td>
+<td>Seconds to wait for the browser OAuth callback. Positive integer, default <code>300</code>; <code>0</code> or non-integers are usage errors (exit <code>2</code>).</td>
+</tr>
+</tbody></table>
+<p>Precedence for effective settings: CLI flags &gt; selected environment (<code>env_file</code>) &gt; <code>[defaults]</code> &gt; built-in defaults. Relative paths in <code>suzi.toml</code> resolve from the config file&#39;s directory; CLI paths and the secret store root resolve from the working directory.</p>
+<h3 id="json-output">JSON output</h3>
+<p><code>--json</code> writes one document on stdout:</p>
+<pre><code class="language-json">{
+  &quot;results&quot;: [
+    {
+      &quot;file&quot;: &quot;api.http&quot;,
+      &quot;name&quot;: &quot;login&quot;,
+      &quot;method&quot;: &quot;POST&quot;,
+      &quot;url&quot;: &quot;http://localhost:3000/auth/login&quot;,
+      &quot;status&quot;: 200,
+      &quot;duration_ms&quot;: 42,
+      &quot;assertions&quot;: [
+        { &quot;expr&quot;: &quot;status == 200&quot;, &quot;passed&quot;: true, &quot;actual&quot;: &quot;200&quot; }
+      ],
+      &quot;error&quot;: null,
+      &quot;response&quot;: {
+        &quot;status&quot;: 200,
+        &quot;headers&quot;: { &quot;content-type&quot;: &quot;application/json&quot; },
+        &quot;body&quot;: &quot;{\&quot;access_token\&quot;:\&quot;***\&quot;}&quot;,
+        &quot;truncated&quot;: false
+      }
+    }
+  ],
+  &quot;summary&quot;: { &quot;total&quot;: 1, &quot;passed&quot;: 1, &quot;failed&quot;: 0 }
+}
+</code></pre>
+<ul>
+<li><code>status</code> and <code>error</code> are <code>null</code> when absent.</li>
+<li><code>response</code> is omitted unless the HTTP call completed.</li>
+<li>Response header names are lowercased; duplicate values are joined with <code>, </code>.</li>
+<li>Bodies are redacted then truncated to the effective body limit; <code>truncated</code> is <code>true</code> iff bytes were removed.</li>
+<li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded).</li>
+<li>URLs and errors use the same redaction as human output.</li>
+</ul>
+<p>Example pipeline:</p>
+<pre><code class="language-bash">suzi run api.http --json | jq &#39;.summary&#39;
+suzi run api.http --tag smoke --junit report.xml
+suzi run api.http --replay fixtures --json
+</code></pre>
+<h3 id="common-run-examples">Common run examples</h3>
+<pre><code class="language-bash">suzi run .                                  # all **/*.http sorted, default PATH .
+suzi run api.http --dry-run --request login # resolve and redact, send nothing
+suzi run api.http --tag smoke               # only requests with tag smoke
+suzi run api.http --verbose --body-limit 1024
+suzi run api.http --fail-fast --timeout 10 --junit junit.xml
+suzi run api.http --cacert ca.pem --client-cert client.pem --client-key client.key
+suzi run api.http --env dev --env-file .env.local --session dev
+suzi run api.http --record fixtures
+suzi run api.http --replay fixtures
+suzi run api.http --oauth-login-timeout 120 --no-browser
+</code></pre>
+<h2 id="suzi-list">suzi list</h2>
+<p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse/config errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>
+<p>Human output is one line per request:</p>
+<pre><code class="language-text">&lt;file&gt;  &lt;name&gt;  &lt;METHOD&gt;  &lt;url&gt;  tags=&lt;comma-joined&gt;
+</code></pre>
+<p><code>--json</code> prints an array of <code>{file, name, method, url, tags}</code>. <code>{{secret:NAME}}</code> in URLs prints as <code>***</code>; plain placeholders stay literal; untagged requests have <code>tags: []</code>.</p>
+<pre><code class="language-bash">suzi list api.http
+suzi list . --tag smoke --json
+</code></pre>
+<h2 id="suzi-secret-and-session">suzi secret and session</h2>
+<pre><code class="language-bash">suzi secret set api_token       # hidden TTY prompt, or one line from piped stdin
+suzi secret list                # names sorted, never values
+suzi secret rm api_token        # idempotent; prints only the name
+suzi session list               # persisted session names, never contents
+suzi session rm dev             # removes session dir; missing name succeeds
+</code></pre>
+<ul>
+<li><code>secret</code> commands load <code>./suzi.toml</code> from the working directory to choose the backend (<code>file</code> or <code>keyring</code>); there is no <code>--config</code> flag on <code>secret</code>.</li>
+<li>Only names are printed; secret values and keyring failures never print values; failures exit <code>2</code>.</li>
+<li><code>secret rm</code> on a missing name is idempotent (exit <code>0</code>); invalid names are config errors.</li>
+<li><code>session rm</code> removes the named session directory and prints only the name; removing a missing session is idempotent. Invalid names exit <code>2</code>. Never print, copy, or commit session contents.</li>
+</ul>
+<p>See <a href="configuration.html#secrets-and-redaction">Configuration</a> for backends and redaction details.</p>
+<h2 id="suzi-skill">suzi skill</h2>
+<pre><code class="language-bash">suzi skill              # write embedded skill to .claude/skills/suzi/SKILL.md
+suzi skill --stdout     # print the skill instead
+suzi skill --check      # exit 0 if installed copy matches embedded skill
+</code></pre>
+<p><code>suzi skill</code> creates directories and overwrites a stale copy. <code>--check</code> compares the installed <code>.claude/skills/suzi/SKILL.md</code> with the embedded skill: exit <code>0</code> when identical, <code>1</code> when missing or stale (stderr names the path and the fix), <code>2</code> for usage errors such as <code>--stdout --check</code> or read/config errors (unreadable or non-file installed path). Use <code>suzi skill --check</code> in CI to detect a stale installed skill.</p>
+<h2 id="suzi-install">suzi install</h2>
+<p><code>suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]</code> installs the embedded skill and/or stdio MCP server entry into one or more coding-agent harnesses.</p>
+<pre><code class="language-bash">suzi install                                   # interactive prompts on a TTY
+suzi install --harness claude,codex            # project scope, skill and MCP
+suzi install --harness opencode --global --mcp
+suzi install --harness cursor --skill
+</code></pre>
+<ul>
+<li>Supported harnesses, path table, aliases, merge behavior, and defaults are in <a href="agents.html">Coding agents</a>.</li>
+</ul>
+<h2 id="suzi-mcp">suzi mcp</h2>
+<p><code>suzi mcp</code> runs a stdio MCP server exposing <code>list_requests</code> and <code>run_requests</code>. Both return the same JSON payload as text content and, where the protocol allows, <code>structuredContent</code>. See <a href="agents.html#mcp-server">Coding agents</a> for tool schemas, annotations, and examples.</p>
+<h2 id="suzi-ui">suzi ui</h2>
+<pre><code class="language-bash">suzi ui [PATH] [--port &lt;PORT&gt;]
+</code></pre>
+<p>Serves the embedded, loopback-only UI at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>0</code> picks an ephemeral port); prints the URL and serves until terminated. Invalid ports and bind errors exit <code>2</code> with no URL on stdout. See <a href="ui.html">Local UI</a> for features and the JSON API.</p>
+<h2 id="suzi-completions">suzi completions</h2>
+<p><code>suzi completions &lt;SHELL&gt;</code> prints a completion script to stdout for <code>bash</code>, <code>zsh</code>, <code>fish</code>, <code>powershell</code>, or <code>elvish</code> (exact lowercase); missing/unknown shell is a usage error (exit <code>2</code>). It never writes files or touches the network.</p>
+<pre><code class="language-bash"># bash
+suzi completions bash &gt; ~/.local/share/bash-completion/completions/suzi
+source &lt;(suzi completions bash)
+
+# zsh (ensure ~/.zfunc is in your fpath)
+suzi completions zsh &gt; ~/.zfunc/_suzi
+
+# fish
+suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
+</code></pre>
+<p>For the complete contract and error details, see <a href="reference.html">Reference</a>.</p>
+
+</main>
+</div>
+<footer class="site-footer">
+<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>HTTP requests as code. Secrets stay secrets.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,233 @@
+# CLI
+
+`suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
+
+```text
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose]
+         [--body-limit <BYTES|full>] [--cacert <path>]
+         [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
+         [--env-file <path>] [--record <dir>] [--replay <dir>]
+         [--config <path>] [--env <name>] [--session <NAME>]
+         [--no-browser] [--oauth-login-timeout <secs>]
+         [--tag <tag>]... [--request <name>]...
+
+suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]
+
+suzi secret set NAME
+suzi secret list
+suzi secret rm NAME
+
+suzi session list
+suzi session rm NAME
+
+suzi skill [--stdout] [--check]
+suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
+suzi completions <SHELL>
+suzi mcp
+suzi ui [PATH] [--port <PORT>]
+```
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter. |
+| `1` | Any request, assertion, capture, or variable/secret lookup failed; a fixture is missing/malformed during replay; or `suzi skill --check` found a missing/stale skill. |
+| `2` | Usage, parse, or config error — unknown flags, invalid values, malformed `.http`/`suzi.toml`/env file/fixtures, unknown environment, bind error, or no requests matched selection. |
+
+`run` parses every selected `.http` file and validates configuration before sending any request. Parse errors report `file:line`; config errors name the affected path; nothing goes on the wire.
+
+## suzi run
+
+`PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
+
+### Selection
+
+- `--tag <tag>` (repeatable) selects requests having **any** listed tag (OR).
+- `--request <name>` (repeatable) selects requests whose exact name equals **any** listed name (OR).
+- With both flags, a request must match at least one tag **and** at least one name (AND between groups).
+- Selection is applied after all files parse; parse errors still abort before any HTTP call.
+- If nothing matches, suzi exits `2` naming the filters before any HTTP call.
+- Selection does **not** auto-run capture dependencies. A selected request depending on an earlier capture fails with the usual missing-variable error.
+- With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests.
+- Without selection flags, `run` runs everything.
+
+```bash
+suzi run . --tag smoke
+suzi run api.http --request login --request get-users
+suzi run api.http --tag smoke --request get-users
+```
+
+### Flags
+
+| Flag | Behavior |
+| --- | --- |
+| `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
+| `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
+| `--fail-fast` | Stop after the first failed request. |
+| `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. |
+| `--timeout <secs>` | Request timeout in seconds. Default `30`; overrides `[defaults] timeout_secs`. A request's `# @timeout` overrides both. |
+| `--body-limit <BYTES\|full>` | Cap response bodies for JSON `response.body` and human `--verbose`. Default `4096` bytes, or `[defaults] body_limit`. Non-negative integer limits bytes; `full` disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. `truncated` is `true` iff bytes were removed (`false` for `full`). Invalid values exit `2` before any request. |
+| `--junit <path>` | Write a JUnit XML report to `<path>` after the run (never stdout). Existing stdout and exit codes are unchanged. One `<testcase>` per request, testsuite `tests`/`failures` counts, durations in seconds, failed cases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped. Works with or without `--json`. Unwritable path exits `2` with no normal output; parse/config errors write no report. |
+| `--cacert <path>` | Trust a custom PEM CA certificate bundle for HTTPS requests. Missing/unreadable/invalid bundle exits `2` before any request (including `--dry-run`). Overrides `[defaults] cacert`. There is **no** `--insecure` flag. |
+| `--client-cert <PEM>` | Present a client certificate chain for mutual TLS on every live request, including OAuth token acquisition/refresh. Must be paired with `--client-key` (CLI pair overrides config pair). Read/validate before any request (including `--dry-run`). |
+| `--client-key <PEM>` | Matching private key for `--client-cert`. Invalid, mismatched, or unreadable identity files are config errors (exit `2`); key contents never print. `--replay` skips reading certificate/key files (structural pairing still validated). |
+| `--env-file <path>` | Load a dotenv-style file into a per-run variable map without modifying the process environment. Overrides environment/config `env_file`. Format and errors are described in [Configuration](configuration.html#env-files). |
+| `--config <path>` | Load project config from `<path>` instead of `./suzi.toml`. Relative paths resolve from the current directory. |
+| `--env <name>` | Select `[environments.<name>]` from the project config. Unknown environment exits `2` before any request. |
+| `--session <NAME>` | Persist cookies and OAuth tokens across live runs under `.suzi/sessions/<NAME>/`. Name must match `[A-Za-z0-9_.-]+`; CLI overrides `[defaults] session`. State loads before any request; corrupt state exits `2`; updated state is saved even when requests fail or `--fail-fast` stops. See [Sessions](configuration.html#sessions). |
+| `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
+| `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
+| `--tag <tag>` | Repeatable tag selection (see above). |
+| `--request <name>` | Repeatable exact-name selection (see above). |
+| `--no-browser` | For browser OAuth, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. See OAuth in [`.http` files](http-files.html#oauth-2). |
+| `--oauth-login-timeout <secs>` | Seconds to wait for the browser OAuth callback. Positive integer, default `300`; `0` or non-integers are usage errors (exit `2`). |
+
+Precedence for effective settings: CLI flags > selected environment (`env_file`) > `[defaults]` > built-in defaults. Relative paths in `suzi.toml` resolve from the config file's directory; CLI paths and the secret store root resolve from the working directory.
+
+### JSON output
+
+`--json` writes one document on stdout:
+
+```json
+{
+  "results": [
+    {
+      "file": "api.http",
+      "name": "login",
+      "method": "POST",
+      "url": "http://localhost:3000/auth/login",
+      "status": 200,
+      "duration_ms": 42,
+      "assertions": [
+        { "expr": "status == 200", "passed": true, "actual": "200" }
+      ],
+      "error": null,
+      "response": {
+        "status": 200,
+        "headers": { "content-type": "application/json" },
+        "body": "{\"access_token\":\"***\"}",
+        "truncated": false
+      }
+    }
+  ],
+  "summary": { "total": 1, "passed": 1, "failed": 0 }
+}
+```
+
+- `status` and `error` are `null` when absent.
+- `response` is omitted unless the HTTP call completed.
+- Response header names are lowercased; duplicate values are joined with `, `.
+- Bodies are redacted then truncated to the effective body limit; `truncated` is `true` iff bytes were removed.
+- With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded).
+- URLs and errors use the same redaction as human output.
+
+Example pipeline:
+
+```bash
+suzi run api.http --json | jq '.summary'
+suzi run api.http --tag smoke --junit report.xml
+suzi run api.http --replay fixtures --json
+```
+
+### Common run examples
+
+```bash
+suzi run .                                  # all **/*.http sorted, default PATH .
+suzi run api.http --dry-run --request login # resolve and redact, send nothing
+suzi run api.http --tag smoke               # only requests with tag smoke
+suzi run api.http --verbose --body-limit 1024
+suzi run api.http --fail-fast --timeout 10 --junit junit.xml
+suzi run api.http --cacert ca.pem --client-cert client.pem --client-key client.key
+suzi run api.http --env dev --env-file .env.local --session dev
+suzi run api.http --record fixtures
+suzi run api.http --replay fixtures
+suzi run api.http --oauth-login-timeout 120 --no-browser
+```
+
+## suzi list
+
+`suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]` parses `.http` files and prints matching requests **without resolving variables or sending HTTP**. Selection semantics match `suzi run`. Missing paths, parse/config errors, and empty directories exit `2`; no matching requests exit `0`.
+
+Human output is one line per request:
+
+```text
+<file>  <name>  <METHOD>  <url>  tags=<comma-joined>
+```
+
+`--json` prints an array of `{file, name, method, url, tags}`. `{{secret:NAME}}` in URLs prints as `***`; plain placeholders stay literal; untagged requests have `tags: []`.
+
+```bash
+suzi list api.http
+suzi list . --tag smoke --json
+```
+
+## suzi secret and session
+
+```bash
+suzi secret set api_token       # hidden TTY prompt, or one line from piped stdin
+suzi secret list                # names sorted, never values
+suzi secret rm api_token        # idempotent; prints only the name
+suzi session list               # persisted session names, never contents
+suzi session rm dev             # removes session dir; missing name succeeds
+```
+
+- `secret` commands load `./suzi.toml` from the working directory to choose the backend (`file` or `keyring`); there is no `--config` flag on `secret`.
+- Only names are printed; secret values and keyring failures never print values; failures exit `2`.
+- `secret rm` on a missing name is idempotent (exit `0`); invalid names are config errors.
+- `session rm` removes the named session directory and prints only the name; removing a missing session is idempotent. Invalid names exit `2`. Never print, copy, or commit session contents.
+
+See [Configuration](configuration.html#secrets-and-redaction) for backends and redaction details.
+
+## suzi skill
+
+```bash
+suzi skill              # write embedded skill to .claude/skills/suzi/SKILL.md
+suzi skill --stdout     # print the skill instead
+suzi skill --check      # exit 0 if installed copy matches embedded skill
+```
+
+`suzi skill` creates directories and overwrites a stale copy. `--check` compares the installed `.claude/skills/suzi/SKILL.md` with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable or non-file installed path). Use `suzi skill --check` in CI to detect a stale installed skill.
+
+## suzi install
+
+`suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]` installs the embedded skill and/or stdio MCP server entry into one or more coding-agent harnesses.
+
+```bash
+suzi install                                   # interactive prompts on a TTY
+suzi install --harness claude,codex            # project scope, skill and MCP
+suzi install --harness opencode --global --mcp
+suzi install --harness cursor --skill
+```
+
+- Supported harnesses, path table, aliases, merge behavior, and defaults are in [Coding agents](agents.html).
+
+## suzi mcp
+
+`suzi mcp` runs a stdio MCP server exposing `list_requests` and `run_requests`. Both return the same JSON payload as text content and, where the protocol allows, `structuredContent`. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+
+## suzi ui
+
+```bash
+suzi ui [PATH] [--port <PORT>]
+```
+
+Serves the embedded, loopback-only UI at `http://127.0.0.1:<port>` (default port `0` picks an ephemeral port); prints the URL and serves until terminated. Invalid ports and bind errors exit `2` with no URL on stdout. See [Local UI](ui.html) for features and the JSON API.
+
+## suzi completions
+
+`suzi completions <SHELL>` prints a completion script to stdout for `bash`, `zsh`, `fish`, `powershell`, or `elvish` (exact lowercase); missing/unknown shell is a usage error (exit `2`). It never writes files or touches the network.
+
+```bash
+# bash
+suzi completions bash > ~/.local/share/bash-completion/completions/suzi
+source <(suzi completions bash)
+
+# zsh (ensure ~/.zfunc is in your fpath)
+suzi completions zsh > ~/.zfunc/_suzi
+
+# fish
+suzi completions fish > ~/.config/fish/completions/suzi.fish
+```
+
+For the complete contract and error details, see [Reference](reference.html).
