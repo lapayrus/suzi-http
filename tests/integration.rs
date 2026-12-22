@@ -9507,9 +9507,11 @@ fn schema_json_matches_snapshot_and_is_deterministic() {
     assert!(text.contains("Schema version 1"));
     assert!(text.contains("# @oauth"));
     assert!(text.contains("# @capture"));
-    assert!(text.contains("timeout_secs"));
-    assert!(text.contains("body_limit"));
+    assert!(text.contains("timeout_secs (integer (> 0), default: 30)"));
+    assert!(text.contains("body_limit (non-negative integer | \"full\", default: 4096)"));
     assert!(text.contains("environments.<name>"));
+    assert!(text.contains("# @tag") && text.contains("(repeatable)"));
+    assert!(text.contains("default: null"));
 }
 
 #[test]

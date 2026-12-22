@@ -204,9 +204,15 @@ pub fn render_schema_human() -> String {
     let schema = schema_value();
     let mut out = String::from("Schema version 1\n\n.http directives:\n");
     for directive in schema["http"]["directives"].as_array().unwrap() {
+        let repeatable = if directive["repeatable"].as_bool().unwrap_or(false) {
+            " (repeatable)"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "  {}\n      {}\n",
+            "  {}{}\n      {}\n",
             directive["syntax"].as_str().unwrap(),
+            repeatable,
             directive["description"].as_str().unwrap()
         ));
     }
@@ -215,9 +221,10 @@ pub fn render_schema_human() -> String {
         out.push_str(&format!("  [{}]\n", table["name"].as_str().unwrap()));
         for setting in table["settings"].as_array().unwrap() {
             out.push_str(&format!(
-                "    {} ({}) — {}\n",
+                "    {} ({}, default: {}) — {}\n",
                 setting["name"].as_str().unwrap(),
                 setting["type"].as_str().unwrap(),
+                setting["default"],
                 setting["description"].as_str().unwrap()
             ));
         }
