@@ -50,25 +50,42 @@ impl Redactor {
             .collect();
         let mut out = String::with_capacity(input.len());
         let mut pos = 0;
+        let mut redact_end = 0usize;
+        let mut in_span = false;
         while pos < input.len() {
             let rest = &input[pos..];
+            let ch = rest.chars().next().unwrap();
+            let step = ch.len_utf8();
+            if in_span && pos >= redact_end {
+                in_span = false;
+            }
+            let inside_redaction = in_span && pos < redact_end;
             let mut matched = 0;
             for (index, matcher) in self.matchers.iter().enumerate() {
-                if let Some(anchor) = &anchors[index]
-                    && !anchor.may_match(pos)
-                {
-                    continue;
+                if let Some(anchor) = &anchors[index] {
+                    if inside_redaction {
+                        if !anchor.may_extend(pos, redact_end) {
+                            continue;
+                        }
+                    } else if !anchor.may_match(pos) {
+                        continue;
+                    }
                 }
                 matched = matched.max(matcher.match_at(rest));
             }
+            if inside_redaction {
+                redact_end = redact_end.max(pos + matched);
+                pos += step;
+                continue;
+            }
             if matched > 0 {
                 out.push_str("***");
-                pos += matched;
+                in_span = true;
+                redact_end = pos + matched;
             } else {
-                let ch = rest.chars().next().unwrap();
                 out.push(ch);
-                pos += ch.len_utf8();
             }
+            pos += step;
         }
         out
     }
@@ -78,15 +95,28 @@ impl Redactor {
 struct Anchor {
     prefix_min: usize,
     prefix_max: usize,
+    suffix_max_after: usize,
     ends: Vec<usize>,
 }
 
 impl Anchor {
-    fn may_match(&self, pos: usize) -> bool {
+    fn candidate_range(&self, pos: usize) -> Option<(usize, usize)> {
         let low = pos.saturating_add(self.prefix_min);
         let high = pos.saturating_add(self.prefix_max);
-        let index = self.ends.partition_point(|&end| end < low);
-        self.ends.get(index).is_some_and(|&end| end <= high)
+        let start = self.ends.partition_point(|&end| end < low);
+        let end = self.ends.partition_point(|&end| end <= high);
+        (start < end).then_some((start, end))
+    }
+
+    fn may_match(&self, pos: usize) -> bool {
+        self.candidate_range(pos).is_some()
+    }
+
+    fn may_extend(&self, pos: usize, redact_end: usize) -> bool {
+        let Some((_, end)) = self.candidate_range(pos) else {
+            return false;
+        };
+        self.ends[end - 1].saturating_add(self.suffix_max_after) > redact_end
     }
 }
 
@@ -131,6 +161,7 @@ impl ValueMatcher {
         Some(Anchor {
             prefix_min: self.suffix_min[0] - self.suffix_min[index + 1],
             prefix_max: self.suffix_max[0] - self.suffix_max[index + 1],
+            suffix_max_after: self.suffix_max[index + 1],
             ends,
         })
     }
@@ -427,6 +458,9 @@ fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; MAX_MATCH_LEN
     add_encodings(&mut lengths, &mut count, bytes, pos, ch);
     if ch == '\\' {
         add_encodings(&mut lengths, &mut count, bytes, pos, '/');
+    }
+    if ch == ' ' && bytes.get(pos) == Some(&b'+') && count < MAX_MATCH_LENGTHS {
+        lengths[count] = 1;
     }
     lengths
 }
@@ -869,6 +903,25 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             "{\"access_token\":\"***\"}"
         );
         assert_eq!(redactor.redact(&json_body), "{\"access_token\":\"***\"}");
+    }
+
+    #[test]
+    fn redacts_overlapping_and_adjacent_known_values() {
+        let overlap = Redactor::new(vec!["abc".to_string(), "cdef".to_string()]);
+        assert_eq!(overlap.redact("abcdef"), "***");
+        assert_eq!(overlap.redact("xabcdefy"), "x***y");
+        let adjacent = Redactor::new(vec!["abc".to_string(), "def".to_string()]);
+        assert_eq!(adjacent.redact("abcdef"), "******");
+    }
+
+    #[test]
+    fn redacts_form_encoded_spaces() {
+        let r = Redactor::new(vec!["pass word".to_string()]);
+        assert_eq!(r.redact("pass word"), "***");
+        assert_eq!(r.redact("pass+word"), "***");
+        assert_eq!(r.redact("pass%20word"), "***");
+        assert_eq!(r.redact("https://x/?q=pass+word"), "https://x/?q=***");
+        assert_eq!(r.redact("{\"pass\":\"pass+word\"}"), "{\"pass\":\"***\"}");
     }
 
     #[test]

@@ -243,8 +243,13 @@ pub fn load(root: &Path, name: &str) -> Result<SessionState, String> {
     }
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("failed to read session `{name}` state: {e}"))?;
-    let state: SessionState = serde_json::from_str(&content)
-        .map_err(|e| format!("session `{name}` is corrupt: failed to parse state: {e}"))?;
+    let state: SessionState = serde_json::from_str(&content).map_err(|e| {
+        format!(
+            "session `{name}` is corrupt: failed to parse state at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })?;
     for (key, entry) in &state.oauth {
         if key.is_empty() || entry.access_token.is_empty() || entry.token_url.is_empty() {
             return Err(format!(
@@ -488,5 +493,35 @@ mod tests {
         for invalid in ["", ".", "..", "a/b", "a b", "a:b", "é"] {
             assert!(!is_valid_name(invalid), "{invalid} should be invalid");
         }
+    }
+
+    #[test]
+    fn corrupt_session_errors_omit_deserialized_values_and_variants() {
+        let root =
+            std::env::temp_dir().join(format!("suzi-session-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sessions = root.join(".suzi/sessions");
+        fs::create_dir_all(sessions.join("variant")).unwrap();
+        fs::write(
+            sessions.join("variant/state.json"),
+            r#"{"oauth":{"default":{"access_token":"token-value-secret","token_url":"https://x","grant":{"kind":"secret-variant"}}},"cookies":[]}"#,
+        )
+        .unwrap();
+        let err = load(&root, "variant").unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(err.contains("line 1, column"), "{err}");
+        assert!(!err.contains("token-value-secret"), "{err}");
+        assert!(!err.contains("secret-variant"), "{err}");
+
+        fs::create_dir_all(sessions.join("type")).unwrap();
+        fs::write(
+            sessions.join("type/state.json"),
+            r#"{"oauth":{},"cookies":"cookie-secret-value"}"#,
+        )
+        .unwrap();
+        let err = load(&root, "type").unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(!err.contains("cookie-secret-value"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

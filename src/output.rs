@@ -55,7 +55,11 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             ));
             if let Some(request) = &result.dry_run_request {
                 for (name, value) in &request.headers {
-                    lines.push(format!("  {}: {}", name, redactor.redact(value)));
+                    lines.push(format!(
+                        "  {}: {}",
+                        redactor.redact(name),
+                        redactor.redact(value)
+                    ));
                 }
                 if let Some(body) = &request.body {
                     lines.push(String::new());
@@ -167,7 +171,7 @@ fn push_verbose_response_lines(
     for (name, value) in &response.headers {
         lines.push(format!(
             "  {}: {}",
-            name.to_ascii_lowercase(),
+            redactor.redact(name).to_ascii_lowercase(),
             redactor.redact(value)
         ));
     }
@@ -224,7 +228,7 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                 let headers: serde_json::Map<String, Value> = response
                     .headers
                     .iter()
-                    .map(|(name, value)| (name.clone(), json!(redactor.redact(value))))
+                    .map(|(name, value)| (redactor.redact(name), json!(redactor.redact(value))))
                     .collect();
                 let (body, truncated, download) = if let Some(download) = &response.download {
                     (
@@ -1002,5 +1006,69 @@ Summary: 1 passed, 1 failed, 2 total
             render_human_verbose(&dry_output, true),
             render_human(&dry_output)
         );
+    }
+
+    #[test]
+    fn header_names_and_form_encoded_secrets_are_redacted_everywhere() {
+        let mut result = base_result();
+        result.response = Some(ResponseResult {
+            status: 200,
+            headers: BTreeMap::from([
+                ("X-s3cr3t-Header".into(), "Bearer pass+word".into()),
+                ("X-Other".into(), "pass+word".into()),
+            ]),
+            body: "{\"password\":\"pass+word\"}".into(),
+            download: None,
+        });
+        let output = RunOutput {
+            results: vec![result],
+            summary: Summary {
+                total: 1,
+                passed: 1,
+                failed: 0,
+            },
+            known_values: BTreeSet::from(["s3cr3t".to_string(), "pass word".to_string()]),
+            dry_run: false,
+            body_limit: BodyLimit::Full,
+        };
+        let human = render_human_verbose(&output, true);
+        assert!(human.contains("  x-***-header: Bearer ***\n"), "{human}");
+        assert!(!human.contains("s3cr3t"));
+        assert!(!human.contains("pass+word"));
+        let value = to_json_value(&output);
+        assert_eq!(
+            value["results"][0]["response"]["headers"]["X-***-Header"],
+            "Bearer ***"
+        );
+        assert_eq!(value["results"][0]["response"]["headers"]["X-Other"], "***");
+        assert_eq!(
+            value["results"][0]["response"]["body"],
+            "{\"password\":\"***\"}"
+        );
+        let json = render_json(&output);
+        assert!(!json.contains("s3cr3t"));
+        assert!(!json.contains("pass+word"));
+
+        let mut dry = base_result();
+        dry.status = None;
+        dry.dry_run_request = Some(DryRunRequest {
+            headers: vec![("X-s3cr3t-Dry".into(), "pass+word".into())],
+            body: Some("pass+word".into()),
+        });
+        let dry_output = RunOutput {
+            results: vec![dry],
+            summary: Summary {
+                total: 1,
+                passed: 1,
+                failed: 0,
+            },
+            known_values: BTreeSet::from(["s3cr3t".to_string(), "pass word".to_string()]),
+            dry_run: true,
+            body_limit: BodyLimit::default(),
+        };
+        let dry_human = render_human(&dry_output);
+        assert!(dry_human.contains("  X-***-Dry: ***\n"), "{dry_human}");
+        assert!(!dry_human.contains("s3cr3t"));
+        assert!(!dry_human.contains("pass+word"));
     }
 }
