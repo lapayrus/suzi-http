@@ -219,7 +219,8 @@ body: {&quot;user&quot;:&quot;me&quot;,&quot;api_key&quot;:&quot;***&quot;}
 <h2 id="sessions">Sessions</h2>
 <p>Live runs persist cookies and OAuth tokens only when you opt in with <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code> in <code>suzi.toml</code>. CLI <code>--session</code> overrides config. Names must match <code>[A-Za-z0-9_.-]+</code>; invalid names are config errors (exit <code>2</code>).</p>
 <ul>
-<li>State lives under <code>.suzi/sessions/&lt;NAME&gt;/</code>; directories are mode <code>0700</code> and files mode <code>0600</code> on Unix. <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code>.</li>
+<li>State lives under <code>.suzi/sessions/&lt;NAME&gt;/</code>; directories are mode <code>0700</code> and files mode <code>0600</code> on Unix. <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code> and <code>session-locks/</code>.</li>
+<li>Concurrent live runs for the same session serialize from lock acquisition through load, run, and save using a lock file under <code>.suzi/session-locks/&lt;NAME&gt;.lock</code> (directories mode <code>0700</code>, files mode <code>0600</code> on Unix). Runs on different session names do not block each other, and lock files are never listed as sessions or read as session state.</li>
 <li>A live run loads state before any request. A missing session is empty; malformed or corrupt state is a config error (exit <code>2</code>) before any request.</li>
 <li>Runs reuse valid cached OAuth tokens and matching cookies, and can refresh expired tokens with persisted refresh tokens.</li>
 <li>Updated state is saved after the run even when requests or assertions fail or <code>--fail-fast</code> stops early. Save failures are config errors (exit <code>2</code>).</li>

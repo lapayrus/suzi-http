@@ -181,7 +181,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--session &lt;NAME&gt;</code></td>
-<td>Persist cookies and OAuth tokens across live runs under <code>.suzi/sessions/&lt;NAME&gt;/</code>. Name must match <code>[A-Za-z0-9_.-]+</code>; CLI overrides <code>[defaults] session</code>. State loads before any request; corrupt state exits <code>2</code>; updated state is saved even when requests fail or <code>--fail-fast</code> stops. See <a href="configuration.html#sessions">Sessions</a>.</td>
+<td>Persist cookies and OAuth tokens across live runs under <code>.suzi/sessions/&lt;NAME&gt;/</code>. Name must match <code>[A-Za-z0-9_.-]+</code>; CLI overrides <code>[defaults] session</code>. State loads before any request; corrupt state exits <code>2</code>; updated state is saved even when requests fail or <code>--fail-fast</code> stops. Concurrent live runs sharing a session serialize load through save; distinct sessions remain concurrent. See <a href="configuration.html#sessions">Sessions</a>.</td>
 </tr>
 <tr>
 <td><code>--record &lt;dir&gt;</code></td>

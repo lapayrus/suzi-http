@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -1608,7 +1608,7 @@ fn suzi(dir: &Path, args: &[&str]) -> Output {
     suzi_with_env(dir, args, &[])
 }
 
-fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+fn suzi_command(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
     cmd.current_dir(dir)
         .args(args)
@@ -1632,7 +1632,20 @@ fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     for (key, value) in envs {
         cmd.env(key, value);
     }
-    cmd.output().unwrap()
+    cmd
+}
+
+fn suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    suzi_command(dir, args, envs).output().unwrap()
+}
+
+fn spawn_suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Child {
+    suzi_command(dir, args, envs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
 }
 
 fn suzi_piped(dir: &Path, args: &[&str], input: &str) -> Output {
@@ -9718,6 +9731,75 @@ impl Drop for ScriptServer {
     }
 }
 
+struct ThreadedServer {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ThreadedServer {
+    fn start(handler: impl Fn(&Recorded) -> Response + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests_thread = Arc::clone(&requests);
+        let stop_thread = Arc::clone(&stop);
+        let handler: Arc<dyn Fn(&Recorded) -> Response + Send + Sync> = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let handler = Arc::clone(&handler);
+                        let requests = Arc::clone(&requests_thread);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let Some(req) = read_request(&mut stream) else {
+                                return;
+                            };
+                            let response = handler(&req);
+                            requests.lock().unwrap().push(req);
+                            write_response(&mut stream, response);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ThreadedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[test]
 fn retry_statuses_are_retried_and_other_statuses_are_final() {
     let dir = TestDir::new("retry-statuses");
@@ -14854,6 +14936,187 @@ fn session_list_and_rm_are_names_only_sorted_and_idempotent() {
     let out = suzi(empty.path(), &["session", "list"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(stdout(&out).is_empty());
+}
+
+#[test]
+fn concurrent_runs_on_shared_session_preserve_cookies_and_oauth_tokens() {
+    let dir = TestDir::new("session-concurrent-shared");
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let held_tx = Mutex::new(held_tx);
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let server = ThreadedServer::start(move |req| {
+        let path = req.target.split('?').next().unwrap_or("/");
+        match path {
+            "/oauth/a" => {
+                let _ = held_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Response {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Set-Cookie".into(), "alpha=cookie-alpha; Path=/".into()),
+                    ],
+                    body: br#"{"access_token":"session-token-a","token_type":"Bearer"}"#.to_vec(),
+                }
+            }
+            "/oauth/b" => Response {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Set-Cookie".into(), "beta=cookie-beta; Path=/".into()),
+                ],
+                body: br#"{"access_token":"session-token-b","token_type":"Bearer"}"#.to_vec(),
+            },
+            _ => json_response(200, r#"{"ok":true}"#),
+        }
+    });
+    let base = server.base();
+    let envs = [("SUZI_SECRET_SESSION_LOCK_SECRET", "session-lock-secret-1")];
+    dir.write(
+        "a.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/a client_id=client-a client_secret={{{{secret:session_lock_secret}}}} scope=a\nGET {base}/protected-a\n"
+        ),
+    );
+    dir.write(
+        "b.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/b client_id=client-b client_secret={{{{secret:session_lock_secret}}}} scope=b\nGET {base}/protected-b\n"
+        ),
+    );
+
+    let run_a = spawn_suzi_with_env(
+        dir.path(),
+        &["run", "a.http", "--session", "shared", "--json"],
+        &envs,
+    );
+    held_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("run A should reach its token endpoint");
+    let run_b = spawn_suzi_with_env(
+        dir.path(),
+        &["run", "b.http", "--session", "shared", "--json"],
+        &envs,
+    );
+    let (done_tx, done_rx) = mpsc::channel();
+    let run_b_thread = thread::spawn(move || {
+        let out = run_b.wait_with_output().unwrap();
+        let _ = done_tx.send(());
+        out
+    });
+    let b_finished_before_release = done_rx.recv_timeout(Duration::from_millis(800)).is_ok();
+    release_tx.send(()).unwrap();
+    let out_a = run_a.wait_with_output().unwrap();
+    let out_b = run_b_thread.join().unwrap();
+    assert_eq!(
+        out_a.status.code(),
+        Some(0),
+        "run A stderr: {}",
+        stderr(&out_a)
+    );
+    assert_eq!(
+        out_b.status.code(),
+        Some(0),
+        "run B stderr: {}",
+        stderr(&out_b)
+    );
+    assert!(
+        !b_finished_before_release,
+        "run B should wait for the shared session lock"
+    );
+
+    let state = fs::read_to_string(dir.path().join(".suzi/sessions/shared/state.json"))
+        .expect("shared session state should exist");
+    for needle in [
+        "session-token-a",
+        "session-token-b",
+        "cookie-alpha",
+        "cookie-beta",
+    ] {
+        assert!(
+            state.contains(needle),
+            "shared session state lost {needle}: {state}"
+        );
+    }
+    let targets: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|req| req.target)
+        .collect();
+    assert!(
+        targets.iter().any(|target| target == "/oauth/a"),
+        "{targets:?}"
+    );
+    assert!(
+        targets.iter().any(|target| target == "/oauth/b"),
+        "{targets:?}"
+    );
+    let out = suzi(dir.path(), &["session", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "shared\n");
+}
+
+#[test]
+fn concurrent_runs_on_distinct_sessions_do_not_block_each_other() {
+    let dir = TestDir::new("session-concurrent-distinct");
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let held_tx = Mutex::new(held_tx);
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let server = ThreadedServer::start(move |req| {
+        let path = req.target.split('?').next().unwrap_or("/");
+        if path == "/slow" {
+            let _ = held_tx.lock().unwrap().send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }
+        json_response(200, r#"{"ok":true}"#)
+    });
+    let base = server.base();
+    dir.write("slow.http", &format!("GET {base}/slow\n"));
+    dir.write("fast.http", &format!("GET {base}/fast\n"));
+
+    let run_slow = spawn_suzi_with_env(
+        dir.path(),
+        &["run", "slow.http", "--session", "slow", "--json"],
+        &[],
+    );
+    held_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slow run should reach the server");
+    let run_fast = spawn_suzi_with_env(
+        dir.path(),
+        &["run", "fast.http", "--session", "fast", "--json"],
+        &[],
+    );
+    let (done_tx, done_rx) = mpsc::channel();
+    let fast_thread = thread::spawn(move || {
+        let out = run_fast.wait_with_output().unwrap();
+        let _ = done_tx.send(());
+        out
+    });
+    let fast_done = done_rx.recv_timeout(Duration::from_secs(3));
+    release_tx.send(()).unwrap();
+    let out_slow = run_slow.wait_with_output().unwrap();
+    let out_fast = fast_thread.join().unwrap();
+    assert_eq!(
+        out_slow.status.code(),
+        Some(0),
+        "slow stderr: {}",
+        stderr(&out_slow)
+    );
+    assert_eq!(
+        out_fast.status.code(),
+        Some(0),
+        "fast stderr: {}",
+        stderr(&out_fast)
+    );
+    assert!(
+        fast_done.is_ok(),
+        "fast run on a distinct session was blocked by the slow session"
+    );
+    assert!(dir.path().join(".suzi/sessions/slow/state.json").is_file());
+    assert!(dir.path().join(".suzi/sessions/fast/state.json").is_file());
 }
 
 #[test]

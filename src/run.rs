@@ -702,6 +702,12 @@ pub fn run_file_groups_with_cancel(
     let keyring_root =
         (secret_backend == crate::config::SecretBackend::Keyring).then_some(options.root.as_path());
     let replay_dir = replay.as_deref();
+    let session_lock = match (&session_name, live_session) {
+        (Some(name), true) => {
+            Some(crate::session::lock(&options.root, name).map_err(RunFailure::Config)?)
+        }
+        _ => None,
+    };
     let loaded_session = match (&session_name, live_session) {
         (Some(name), true) => {
             Some(crate::session::load(&options.root, name).map_err(RunFailure::Config)?)
@@ -993,6 +999,7 @@ pub fn run_file_groups_with_cancel(
         };
         crate::session::save(&options.root, name, &state).map_err(RunFailure::Config)?;
     }
+    drop(session_lock);
     if let (Some(dir), false) = (&record, options.dry_run) {
         write_fixtures(dir, &fixtures)?;
     }
