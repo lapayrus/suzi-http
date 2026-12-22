@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::config;
+use crate::errors::SuziError;
 use crate::mcp;
 use crate::output;
 use crate::run::{self, RequestTarget, RunFailure, RunOptions};
@@ -90,37 +91,62 @@ fn generate_token() -> Result<String, String> {
 }
 
 pub fn serve(path: &str, port: u16) -> i32 {
+    serve_with_error_json(path, port, false)
+}
+
+fn emit_ui_error(error_json: bool, error: SuziError) {
+    let error = error.with_command("ui");
+    if error_json {
+        eprintln!("{}", error.envelope_string());
+    } else {
+        eprintln!("error: {}", error.message);
+    }
+}
+
+pub fn serve_with_error_json(path: &str, port: u16, error_json: bool) -> i32 {
     let root = match std::env::current_dir() {
         Ok(root) => root,
         Err(err) => {
-            eprintln!("error: failed to determine current directory: {err}");
+            emit_ui_error(
+                error_json,
+                SuziError::config(format!("failed to determine current directory: {err}")),
+            );
             return 2;
         }
     };
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("error: failed to bind 127.0.0.1:{port}: {err}");
+            emit_ui_error(
+                error_json,
+                SuziError::config(format!("failed to bind 127.0.0.1:{port}: {err}")),
+            );
             return 2;
         }
     };
     let local_addr = match listener.local_addr() {
         Ok(addr) => addr,
         Err(err) => {
-            eprintln!("error: failed to read listening address: {err}");
+            emit_ui_error(
+                error_json,
+                SuziError::config(format!("failed to read listening address: {err}")),
+            );
             return 2;
         }
     };
     let token = match generate_token() {
         Ok(token) => token,
         Err(err) => {
-            eprintln!("error: {err}");
+            emit_ui_error(error_json, SuziError::io(err));
             return 2;
         }
     };
     println!("http://127.0.0.1:{}/?token={token}", local_addr.port());
     if let Err(err) = std::io::stdout().flush() {
-        eprintln!("error: failed to print listening URL: {err}");
+        emit_ui_error(
+            error_json,
+            SuziError::io(format!("failed to print listening URL: {err}")),
+        );
         return 2;
     }
     let config = ServerConfig {
@@ -173,10 +199,16 @@ pub fn serve(path: &str, port: u16) -> i32 {
                         let _ = handle_connection(&mut stream, &config);
                     });
                 if let Err(err) = spawned {
-                    eprintln!("error: ui connection thread failed: {err}");
+                    emit_ui_error(
+                        error_json,
+                        SuziError::io(format!("ui connection thread failed: {err}")),
+                    );
                 }
             }
-            Err(err) => eprintln!("error: ui accept failed: {err}"),
+            Err(err) => emit_ui_error(
+                error_json,
+                SuziError::io(format!("ui accept failed: {err}")),
+            ),
         }
     }
     0

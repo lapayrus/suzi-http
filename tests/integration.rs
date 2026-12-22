@@ -1718,6 +1718,17 @@ fn json(out: &Output) -> Value {
     })
 }
 
+fn error_envelopes(out: &Output) -> Vec<Value> {
+    stderr(out)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("stderr line is not a JSON envelope ({e}): {line:?}"))
+        })
+        .collect()
+}
+
 #[test]
 fn status_assert_pass_fail_exit_codes() {
     let dir = TestDir::new("status");
@@ -4955,6 +4966,14 @@ fn parse_mcp_responses(stdout_text: &str, stderr_text: &str) -> BTreeMap<i64, Va
     responses
 }
 
+fn content_text(call: &Value) -> Value {
+    let text = call["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("MCP result missing text content: {call}"));
+    serde_json::from_str(text)
+        .unwrap_or_else(|e| panic!("MCP text content is not JSON ({e}): {call}"))
+}
+
 fn assert_tool_annotations(tools: &[Value]) {
     let annotations = |name: &str| {
         tools
@@ -5129,9 +5148,13 @@ fn mcp_stdio_protocol_and_tools() {
 
     let error_call = &responses[&5]["result"];
     assert_eq!(error_call["isError"], true);
-    assert!(
-        error_call.get("structuredContent").is_none(),
-        "error result should not carry structuredContent: {error_call}"
+    let error_envelope = &error_call["structuredContent"]["error"];
+    assert_eq!(error_envelope["code"], "usage", "{error_call}");
+    assert_eq!(error_envelope["context"]["tool"], "list_requests");
+    assert_eq!(
+        content_text(error_call),
+        error_call["structuredContent"],
+        "{error_call}"
     );
     let error_text = error_call["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -5518,8 +5541,15 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
 
     let bad_type = &responses[&4]["result"];
     assert_eq!(bad_type["isError"], true);
-    assert!(bad_type.get("structuredContent").is_none());
-    assert!(!bad_type["content"][0]["text"].as_str().unwrap().is_empty());
+    assert_eq!(bad_type["structuredContent"]["error"]["code"], "usage");
+    assert_eq!(
+        bad_type["structuredContent"]["error"]["context"]["tool"],
+        "list_requests"
+    );
+    assert_eq!(content_text(bad_type), bad_type["structuredContent"]);
+    let bad_type_text = content_text(bad_type).to_string();
+    assert!(bad_type_text.contains("\"error\""));
+    assert!(!bad_type_text.contains("smoke"), "{bad_type_text}");
 
     let env_run = &responses[&5]["result"];
     assert_eq!(env_run["isError"], false, "{env_run}");
@@ -5533,6 +5563,16 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
 
     let unknown_env = &responses[&6]["result"];
     assert_eq!(unknown_env["isError"], true);
+    assert_eq!(unknown_env["structuredContent"]["error"]["code"], "config");
+    assert_eq!(
+        unknown_env["structuredContent"]["error"]["context"]["tool"],
+        "run_requests"
+    );
+    assert_eq!(
+        unknown_env["structuredContent"]["error"]["context"]["environment"],
+        "nope"
+    );
+    assert_eq!(content_text(unknown_env), unknown_env["structuredContent"]);
     assert!(
         unknown_env["content"][0]["text"]
             .as_str()
@@ -5541,6 +5581,18 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
     );
     let missing_config = &responses[&7]["result"];
     assert_eq!(missing_config["isError"], true);
+    assert_eq!(
+        missing_config["structuredContent"]["error"]["code"],
+        "config"
+    );
+    assert_eq!(
+        missing_config["structuredContent"]["error"]["context"]["tool"],
+        "run_requests"
+    );
+    assert_eq!(
+        content_text(missing_config),
+        missing_config["structuredContent"]
+    );
     assert!(
         missing_config["content"][0]["text"]
             .as_str()
@@ -5564,6 +5616,12 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
 
     let no_match = &responses[&9]["result"];
     assert_eq!(no_match["isError"], true);
+    assert_eq!(no_match["structuredContent"]["error"]["code"], "no_match");
+    assert_eq!(
+        no_match["structuredContent"]["error"]["context"]["tool"],
+        "run_requests"
+    );
+    assert_eq!(content_text(no_match), no_match["structuredContent"]);
     assert!(
         no_match["content"][0]["text"]
             .as_str()
@@ -5592,6 +5650,12 @@ fn mcp_stdio_filters_env_config_fail_fast_and_validation() {
 
     let invalid_run = &responses[&12]["result"];
     assert_eq!(invalid_run["isError"], true);
+    assert_eq!(invalid_run["structuredContent"]["error"]["code"], "usage");
+    assert_eq!(
+        invalid_run["structuredContent"]["error"]["context"]["tool"],
+        "run_requests"
+    );
+    assert_eq!(content_text(invalid_run), invalid_run["structuredContent"]);
     let dry_run = &responses[&13]["result"];
     assert_eq!(dry_run["isError"], false, "{dry_run}");
     let dry_text: Value =
@@ -17402,10 +17466,20 @@ base_url = "http://mcp-dev-only.example"
     let responses = parse_mcp_responses(&stdout_text, &stderr_text);
     let call = &responses[&2]["result"];
     assert_eq!(call["isError"], true, "{call}");
+    let envelope = &call["structuredContent"]["error"];
+    assert_eq!(envelope["code"], "config", "{call}");
+    assert_eq!(envelope["context"]["tool"], "list_environments");
+    assert_eq!(envelope["context"]["line"], 2, "{call}");
+    assert!(
+        envelope["context"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("suzi.toml"),
+        "{call}"
+    );
     let text = call["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("failed to parse config"), "{text}");
     assert!(text.contains("unknown field"), "{text}");
-    assert!(call.get("structuredContent").is_none(), "{call}");
 }
 
 #[test]
@@ -17526,8 +17600,11 @@ fn discovery_malformed_config_errors_do_not_leak_values() {
         let responses = parse_mcp_responses(&stdout_text, &stderr_text);
         let call = &responses[&2]["result"];
         assert_eq!(call["isError"], true, "{call}");
-        let text = call["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains(expected), "{text}");
+        let envelope = &call["structuredContent"]["error"];
+        assert_eq!(envelope["code"], "config", "{call}");
+        assert_eq!(content_text(call), call["structuredContent"]);
+        let message = envelope["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
     }
 }
 
@@ -17569,9 +17646,19 @@ base_url = "http://mcp-parent-outside.invalid"
     let responses = parse_mcp_responses(&stdout_text, &stderr_text);
     let run_call = &responses[&2]["result"];
     assert_eq!(run_call["isError"], true, "{run_call}");
+    let envelope = &run_call["structuredContent"]["error"];
+    assert_eq!(envelope["code"], "config", "{run_call}");
+    assert_eq!(envelope["context"]["tool"], "run_requests");
+    assert_eq!(envelope["context"]["environment"], "dev");
+    assert!(
+        envelope["context"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("suzi.toml"),
+        "{run_call}"
+    );
     let text = run_call["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("unknown environment `dev`"), "{text}");
-    assert!(run_call.get("structuredContent").is_none(), "{run_call}");
     let env_call = &responses[&3]["result"];
     assert_eq!(env_call["isError"], false, "{env_call}");
     let env_doc: Value =
@@ -17579,4 +17666,458 @@ base_url = "http://mcp-parent-outside.invalid"
     assert_eq!(env_doc, serde_json::json!({"environments": []}));
     assert!(!stdout_text.contains("mcp-parent-outside.invalid"));
     assert!(!stderr_text.contains("mcp-parent-outside.invalid"));
+}
+
+#[test]
+fn structured_errors_cli_envelope_context_redaction_and_compatibility() {
+    let dir = TestDir::new("structured-errors-cli");
+    let server = TestServer::start();
+
+    dir.write("good.http", &format!("GET {}/status/200\n", server.base()));
+    dir.write("bad.http", "GET\n");
+
+    // Default human parse errors are unchanged; the opt-in envelope adds structure.
+    let out = suzi(dir.path(), &["run", "bad.http"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).starts_with("error: bad.http:1:"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).trim_start().starts_with('{'));
+
+    let out = suzi(dir.path(), &["run", ".", "--error-json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(server.request_count(), 0);
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
+    assert_eq!(envelopes[0]["error"]["code"], "parse");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+    assert!(
+        envelopes[0]["error"]["context"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("bad.http")
+    );
+    assert_eq!(envelopes[0]["error"]["context"]["line"], 1);
+
+    // Malformed config: stable code and file/line/column without echoing values.
+    let config_marker = "config-secret-marker-111";
+    dir.write(
+        "bad.toml",
+        &format!("[defaults]\ntimeout_secs = \"{config_marker}\"\n"),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "good.http", "--config", "bad.toml", "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0]["error"]["code"], "config");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+    assert_eq!(envelopes[0]["error"]["context"]["file"], "bad.toml");
+    assert_eq!(envelopes[0]["error"]["context"]["line"], 2);
+    assert!(
+        envelopes[0]["error"]["context"]["column"]
+            .as_u64()
+            .is_some()
+    );
+    assert!(!stderr(&out).contains(config_marker));
+    assert!(!stdout(&out).contains(config_marker));
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(dir.path(), &["run", "good.http", "--config", "bad.toml"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).starts_with("error: failed to parse config `bad.toml` at line 2, column "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains(config_marker));
+
+    let out = suzi(
+        dir.path(),
+        &["config", "show", "--config", "bad.toml", "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "config");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "config show");
+    assert_eq!(envelopes[0]["error"]["context"]["file"], "bad.toml");
+    assert_eq!(envelopes[0]["error"]["context"]["line"], 2);
+    assert!(!stderr(&out).contains(config_marker));
+
+    // Clap usage errors: before and after subcommands, unknown flags, missing args.
+    for args in [
+        &["--error-json", "run", "--timeout", "0"][..],
+        &["run", "--timeout", "0", "--error-json"][..],
+    ] {
+        let out = suzi(dir.path(), args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&out), "");
+        let envelopes = error_envelopes(&out);
+        assert_eq!(envelopes.len(), 1, "{envelopes:?}");
+        assert_eq!(envelopes[0]["error"]["code"], "usage");
+        assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+        assert_eq!(envelopes[0]["error"]["context"]["argument"], "--timeout");
+        assert!(
+            envelopes[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timeout must be greater than 0 seconds"),
+            "{}",
+            envelopes[0]
+        );
+    }
+    let out = suzi(dir.path(), &["--json-errors", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0]["error"]["code"], "usage");
+    assert_eq!(envelopes[0]["error"]["context"]["argument"], "--bogus");
+    assert!(envelopes[0]["error"]["context"].get("command").is_none());
+
+    let out = suzi(dir.path(), &["--error-json", "secret", "set"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "usage");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "secret set");
+
+    let out = suzi(dir.path(), &["run", "--timeout", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("timeout must be greater than 0 seconds"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).trim_start().starts_with('{'));
+
+    let out = suzi(dir.path(), &["--error-json", "--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("Usage:"), "{}", stdout(&out));
+    assert_eq!(stderr(&out), "");
+
+    // No-match errors are stable; list still succeeds with no matches.
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    let out = suzi(dir.path(), &["run", "empty", "--error-json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "no_match");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "good.http", "--tag", "nope", "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "no_match");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+
+    let out = suzi(
+        dir.path(),
+        &["list", "good.http", "--tag", "nope", "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+    assert_eq!(server.request_count(), 0);
+
+    // Missing variables fail per request (exit 1) with context and redaction.
+    let secret_marker = "resolved-secret-marker-111";
+    dir.write(
+        "missing.http",
+        &format!(
+            "# @name missing\nGET {}/status/200?t={{{{secret:present}}}}&u={{{{missing_var_xyz}}}}\n",
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "missing.http", "--error-json"],
+        &[("SUZI_SECRET_PRESENT", secret_marker)],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("FAIL  missing  "),
+        "{}",
+        stdout(&out)
+    );
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0]["error"]["code"], "missing_var");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+    assert_eq!(envelopes[0]["error"]["context"]["request"], "missing");
+    assert_eq!(envelopes[0]["error"]["context"]["file"], "missing.http");
+    assert_eq!(
+        envelopes[0]["error"]["context"]["variable"],
+        "missing_var_xyz"
+    );
+    assert!(!stdout(&out).contains(secret_marker));
+    assert!(!stderr(&out).contains(secret_marker));
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "missing-secret.http",
+        &format!(
+            "# @name nosecret\nGET {}/status/200?t={{{{secret:nope_secret_xyz}}}}\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "missing-secret.http", "--error-json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("FAIL  nosecret  "),
+        "{}",
+        stdout(&out)
+    );
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "missing_var");
+    assert_eq!(envelopes[0]["error"]["context"]["request"], "nosecret");
+    assert_eq!(
+        envelopes[0]["error"]["context"]["variable"],
+        "nope_secret_xyz"
+    );
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "missing.http", "--json", "--error-json"],
+        &[("SUZI_SECRET_PRESENT", secret_marker)],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    assert_eq!(doc["summary"]["failed"], 1);
+    assert!(
+        doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing variable `missing_var_xyz`")
+    );
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0]["error"]["code"], "missing_var");
+    assert!(!stdout(&out).contains(secret_marker));
+    assert!(!stderr(&out).contains(secret_marker));
+
+    // Transport failures and assertion failures get coded envelopes too.
+    let closed_addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let transport_marker = "transport-secret-marker-222";
+    dir.write(
+        "transport.http",
+        &format!("# @name boom\nGET http://{closed_addr}/x?token={{{{secret:transport_tok}}}}\n"),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "transport.http", "--error-json"],
+        &[("SUZI_SECRET_TRANSPORT_TOK", transport_marker)],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("FAIL  boom  request failed:"),
+        "{}",
+        stdout(&out)
+    );
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0]["error"]["code"], "transport");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "run");
+    assert_eq!(envelopes[0]["error"]["context"]["request"], "boom");
+    assert_eq!(envelopes[0]["error"]["context"]["file"], "transport.http");
+    assert!(!stdout(&out).contains(transport_marker));
+    assert!(!stderr(&out).contains(transport_marker));
+    assert!(
+        stdout(&out).contains("token=***"),
+        "secret was not redacted: {}",
+        stdout(&out)
+    );
+
+    dir.write(
+        "assert.http",
+        &format!(
+            "# @name acheck\n# @assert status == 201\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "assert.http", "--error-json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("FAIL  acheck  200"),
+        "{}",
+        stdout(&out)
+    );
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "assertion");
+    assert_eq!(envelopes[0]["error"]["context"]["request"], "acheck");
+    assert_eq!(server.request_count(), 1);
+
+    // Successful output is byte-identical with and without --error-json.
+    dir.write(
+        "ok.http",
+        &format!(
+            "# @name ok\n# @assert status == 200\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let plain_json = suzi(dir.path(), &["run", "ok.http", "--json"]);
+    let opt_json = suzi(dir.path(), &["run", "ok.http", "--json", "--error-json"]);
+    assert_eq!(plain_json.status.code(), Some(0));
+    assert_eq!(opt_json.status.code(), Some(0));
+    let plain_value = json(&plain_json);
+    let opt_value = json(&opt_json);
+    let mut plain_compare = plain_value.clone();
+    let mut opt_compare = opt_value.clone();
+    plain_compare["results"][0]["duration_ms"] = 0.into();
+    opt_compare["results"][0]["duration_ms"] = 0.into();
+    assert_eq!(plain_compare, opt_compare);
+    assert!(opt_value.get("error").is_none(), "{opt_value}");
+    assert_eq!(stderr(&opt_json), "");
+    let plain_human = suzi(dir.path(), &["run", "ok.http"]);
+    let opt_human = suzi(dir.path(), &["run", "ok.http", "--error-json"]);
+    assert_eq!(plain_human.status.code(), Some(0));
+    assert_eq!(opt_human.status.code(), Some(0));
+    let duration = Regex::new(r"\d+ms").unwrap();
+    assert_eq!(
+        duration.replace_all(&stdout(&plain_human), "Xms"),
+        duration.replace_all(&stdout(&opt_human), "Xms")
+    );
+    assert_eq!(stderr(&opt_human), "");
+
+    // Install and UI failures honor the flag as well.
+    let out = suzi(dir.path(), &["install", "--error-json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "usage");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "install");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let out = suzi(
+        dir.path(),
+        &["ui", "--port", &port.to_string(), "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "config");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "ui");
+    assert!(
+        envelopes[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed to bind 127.0.0.1")
+    );
+    drop(listener);
+}
+
+#[test]
+fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
+    let dir = TestDir::new("structured-errors-mcp");
+    dir.write("broken.http", "GET\n");
+    let missing_marker = "mcp-resolved-secret-marker-333";
+    let transport_marker = "mcp-transport-secret-marker-444";
+    dir.write(
+        "missing.http",
+        "# @name miss\nGET http://127.0.0.1:9/x?t={{secret:mcp_present}}&u={{mcp_missing}}\n",
+    );
+    let closed_addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    dir.write(
+        "transport.http",
+        &format!("# @name boom\nGET http://{closed_addr}/x?t={{{{secret:mcp_tok}}}}\n"),
+    );
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": "broken.http"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "broken.http"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "missing.http", "dry_run": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "transport.http"}}}),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(
+        &dir,
+        &[
+            ("SUZI_SECRET_MCP_PRESENT", missing_marker),
+            ("SUZI_SECRET_MCP_TOK", transport_marker),
+        ],
+        &input,
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    for (id, tool) in [(2, "list_requests"), (3, "run_requests")] {
+        let call = &responses[&id]["result"];
+        assert_eq!(call["isError"], true, "{call}");
+        let envelope = &call["structuredContent"]["error"];
+        assert_eq!(envelope["code"], "parse", "{call}");
+        assert_eq!(envelope["context"]["tool"], tool);
+        assert_eq!(envelope["context"]["file"], "broken.http");
+        assert_eq!(envelope["context"]["line"], 1);
+        assert_eq!(content_text(call), call["structuredContent"]);
+    }
+
+    // Per-request missing variables and transport failures stay in the successful
+    // run JSON document, with no resolved secret values leaked anywhere.
+    let missing_call = &responses[&4]["result"];
+    assert_eq!(missing_call["isError"], false, "{missing_call}");
+    assert_eq!(
+        content_text(missing_call),
+        missing_call["structuredContent"]
+    );
+    let missing_doc = content_text(missing_call);
+    assert_eq!(missing_doc["summary"]["failed"], 1);
+    assert!(
+        missing_doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing variable `mcp_missing`"),
+        "{missing_doc}"
+    );
+
+    let transport_call = &responses[&5]["result"];
+    assert_eq!(transport_call["isError"], false, "{transport_call}");
+    assert_eq!(
+        content_text(transport_call),
+        transport_call["structuredContent"]
+    );
+    let transport_doc = content_text(transport_call);
+    assert_eq!(transport_doc["summary"]["failed"], 1);
+    assert!(
+        transport_doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("request failed:"),
+        "{transport_doc}"
+    );
+
+    assert!(!stdout_text.contains(missing_marker));
+    assert!(!stderr_text.contains(missing_marker));
+    assert!(!stdout_text.contains(transport_marker));
+    assert!(!stderr_text.contains(transport_marker));
 }

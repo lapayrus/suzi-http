@@ -128,6 +128,16 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 
+## Machine-readable errors
+
+Pass global `--error-json` (alias `--json-errors`) to any CLI command to emit structured error envelopes on stderr without changing exit codes or successful `--json` stdout:
+
+```json
+{"error":{"code":"missing_var","message":"missing variable `token` ...","context":{"command":"run","file":"api.http","request":"get-users","variable":"token"}}}
+```
+
+Stable codes cover `parse`, `config`, `usage`, `no_match`, `missing_var`, and `transport` (plus `assertion`, `capture`, `io`, `cancelled`, `internal`). Context is safe metadata (`command`/`tool`, `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`) and is redacted with the run's known secrets and captures. MCP tool errors (`isError: true`) return the same envelope in text content and `structuredContent` while successful payloads stay unchanged. Default human stderr and existing exit codes remain byte-compatible.
+
 ## How it works
 
 ```mermaid
