@@ -111,7 +111,7 @@ struct RunRequestsArgs {
     /// Seconds to wait for an OAuth browser callback (must be greater than 0)
     #[serde(default)]
     oauth_login_timeout: Option<u64>,
-    /// Allow live non-GET requests (default false; live runs are GET-only by default)
+    /// Allow live non-GET requests and `@download` writes (default false; live runs are GET-only by default)
     #[serde(default)]
     allow_mutating: Option<bool>,
 }
@@ -169,7 +169,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -338,6 +338,7 @@ fn run_requests_impl_with_cancel(
     options.allow_interactive_oauth = !no_browser;
     options.oauth_login_timeout_secs = oauth_login_timeout;
     options.mutation_guard = !args.allow_mutating.unwrap_or(false);
+    options.confine_paths_to_root = true;
     match run::run_file_groups_with_cancel(files, &options, is_cancelled) {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
         Err(err) => Err(err.to_string()),
@@ -852,6 +853,149 @@ mod tests {
             err.contains("--record and --replay cannot be combined"),
             "{err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_requests_confines_path_options_and_config_paths_to_root() {
+        let dir = temp_dir("confine-options");
+        let outside = temp_dir("confine-options-outside");
+        fs::write(
+            dir.join("a.http"),
+            "GET https://example.invalid/a?p={{OUTSIDE_PLAIN}}\n",
+        )
+        .unwrap();
+        let outside_env = outside.join("outside.env");
+        fs::write(&outside_env, "OUTSIDE_PLAIN=leaked-value\n").unwrap();
+        let pattern = format!("{}/a.http", dir.display());
+        let base = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            ..Default::default()
+        };
+        for (label, args) in [
+            (
+                "--env-file",
+                RunRequestsArgs {
+                    env_file: Some(outside_env.display().to_string()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--config",
+                RunRequestsArgs {
+                    config: Some(outside.join("suzi.toml").display().to_string()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--record",
+                RunRequestsArgs {
+                    record: Some(outside.join("fixtures").display().to_string()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--replay",
+                RunRequestsArgs {
+                    replay: Some(outside.display().to_string()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--cacert",
+                RunRequestsArgs {
+                    cacert: Some(outside.join("ca.pem").display().to_string()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--client-cert",
+                RunRequestsArgs {
+                    client_cert: Some(outside.join("cert.pem").display().to_string()),
+                    client_key: Some(outside.join("key.pem").display().to_string()),
+                    ..base.clone()
+                },
+            ),
+        ] {
+            let err = run_requests_impl(&args, dir.clone()).unwrap_err();
+            assert!(err.contains("outside the server root"), "{label}: {err}");
+            assert!(!err.contains("leaked-value"), "{label}: {err}");
+        }
+        let relative_escape = RunRequestsArgs {
+            env_file: Some(format!(
+                "../{}/outside.env",
+                outside.file_name().unwrap().to_string_lossy()
+            )),
+            ..base.clone()
+        };
+        let err = run_requests_impl(&relative_escape, dir.clone()).unwrap_err();
+        assert!(err.contains("--env-file"), "{err}");
+        assert!(err.contains("outside the server root"), "{err}");
+
+        let config = dir.join("suzi.toml");
+        fs::write(
+            &config,
+            format!("[defaults]\nenv_file = \"{}\"\n", outside_env.display()),
+        )
+        .unwrap();
+        let via_config = RunRequestsArgs {
+            config: Some(config.display().to_string()),
+            ..base.clone()
+        };
+        let err = run_requests_impl(&via_config, dir.clone()).unwrap_err();
+        assert!(err.contains("--env-file"), "{err}");
+        assert!(err.contains("outside the server root"), "{err}");
+        assert!(!err.contains("leaked-value"), "{err}");
+        let _ = fs::remove_file(&config);
+
+        let inside_env = dir.join("inside.env");
+        fs::write(&inside_env, "OUTSIDE_PLAIN=inside-value\n").unwrap();
+        let inside = RunRequestsArgs {
+            env_file: Some("inside.env".into()),
+            ..base
+        };
+        let value = run_requests_impl(&inside, dir.clone()).unwrap();
+        assert_eq!(
+            value["results"][0]["url"],
+            "https://example.invalid/a?p=inside-value"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_env, dir.join("link.env")).unwrap();
+            let link = RunRequestsArgs {
+                env_file: Some("link.env".into()),
+                ..inside.clone()
+            };
+            let err = run_requests_impl(&link, dir.clone()).unwrap_err();
+            assert!(err.contains("outside the server root"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn mutation_guard_blocks_download_requests() {
+        let dir = temp_dir("download-guard");
+        fs::write(
+            dir.join("download.http"),
+            "# @download out.bin\nGET https://example.invalid/file\n",
+        )
+        .unwrap();
+        let args = RunRequestsArgs {
+            pattern: Some(format!("{}/download.http", dir.display())),
+            ..Default::default()
+        };
+        let err = run_requests_impl(&args, dir.clone()).unwrap_err();
+        assert!(err.contains("@download"), "{err}");
+        assert!(err.contains("allow_mutating=true"), "{err}");
+        assert!(err.contains("dry_run=true"), "{err}");
+        let dry = RunRequestsArgs {
+            dry_run: Some(true),
+            ..args
+        };
+        assert!(run_requests_impl(&dry, dir.clone()).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

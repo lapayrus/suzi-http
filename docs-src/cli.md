@@ -204,7 +204,7 @@ suzi install --harness cursor --skill
 
 ## suzi mcp
 
-`suzi mcp` runs a stdio MCP server exposing `list_requests` and `run_requests`. Both return the same JSON payload as text content and, where the protocol allows, `structuredContent`. Matched files are confined to the server working directory, live non-GET requests require `allow_mutating: true`, and browser OAuth is refused unless `no_browser: false` is passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+`suzi mcp` runs a stdio MCP server exposing `list_requests` and `run_requests`. Both return the same JSON payload as text content and, where the protocol allows, `structuredContent`. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests and GET requests with `@download` require `allow_mutating: true`, and browser OAuth is refused unless `no_browser: false` is passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
 
 ## suzi ui
 

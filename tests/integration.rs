@@ -5459,6 +5459,93 @@ fn mcp_handles_concurrent_calls_and_cancels_between_requests() {
 }
 
 #[test]
+fn mcp_blocks_downloads_by_default_and_confines_download_destinations() {
+    let dir = TestDir::new("mcpdownload");
+    let outside = TestDir::new("mcpdownload-outside");
+    let server = TestServer::start();
+    let base = server.base();
+    let outside_path = outside.path().join("escape.bin");
+    dir.write(
+        "outside.http",
+        &format!(
+            "# @name escape\n# @download {}\nGET {base}/download-binary\n",
+            outside_path.display()
+        ),
+    );
+    dir.write(
+        "inside.http",
+        &format!("# @name inside\n# @download downloads/out.bin\nGET {base}/download-binary\n"),
+    );
+    let outside_pattern = format!("{}/outside.http", dir.path().display());
+    let inside_pattern = format!("{}/inside.http", dir.path().display());
+    let messages = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_pattern}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_pattern, "allow_mutating": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": inside_pattern, "allow_mutating": true}}}),
+    ];
+    let mut input = messages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    input.push('\n');
+    let before = server.request_count();
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let blocked = &responses[&1]["result"];
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    let blocked_text = blocked["content"][0]["text"].as_str().unwrap();
+    assert!(blocked_text.contains("@download"), "{blocked_text}");
+    assert!(
+        blocked_text.contains("allow_mutating=true"),
+        "{blocked_text}"
+    );
+    assert!(blocked_text.contains("dry_run=true"), "{blocked_text}");
+
+    let escaped = &responses[&2]["result"];
+    assert_eq!(escaped["isError"], false, "{escaped}");
+    let escaped_doc: Value =
+        serde_json::from_str(escaped["content"][0]["text"].as_str().unwrap()).unwrap();
+    let escaped_error = escaped_doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        escaped_error.contains("outside the server root"),
+        "{escaped_doc}"
+    );
+    assert!(!outside_path.exists());
+
+    let inside = &responses[&3]["result"];
+    assert_eq!(inside["isError"], false, "{inside}");
+    let inside_doc: Value =
+        serde_json::from_str(inside["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(inside_doc["results"][0]["error"].is_null(), "{inside_doc}");
+    assert_eq!(
+        inside_doc["results"][0]["response"]["download"]["path"],
+        "downloads/out.bin"
+    );
+    let expected = b"\x00\xff\xfePK\x03\x04binary-download-71-marker\x80\xfftail\r\n";
+    let bytes = fs::read(dir.path().join("downloads/out.bin")).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(
+        inside_doc["results"][0]["response"]["download"]["bytes"],
+        expected.len()
+    );
+    assert_eq!(server.request_count() - before, 2);
+}
+
+#[test]
 fn env_file_supplies_variables_and_redacts_env_file_secrets() {
     let dir = TestDir::new("envfile");
     let server = TestServer::start();
