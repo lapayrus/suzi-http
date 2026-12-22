@@ -1,5 +1,11 @@
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::io::Read;
 use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -380,8 +386,8 @@ fn install_selected(
                 Scope::Project => root.join(harness.skill_project),
                 Scope::Global => home.expect("checked").join(harness.skill_global),
             };
-            match check_install_path(base, &path, "skill install")
-                .and_then(|()| write_atomic(&path, skill::content().as_bytes()))
+            match AtomicTarget::open(base, &path, "skill install")
+                .and_then(|target| target.write_atomic(skill::content().as_bytes()))
             {
                 Ok(()) => report.installed.push(Installed {
                     harness: harness.id,
@@ -397,8 +403,8 @@ fn install_selected(
                     "{} MCP: global-only configuration; rerun with --global or select only the skill",
                     harness.id
                 )),
-                Some(path) => match check_install_path(base, &path, "MCP config")
-                    .and_then(|()| write_mcp(harness, &path))
+                Some(path) => match AtomicTarget::open(base, &path, "MCP config")
+                    .and_then(|target| write_mcp(harness, &target))
                 {
                     Ok(()) => report.installed.push(Installed {
                         harness: harness.id,
@@ -470,11 +476,277 @@ fn opencode_global_path(home: &Path) -> PathBuf {
     first_existing(&candidates, base.join("opencode.json"))
 }
 
-fn write_mcp(harness: &Harness, path: &Path) -> Result<(), String> {
+#[cfg(unix)]
+struct AtomicTarget {
+    path: PathBuf,
+    what: String,
+    parent: crate::fs_secure::Dir,
+    name: OsString,
+}
+
+#[cfg(not(unix))]
+struct AtomicTarget {
+    path: PathBuf,
+}
+
+impl AtomicTarget {
+    fn open(base: &Path, path: &Path, what: &str) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            Self::open_unix(base, path, what)
+        }
+        #[cfg(not(unix))]
+        {
+            check_install_path(base, path, what)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(unix)]
+    fn open_unix(base: &Path, path: &Path, what: &str) -> Result<Self, String> {
+        let relative = path.strip_prefix(base).ok().and_then(|rel| {
+            let mut values = Vec::new();
+            for component in rel.components() {
+                match component {
+                    std::path::Component::Normal(name) => values.push(name.to_os_string()),
+                    std::path::Component::CurDir => {}
+                    _ => return None,
+                }
+            }
+            (!values.is_empty()).then_some(values)
+        });
+        let (anchor_path, mut components) = match relative {
+            Some(values) => (base.to_path_buf(), values),
+            None => {
+                let absolute = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|err| {
+                            format!(
+                                "failed to resolve {what} `{}`: {err}",
+                                crate::run::normalize_display_path(path)
+                            )
+                        })?
+                        .join(path)
+                };
+                let mut normalized = Vec::new();
+                for component in absolute.components() {
+                    match component {
+                        std::path::Component::RootDir => normalized.clear(),
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            normalized.pop();
+                        }
+                        std::path::Component::Normal(name) => {
+                            normalized.push(name.to_os_string());
+                        }
+                        std::path::Component::Prefix(_) => {}
+                    }
+                }
+                (PathBuf::from("/"), normalized)
+            }
+        };
+        let Some(name) = components.pop() else {
+            return Err(format!(
+                "{what} target `{}` is not a file",
+                crate::run::normalize_display_path(path)
+            ));
+        };
+        let mut parent = crate::fs_secure::Dir::open(&anchor_path).map_err(|err| {
+            format!(
+                "failed to inspect {what} `{}`: {err}",
+                crate::run::normalize_display_path(&anchor_path)
+            )
+        })?;
+        let mut display = anchor_path;
+        for component in components {
+            display.push(&component);
+            parent = match parent.open_child(&component) {
+                Ok(child) => child,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    parent.create_child(&component, 0o755).map_err(|err| {
+                        if crate::fs_secure::is_symlink_error(&err) {
+                            symlink_error(&display, what)
+                        } else if err.raw_os_error() == Some(libc::ENOTDIR) {
+                            format!(
+                                "{what} path component `{}` is not a directory",
+                                crate::run::normalize_display_path(&display)
+                            )
+                        } else {
+                            format!(
+                                "failed to create {what} `{}`: {err}",
+                                crate::run::normalize_display_path(&display)
+                            )
+                        }
+                    })?
+                }
+                Err(err) => {
+                    if crate::fs_secure::is_symlink_error(&err) {
+                        return Err(symlink_error(&display, what));
+                    }
+                    if err.raw_os_error() == Some(libc::ENOTDIR) {
+                        return Err(format!(
+                            "{what} path component `{}` is not a directory",
+                            crate::run::normalize_display_path(&display)
+                        ));
+                    }
+                    return Err(format!(
+                        "failed to inspect {what} `{}`: {err}",
+                        crate::run::normalize_display_path(&display)
+                    ));
+                }
+            };
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            what: what.to_string(),
+            parent,
+            name,
+        })
+    }
+
+    #[cfg(unix)]
+    fn map_io(&self, err: io::Error) -> String {
+        if crate::fs_secure::is_symlink_error(&err) {
+            symlink_error(&self.path, &self.what)
+        } else {
+            err.to_string()
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_to_string(&self) -> Result<Option<String>, String> {
+        let mut file = match self.parent.open_file(&self.name, libc::O_RDONLY, 0) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(self.map_io(err)),
+        };
+        let meta = file.metadata().map_err(|err| self.map_io(err))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "{} target `{}` is not a file",
+                self.what,
+                crate::run::normalize_display_path(&self.path)
+            ));
+        }
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .map_err(|err| self.map_io(err))?;
+        Ok(Some(content))
+    }
+
+    #[cfg(not(unix))]
+    fn read_to_string(&self) -> Result<Option<String>, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => Ok(Some(text)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_atomic(&self, content: &[u8]) -> Result<(), String> {
+        let existing_permissions = match self.parent.open_file(&self.name, libc::O_RDONLY, 0) {
+            Ok(file) => {
+                let meta = file.metadata().map_err(|err| self.map_io(err))?;
+                if !meta.is_file() {
+                    return Err(format!(
+                        "{} target `{}` is not a file",
+                        self.what,
+                        crate::run::normalize_display_path(&self.path)
+                    ));
+                }
+                Some(meta.permissions())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(self.map_io(err)),
+        };
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random)
+            .map_err(|err| format!("failed to generate install temp name: {err}"))?;
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp_name = OsString::from(format!(
+            ".{}.suzi-tmp-{}-{suffix}",
+            self.name.to_string_lossy(),
+            std::process::id()
+        ));
+        let tmp_display = self.path.with_file_name(&tmp_name);
+        let write_result = (|| -> Result<(), String> {
+            let mut file = self
+                .parent
+                .open_file(
+                    &tmp_name,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                    0o600,
+                )
+                .map_err(|err| {
+                    format!(
+                        "failed to create {}: {err}",
+                        crate::run::normalize_display_path(&tmp_display)
+                    )
+                })?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    format!(
+                        "failed to set permissions on {}: {err}",
+                        crate::run::normalize_display_path(&tmp_display)
+                    )
+                })?;
+            file.write_all(content).map_err(|err| {
+                format!(
+                    "failed to write {}: {err}",
+                    crate::run::normalize_display_path(&tmp_display)
+                )
+            })?;
+            file.sync_all().map_err(|err| {
+                format!(
+                    "failed to sync {}: {err}",
+                    crate::run::normalize_display_path(&tmp_display)
+                )
+            })?;
+            if let Some(permissions) = existing_permissions {
+                file.set_permissions(permissions).map_err(|err| {
+                    format!(
+                        "failed to preserve permissions for {}: {err}",
+                        crate::run::normalize_display_path(&self.path)
+                    )
+                })?;
+            }
+            drop(file);
+            self.parent
+                .rename_child(&tmp_name, &self.name)
+                .map_err(|err| {
+                    format!(
+                        "failed to replace {}: {err}",
+                        crate::run::normalize_display_path(&self.path)
+                    )
+                })
+        })();
+        if write_result.is_err() {
+            let _ = self.parent.unlink_file(&tmp_name);
+        }
+        write_result
+    }
+
+    #[cfg(not(unix))]
+    fn write_atomic(&self, content: &[u8]) -> Result<(), String> {
+        write_atomic(&self.path, content)
+    }
+}
+
+fn write_mcp(harness: &Harness, target: &AtomicTarget) -> Result<(), String> {
+    let path = target.path();
     match harness.mcp_format {
         Format::Json | Format::Cline => {
             let entry = mcp_entry(harness);
-            let mut root = read_json_object(path)?;
+            let mut root = read_json_object(target)?;
             let servers_value = root
                 .entry("mcpServers".to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -485,10 +757,10 @@ fn write_mcp(harness: &Harness, path: &Path) -> Result<(), String> {
                 ));
             };
             servers.insert("suzi".to_string(), entry);
-            write_json(path, &Value::Object(root))
+            write_json(target, &Value::Object(root))
         }
         Format::OpenCode => {
-            let mut root = read_json_object(path)?;
+            let mut root = read_json_object(target)?;
             let mcp_value = root
                 .entry("mcp".to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -508,9 +780,9 @@ fn write_mcp(harness: &Harness, path: &Path) -> Result<(), String> {
                 "suzi".to_string(),
                 json!({"type": "local", "command": ["suzi", "mcp"]}),
             );
-            write_json(path, &Value::Object(root))
+            write_json(target, &Value::Object(root))
         }
-        Format::CodexToml => write_codex_toml(path),
+        Format::CodexToml => write_codex_toml(target),
     }
 }
 
@@ -530,10 +802,11 @@ fn mcp_entry(harness: &Harness) -> Value {
     }
 }
 
-fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+fn read_json_object(target: &AtomicTarget) -> Result<Map<String, Value>, String> {
+    let path = target.path();
+    let text = match target.read_to_string() {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(Map::new()),
         Err(err) => {
             return Err(format!(
                 "failed to read {}: {err}",
@@ -559,24 +832,25 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+fn write_json(target: &AtomicTarget, value: &Value) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|err| format!("failed to encode JSON config: {err}"))?;
     text.push('\n');
-    write_atomic(path, text.as_bytes())
+    target.write_atomic(text.as_bytes())
 }
 
-fn write_codex_toml(path: &Path) -> Result<(), String> {
-    let mut table: toml::Table = match fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => toml::Table::new(),
-        Ok(text) => toml::from_str(&text).map_err(|err| {
+fn write_codex_toml(target: &AtomicTarget) -> Result<(), String> {
+    let path = target.path();
+    let mut table: toml::Table = match target.read_to_string() {
+        Ok(Some(text)) if text.trim().is_empty() => toml::Table::new(),
+        Ok(Some(text)) => toml::from_str(&text).map_err(|err| {
             format!(
                 "failed to parse {}: {}",
                 crate::run::normalize_display_path(path),
                 err.message()
             )
         })?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Ok(None) => toml::Table::new(),
         Err(err) => {
             return Err(format!(
                 "failed to read {}: {err}",
@@ -611,7 +885,7 @@ fn write_codex_toml(path: &Path) -> Result<(), String> {
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    write_atomic(path, text.as_bytes())
+    target.write_atomic(text.as_bytes())
 }
 
 fn symlink_error(path: &Path, what: &str) -> String {
@@ -621,6 +895,7 @@ fn symlink_error(path: &Path, what: &str) -> String {
     )
 }
 
+#[cfg(not(unix))]
 fn check_existing_install_target(path: &Path, what: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -643,6 +918,7 @@ fn check_existing_install_target(path: &Path, what: &str) -> Result<(), String> 
     }
 }
 
+#[cfg(not(unix))]
 fn check_absolute_install_path(path: &Path, what: &str) -> Result<(), String> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -697,6 +973,8 @@ fn check_absolute_install_path(path: &Path, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+// shortcut: non-Unix path-based validation retains the check-to-write symlink race; use handle-based traversal if Windows symlink threat is in scope.
+#[cfg(not(unix))]
 fn check_install_path(base: &Path, path: &Path, what: &str) -> Result<(), String> {
     let Ok(relative) = path.strip_prefix(base) else {
         return check_absolute_install_path(path, what);
@@ -740,6 +1018,7 @@ fn check_install_path(base: &Path, path: &Path, what: &str) -> Result<(), String
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err(format!(

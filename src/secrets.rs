@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
+use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -37,21 +43,170 @@ fn symlink_error(path: &Path, what: &str) -> String {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32, what: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+fn open_store_dir(root: &Path) -> Result<crate::fs_secure::Dir, String> {
+    use crate::fs_secure;
+
+    let dir_path = root.join(STORE_DIR);
+    let root_dir = fs_secure::Dir::open(root).map_err(|e| {
         format!(
-            "failed to set permissions on {what} `{}`: {e}",
-            path.display()
+            "failed to inspect secret store directory `{}`: {e}",
+            dir_path.display()
         )
-    })
+    })?;
+    let dir = match root_dir.open_child(OsStr::new(STORE_DIR)) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => root_dir
+            .create_child(OsStr::new(STORE_DIR), 0o700)
+            .map_err(|e| {
+                if fs_secure::is_symlink_error(&e) {
+                    symlink_error(&dir_path, "secret store directory")
+                } else if e.raw_os_error() == Some(libc::ENOTDIR) {
+                    format!(
+                        "secret store directory `{}` is not a directory",
+                        dir_path.display()
+                    )
+                } else {
+                    format!(
+                        "failed to create secret store directory `{}`: {e}",
+                        dir_path.display()
+                    )
+                }
+            })?,
+        Err(e) if fs_secure::is_symlink_error(&e) => {
+            return Err(symlink_error(&dir_path, "secret store directory"));
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            return Err(format!(
+                "secret store directory `{}` is not a directory",
+                dir_path.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect secret store directory `{}`: {e}",
+                dir_path.display()
+            ));
+        }
+    };
+    dir.set_mode(0o700).map_err(|e| {
+        format!(
+            "failed to set permissions on secret store directory `{}`: {e}",
+            dir_path.display()
+        )
+    })?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn write_gitignore_file(
+    dir: &crate::fs_secure::Dir,
+    gitignore: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let mut file = dir
+        .open_file(
+            OsStr::new(GITIGNORE_FILE),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            0o600,
+        )
+        .map_err(|e| {
+            if crate::fs_secure::is_symlink_error(&e) {
+                symlink_error(gitignore, "secret store gitignore")
+            } else {
+                format!("failed to write `{}`: {e}", gitignore.display())
+            }
+        })?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("failed to write `{}`: {e}", gitignore.display()))
+}
+
+#[cfg(unix)]
+fn ensure_gitignore_dir(root: &Path) -> Result<crate::fs_secure::Dir, String> {
+    use crate::fs_secure;
+
+    let dir = open_store_dir(root)?;
+    let gitignore = root.join(STORE_DIR).join(GITIGNORE_FILE);
+    match dir.open_file(OsStr::new(GITIGNORE_FILE), libc::O_RDONLY, 0) {
+        Ok(mut file) => {
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("failed to inspect `{}`: {e}", gitignore.display()))?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "secret store gitignore `{}` is not a file",
+                    gitignore.display()
+                ));
+            }
+            let mut content = String::new();
+            file.read_to_string(&mut content)
+                .map_err(|e| format!("failed to read `{}`: {e}", gitignore.display()))?;
+            let last_rule = content
+                .lines()
+                .map(|line| line.trim_end_matches(' '))
+                .rfind(|line| !line.is_empty() && !line.starts_with('#'));
+            if last_rule == Some(STORE_FILE) {
+                return Ok(dir);
+            }
+            let mut updated = content;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(STORE_FILE);
+            updated.push('\n');
+            write_gitignore_file(&dir, &gitignore, &updated)?;
+            Ok(dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_gitignore_file(&dir, &gitignore, &format!("{STORE_FILE}\n"))?;
+            Ok(dir)
+        }
+        Err(e) if fs_secure::is_symlink_error(&e) => {
+            Err(symlink_error(&gitignore, "secret store gitignore"))
+        }
+        Err(e) => Err(format!("failed to inspect `{}`: {e}", gitignore.display())),
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_stale_store_temps(dir: &crate::fs_secure::Dir) {
+    use std::time::{Duration, SystemTime};
+
+    // Active writes finish in milliseconds; an hour cannot race a concurrent save.
+    const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+    let prefix = format!(".{STORE_FILE}-tmp-");
+    let Ok(names) = dir.entries() else { return };
+    let now = SystemTime::now();
+    for name in names {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        let Ok(tmp_dir) = dir.open_child(&name) else {
+            continue;
+        };
+        let Ok(modified) = tmp_dir.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < STALE_AFTER {
+            continue;
+        }
+        let _ = tmp_dir.unlink_file(OsStr::new(STORE_FILE));
+        let _ = dir.remove_dir(&name);
+    }
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32, _what: &str) -> Result<(), String> {
+fn set_mode(path: &Path, mode: u32, what: &str) -> Result<(), String> {
+    let _ = (path, mode, what);
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn ensure_store_dir(root: &Path) -> Result<(), String> {
     let path = root.join(STORE_DIR);
     match fs::symlink_metadata(&path) {
@@ -99,6 +254,7 @@ fn ensure_store_dir(root: &Path) -> Result<(), String> {
     set_mode(&path, 0o700, "secret store directory")
 }
 
+#[cfg(not(unix))]
 fn ensure_gitignore(root: &Path) -> Result<(), String> {
     ensure_store_dir(root)?;
     let dir = root.join(STORE_DIR);
@@ -140,20 +296,12 @@ fn ensure_gitignore(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Load the local secret store under `root`. Missing store = empty map.
-pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
-    ensure_gitignore(root)?;
-    let path = root.join(STORE_DIR).join(STORE_FILE);
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
-    };
-    let doc: StoreDoc = toml::from_str(&content).map_err(|e| {
+fn parse_store(content: &str, path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let doc: StoreDoc = toml::from_str(content).map_err(|e| {
         let location = e
             .span()
             .map(|span| {
-                let (line, column) = line_column(&content, span.start);
+                let (line, column) = line_column(content, span.start);
                 format!(" at line {line}, column {column}")
             })
             .unwrap_or_default();
@@ -163,6 +311,56 @@ pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
         )
     })?;
     Ok(doc.secrets)
+}
+
+#[cfg(unix)]
+fn load_store_unix(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    use crate::fs_secure;
+
+    let dir = ensure_gitignore_dir(root)?;
+    let path = root.join(STORE_DIR).join(STORE_FILE);
+    let mut file = match dir.open_file(OsStr::new(STORE_FILE), libc::O_RDONLY, 0) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if fs_secure::is_symlink_error(&e) => {
+            return Err(symlink_error(&path, "secret store file"));
+        }
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("secret store `{}` is not a file", path.display()));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_store(&content, &path)
+}
+
+#[cfg(not(unix))]
+fn load_store_portable(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    ensure_gitignore(root)?;
+    let path = root.join(STORE_DIR).join(STORE_FILE);
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    parse_store(&content, &path)
+}
+
+/// Load the local secret store under `root`. Missing store = empty map.
+pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    #[cfg(unix)]
+    {
+        load_store_unix(root)
+    }
+    #[cfg(not(unix))]
+    {
+        load_store_portable(root)
+    }
 }
 
 fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
@@ -184,9 +382,116 @@ fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
     (line, column)
 }
 
-pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
+#[cfg(unix)]
+fn save_store_unix(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
+    use crate::fs_secure;
+
+    let dir = ensure_gitignore_dir(root)?;
+    let dir_path = root.join(STORE_DIR);
+    cleanup_stale_store_temps(&dir);
+    let path = dir_path.join(STORE_FILE);
+    let content = toml::to_string(&StoreDoc {
+        secrets: secrets.clone(),
+    })
+    .map_err(|e| format!("failed to serialize secret store: {e}"))?;
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("failed to generate secret store temp name: {e}"))?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_name =
+        std::ffi::OsString::from(format!(".{STORE_FILE}-tmp-{}-{suffix}", std::process::id()));
+    let tmp_dir_path = dir_path.join(&tmp_name);
+    let tmp_file_path = tmp_dir_path.join(STORE_FILE);
+    let write_result = (|| -> Result<(), String> {
+        let tmp_dir = dir
+            .create_child_new(&tmp_name, 0o700)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_dir_path.display()))?;
+        tmp_dir.set_mode(0o700).map_err(|e| {
+            format!(
+                "failed to set permissions on secret store temp directory `{}`: {e}",
+                tmp_dir_path.display()
+            )
+        })?;
+        let mut file = tmp_dir
+            .open_file(
+                OsStr::new(STORE_FILE),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            )
+            .map_err(|e| format!("failed to create {}: {e}", tmp_file_path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "failed to set permissions on secret store temp file `{}`: {e}",
+                    tmp_file_path.display()
+                )
+            })?;
+        file.write_all(content.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("failed to write {}: {e}", tmp_file_path.display()))?;
+        drop(file);
+        fs_secure::rename_child_between(
+            &tmp_dir,
+            OsStr::new(STORE_FILE),
+            &dir,
+            OsStr::new(STORE_FILE),
+        )
+        .map_err(|e| format!("failed to replace {}: {e}", path.display()))
+    })();
+    if write_result.is_err()
+        && let Ok(tmp_dir) = dir.open_child(&tmp_name)
+    {
+        let _ = tmp_dir.unlink_file(OsStr::new(STORE_FILE));
+    }
+    let _ = dir.remove_dir(&tmp_name);
+    write_result
+}
+
+#[cfg(not(unix))]
+fn cleanup_stale_store_temps_portable(dir: &Path) {
+    use std::time::{Duration, SystemTime};
+
+    const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+    let prefix = format!(".{STORE_FILE}-tmp-");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < STALE_AFTER {
+            continue;
+        }
+        let _ = fs::remove_file(path.join(STORE_FILE));
+        let _ = fs::remove_dir(&path);
+    }
+}
+
+// shortcut: non-Unix path-based writes retain the check-to-write symlink race; move to handle-based writes if Windows symlink threat is in scope.
+#[cfg(not(unix))]
+fn save_store_portable(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
     ensure_gitignore(root)?;
     let dir = root.join(STORE_DIR);
+    cleanup_stale_store_temps_portable(&dir);
     let path = dir.join(STORE_FILE);
     let content = toml::to_string(&StoreDoc {
         secrets: secrets.clone(),
@@ -199,22 +504,12 @@ pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(),
     let tmp_dir = dir.join(format!(".{STORE_FILE}-tmp-{}-{suffix}", std::process::id()));
     let tmp = tmp_dir.join(STORE_FILE);
     let write_result = (|| -> Result<(), String> {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let builder = fs::DirBuilder::new();
         builder
             .create(&tmp_dir)
             .map_err(|e| format!("failed to create {}: {e}", tmp_dir.display()))?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         let mut file = options
             .open(&tmp)
             .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
@@ -230,6 +525,17 @@ pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(),
     }
     let _ = fs::remove_dir(&tmp_dir);
     write_result
+}
+
+pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        save_store_unix(root, secrets)
+    }
+    #[cfg(not(unix))]
+    {
+        save_store_portable(root, secrets)
+    }
 }
 
 pub fn set_secret(root: &Path, name: &str, value: &str) -> Result<(), String> {
@@ -776,6 +1082,31 @@ mod tests {
         assert!(err.contains("not a directory"), "{err}");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_store_cleans_stale_temp_dirs_only() {
+        use std::time::{Duration, SystemTime};
+
+        let root = temp_root("staletemps");
+        load_store(&root).unwrap();
+        let store_dir = root.join(".suzi");
+        let stale = store_dir.join(".secrets.local.toml-tmp-123-stale");
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join(STORE_FILE), "stale").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        let fresh = store_dir.join(".secrets.local.toml-tmp-123-fresh");
+        fs::create_dir(&fresh).unwrap();
+        fs::write(fresh.join(STORE_FILE), "fresh").unwrap();
+
+        save_store(&root, &BTreeMap::new()).unwrap();
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        fs::remove_file(fresh.join(STORE_FILE)).unwrap();
+        fs::remove_dir(&fresh).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
