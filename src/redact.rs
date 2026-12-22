@@ -73,46 +73,118 @@ impl Redactor {
             if pos + step < span_end {
                 ranges.push((pos + step, span_end));
             }
-            while let Some((lo, hi)) = ranges.pop() {
-                let mut cursor = hi;
-                while cursor > lo {
-                    let prev = input[..cursor].chars().next_back().unwrap();
-                    cursor -= prev.len_utf8();
-                    if cursor < lo {
-                        break;
-                    }
-                    let mut candidate = 0;
-                    for (index, matcher) in self.matchers.iter().enumerate() {
-                        if let Some(anchor) = &anchors[index]
-                            && !anchor.may_extend(cursor, span_end)
-                        {
-                            continue;
-                        }
-                        candidate = candidate.max(matcher.match_at(&input[cursor..]));
-                    }
-                    if candidate > 0 {
-                        let extended = cursor + candidate;
-                        if extended > span_end {
-                            let old_end = span_end;
-                            span_end = extended;
-                            if lo < cursor {
-                                ranges.push((lo, cursor));
-                            }
-                            ranges.push((old_end, span_end));
+            loop {
+                let mut pending_extended = false;
+                while let Some((lo, hi)) = ranges.pop() {
+                    let mut cursor = hi;
+                    while cursor > lo {
+                        let prev = input[..cursor].chars().next_back().unwrap();
+                        cursor -= prev.len_utf8();
+                        if cursor < lo {
                             break;
                         }
+                        let mut candidate = 0;
+                        for (index, matcher) in self.matchers.iter().enumerate() {
+                            if anchors[index].is_some() {
+                                continue;
+                            }
+                            candidate = candidate.max(matcher.match_at(&input[cursor..]));
+                        }
+                        if candidate > 0 {
+                            let extended = cursor + candidate;
+                            if extended > span_end {
+                                let old_end = span_end;
+                                span_end = extended;
+                                if lo < cursor {
+                                    ranges.push((lo, cursor));
+                                }
+                                ranges.push((old_end, span_end));
+                                pending_extended = true;
+                                break;
+                            }
+                        }
+                    }
+                    if pending_extended {
+                        break;
                     }
                 }
+                if pending_extended {
+                    continue;
+                }
+                let old_end = span_end;
+                let mut best = span_end;
+                self.extend_anchored(&anchors, input, pos, span_end, &mut best);
+                if best > span_end {
+                    span_end = best;
+                    if old_end < span_end {
+                        ranges.push((old_end, span_end));
+                    }
+                    continue;
+                }
+                break;
             }
             out.push_str("***");
             pos = span_end;
         }
         out
     }
+
+    fn extend_anchored(
+        &self,
+        anchors: &[Option<Anchor>],
+        input: &str,
+        span_start: usize,
+        span_end: usize,
+        best: &mut usize,
+    ) {
+        let bytes = input.as_bytes();
+        for (index, matcher) in self.matchers.iter().enumerate() {
+            let Some(anchor) = &anchors[index] else {
+                continue;
+            };
+            let anchor_char = matcher.chars[anchor.char_index];
+            let candidate_start = anchor
+                .ends
+                .partition_point(|&end| end.saturating_add(anchor.suffix_max_after) <= span_end);
+            for &anchor_end in anchor.ends[candidate_start..].iter().rev() {
+                if anchor_end.saturating_add(anchor.suffix_max_after) <= *best {
+                    break;
+                }
+                let ending_lengths = matching_lengths_ending(bytes, anchor_end, anchor_char);
+                for &anchor_len in ending_lengths.iter() {
+                    if anchor_len == 0 {
+                        continue;
+                    }
+                    let Some(anchor_start) = anchor_end.checked_sub(anchor_len) else {
+                        continue;
+                    };
+                    if anchor_start <= span_start.saturating_add(anchor.prefix_min)
+                        || anchor_start.saturating_sub(anchor.prefix_max) >= span_end
+                    {
+                        continue;
+                    }
+                    let starts = matcher.backward_prefix_starts(
+                        bytes,
+                        anchor.char_index,
+                        anchor_start,
+                        span_start,
+                        span_end,
+                    );
+                    for start in starts {
+                        let matched = matcher.match_at(&input[start..]);
+                        if matched > 0 {
+                            *best = (*best).max(start + matched);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Anchor {
+    char_index: usize,
     prefix_min: usize,
     prefix_max: usize,
     suffix_max_after: usize,
@@ -130,13 +202,6 @@ impl Anchor {
 
     fn may_match(&self, pos: usize) -> bool {
         self.candidate_range(pos).is_some()
-    }
-
-    fn may_extend(&self, pos: usize, redact_end: usize) -> bool {
-        let Some((_, end)) = self.candidate_range(pos) else {
-            return false;
-        };
-        self.ends[end - 1].saturating_add(self.suffix_max_after) > redact_end
     }
 }
 
@@ -179,6 +244,7 @@ impl ValueMatcher {
         ends.sort_unstable();
         ends.dedup();
         Some(Anchor {
+            char_index: index,
             prefix_min: self.suffix_min[0] - self.suffix_min[index + 1],
             prefix_max: self.suffix_max[0] - self.suffix_max[index + 1],
             suffix_max_after: self.suffix_max[index + 1],
@@ -344,6 +410,48 @@ impl ValueMatcher {
         }
         0
     }
+
+    fn backward_prefix_starts(
+        &self,
+        bytes: &[u8],
+        anchor_index: usize,
+        anchor_start: usize,
+        span_start: usize,
+        span_end: usize,
+    ) -> Vec<usize> {
+        let mut positions = vec![anchor_start];
+        for index in (0..anchor_index).rev() {
+            let ch = self.chars[index];
+            let remaining_min = self.suffix_min[0] - self.suffix_min[index];
+            let remaining_max = self.suffix_max[0] - self.suffix_max[index];
+            let mut next = Vec::new();
+            for &end in &positions {
+                let lengths = matching_lengths_ending(bytes, end, ch);
+                for &len in lengths.iter() {
+                    if len == 0 {
+                        continue;
+                    }
+                    let Some(start) = end.checked_sub(len) else {
+                        continue;
+                    };
+                    if start <= span_start.saturating_add(remaining_min)
+                        || start.saturating_sub(remaining_max) >= span_end
+                    {
+                        continue;
+                    }
+                    next.push(start);
+                }
+            }
+            if next.is_empty() {
+                return Vec::new();
+            }
+            next.sort_unstable();
+            next.dedup();
+            positions = next;
+        }
+        positions.retain(|&start| start > span_start && start < span_end);
+        positions
+    }
 }
 
 fn max_encoded_len(ch: char) -> usize {
@@ -470,6 +578,23 @@ fn add_encodings(
         lengths[*count] = 6 * units.len();
         *count += 1;
     }
+}
+
+fn matching_lengths_ending(bytes: &[u8], end: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
+    let mut lengths = [0usize; MAX_MATCH_LENGTHS];
+    let mut count = 0;
+    let max_len = max_encoded_len(ch).min(end);
+    for len in 1..=max_len {
+        let start = end - len;
+        if matching_lengths(bytes, start, ch).contains(&len) {
+            lengths[count] = len;
+            count += 1;
+            if count == MAX_MATCH_LENGTHS {
+                break;
+            }
+        }
+    }
+    lengths
 }
 
 fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
@@ -964,11 +1089,11 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
         let big = "a\"b\\".repeat(10_000);
         let r = Redactor::new(vec![big.clone()]);
-        let input = format!("x{big}{big}y");
+        let input = format!("x{big}{big}y\\");
         let started = Instant::now();
         let output = r.redact(&input);
         let elapsed = started.elapsed();
-        assert_eq!(output, "x***y");
+        assert_eq!(output, "x***y\\");
         assert!(
             elapsed < Duration::from_secs(5),
             "redaction took {elapsed:?}"
