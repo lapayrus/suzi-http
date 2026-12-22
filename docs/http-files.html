@@ -121,6 +121,10 @@ X-CSRF-Token: {{csrf}}
 <td><code># @retry &lt;attempts&gt; [delay=&lt;duration&gt;] [backoff=&lt;factor&gt;]</code></td>
 <td>Retries transient failures. Attempts <code>2..=10</code> total including the first; duration is positive integer plus <code>ms</code> or <code>s</code> (default <code>250ms</code>); backoff factor is integer <code>1..=10</code> (default <code>1</code>).</td>
 </tr>
+<tr>
+<td><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code></td>
+<td>Adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> unless an explicit <code>Authorization</code> header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors.</td>
+</tr>
 </tbody></table>
 <h3 id="retries">Retries</h3>
 <p>Delay before attempt N is <code>delay * backoff^(N-2)</code>, capped at 60 seconds, with no jitter:</p>
@@ -200,7 +204,7 @@ GET {{base}}/flaky
 </tbody></table>
 <p>Assertions still run when captures fail; failed assertions still allow captures to run.</p>
 <h2 id="variables-and-templates">Variables and templates</h2>
-<p><code>{{name}}</code> (plain variable) and <code>{{secret:NAME}}</code> (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth directive values, and form field values.</p>
+<p><code>{{name}}</code> (plain variable) and <code>{{secret:NAME}}</code> (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, and form field values.</p>
 <h3 id="plain-variable-precedence">Plain variable precedence</h3>
 <ol>
 <li>Earlier captures from the current run</li>
@@ -257,6 +261,34 @@ X-Retry: {{retry_token ?? none}}
 
 {&quot;owner&quot;: &quot;{{$isoTimestamp}}&quot;, &quot;port&quot;: {{$randomInt 8000 8999}}}
 </code></pre>
+<h3 id="template-transforms">Template transforms</h3>
+<p>Templates can be nested inside three transforms:</p>
+<table>
+<thead>
+<tr>
+<th>Transform</th>
+<th>Output</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>{{base64:&lt;template&gt;}}</code></td>
+<td>Standard Base64 with <code>=</code> padding of the UTF-8 template value.</td>
+</tr>
+<tr>
+<td><code>{{urlencode:&lt;template&gt;}}</code></td>
+<td>RFC 3986 percent encoding of UTF-8 bytes: unreserved <code>A-Za-z0-9-_.~</code> stay literal, others become uppercase <code>%XX</code>.</td>
+</tr>
+<tr>
+<td><code>{{json:&lt;template&gt;}}</code></td>
+<td>JSON string contents for the template value (without surrounding quotes): quotes, backslashes, and control characters are escaped; Unicode is preserved.</td>
+</tr>
+</tbody></table>
+<p>Transforms resolve nested templates first, including secrets, captures, built-ins, defaults, and other transforms (for example <code>{{base64:{{secret:TOKEN}}}}</code>). Empty operands produce empty output. Unknown transforms or malformed transform syntax fail before any HTTP call and never include resolved values. Outputs derived from a secret or capture are known values and redacted everywhere, including when echoed back in a response.</p>
+<h2 id="basic-auth">Basic auth</h2>
+<pre><code class="language-http"># @auth basic user={{secret:api_user}} password={{secret:api_password}}
+GET {{base}}/api/profile
+</code></pre>
+<p><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code> requires both fields once; values support variables, secrets, captures, built-ins, defaults, and template transforms. On a live request, unless an explicit <code>Authorization</code> header already exists in any case spelling (which skips resolving the directive&#39;s values), suzi resolves both fields and adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> using standard padded Base64. Missing variables/secrets fail before any HTTP call, naming only the variable/secret and its environment hint, never a resolved value. Resolved user/password and the generated Basic token are known values redacted from every rendered field, including URLs, response headers/bodies, JSON, JUnit, dry-run, fixtures, and errors. <code>--dry-run</code> and <code>--replay</code> skip <code>@auth</code> resolution and automatic header injection like <code>@oauth</code>; explicit headers are kept, and missing auth secrets do not fail dry-run/replay. See <a href="configuration.html#record-and-replay">Record and replay</a> for how <code>@auth</code> fixtures are sanitized.</p>
 <h2 id="oauth-2">OAuth 2</h2>
 <p>Declare a grant before the request line. Options may appear in any order after the flow and token URL; values support <code>{{name}}</code> and <code>{{secret:NAME}}</code>. Unless the request already has an explicit <code>Authorization</code> header (case-insensitive), suzi adds <code>Authorization: Bearer &lt;token&gt;</code> and refreshes on expiry or a <code>401</code>.</p>
 <table>
@@ -367,8 +399,10 @@ GET {{base}}/reports/latest
 <p>When a response sends <code>Set-Cookie</code>, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit <code>Cookie</code> header is needed. Without a session, the jar is in-memory only and is not persisted across runs.</p>
 <p>With <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code>, accepted cookies and OAuth token cache entries persist under <code>.suzi/sessions/&lt;NAME&gt;/</code> and are reused by later live runs. Session directories are <code>0700</code> and files <code>0600</code> on Unix; <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code> and <code>session-locks/</code>. Concurrent live runs for the same session serialize load through save; runs on distinct sessions remain concurrent. Session files hold raw tokens and cookies — never commit, copy, or print them. See <a href="configuration.html#sessions">Sessions</a> for lifecycle and commands.</p>
 <h2 id="fixtures-and-replay">Fixtures and replay</h2>
-<p><code>--record &lt;dir&gt;</code> runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. <code>--replay &lt;dir&gt;</code> evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition. Missing/malformed fixtures are per-request failures naming the path; other requests still run unless <code>--fail-fast</code>.</p>
-<p><strong>Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.</strong> Do not commit, share, or print them. See <a href="configuration.html#record-and-replay">Record and replay</a> for the fixture format and rules.</p>
+<p><code>--record &lt;dir&gt;</code> runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. For <code>@auth</code> requests, resolved auth values are redacted from the saved URL, headers, and body (including binary bodies); other fixture content remains raw. <code>--replay &lt;dir&gt;</code> evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition and <code>@auth</code> resolution/injection (explicit headers are kept; missing auth secrets do not fail replay). Missing/malformed fixtures are per-request failures naming the path; other requests still run unless <code>--fail-fast</code>.</p>
+<ul>
+<li><strong>Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.</strong> Except that fixtures recorded for requests using <code>@auth</code> have resolved auth values redacted from saved URL, headers, and body (including binary bodies), do not commit, share, or print fixtures. See <a href="configuration.html#record-and-replay">Record and replay</a> for the fixture format and rules.</li>
+</ul>
 <pre><code class="language-bash">suzi run api.http --record fixtures
 suzi run api.http --replay fixtures
 </code></pre>

@@ -29,6 +29,7 @@ pub struct Directives {
     pub assertions: Vec<Assertion>,
     pub captures: Vec<Capture>,
     pub oauth: Option<OAuthDirective>,
+    pub auth: Option<AuthDirective>,
     pub graphql: bool,
     pub graphql_variables: Option<String>,
     pub graphql_operation: Option<String>,
@@ -60,6 +61,12 @@ pub struct RetryDirective {
     pub delay_ms: u64,
     /// Backoff factor, 1..=10.
     pub backoff: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthDirective {
+    pub user: String,
+    pub password: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -522,22 +529,68 @@ fn parse_file_var(line: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), value.trim().to_string()))
 }
 
-fn split_template_aware(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut closers_available = true;
+/// Non-overlapping outer `{{...}}` ranges (byte offsets, end exclusive), supporting nested
+/// templates such as `{{base64:{{secret:TOKEN}}}}`. Linear even for unclosed inputs.
+pub(crate) fn template_ranges(input: &str) -> Vec<(usize, usize)> {
+    template_scan(input).0
+}
+
+/// Like `template_ranges`, but reject an unclosed opener when another template range would
+/// resolve — otherwise `{{base64:{{secret:TOKEN}}` would resolve the inner secret and leave
+/// mangled credentials as literal text.
+pub(crate) fn template_ranges_checked(input: &str) -> Result<Vec<(usize, usize)>, String> {
+    let (ranges, unclosed) = template_scan(input);
+    if unclosed && !ranges.is_empty() {
+        return Err("malformed template: unclosed `{{`".to_string());
+    }
+    Ok(ranges)
+}
+
+fn template_scan(input: &str) -> (Vec<(usize, usize)>, bool) {
+    let mut stack = Vec::new();
+    let mut pairs = Vec::new();
     let mut i = 0;
     while i < input.len() {
-        if closers_available && input[i..].starts_with("{{") {
-            if let Some(close) = input[i + 2..].find("}}") {
-                if start.is_none() {
-                    start = Some(i);
-                }
-                i += 2 + close + 2;
-                continue;
+        if input[i..].starts_with("{{") {
+            stack.push(i);
+            i += 2;
+        } else if input[i..].starts_with("}}") {
+            if let Some(start) = stack.pop()
+                && i + 2 > start + 4
+            {
+                pairs.push((start, i + 2));
             }
-            // No closer exists anywhere after the first unclosed template opener.
-            closers_available = false;
+            i += 2;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    let unclosed = !stack.is_empty();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for pair in pairs {
+        if out.last().is_none_or(|last| pair.0 >= last.1) {
+            out.push(pair);
+        }
+    }
+    (out, unclosed)
+}
+
+fn split_template_aware(input: &str) -> Vec<&str> {
+    let ranges = template_ranges(input);
+    let mut parts = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    let mut range_index = 0;
+    while i < input.len() {
+        if ranges.get(range_index).is_some_and(|range| range.0 == i) {
+            if start.is_none() {
+                start = Some(i);
+            }
+            i = ranges[range_index].1;
+            range_index += 1;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         if ch.is_whitespace() {
@@ -627,6 +680,14 @@ fn parse_directive(
             let oauth = parse_oauth(rest)
                 .ok_or_else(|| (line_no, format!("malformed @oauth directive: `{}`", rest)))?;
             directives.oauth = Some(oauth);
+        }
+        "auth" => {
+            if directives.auth.is_some() {
+                return Err((line_no, "duplicate @auth directive".to_string()));
+            }
+            let auth = parse_auth(rest)
+                .ok_or_else(|| (line_no, format!("malformed @auth directive: `{}`", rest)))?;
+            directives.auth = Some(auth);
         }
         "timeout" => {
             if directives.timeout.is_some() {
@@ -898,6 +959,38 @@ fn parse_retry_delay(value: &str) -> Option<u64> {
     let secs: u64 = number.parse().ok()?;
     let ms = secs.checked_mul(1000)?;
     (ms > 0).then_some(ms)
+}
+
+fn parse_auth(rest: &str) -> Option<AuthDirective> {
+    let mut tokens = split_template_aware(rest).into_iter();
+    if tokens.next()? != "basic" {
+        return None;
+    }
+    let mut user = None;
+    let mut password = None;
+    for token in tokens {
+        let (key, value) = token.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "user" => {
+                if user.replace(value.to_string()).is_some() {
+                    return None;
+                }
+            }
+            "password" => {
+                if password.replace(value.to_string()).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(AuthDirective {
+        user: user?,
+        password: password?,
+    })
 }
 
 fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
@@ -1367,6 +1460,19 @@ GET https://a.example/y
         );
         assert_eq!(parse_request_line("GET /{{ {{"), None);
         assert_eq!(parse_request_line("GET /{{x}}"), Some(("GET", "/{{x}}")));
+    }
+
+    #[test]
+    fn checked_template_ranges_rejects_unclosed_nested_template() {
+        assert!(template_ranges_checked("{{unclosed").unwrap().is_empty());
+        let err = template_ranges_checked("{{base64:{{secret:TOKEN}}").unwrap_err();
+        assert!(err.contains("unclosed `{{`"), "{err}");
+        assert_eq!(
+            template_ranges_checked("{{base64:{{secret:TOKEN}}}}")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2563,6 +2669,65 @@ GET https://x/default
             assert!(err.message.contains(needle), "{src:?} -> {err}");
             assert!(
                 err.to_string().starts_with(&format!("bad.http:{line}: ")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_auth_directive_parses_nested_templates_and_rejects_bad_forms() {
+        let src = "\
+# @auth basic user={{base64:{{secret:USER}}}} password={{secret:PASS}}
+GET https://x/login
+";
+        let file = parse_str("auth.http", src).unwrap();
+        assert_eq!(
+            file.requests[0].directives.auth,
+            Some(AuthDirective {
+                user: "{{base64:{{secret:USER}}}}".to_string(),
+                password: "{{secret:PASS}}".to_string(),
+            })
+        );
+
+        for (src, line, needle) in [
+            ("# @auth basic user=a\nGET https://x\n", 1, "@auth"),
+            (
+                "# @auth basic user=a password=b\n# @auth basic user=c password=d\nGET https://x\n",
+                2,
+                "duplicate @auth directive",
+            ),
+            (
+                "# @auth digest user=a password=b\nGET https://x\n",
+                1,
+                "malformed @auth directive",
+            ),
+            (
+                "# @auth basic user=a user=b password=c\nGET https://x\n",
+                1,
+                "malformed @auth directive",
+            ),
+            (
+                "# @auth basic user=a password= extra=c\nGET https://x\n",
+                1,
+                "malformed @auth directive",
+            ),
+            (
+                "# @auth basic user= password=a\nGET https://x\n",
+                1,
+                "malformed @auth directive",
+            ),
+            (
+                "GET https://x\n###\n# @auth basic user=a password=b\n# @auth basic user=a password=b\nGET https://x\n",
+                4,
+                "duplicate @auth directive",
+            ),
+        ] {
+            let err = parse_str("bad-auth.http", src).unwrap_err();
+            assert_eq!(err.line, line, "{src:?} -> {err}");
+            assert!(err.message.contains(needle), "{src:?} -> {err}");
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("bad-auth.http:{line}: ")),
                 "{err}"
             );
         }

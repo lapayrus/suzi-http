@@ -70,6 +70,12 @@ pub fn schema_value() -> Value {
                     "description": "Acquire a bearer token before the request via the selected OAuth grant; values support {{name}} and {{secret:NAME}}.",
                 },
                 {
+                    "name": "auth",
+                    "syntax": "# @auth basic user=<template> password=<template>",
+                    "repeatable": false,
+                    "description": "Resolve user and password templates and add Authorization: Basic <base64(user:password)> unless an explicit Authorization header is present; skipped in dry-run and replay.",
+                },
+                {
                     "name": "graphql",
                     "syntax": "# @graphql",
                     "repeatable": false,

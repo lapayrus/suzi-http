@@ -2,58 +2,113 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
+use crate::parser::{template_ranges, template_ranges_checked};
 use crate::secrets;
 
-static TEMPLATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\{[^}]+\}\}").unwrap());
+const TRANSFORMS: [&str; 3] = ["base64", "urlencode", "json"];
 
-/// Replace `{{secret:NAME}}` placeholders with `***`, leaving other placeholders literal.
+fn transform_parts(inner: &str) -> Option<(&str, &str)> {
+    let (name, operand) = inner.split_once(':')?;
+    let name = name.trim();
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+    .then_some((name, operand.trim()))
+}
+
+fn transform_inner(inner: &str) -> Result<Option<(&str, &str)>, String> {
+    if let Some((name, operand)) = transform_parts(inner) {
+        if TRANSFORMS.contains(&name) {
+            return Ok(Some((name, operand)));
+        }
+        return Err(format!(
+            "unknown template transform `{name}` in `{}`",
+            template_expr(inner)
+        ));
+    }
+    if TRANSFORMS.contains(&inner.trim()) {
+        return Err(format!(
+            "malformed template transform `{}`: expected `name:value`",
+            template_expr(inner)
+        ));
+    }
+    Ok(None)
+}
+
+fn has_secret_ref(inner: &str) -> bool {
+    if inner.starts_with("secret:") {
+        return true;
+    }
+    if let Some((_, operand)) = transform_parts(inner) {
+        return template_ranges(operand)
+            .into_iter()
+            .any(|(start, end)| has_secret_ref(operand[start + 2..end - 2].trim()));
+    }
+    false
+}
+
+/// Replace secret-bearing `{{...}}` placeholders with `***`, leaving other placeholders literal.
 pub fn mask_secret_refs(input: &str) -> String {
-    TEMPLATE_RE
-        .replace_all(input, |caps: &regex::Captures| {
-            let full = caps.get(0).unwrap().as_str();
-            let inner = full[2..full.len() - 2].trim();
-            if inner.starts_with("secret:") {
-                "***".to_string()
-            } else {
-                full.to_string()
-            }
-        })
-        .into_owned()
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0;
+    for (start, end) in template_ranges(input) {
+        out.push_str(&input[last..start]);
+        let inner = input[start + 2..end - 2].trim();
+        if has_secret_ref(inner) {
+            out.push_str("***");
+        } else {
+            out.push_str(&input[start..end]);
+        }
+        last = end;
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
+fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
+    if let Some(rest) = inner.strip_prefix("secret:") {
+        if inner.contains("??") {
+            return;
+        }
+        let name = rest.trim();
+        if !name.is_empty() {
+            out.push((name.to_string(), true));
+        }
+        return;
+    }
+    if inner.is_empty() || inner.starts_with('$') {
+        return;
+    }
+    if let Some((_, operand)) = transform_parts(inner) {
+        for (start, end) in template_ranges(operand) {
+            collect_template_refs(operand[start + 2..end - 2].trim(), out);
+        }
+        return;
+    }
+    let name = inner
+        .split_once("??")
+        .map(|(name, _)| name.trim())
+        .unwrap_or(inner);
+    if !name.is_empty() {
+        out.push((name.to_string(), false));
+    }
 }
 
 /// Collect `(name, is_secret)` references from `{{...}}` placeholders in `input`.
 /// Built-in `$` variables and empty names are skipped; a plain variable with a `??` fallback
-/// reports the variable name.
+/// reports the variable name. Transform operands are scanned recursively.
 pub fn template_refs(input: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
-    for m in TEMPLATE_RE.find_iter(input) {
-        let full = m.as_str();
-        let inner = full[2..full.len() - 2].trim();
-        if let Some(rest) = inner.strip_prefix("secret:") {
-            if inner.contains("??") {
-                continue;
-            }
-            let name = rest.trim();
-            if !name.is_empty() {
-                out.push((name.to_string(), true));
-            }
-        } else if inner.is_empty() || inner.starts_with('$') {
-            continue;
-        } else {
-            let name = inner
-                .split_once("??")
-                .map(|(name, _)| name.trim())
-                .unwrap_or(inner);
-            if !name.is_empty() {
-                out.push((name.to_string(), false));
-            }
-        }
+    for (start, end) in template_ranges(input) {
+        collect_template_refs(input[start + 2..end - 2].trim(), &mut out);
     }
     out
 }
@@ -191,88 +246,121 @@ impl<'a> Vars<'a> {
 
     /// Resolve every `{{...}}` placeholder in `input`. Records resolved secret values in `known`.
     pub fn resolve(&self, input: &str, known: &mut BTreeSet<String>) -> Result<String, String> {
+        self.resolve_inner(input, known).map(|(value, _)| value)
+    }
+
+    fn resolve_inner(
+        &self,
+        input: &str,
+        known: &mut BTreeSet<String>,
+    ) -> Result<(String, bool), String> {
+        let ranges = template_ranges_checked(input)?;
+        if ranges.is_empty() {
+            return Ok((input.to_string(), false));
+        }
         let mut out = String::with_capacity(input.len());
         let mut last = 0;
-        for m in TEMPLATE_RE.find_iter(input) {
-            out.push_str(&input[last..m.start()]);
-            let inner = input[m.start() + 2..m.end() - 2].trim();
-            if let Some(secret_rest) = inner.strip_prefix("secret:") {
-                if inner.contains("??") {
-                    return Err(format!(
-                        "unsupported secret template `{}`: defaults (`??`) are not allowed for `{{{{secret:NAME}}}}`",
-                        template_expr(inner)
-                    ));
-                }
-                let name = secret_rest.trim();
-                let value = match secrets::resolve_secret_with_backend(
-                    name,
-                    self.store,
-                    self.env_file,
-                    self.keyring_root,
-                    known,
-                ) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        if err.is_config() {
-                            let message = err.into_message();
-                            self.fatal_error.borrow_mut().replace(message.clone());
-                            return Err(message);
-                        }
-                        let message = err.into_message();
-                        if message.starts_with("missing secret") {
-                            return Err(format!(
-                                "{message}; available captures: {}",
-                                self.capture_names()
-                            ));
-                        }
-                        return Err(message);
-                    }
-                };
-                out.push_str(&value);
-            } else if inner.is_empty() {
-                return Err("empty variable reference `{{}}`".to_string());
-            } else if inner.starts_with('$') {
-                let cached = self.builtins.borrow().get(inner).cloned();
-                let value = match cached {
-                    Some(value) => value,
-                    None => {
-                        let value = resolve_builtin(inner)?;
-                        self.builtins
-                            .borrow_mut()
-                            .insert(inner.to_string(), value.clone());
-                        value
-                    }
-                };
-                out.push_str(&value);
-            } else if let Some((name_part, fallback_part)) = inner.split_once("??") {
-                let name = name_part.trim();
-                let fallback = fallback_part.trim();
-                if name.is_empty() {
-                    return Err(format!(
-                        "empty variable name in template `{}`",
-                        template_expr(inner)
-                    ));
-                }
-                if fallback.contains("{{") || fallback.contains("}}") {
-                    return Err(format!(
-                        "nested templates are not allowed in fallback for `{}`",
-                        template_expr(inner)
-                    ));
-                }
-                match self.lookup_plain(name) {
-                    Some(value) => out.push_str(&value),
-                    None => out.push_str(fallback),
-                }
-            } else {
-                match self.lookup_plain(inner) {
-                    Some(value) => out.push_str(&value),
-                    None => return Err(self.missing_var_message(inner)),
-                }
-            }
-            last = m.end();
+        let mut sensitive = false;
+        for (start, end) in ranges {
+            out.push_str(&input[last..start]);
+            let inner = input[start + 2..end - 2].trim();
+            let (resolved, item_sensitive) = self.resolve_template(inner, known)?;
+            sensitive |= item_sensitive;
+            out.push_str(&resolved);
+            last = end;
         }
         out.push_str(&input[last..]);
-        Ok(out)
+        Ok((out, sensitive))
+    }
+
+    fn resolve_template(
+        &self,
+        inner: &str,
+        known: &mut BTreeSet<String>,
+    ) -> Result<(String, bool), String> {
+        if let Some(secret_rest) = inner.strip_prefix("secret:") {
+            if inner.contains("??") {
+                return Err(format!(
+                    "unsupported secret template `{}`: defaults (`??`) are not allowed for `{{{{secret:NAME}}}}`",
+                    template_expr(inner)
+                ));
+            }
+            let name = secret_rest.trim();
+            let value = match secrets::resolve_secret_with_backend(
+                name,
+                self.store,
+                self.env_file,
+                self.keyring_root,
+                known,
+            ) {
+                Ok(value) => value,
+                Err(err) => {
+                    if err.is_config() {
+                        let message = err.into_message();
+                        self.fatal_error.borrow_mut().replace(message.clone());
+                        return Err(message);
+                    }
+                    let message = err.into_message();
+                    if message.starts_with("missing secret") {
+                        return Err(format!(
+                            "{message}; available captures: {}",
+                            self.capture_names()
+                        ));
+                    }
+                    return Err(message);
+                }
+            };
+            return Ok((value, true));
+        }
+        if inner.is_empty() {
+            return Err("empty variable reference `{{}}`".to_string());
+        }
+        if inner.starts_with('$') {
+            let cached = self.builtins.borrow().get(inner).cloned();
+            let value = match cached {
+                Some(value) => value,
+                None => {
+                    let value = resolve_builtin(inner)?;
+                    self.builtins
+                        .borrow_mut()
+                        .insert(inner.to_string(), value.clone());
+                    value
+                }
+            };
+            return Ok((value, false));
+        }
+        if let Some((name, operand)) = transform_inner(inner)? {
+            let (operand_value, operand_sensitive) = self.resolve_inner(operand, known)?;
+            let value = apply_transform(name, &operand_value);
+            if operand_sensitive && !value.is_empty() {
+                known.insert(value.clone());
+            }
+            return Ok((value, operand_sensitive));
+        }
+        if let Some((name_part, fallback_part)) = inner.split_once("??") {
+            let name = name_part.trim();
+            let fallback = fallback_part.trim();
+            if name.is_empty() {
+                return Err(format!(
+                    "empty variable name in template `{}`",
+                    template_expr(inner)
+                ));
+            }
+            if fallback.contains("{{") || fallback.contains("}}") {
+                return Err(format!(
+                    "nested templates are not allowed in fallback for `{}`",
+                    template_expr(inner)
+                ));
+            }
+            return match self.lookup_plain(name) {
+                Some(value) => Ok((value.into_owned(), self.captures.contains_key(name))),
+                None => Ok((fallback.to_string(), false)),
+            };
+        }
+        match self.lookup_plain(inner) {
+            Some(value) => Ok((value.into_owned(), self.captures.contains_key(inner))),
+            None => Err(self.missing_var_message(inner)),
+        }
     }
 
     fn lookup_plain(&self, name: &str) -> Option<Cow<'a, str>> {
@@ -312,6 +400,28 @@ impl<'a> Vars<'a> {
 
 fn template_expr(inner: &str) -> String {
     format!("{{{{{inner}}}}}")
+}
+
+fn apply_transform(name: &str, value: &str) -> String {
+    match name {
+        "base64" => STANDARD.encode(value.as_bytes()),
+        "urlencode" => {
+            let mut out = String::with_capacity(value.len());
+            for byte in value.bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    out.push(byte as char);
+                } else {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+            out
+        }
+        "json" => {
+            let quoted = serde_json::to_string(value).expect("serializing a str cannot fail");
+            quoted[1..quoted.len() - 1].to_string()
+        }
+        _ => unreachable!("transform names are validated before applying"),
+    }
 }
 
 fn resolve_builtin(expr: &str) -> Result<String, String> {
@@ -554,6 +664,24 @@ mod tests {
             vars.resolve("{foo} {{unclosed", &mut known).unwrap(),
             "{foo} {{unclosed"
         );
+    }
+
+    #[test]
+    fn unbalanced_nested_template_errors_before_resolving_inner_secret() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::from([(
+            "unclosed_secret".to_string(),
+            "raw-unclosed-secret".to_string(),
+        )]);
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        let err = vars
+            .resolve("{{base64:{{secret:unclosed_secret}}", &mut known)
+            .unwrap_err();
+        assert!(err.contains("unclosed `{{`"), "{err}");
+        assert!(!err.contains("raw-unclosed-secret"), "{err}");
+        assert!(known.is_empty());
     }
 
     #[test]
@@ -851,7 +979,7 @@ UNQUOTED=  trimmed
             parts[0]
         );
         assert!(
-            Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
                 .unwrap()
                 .is_match(parts[2]),
             "{}",
@@ -1028,5 +1156,81 @@ UNQUOTED=  trimmed
             .unwrap();
         assert_eq!(out, "Bearer tok123");
         assert!(known.contains("tok123"));
+    }
+
+    #[test]
+    fn transforms_resolve_nested_secrets_captures_builtins_and_edge_values() {
+        let captures = BTreeMap::from([
+            ("text".to_string(), "a\"b\\c\nü?&= /".to_string()),
+            ("empty".to_string(), String::new()),
+        ]);
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::from([("TRANSFORM_TOKEN".to_string(), "s3cr\"et?ü".to_string())]);
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+
+        let expected_json = {
+            let quoted = serde_json::to_string(&captures["text"]).unwrap();
+            quoted[1..quoted.len() - 1].to_string()
+        };
+        assert_eq!(
+            vars.resolve("{{json:{{text}}}}", &mut known).unwrap(),
+            expected_json
+        );
+        assert_eq!(
+            vars.resolve("{{urlencode:{{text}}}}", &mut known).unwrap(),
+            "a%22b%5Cc%0A%C3%BC%3F%26%3D%20%2F"
+        );
+        assert_eq!(
+            vars.resolve("{{base64:{{text}}}}", &mut known).unwrap(),
+            STANDARD.encode(captures["text"].as_bytes())
+        );
+        assert!(known.contains(&expected_json));
+
+        let nested = vars
+            .resolve(
+                "{{base64:{{urlencode:{{secret:TRANSFORM_TOKEN}}}}}}",
+                &mut known,
+            )
+            .unwrap();
+        let encoded_percent = "s3cr%22et%3F%C3%BC";
+        assert_eq!(nested, STANDARD.encode(encoded_percent));
+        assert!(known.contains("s3cr\"et?ü"));
+        assert!(known.contains(encoded_percent));
+        assert!(known.contains(&nested));
+
+        assert_eq!(
+            vars.resolve(
+                "{{base64:}}|{{urlencode:}}|{{json:}}|{{base64:{{empty}}}}",
+                &mut known
+            )
+            .unwrap(),
+            "|||"
+        );
+        let encoded_uuid = vars.resolve("{{base64:{{$uuid}}}}", &mut known).unwrap();
+        let decoded_uuid = String::from_utf8(STANDARD.decode(encoded_uuid).unwrap()).unwrap();
+        assert_eq!(decoded_uuid.len(), 36);
+        assert_eq!(decoded_uuid.split('-').count(), 5);
+        let err = vars
+            .resolve("{{bogus:{{secret:TRANSFORM_TOKEN}}}}", &mut known)
+            .unwrap_err();
+        assert!(err.contains("unknown template transform `bogus`"), "{err}");
+        for bad in ["{{base64}}", "{{urlencode}}", "{{json}}"] {
+            let err = vars.resolve(bad, &mut known).unwrap_err();
+            assert!(err.contains("malformed template transform"), "{bad}: {err}");
+        }
+        assert_eq!(
+            template_refs("{{base64:{{secret:TRANSFORM_TOKEN}}}}/{{urlencode:{{CAP}}}}"),
+            vec![
+                ("TRANSFORM_TOKEN".to_string(), true),
+                ("CAP".to_string(), false)
+            ]
+        );
+        assert_eq!(
+            mask_secret_refs(
+                "{{base64:{{secret:TRANSFORM_TOKEN}}}}/{{json:{{CAP}}}}/{{secret:OTHER}}"
+            ),
+            "***/{{json:{{CAP}}}}/***"
+        );
     }
 }
