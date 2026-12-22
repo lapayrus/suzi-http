@@ -2084,6 +2084,7 @@ dependencies = [
  "http",
  "jsonpath-rust",
  "keyring",
+ "libc",
  "rcgen",
  "regex",
  "reqwest",

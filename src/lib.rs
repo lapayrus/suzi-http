@@ -1,5 +1,7 @@
 pub mod cli;
 pub mod config;
+#[cfg(unix)]
+mod fs_secure;
 pub mod install;
 pub mod mcp;
 pub mod output;
