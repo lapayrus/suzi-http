@@ -227,7 +227,7 @@ POST {{base}}/upload
 - `# @form-file <name>=<path>`: same relative/confined path rules as `@body-file`; sends raw bytes with `filename` set to the basename sanitized to `[A-Za-z0-9._-]` (fallback `file`).
 - Directive order is preserved across fields and files. Form directives cannot combine with a literal body or `@body-file`; at least one form directive is required.
 - Suzi builds standards-compliant `multipart/form-data` with CRLF endings, per-part `Content-Disposition`, random boundary regenerated on collision, and sets/overrides `Content-Type` to `multipart/form-data; boundary=<boundary>`.
-- Missing/unreadable/non-file/escaping files fail before HTTP (exit `1`) naming the path; contents never print. `--dry-run` reads/validates files and prints resolved/redacted placeholders (JSON output never includes request bodies). `--replay` skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.
+- Missing/unreadable/non-file/escaping files fail before HTTP (exit `1`) naming the path; contents never print. `--dry-run` validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (JSON output never includes request bodies). `--replay` skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.
 
 ## Downloads
 
@@ -236,9 +236,9 @@ POST {{base}}/upload
 GET {{base}}/reports/latest
 ```
 
-`<path>` is literal (no templates); relative paths resolve from the working directory, absolute paths are allowed. After a completed response, suzi creates missing parent directories and writes the exact raw response bytes atomically (temp + sync + rename, overwriting existing files). Write errors are per-request failures naming the path; HTTP has already been sent.
+- `<path>` is literal (no templates); relative paths resolve from the working directory, absolute paths are allowed. After a completed response, suzi creates missing parent directories and streams the exact raw response bytes to a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode), syncs, and renames over existing files. Downloads may exceed the 4 MiB in-memory response cap; response credential scanning and assertions/captures inspect only the first 4 MiB of the body (sensitive response headers are always scanned). Write errors are per-request failures naming the path; HTTP has already been sent.
 
-Assertions/captures still evaluate status, headers, and the lossy UTF-8 body view. Normal output never embeds raw downloaded bytes:
+- Assertions/captures still evaluate status, headers, and up to the first 4 MiB of the lossy UTF-8 body view. Normal output never embeds raw downloaded bytes:
 
 - JSON response: `status`, `headers`, `body: ""`, `truncated: false`, plus `"download": {"path": "...", "bytes": N}`.
 - Human output: `  download: <path> (<N> bytes)` under the result line.
@@ -253,7 +253,7 @@ With `--session <NAME>` or `[defaults] session`, accepted cookies and OAuth toke
 
 ## Fixtures and replay
 
-`--record <dir>` runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically. `--replay <dir>` evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition. Missing/malformed fixtures are per-request failures naming the path; other requests still run unless `--fail-fast`.
+`--record <dir>` runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. `--replay <dir>` evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition. Missing/malformed fixtures are per-request failures naming the path; other requests still run unless `--fail-fast`.
 
 **Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.** Do not commit, share, or print them. See [Record and replay](configuration.html#record-and-replay) for the fixture format and rules.
 

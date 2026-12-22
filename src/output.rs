@@ -177,6 +177,13 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     }
 }
 
+fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (String, bool) {
+    match limit {
+        BodyLimit::Bytes(max) => redactor.redact_truncated(body, max),
+        BodyLimit::Full => (redactor.redact(body), false),
+    }
+}
+
 fn header_name_redactor(known_values: &std::collections::BTreeSet<String>) -> Redactor {
     let mut values = Vec::with_capacity(known_values.len() * 2);
     for value in known_values {
@@ -204,8 +211,7 @@ fn push_verbose_response_lines(
             redactor.redact(value)
         ));
     }
-    let redacted_body = redactor.redact(&response.body);
-    let (body, _) = truncate_body_with_limit(&redacted_body, limit);
+    let (body, _) = render_redacted_body(redactor, &response.body, limit);
     if !body.is_empty() {
         lines.push(String::new());
         for body_line in body.split('\n') {
@@ -275,9 +281,8 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                         })),
                     )
                 } else {
-                    let redacted_body = redactor.redact(&response.body);
                     let (body, truncated) =
-                        truncate_body_with_limit(&redacted_body, output.body_limit);
+                        render_redacted_body(&redactor, &response.body, output.body_limit);
                     (body, truncated, None)
                 };
                 let mut response_obj = serde_json::Map::new();

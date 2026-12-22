@@ -10,6 +10,25 @@ const MAX_MATCH_LENGTHS: usize = 8;
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
 
+fn truncate_utf8(input: &str, max: usize) -> (String, bool) {
+    if input.len() <= max {
+        return (input.to_string(), false);
+    }
+    let mut end = max;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (input[..end].to_string(), true)
+}
+
+fn truncate_owned_utf8(output: &mut String, max: usize) {
+    let mut end = max;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+}
+
 /// Known-value redactor: replaces known secrets and captured values with `***`,
 /// longest value first, including standard/URL-safe Base64 forms, skipping empty values.
 #[derive(Debug, Clone, Default)]
@@ -39,16 +58,40 @@ impl Redactor {
     }
 
     pub fn redact(&self, input: &str) -> String {
-        if self.matchers.is_empty() || input.is_empty() {
-            return input.to_string();
+        self.redact_impl(input, None).0
+    }
+
+    /// Redact up to `max_bytes` bytes of output, stopping once the limit is exceeded.
+    pub fn redact_truncated(&self, input: &str, max_bytes: usize) -> (String, bool) {
+        self.redact_impl(input, Some(max_bytes))
+    }
+
+    fn redact_impl(&self, input: &str, max_bytes: Option<usize>) -> (String, bool) {
+        if input.is_empty() {
+            return (String::new(), false);
+        }
+        if self.matchers.is_empty() {
+            return match max_bytes {
+                Some(max) => truncate_utf8(input, max),
+                None => (input.to_string(), false),
+            };
         }
         let bytes = input.as_bytes();
-        let anchors: Vec<Option<Anchor>> = self
-            .matchers
-            .iter()
-            .map(|matcher| matcher.anchor_for(bytes))
-            .collect();
-        let mut out = String::with_capacity(input.len());
+        // Bounded rendering stops once output exceeds the limit, so build anchors
+        // up front only when the whole input will be scanned anyway. A long match
+        // encountered under a cap builds them lazily so overlap extension cannot
+        // degrade into repeated full scans of each interior start position.
+        let mut anchors_ready = !max_bytes.is_some_and(|max| max < input.len());
+        let mut anchors: Vec<Option<Anchor>> = if anchors_ready {
+            self.matchers
+                .iter()
+                .map(|matcher| matcher.anchor_for(bytes))
+                .collect()
+        } else {
+            vec![None; self.matchers.len()]
+        };
+        let capacity = max_bytes.map_or(input.len(), |max| max.min(input.len()).saturating_add(3));
+        let mut out = String::with_capacity(capacity);
         let mut pos = 0;
         while pos < input.len() {
             let rest = &input[pos..];
@@ -66,67 +109,102 @@ impl Redactor {
             if matched == 0 {
                 out.push(ch);
                 pos += step;
-                continue;
-            }
-            let mut span_end = pos + matched;
-            let mut ranges: Vec<(usize, usize)> = Vec::new();
-            if pos + step < span_end {
-                ranges.push((pos + step, span_end));
-            }
-            loop {
-                let mut pending_extended = false;
-                while let Some((lo, hi)) = ranges.pop() {
-                    let mut cursor = hi;
-                    while cursor > lo {
-                        let prev = input[..cursor].chars().next_back().unwrap();
-                        cursor -= prev.len_utf8();
-                        if cursor < lo {
-                            break;
-                        }
-                        let mut candidate = 0;
-                        for (index, matcher) in self.matchers.iter().enumerate() {
-                            if anchors[index].is_some() {
-                                continue;
-                            }
-                            candidate = candidate.max(matcher.match_at(&input[cursor..]));
-                        }
-                        if candidate > 0 {
-                            let extended = cursor + candidate;
-                            if extended > span_end {
-                                let old_end = span_end;
-                                span_end = extended;
-                                if lo < cursor {
-                                    ranges.push((lo, cursor));
+            } else {
+                if let Some(max) = max_bytes
+                    && out.len() + 3 > max
+                {
+                    out.push_str("***");
+                    truncate_owned_utf8(&mut out, max);
+                    return (out, true);
+                }
+                if !anchors_ready && matched >= ANCHOR_MIN_RAW_LEN {
+                    anchors = self
+                        .matchers
+                        .iter()
+                        .map(|matcher| matcher.anchor_for(bytes))
+                        .collect();
+                    anchors_ready = true;
+                }
+                let mut has_unanchored = anchors.iter().any(Option::is_none);
+                let mut span_end = pos + matched;
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                if has_unanchored && pos + step < span_end {
+                    ranges.push((pos + step, span_end));
+                }
+                loop {
+                    let mut pending_extended = false;
+                    if has_unanchored {
+                        while let Some((lo, hi)) = ranges.pop() {
+                            let mut cursor = hi;
+                            while cursor > lo {
+                                let prev = input[..cursor].chars().next_back().unwrap();
+                                cursor -= prev.len_utf8();
+                                if cursor < lo {
+                                    break;
                                 }
-                                ranges.push((old_end, span_end));
-                                pending_extended = true;
+                                let mut candidate = 0;
+                                for (index, matcher) in self.matchers.iter().enumerate() {
+                                    if anchors[index].is_some() {
+                                        continue;
+                                    }
+                                    candidate = candidate.max(matcher.match_at(&input[cursor..]));
+                                }
+                                if candidate > 0 {
+                                    if !anchors_ready && candidate >= ANCHOR_MIN_RAW_LEN {
+                                        anchors = self
+                                            .matchers
+                                            .iter()
+                                            .map(|matcher| matcher.anchor_for(bytes))
+                                            .collect();
+                                        anchors_ready = true;
+                                        has_unanchored = anchors.iter().any(Option::is_none);
+                                    }
+                                    let extended = cursor + candidate;
+                                    if extended > span_end {
+                                        let old_end = span_end;
+                                        span_end = extended;
+                                        if lo < cursor {
+                                            ranges.push((lo, cursor));
+                                        }
+                                        ranges.push((old_end, span_end));
+                                        pending_extended = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if pending_extended {
                                 break;
                             }
                         }
                     }
                     if pending_extended {
-                        break;
+                        continue;
                     }
-                }
-                if pending_extended {
-                    continue;
-                }
-                let old_end = span_end;
-                let mut best = span_end;
-                self.extend_anchored(&anchors, input, pos, span_end, &mut best);
-                if best > span_end {
-                    span_end = best;
-                    if old_end < span_end {
-                        ranges.push((old_end, span_end));
+                    let old_end = span_end;
+                    let mut best = span_end;
+                    if anchors_ready {
+                        self.extend_anchored(&anchors, input, pos, span_end, &mut best);
                     }
-                    continue;
+                    if best > span_end {
+                        span_end = best;
+                        if has_unanchored && old_end < span_end {
+                            ranges.push((old_end, span_end));
+                        }
+                        continue;
+                    }
+                    break;
                 }
-                break;
+                out.push_str("***");
+                pos = span_end;
             }
-            out.push_str("***");
-            pos = span_end;
+            if let Some(max) = max_bytes
+                && out.len() > max
+            {
+                truncate_owned_utf8(&mut out, max);
+                return (out, true);
+            }
         }
-        out
+        (out, false)
     }
 
     fn extend_anchored(
@@ -243,11 +321,24 @@ impl ValueMatcher {
             }
         }
         let anchor_char = self.chars[index];
+        let mut raw_buf = [0u8; 4];
+        let raw = anchor_char.encode_utf8(&mut raw_buf).as_bytes();
+        let raw_first = raw[0];
         let mut ends = Vec::new();
         for start in 0..bytes.len() {
-            for len in matching_lengths(bytes, start, anchor_char) {
-                if len > 0 && start + len <= bytes.len() {
-                    ends.push(start + len);
+            let byte = bytes[start];
+            if byte == raw_first && bytes.get(start..start + raw.len()) == Some(raw) {
+                ends.push(start + raw.len());
+            }
+            if byte == b'%'
+                || byte == b'\\'
+                || (anchor_char == ' ' && byte == b'+')
+                || (anchor_char == '\\' && byte == b'/')
+            {
+                for len in matching_lengths(bytes, start, anchor_char) {
+                    if len > 0 && start + len <= bytes.len() {
+                        ends.push(start + len);
+                    }
                 }
             }
         }
@@ -1152,6 +1243,84 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert!(
             elapsed < Duration::from_secs(5),
             "redaction took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_redaction_matches_full_redaction_then_truncation() {
+        let r = Redactor::new(vec![
+            "secret".to_string(),
+            "abc".to_string(),
+            "é".to_string(),
+        ]);
+        let body = format!("{}secret abcé{}", "x".repeat(40), "secret abcé".repeat(50));
+        let full = r.redact(&body);
+        for max in [0, 1, 2, 3, 4, 5, 10, 41, 42, 43, 100, 4096] {
+            let (actual, truncated) = r.redact_truncated(&body, max);
+            let (expected, expected_truncated) = crate::output::truncate_body_with_limit(
+                &full,
+                crate::output::BodyLimit::Bytes(max),
+            );
+            assert_eq!(actual, expected, "max={max}");
+            assert_eq!(truncated, expected_truncated, "max={max}");
+        }
+
+        let long = format!("long-secret-{}", "x".repeat(80));
+        let anchored = Redactor::new(vec![long.clone(), "abc".to_string()]);
+        let long_body = format!("{}x{}", "a".repeat(32), long.repeat(8));
+        let long_full = anchored.redact(&long_body);
+        for max in [0, 1, 3, 64, 4096, long_full.len() - 1] {
+            let (actual, truncated) = anchored.redact_truncated(&long_body, max);
+            let (expected, expected_truncated) = crate::output::truncate_body_with_limit(
+                &long_full,
+                crate::output::BodyLimit::Bytes(max),
+            );
+            assert_eq!(actual, expected, "long max={max}");
+            assert_eq!(truncated, expected_truncated, "long max={max}");
+        }
+
+        let empty = Redactor::new(Vec::<String>::new());
+        assert_eq!(
+            empty.redact_truncated("abcdef", 3),
+            ("abc".to_string(), true)
+        );
+        assert_eq!(empty.redact_truncated("abc", 3), ("abc".to_string(), false));
+        assert_eq!(empty.redact_truncated("aéé", 3), ("aé".to_string(), true));
+    }
+
+    #[test]
+    fn redact_truncated_stops_after_output_limit() {
+        use std::time::{Duration, Instant};
+
+        let r = Redactor::new(vec!["secret".to_string()]);
+        let body = "x".repeat(4 * 1024 * 1024);
+        let started = Instant::now();
+        let (output, truncated) = r.redact_truncated(&body, 64);
+        let elapsed = started.elapsed();
+        assert_eq!(output.len(), 64);
+        assert!(output.bytes().all(|byte| byte == b'x'));
+        assert!(truncated);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "truncated redaction took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn redact_truncated_handles_long_periodic_overlap_quickly() {
+        use std::time::{Duration, Instant};
+
+        let value = "a".repeat(256 * 1024);
+        let r = Redactor::new(vec![value]);
+        let body = "a".repeat(2 * 256 * 1024);
+        let started = Instant::now();
+        let (output, truncated) = r.redact_truncated(&body, 4096);
+        let elapsed = started.elapsed();
+        assert_eq!(output, "***");
+        assert!(!truncated);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "long periodic truncated redaction took {elapsed:?}"
         );
     }
 

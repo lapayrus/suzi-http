@@ -468,16 +468,12 @@ fn parse_segment(
     }
 
     // Trim leading/trailing blank body lines.
-    while body_lines.first().is_some_and(|l| l.trim().is_empty()) {
-        body_lines.remove(0);
-    }
-    while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
-        body_lines.pop();
-    }
-    let body = if body_lines.is_empty() {
-        None
-    } else {
-        Some(body_lines.join("\n"))
+    let body = match (
+        body_lines.iter().position(|l| !l.trim().is_empty()),
+        body_lines.iter().rposition(|l| !l.trim().is_empty()),
+    ) {
+        (Some(start), Some(end)) => Some(body_lines[start..=end].join("\n")),
+        _ => None,
     };
 
     if directives.graphql && body.as_deref().is_none_or(|b| b.trim().is_empty()) {
@@ -529,16 +525,19 @@ fn parse_file_var(line: &str) -> Result<(String, String), String> {
 fn split_template_aware(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start: Option<usize> = None;
+    let mut closers_available = true;
     let mut i = 0;
     while i < input.len() {
-        if input[i..].starts_with("{{")
-            && let Some(close) = input[i + 2..].find("}}")
-        {
-            if start.is_none() {
-                start = Some(i);
+        if closers_available && input[i..].starts_with("{{") {
+            if let Some(close) = input[i + 2..].find("}}") {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                i += 2 + close + 2;
+                continue;
             }
-            i += 2 + close + 2;
-            continue;
+            // No closer exists anywhere after the first unclosed template opener.
+            closers_available = false;
         }
         let ch = input[i..].chars().next().unwrap();
         if ch.is_whitespace() {
@@ -1333,6 +1332,41 @@ GET https://a.example/y
         );
         assert_eq!(file.requests[1].body, None);
         assert_eq!(file.requests[1].method, "GET");
+    }
+
+    #[test]
+    fn body_trim_many_blank_lines_quickly() {
+        use std::time::{Duration, Instant};
+
+        let blanks = "\n".repeat(200_000);
+        let src = format!(
+            "POST https://a.example/x\nContent-Type: text/plain\n\n{blanks}payload\n{blanks}"
+        );
+        let started = Instant::now();
+        let file = parse_str("stress.http", &src).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(file.requests[0].body.as_deref(), Some("payload"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "body parsing took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unclosed_template_scan_is_linear() {
+        use std::time::{Duration, Instant};
+
+        let input = "{{ ".repeat(300_000);
+        let started = Instant::now();
+        let parts = split_template_aware(&input);
+        let elapsed = started.elapsed();
+        assert_eq!(parts.len(), 300_000);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "template scan took {elapsed:?}"
+        );
+        assert_eq!(parse_request_line("GET /{{ {{"), None);
+        assert_eq!(parse_request_line("GET /{{x}}"), Some(("GET", "/{{x}}")));
     }
 
     #[test]

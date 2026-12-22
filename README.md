@@ -114,9 +114,9 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Assertions and captures | Status, JSONPath, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
-| Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, atomic `@download` responses |
+| Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
-| Fixtures and replay | `--record` writes response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
+| Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check`), stdio MCP server with `list_requests`/`run_requests`, modern loopback-only `suzi ui` |
 
@@ -141,7 +141,7 @@ flowchart LR
 5. **Redact before rendering.** Known values (resolved secrets, captures, cookies, OAuth tokens, downloaded/response-scanned credentials) are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. The raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.
 6. **Share one core.** The CLI, `suzi mcp`, and `suzi ui` call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.
 
-Fixtures, downloaded files, and persisted session directories are intentionally raw opt-in artifacts. They are documented as sensitive material and are not scrubbed.
+Fixtures, downloaded files, and persisted session directories are intentionally raw opt-in artifacts. They are documented as sensitive material and are not scrubbed. Fixture and download temp files are created with mode `0600` on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request to bound memory. For `@download` responses, assertions/captures and response credential body scanning cover only the buffered first 4 MiB (sensitive response headers are always scanned).
 
 ### Code layout
 

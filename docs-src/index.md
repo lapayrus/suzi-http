@@ -112,9 +112,9 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Assertions and captures | Status, JSONPath, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
-| Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, atomic `@download` responses |
+| Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
-| Fixtures and replay | `--record` writes response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
+| Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check`), stdio MCP server, loopback-only `suzi ui` |
 
@@ -131,7 +131,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 Secret values never belong in `.http` files, `suzi.toml`, git, or agent chat. Use `{{secret:NAME}}` references, `SUZI_SECRET_NAME` environment variables, or a dotenv file, and let the [configuration guide](configuration.html) handle secret backends and precedence.
 
-**Raw artifacts are opt-in:** `# @download` files, `--record` fixtures, and `--session` directories intentionally hold raw response or token data. Treat them as sensitive: do not commit, share, or print them. Normal human, JSON, JUnit, MCP, and UI output still applies known-value redaction.
+**Raw artifacts are opt-in:** `# @download` files, `--record` fixtures, and `--session` directories intentionally hold raw response or token data. Treat them as sensitive: do not commit, share, or print them. Fixture and download temp files use mode `0600` on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request. Normal human, JSON, JUnit, MCP, and UI output still applies known-value redaction.
 
 ## Project
 

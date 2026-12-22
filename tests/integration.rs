@@ -24,6 +24,7 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use suzi_http::run::MAX_IN_MEMORY_BODY_BYTES;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -459,6 +460,23 @@ fn route(req: &Recorded) -> Response {
             ],
             body: b"\x00\xff\xfePK\x03\x04binary-download-71-marker\x80\xfftail\r\n".to_vec(),
         },
+        _ if path == "/large" => {
+            let bytes = req
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("bytes="))
+                })
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: (0..bytes).map(|index| (index % 251) as u8).collect(),
+            }
+        }
         _ if path.starts_with("/status/") => {
             let code: u16 = path.trim_start_matches("/status/").parse().unwrap_or(200);
             json_response(code, format!(r#"{{"code":{code}}}"#))
@@ -10153,6 +10171,80 @@ content-type: text/plain\n"
     assert_eq!(server.request_count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn dry_run_body_and_form_files_only_need_metadata() {
+    let dir = TestDir::new("dry-run-metadata");
+    let server = TestServer::start();
+    let base = server.base();
+    let body_payload = b"unreadable-body-payload";
+    let form_payload = b"unreadable-form-payload";
+    dir.write("payload.bin", "");
+    fs::write(dir.path().join("payload.bin"), body_payload).unwrap();
+    dir.write("upload.bin", "");
+    fs::write(dir.path().join("upload.bin"), form_payload).unwrap();
+    dir.write(
+        "dry.http",
+        &format!(
+            "# @name dry-body\n\
+# @body-file payload.bin\n\
+POST {base}/body\n\
+\n\
+###\n\
+# @name dry-form\n\
+# @form-file upload=upload.bin\n\
+POST {base}/form\n"
+        ),
+    );
+    fs::set_permissions(
+        dir.path().join("payload.bin"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    fs::set_permissions(
+        dir.path().join("upload.bin"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    let out = suzi(dir.path(), &["run", "dry.http", "--dry-run"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "@body-file payload.bin ({} bytes)",
+            body_payload.len()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "@form-file upload=upload.bin ({} bytes)",
+            form_payload.len()
+        )),
+        "{text}"
+    );
+    assert_eq!(server.request_count(), 0);
+    assert!(!text.contains("unreadable-body-payload"), "{text}");
+    assert!(!text.contains("unreadable-form-payload"), "{text}");
+    fs::set_permissions(
+        dir.path().join("payload.bin"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(
+        dir.path().join("upload.bin"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+}
+
 #[test]
 fn replay_skips_body_file_reads_but_redacts_resolved_form_secrets() {
     let dir = TestDir::new("replay-body-form");
@@ -10398,6 +10490,191 @@ GET {base}/redact-echo?captured={{{{marker}}}}\n"
     assert!(!text.contains("binary-download-71-marker"), "{text}");
     assert!(!human.stdout.iter().any(|byte| *byte == 0 || *byte == 0xff));
     assert!(!stderr(&human).contains("binary-download-71-marker"));
+}
+
+#[test]
+fn response_body_over_memory_cap_fails_per_request() {
+    let dir = TestDir::new("body-cap");
+    let server = TestServer::start();
+    let over = MAX_IN_MEMORY_BODY_BYTES + 32;
+    dir.write(
+        "large.http",
+        &format!("GET {}/large?bytes={over}\n", server.base()),
+    );
+
+    let out = suzi(dir.path(), &["run", "large.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200, "{doc}");
+    assert!(result.get("response").is_none(), "{doc}");
+    let error = result["error"].as_str().unwrap_or_else(|| panic!("{doc}"));
+    assert!(
+        error.contains("response body exceeds maximum in-memory size of"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&MAX_IN_MEMORY_BODY_BYTES.to_string()),
+        "{error}"
+    );
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn download_streams_body_larger_than_memory_cap() {
+    let dir = TestDir::new("download-large");
+    let server = TestServer::start();
+    let size = MAX_IN_MEMORY_BODY_BYTES + 64 * 1024;
+    dir.write(
+        "large.http",
+        &format!(
+            "# @assert status == 200\n\
+# @download downloads/large.bin\n\
+GET {}/large?bytes={size}\n",
+            server.base()
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "large.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let path = dir.path().join("downloads/large.bin");
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), size);
+    assert!(
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| *byte == (index % 251) as u8),
+        "streamed bytes differ"
+    );
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["download"],
+        serde_json::json!({
+            "path": "downloads/large.bin",
+            "bytes": size,
+        }),
+        "{doc}"
+    );
+    assert_eq!(doc["results"][0]["response"]["body"], "", "{doc}");
+    let names: Vec<String> = fs::read_dir(dir.path().join("downloads"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["large.bin"], "{names:?}");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn fixtures_and_downloads_are_private_and_preserve_restrictive_modes() {
+    let dir = TestDir::new("private-artifacts");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write("ok.http", &format!("# @name ping\nGET {base}/status/200\n"));
+    let record = suzi(
+        dir.path(),
+        &["run", "ok.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(
+        record.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&record),
+        stderr(&record)
+    );
+    let fixture_dir = dir.path().join("fixtures");
+    let fixtures: Vec<PathBuf> = fs::read_dir(&fixture_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(fixtures.len(), 1, "{fixtures:?}");
+    assert!(
+        fixtures[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".json")
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&fixtures[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&fixtures[0], fs::Permissions::from_mode(0o400)).unwrap();
+        let record_again = suzi(
+            dir.path(),
+            &["run", "ok.http", "--record", "fixtures", "--json"],
+        );
+        assert_eq!(
+            record_again.status.code(),
+            Some(0),
+            "stdout {} stderr {}",
+            stdout(&record_again),
+            stderr(&record_again)
+        );
+        assert_eq!(
+            fs::metadata(&fixtures[0]).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+
+    dir.write(
+        "dl.http",
+        &format!("# @download dl/out.bin\nGET {base}/download-binary\n"),
+    );
+    let download = suzi(dir.path(), &["run", "dl.http", "--json"]);
+    assert_eq!(
+        download.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&download),
+        stderr(&download)
+    );
+    let download_path = dir.path().join("dl/out.bin");
+    assert_eq!(fs::read(&download_path).unwrap(), DOWNLOAD_BINARY_BODY);
+    let names: Vec<String> = fs::read_dir(dir.path().join("dl"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["out.bin"], "{names:?}");
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&download_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&download_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let again = suzi(dir.path(), &["run", "dl.http", "--json"]);
+        assert_eq!(
+            again.status.code(),
+            Some(0),
+            "stdout {} stderr {}",
+            stdout(&again),
+            stderr(&again)
+        );
+        assert_eq!(fs::read(&download_path).unwrap(), DOWNLOAD_BINARY_BODY);
+        assert_eq!(
+            fs::metadata(&download_path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
 }
 
 #[test]

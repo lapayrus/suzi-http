@@ -146,7 +146,7 @@ body: {"user":"me","api_key":"***"}
 
 ### Response credential scanning
 
-After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run's known values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output.
+After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run's known values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
 
 Sensitive headers (case-insensitive):
 
@@ -177,8 +177,8 @@ JSON key, entropy, and Base64 scanning requires a valid JSON body (trimmed start
 
 **Sensitive raw artifacts:**
 
-- `# @download` writes exact raw response bytes with no redaction or scrubbing; paths/metadata in output are redacted, but the saved file may contain sensitive data.
-- `--record` fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or sensitive response content. Do not commit, publish, or paste them.
+- `# @download` writes exact raw response bytes with no redaction or scrubbing; files are written to a random temp file with mode `0600` on Unix (preserving a restrictive existing mode), but the saved file may contain sensitive data.
+- `--record` fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or sensitive response content. Fixtures use a random temp file with mode `0600` on Unix (preserving a restrictive existing mode). Do not commit, publish, or paste them.
 - `--session` directories contain raw tokens and cookies. Never commit, copy, or print them.
 
 ## Sessions
@@ -219,8 +219,8 @@ suzi session rm dev
 
 - **Key:** `(file, name)`, where `file` is the request file display path passed to `run` and `name` is `# @name` or the default `<file-stem>#<n>`. Duplicate keys in selected requests are a config error (exit `2`) for both record and replay before any request runs.
 - **Filenames:** deterministic and safe, derived from the request key with no path separators or `..`.
-- **Recording:** fixtures are written atomically (temp file + rename) after the live run. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit `2`.
-- **Binary/download responses:** `@download` responses and any non-UTF-8/binary response store exact raw bytes base64-encoded in `body_base64` with `body: ""`. Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid. Replay decodes `body_base64` when present and asserts/captures against a lossy UTF-8 view.
+- **Recording:** fixtures are written after the live run via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing mode), sync, and rename. Responses over the 4 MiB in-memory cap fail that request and produce no fixture. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit `2`.
+- **Binary/download responses:** `@download` responses and any non-UTF-8/binary response store exact raw bytes base64-encoded in `body_base64` with `body: ""` (responses over the 4 MiB in-memory cap fail that request). Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid. Replay decodes `body_base64` when present and asserts/captures against a lossy UTF-8 view.
 - **Replay behavior:** resolves variables/secrets, evaluates assertions, captures, cookie handling, response credential scanning, and known-value redaction against saved status/headers/body. It sends no HTTP, skips OAuth token acquisition, and never reads body or form files (saved fixtures still replay after files are deleted; resolved form field secrets remain known and redacted). For `@download`, replay reports `download: {path, bytes}` from the saved raw bytes but never writes a file.
 - **Errors:** missing or malformed fixtures (including invalid `body_base64`) are per-request failures naming the fixture path (exit `1`); other requests still run unless `--fail-fast`. Conflicting flags (`--record` + `--replay`, or `--replay` + `--dry-run`) are config errors (exit `2`).
 
