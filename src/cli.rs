@@ -104,6 +104,15 @@ pub enum Command {
         /// Print matching requests as a JSON array
         #[arg(long)]
         json: bool,
+        /// Print masked structured request metadata (requires --json)
+        #[arg(long, requires = "json")]
+        detailed: bool,
+    },
+    /// Print the supported .http directive and suzi.toml setting schema
+    Schema {
+        /// Print the schema as a single JSON document
+        #[arg(long)]
+        json: bool,
     },
     /// Manage locally stored secrets
     Secret {
@@ -274,7 +283,9 @@ pub fn execute(cli: Cli) -> i32 {
             tag,
             request,
             json,
-        } => list_command(&path, &tag, &request, json),
+            detailed,
+        } => list_command(&path, &tag, &request, json, detailed),
+        Command::Schema { json } => schema_command(json),
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
@@ -392,7 +403,28 @@ fn run_command(
     }
 }
 
-fn list_command(path: &str, tags: &[String], requests: &[String], json: bool) -> i32 {
+fn list_command(
+    path: &str,
+    tags: &[String],
+    requests: &[String],
+    json: bool,
+    detailed: bool,
+) -> i32 {
+    if detailed {
+        return match run::list_detailed_path(std::path::Path::new(path), tags, requests) {
+            Ok(value) => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string())
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                2
+            }
+        };
+    }
     match run::list_path(std::path::Path::new(path), tags, requests) {
         Ok(entries) => {
             if json {
@@ -407,6 +439,15 @@ fn list_command(path: &str, tags: &[String], requests: &[String], json: bool) ->
             2
         }
     }
+}
+
+fn schema_command(json: bool) -> i32 {
+    if json {
+        println!("{}", crate::schema::schema_json());
+    } else {
+        print!("{}", crate::schema::render_schema_human());
+    }
+    0
 }
 
 fn secret_backend(root: &std::path::Path) -> Result<crate::config::SecretBackend, i32> {
@@ -844,8 +885,8 @@ mod tests {
         let cli = Cli::try_parse_from(["suzi", "list"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::List { path, tag, request, json }
-                if path == "." && tag.is_empty() && request.is_empty() && !json
+            Command::List { path, tag, request, json, detailed }
+                if path == "." && tag.is_empty() && request.is_empty() && !json && !detailed
         ));
         let cli = Cli::try_parse_from([
             "suzi",
@@ -862,16 +903,35 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::List { path, tag, request, json }
+            Command::List { path, tag, request, json, detailed }
                 if path == "dir"
                     && tag == vec!["smoke", "auth"]
                     && request == vec!["login"]
                     && json
+                    && !detailed
         ));
+        let cli = Cli::try_parse_from(["suzi", "list", "dir", "--detailed", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::List {
+                detailed: true,
+                json: true,
+                ..
+            }
+        ));
+        let err = Cli::try_parse_from(["suzi", "list", "--detailed"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let help = Cli::try_parse_from(["suzi", "list", "--help"]).unwrap_err();
         assert_eq!(help.exit_code(), 0);
         assert!(help.to_string().contains("--tag <TAG>"));
         assert!(help.to_string().contains("--request <NAME>"));
+        assert!(help.to_string().contains("--json"));
+        assert!(help.to_string().contains("--detailed"));
+        let cli = Cli::try_parse_from(["suzi", "schema", "--json"]).unwrap();
+        assert!(matches!(cli.command, Command::Schema { json: true }));
+        let cli = Cli::try_parse_from(["suzi", "schema"]).unwrap();
+        assert!(matches!(cli.command, Command::Schema { json: false }));
+        let help = Cli::try_parse_from(["suzi", "schema", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--json"));
         let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();
         assert!(matches!(

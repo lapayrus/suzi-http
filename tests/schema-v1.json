@@ -1,0 +1,192 @@
+{
+  "config": {
+    "file": "suzi.toml",
+    "tables": [
+      {
+        "name": "defaults",
+        "settings": [
+          {
+            "default": 30,
+            "description": "Default HTTP timeout in seconds.",
+            "name": "timeout_secs",
+            "type": "integer (> 0)"
+          },
+          {
+            "default": 4096,
+            "description": "Maximum response body bytes in JSON and verbose human output; full disables truncation.",
+            "name": "body_limit",
+            "type": "non-negative integer | \"full\""
+          },
+          {
+            "default": null,
+            "description": "Session name for persisted cookies and OAuth tokens.",
+            "name": "session",
+            "type": "string matching [A-Za-z0-9_.-]+"
+          },
+          {
+            "default": null,
+            "description": "Dotenv-style file providing plain variables and SUZI_SECRET_* values.",
+            "name": "env_file",
+            "type": "path"
+          },
+          {
+            "default": null,
+            "description": "PEM CA certificate bundle trusted for HTTPS requests.",
+            "name": "cacert",
+            "type": "path"
+          },
+          {
+            "default": null,
+            "description": "PEM client certificate chain for mutual TLS (requires client_key).",
+            "name": "client_cert",
+            "type": "path"
+          },
+          {
+            "default": null,
+            "description": "PEM client private key for mutual TLS (requires client_cert).",
+            "name": "client_key",
+            "type": "path"
+          }
+        ]
+      },
+      {
+        "name": "secrets",
+        "settings": [
+          {
+            "default": "file",
+            "description": "Secret storage backend: local .suzi/secrets.local.toml or the project-scoped OS keyring.",
+            "name": "backend",
+            "type": "\"file\" | \"keyring\""
+          }
+        ]
+      },
+      {
+        "name": "environments.<name>",
+        "settings": [
+          {
+            "default": null,
+            "description": "Env file for the selected environment.",
+            "name": "env_file",
+            "type": "path"
+          },
+          {
+            "default": null,
+            "description": "Plain variable; keys match [A-Za-z_][A-Za-z0-9_]* and values must be strings.",
+            "name": "<VAR>",
+            "type": "string"
+          }
+        ]
+      }
+    ]
+  },
+  "http": {
+    "directives": [
+      {
+        "description": "Request display name; defaults to <file-stem>#<1-based-index>.",
+        "name": "name",
+        "repeatable": false,
+        "syntax": "# @name <name>"
+      },
+      {
+        "description": "Tag matching [A-Za-z0-9_.-]+; repeated tags are deduplicated and used by --tag selection.",
+        "name": "tag",
+        "repeatable": true,
+        "syntax": "# @tag <name>"
+      },
+      {
+        "description": "Assertion evaluated in order against the response; a jsonpath matches or body matches value is a regular expression, and a jsonpath/header literal is compared after scalar rendering.",
+        "name": "assert",
+        "repeatable": true,
+        "syntax": "# @assert status (==|!=) <int> | jsonpath <expr> (==|!=|contains|matches) <literal> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>"
+      },
+      {
+        "description": "Capture a response value into a run-scoped variable for later requests.",
+        "name": "capture",
+        "repeatable": true,
+        "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern>"
+      },
+      {
+        "description": "Positive integer timeout in seconds overriding --timeout/config for this request and its @oauth token acquisition.",
+        "name": "timeout",
+        "repeatable": false,
+        "syntax": "# @timeout <secs>"
+      },
+      {
+        "description": "Integer 0..=100 overriding the default redirect limit of 10; 0 returns the redirect response itself.",
+        "name": "redirects",
+        "repeatable": false,
+        "syntax": "# @redirects <N>"
+      },
+      {
+        "description": "Total attempts 2..=10 (default delay 250ms, factor 1); retries transport errors and statuses 429, 500, 502, 503, 504.",
+        "name": "retry",
+        "repeatable": false,
+        "syntax": "# @retry <attempts> [delay=<N>ms|<N>s] [backoff=<1..10>]"
+      },
+      {
+        "description": "Acquire a bearer token before the request via the selected OAuth grant; values support {{name}} and {{secret:NAME}}.",
+        "name": "oauth",
+        "repeatable": false,
+        "syntax": "# @oauth browser <token-url> authorize_url=<url> client_id=<value> [client_secret=<value>] [scope=<scope>] | client_credentials <token-url> client_id=<value> client_secret=<value> [scope=<scope>] | refresh_token <token-url> client_id=<value> [client_secret=<value>] refresh_token=<value> [scope=<scope>] | authorization_code <token-url> client_id=<value> [client_secret=<value>] code=<value> redirect_uri=<value> [code_verifier=<value>] [scope=<scope>]"
+      },
+      {
+        "description": "Send the resolved body as a GraphQL JSON query; supports @graphql-variables and @graphql-operation.",
+        "name": "graphql",
+        "repeatable": false,
+        "syntax": "# @graphql"
+      },
+      {
+        "description": "JSON object of GraphQL variables; requires @graphql and supports templates.",
+        "name": "graphql-variables",
+        "repeatable": false,
+        "syntax": "# @graphql-variables <json>"
+      },
+      {
+        "description": "GraphQL operationName; requires @graphql and supports templates.",
+        "name": "graphql-operation",
+        "repeatable": false,
+        "syntax": "# @graphql-operation <name>"
+      },
+      {
+        "description": "Send the exact raw bytes of a file relative to the .http file directory; cannot combine with a literal body or form directives.",
+        "name": "body-file",
+        "repeatable": false,
+        "syntax": "# @body-file <path>"
+      },
+      {
+        "description": "Multipart text field; order is preserved across @form-field and @form-file, and values support templates.",
+        "name": "form-field",
+        "repeatable": true,
+        "syntax": "# @form-field <name>=<value>"
+      },
+      {
+        "description": "Multipart file field; path follows @body-file relative/confined rules and sends raw bytes.",
+        "name": "form-file",
+        "repeatable": true,
+        "syntax": "# @form-file <name>=<path>"
+      },
+      {
+        "description": "Stream raw response bytes to a literal destination path; relative to the working directory or absolute.",
+        "name": "download",
+        "repeatable": false,
+        "syntax": "# @download <path>"
+      }
+    ],
+    "file": "*.http",
+    "file_variables": {
+      "description": "File-scoped plain variables; duplicate names last wins; values are literal and are not template-expanded.",
+      "location": "before the first request and any ### separator",
+      "name_pattern": "[A-Za-z_][A-Za-z0-9_]*",
+      "syntax": "@name = value"
+    },
+    "request_line": {
+      "description": "Uppercase RFC token method followed by the request URL.",
+      "syntax": "METHOD URL"
+    },
+    "request_separator": {
+      "description": "Starts a new request; an optional name applies unless # @name is present (which wins).",
+      "syntax": "### [name]"
+    }
+  },
+  "schema_version": 1
+}

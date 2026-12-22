@@ -58,7 +58,7 @@
 <h1 id="configuration">Configuration</h1>
 <p><code>suzi</code> discovers project settings in <code>suzi.toml</code> in the working directory. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of <code>.http</code> files so they can differ per machine and never enter git.</p>
 <h2 id="suzitoml">suzi.toml</h2>
-<p><code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default. <code>--config &lt;path&gt;</code> overrides it and <code>--env &lt;name&gt;</code> selects a <code>[environments.&lt;name&gt;]</code> table. The config also applies to <code>--dry-run</code>, <code>--replay</code>, <code>--record</code>, JSON/human/JUnit output, MCP <code>run_requests</code>, and UI runs.</p>
+<p><code>suzi schema --json</code> prints the deterministic schema for <code>suzi.toml</code> tables/settings and <code>.http</code> directives; this page and the <a href="reference.html#configuration">reference</a> describe the same rules in prose. <code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default. <code>--config &lt;path&gt;</code> overrides it and <code>--env &lt;name&gt;</code> selects a <code>[environments.&lt;name&gt;]</code> table. The config also applies to <code>--dry-run</code>, <code>--replay</code>, <code>--record</code>, JSON/human/JUnit output, MCP <code>run_requests</code>, and UI runs.</p>
 <p>A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown <code>--env</code> is a config error (exit <code>2</code>) before any request or network call.</p>
 <pre><code class="language-toml">[defaults]
 timeout_secs = 30
@@ -173,7 +173,7 @@ suzi secret rm api_token        # idempotent; prints only the name
 <li>Keyring failures are config errors (exit <code>2</code>) with redacted messages; secret values never print, including on <code>secret set</code> failure.</li>
 </ul>
 <h3 id="what-gets-redacted">What gets redacted</h3>
-<p>Known values are replaced with <code>***</code> in every string suzi renders: URLs, request headers/body, response headers/body, <code>--dry-run</code> output, JSON output, JUnit XML, error messages, MCP results, and UI results. Known values include:</p>
+<p>Known values are replaced with <code>***</code> in every string suzi renders: URLs, request headers/body, response headers/body, <code>--dry-run</code> output, JSON output, JUnit XML, error messages, MCP results, and UI results. <code>suzi list --detailed --json</code> and MCP <code>describe_requests</code> never resolve variables or secrets; secret placeholders and OAuth sensitive fields are masked as <code>***</code> in their metadata. Known values include:</p>
 <ul>
 <li>Resolved secret values (including env-file <code>SUZI_SECRET_&lt;NAME&gt;</code> values) and captured values.</li>
 <li>Cookie values received via <code>Set-Cookie</code>, loaded from a session, or sent in explicit <code>Cookie</code> request headers.</li>

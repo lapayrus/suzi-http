@@ -8,6 +8,7 @@ pub mod output;
 pub mod parser;
 pub mod redact;
 pub mod run;
+pub mod schema;
 pub mod secrets;
 pub mod session;
 pub mod skill;

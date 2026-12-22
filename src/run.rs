@@ -15,7 +15,7 @@ use base64::{
 };
 use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::output::BodyLimit;
@@ -262,33 +262,343 @@ fn selection_description(
     parts.join(", ")
 }
 
+fn visit_selected(
+    path: &Path,
+    tags: &[String],
+    request_names: &[String],
+    mut visit: impl FnMut(&str, usize, &BTreeMap<String, String>, &Request),
+) -> Result<(), RunFailure> {
+    let paths = collect_http_files(path)?;
+    for path in paths {
+        let display = normalize_display_path(&path);
+        let content = fs::read_to_string(&path)
+            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
+        let file = crate::parser::parse_str(&display, &content)?;
+        for (offset, request) in file.requests.iter().enumerate() {
+            if selection_matches(request, tags, request_names) {
+                visit(&display, offset + 1, &file.file_vars, request);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// List matching requests without resolving variables or sending HTTP.
 pub fn list_path(
     path: &Path,
     tags: &[String],
     request_names: &[String],
 ) -> Result<Vec<ListedRequest>, RunFailure> {
-    let paths = collect_http_files(path)?;
     let mut out = Vec::new();
-    for path in paths {
-        let display = normalize_display_path(&path);
-        let content = fs::read_to_string(&path)
-            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
-        let file = crate::parser::parse_str(&display, &content)?;
-        for request in file.requests {
-            if !selection_matches(&request, tags, request_names) {
-                continue;
+    visit_selected(path, tags, request_names, |display, _, _, request| {
+        out.push(ListedRequest {
+            file: display.to_string(),
+            name: request.name.clone(),
+            method: request.method.clone(),
+            url: crate::vars::mask_secret_refs(&request.url_template),
+            tags: request.tags.clone(),
+        });
+    })?;
+    Ok(out)
+}
+
+/// List matching requests with masked structured metadata; never resolves or prints secret values.
+pub fn list_detailed_path(
+    path: &Path,
+    tags: &[String],
+    request_names: &[String],
+) -> Result<Value, RunFailure> {
+    let mut out = Vec::new();
+    visit_selected(
+        path,
+        tags,
+        request_names,
+        |display, index, file_vars, request| {
+            out.push(request_detail(display, index, file_vars, request));
+        },
+    )?;
+    Ok(Value::Array(out))
+}
+
+fn masked(input: &str) -> String {
+    crate::vars::mask_secret_refs(input)
+}
+
+fn sensitive_optional(value: &Option<String>) -> Value {
+    if value.is_some() {
+        Value::String("***".to_string())
+    } else {
+        Value::Null
+    }
+}
+
+fn oauth_detail(oauth: &OAuthDirective) -> Value {
+    match &oauth.grant {
+        OAuthGrant::ClientCredentials {
+            client_id, scope, ..
+        } => json!({
+            "flow": "client_credentials",
+            "token_url": masked(&oauth.token_url),
+            "client_id": masked(client_id),
+            "client_secret": "***",
+            "scope": scope.as_deref().map(masked),
+        }),
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            scope,
+            ..
+        } => json!({
+            "flow": "refresh_token",
+            "token_url": masked(&oauth.token_url),
+            "client_id": masked(client_id),
+            "client_secret": sensitive_optional(client_secret),
+            "refresh_token": "***",
+            "scope": scope.as_deref().map(masked),
+        }),
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            redirect_uri,
+            code_verifier,
+            scope,
+            ..
+        } => json!({
+            "flow": "authorization_code",
+            "token_url": masked(&oauth.token_url),
+            "client_id": masked(client_id),
+            "client_secret": sensitive_optional(client_secret),
+            "code": "***",
+            "redirect_uri": masked(redirect_uri),
+            "code_verifier": sensitive_optional(code_verifier),
+            "scope": scope.as_deref().map(masked),
+        }),
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => json!({
+            "flow": "browser",
+            "token_url": masked(&oauth.token_url),
+            "authorize_url": masked(authorize_url),
+            "client_id": masked(client_id),
+            "client_secret": sensitive_optional(client_secret),
+            "scope": scope.as_deref().map(masked),
+        }),
+    }
+}
+
+fn capture_detail(capture: &Capture) -> Value {
+    let (kind, expr) = match &capture.source {
+        CaptureSource::Status => ("status", None),
+        CaptureSource::BodyRegex(regex) => ("body_regex", Some(masked(regex.pattern()))),
+        CaptureSource::Jsonpath(expr) => ("jsonpath", Some(masked(expr))),
+        CaptureSource::Header(name) => ("header", Some(masked(name))),
+    };
+    json!({"name": capture.name, "kind": kind, "expr": expr})
+}
+
+/// Build the masked metadata document for one request; `index` is 1-based within `file`.
+pub fn request_detail(
+    file: &str,
+    index: usize,
+    file_vars: &BTreeMap<String, String>,
+    request: &Request,
+) -> Value {
+    let directives = &request.directives;
+    let mut required = BTreeSet::new();
+    let mut scan = |input: &str| {
+        for (name, secret) in crate::vars::template_refs(input) {
+            required.insert((name, secret));
+        }
+    };
+    scan(&request.url_template);
+    for (_, value) in &request.headers {
+        scan(value);
+    }
+    if let Some(body) = &request.body {
+        scan(body);
+    }
+    if let Some(oauth) = &directives.oauth {
+        scan(&oauth.token_url);
+        match &oauth.grant {
+            OAuthGrant::ClientCredentials {
+                client_id,
+                client_secret,
+                scope,
+            } => {
+                scan(client_id);
+                scan(client_secret);
+                if let Some(scope) = scope {
+                    scan(scope);
+                }
             }
-            out.push(ListedRequest {
-                file: display.clone(),
-                name: request.name,
-                method: request.method,
-                url: crate::vars::mask_secret_refs(&request.url_template),
-                tags: request.tags,
-            });
+            OAuthGrant::RefreshToken {
+                client_id,
+                client_secret,
+                refresh_token,
+                scope,
+            } => {
+                scan(client_id);
+                scan(refresh_token);
+                if let Some(value) = client_secret {
+                    scan(value);
+                }
+                if let Some(scope) = scope {
+                    scan(scope);
+                }
+            }
+            OAuthGrant::AuthorizationCode {
+                client_id,
+                client_secret,
+                code,
+                redirect_uri,
+                code_verifier,
+                scope,
+            } => {
+                scan(client_id);
+                scan(code);
+                scan(redirect_uri);
+                if let Some(value) = client_secret {
+                    scan(value);
+                }
+                if let Some(value) = code_verifier {
+                    scan(value);
+                }
+                if let Some(scope) = scope {
+                    scan(scope);
+                }
+            }
+            OAuthGrant::Browser {
+                authorize_url,
+                client_id,
+                client_secret,
+                scope,
+            } => {
+                scan(authorize_url);
+                scan(client_id);
+                if let Some(value) = client_secret {
+                    scan(value);
+                }
+                if let Some(scope) = scope {
+                    scan(scope);
+                }
+            }
         }
     }
-    Ok(out)
+    if let Some(variables) = &directives.graphql_variables {
+        scan(variables);
+    }
+    if let Some(operation) = &directives.graphql_operation {
+        scan(operation);
+    }
+    for part in &directives.form {
+        if let FormPart::Field { value, .. } = part {
+            scan(value);
+        }
+    }
+
+    let mut provided = BTreeSet::new();
+    for name in file_vars.keys() {
+        provided.insert((name.clone(), "file"));
+    }
+    for capture in &directives.captures {
+        provided.insert((capture.name.clone(), "capture"));
+    }
+
+    let headers: Vec<Value> = request
+        .headers
+        .iter()
+        .map(|(name, value)| json!({"name": masked(name), "value": masked(value)}))
+        .collect();
+    let assertions: Vec<Value> = directives
+        .assertions
+        .iter()
+        .map(|assertion| json!({"expr": masked(&assertion.expr)}))
+        .collect();
+    let captures: Vec<Value> = directives.captures.iter().map(capture_detail).collect();
+    let form: Vec<Value> = directives
+        .form
+        .iter()
+        .map(|part| match part {
+            FormPart::Field { name, value } => {
+                json!({"kind": "field", "name": name, "value": masked(value)})
+            }
+            FormPart::File { name, path } => {
+                json!({"kind": "file", "name": name, "path": masked(path)})
+            }
+        })
+        .collect();
+
+    let content_type_json = request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type") && value.to_ascii_lowercase().contains("json")
+    });
+    let body_type = if directives.body_file.is_some() {
+        "body_file"
+    } else if !directives.form.is_empty() {
+        "form"
+    } else if directives.graphql {
+        "graphql"
+    } else if let Some(body) = &request.body {
+        if content_type_json || serde_json::from_str::<Value>(body).is_ok() {
+            "json"
+        } else {
+            "text"
+        }
+    } else {
+        "none"
+    };
+
+    let has_auth = request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let mutating = !request.method.eq_ignore_ascii_case("GET")
+        || directives.download.is_some()
+        || (directives.oauth.is_some() && !has_auth);
+
+    json!({
+        "file": file,
+        "index": index,
+        "name": request.name,
+        "method": request.method,
+        "url": masked(&request.url_template),
+        "tags": request.tags,
+        "headers": headers,
+        "body_type": body_type,
+        "body_template": request.body.as_deref().map(masked),
+        "required_variables": required
+            .into_iter()
+            .map(|(name, secret)| json!({"name": name, "secret": secret}))
+            .collect::<Vec<_>>(),
+        "provided_variables": provided
+            .into_iter()
+            .map(|(name, source)| json!({"name": name, "source": source}))
+            .collect::<Vec<_>>(),
+        "assertions": assertions,
+        "captures": captures,
+        "oauth": directives.oauth.as_ref().map(oauth_detail),
+        "graphql": if directives.graphql {
+            json!({
+                "variables": directives.graphql_variables.as_deref().map(masked),
+                "operation": directives.graphql_operation.as_deref().map(masked),
+            })
+        } else {
+            Value::Null
+        },
+        "form": form,
+        "download": directives.download.as_deref().map(masked),
+        "body_file": directives.body_file.as_deref().map(masked),
+        "timeout": directives.timeout,
+        "redirects": directives.redirects,
+        "retry": directives.retry.as_ref().map(|retry| json!({
+            "attempts": retry.attempts,
+            "delay_ms": retry.delay_ms,
+            "backoff": retry.backoff,
+        })),
+        "mutating": mutating,
+    })
 }
 
 pub fn normalize_display_path(path: &Path) -> String {

@@ -1,6 +1,6 @@
 # `.http` files
 
-`suzi` executes plain-text `.http` request files committed next to your code. Requests are authored and reviewed like any other source file: one file can contain file variables, multiple requests separated by `###`, request-level directives, headers, and bodies.
+`suzi` executes plain-text `.http` request files committed next to your code. Requests are authored and reviewed like any other source file: one file can contain file variables, multiple requests separated by `###`, request-level directives, headers, and bodies. Run `suzi schema --json` for the machine-readable directive schema, and `suzi list --detailed --json` (or MCP `describe_requests`) for masked structured metadata about each request without resolving variables or sending HTTP.
 
 ## A complete example
 
@@ -42,7 +42,7 @@ X-CSRF-Token: {{csrf}}
 
 ## Request directives
 
-Directives go before a request line:
+Directives go before a request line. The directive list and allowed syntax are also available as a deterministic JSON schema with `suzi schema --json`:
 
 | Directive | Purpose |
 | --- | --- |

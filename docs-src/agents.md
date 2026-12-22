@@ -3,7 +3,7 @@
 `suzi` gives coding agents two ways to work with your `.http` files:
 
 - **The embedded skill** teaches an agent the `.http` syntax, directives, and workflow. It is procedural knowledge, not an executable.
-- **The stdio MCP server** (`suzi mcp`) exposes `list_requests` and `run_requests` as tools the agent can call directly.
+- **The stdio MCP server** (`suzi mcp`) exposes `list_requests`, `describe_requests`, and `run_requests` as tools the agent can call directly.
 
 Both paths use the same parser, runner, output, and redaction code as the CLI. An agent sees redacted results with known secret values replaced by `***`, not the values themselves.
 
@@ -107,14 +107,15 @@ suzi skill --check --harness codex  # check Codex's .agents/skills/suzi/SKILL.md
 
 ## MCP server
 
-`suzi mcp` runs a stdio Model Context Protocol server from the working directory. It exposes two tools:
+`suzi mcp` runs a stdio Model Context Protocol server from the working directory. It exposes three tools:
 
 | Tool | Behavior | Annotations |
 | --- | --- | --- |
 | `list_requests(pattern?, tags?, request?)` | Lists matching requests as `[{file,name,method,url,tags}]`. Default `pattern` is `**/*.http`. Matched files must resolve inside the server's working-directory root; `../`, outside absolute paths, and symlinks to outside files are excluded. `tags` matches any listed tag (OR); `request` matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report `tags: []`. `{{secret:NAME}}` placeholders become `***`; other placeholders stay literal. | Read-only, non-destructive, idempotent, closed-world |
+| `describe_requests(pattern?, tags?, request?)` | Returns the same masked structured metadata objects as `suzi list --detailed --json` for matching requests: `file`, 1-based `index`, `name`, `method`, redacted `url`, `tags`, `headers`, `body_type`, `body_template`, `required_variables`, `provided_variables`, `assertions`, `captures`, masked `oauth`/`graphql`/`form`/`download`/`body_file`, `timeout`, `redirects`, `retry`, and `mutating`. Uses the same pattern, filters, root confinement, and cancellation behavior as `list_requests`; never resolves or exposes secret values. | Read-only, non-destructive, idempotent, closed-world |
 | `run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?, env_file?, session?, timeout?, body_limit?, cacert?, client_cert?, client_key?, record?, replay?, no_browser?, oauth_login_timeout?, allow_mutating?)` | Runs matching requests through the normal pipeline and returns the same JSON document as `suzi run --json`. Extra fields mirror the corresponding `suzi run` flags; all caller-supplied and config-derived file paths, plus `@download` destinations, must stay inside the server root, and matched `.http` files are confined there too. `dry_run=true` resolves variables and prints requests without sending HTTP or mutating anything. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token are rejected unless `allow_mutating=true`; browser OAuth is rejected by default (`no_browser=true`) instead of opening a browser or waiting for a callback, unless `no_browser=false` and `allow_mutating=true`. Cancellation is checked between requests; concurrent tool calls can run in parallel. | Mutating/destructive, open-world — prefer `dry_run=true` when unsure |
 
-Missing or malformed config, an unknown `env`, invalid argument types, or a selection matching no requests return a tool error without running requests. `list_requests` and `run_requests` return their JSON payload as text content and carry the same value in `structuredContent`. Both tools reject paths outside the server root and ignore non-`.http` files. In `run_requests`, `config`, `env_file`, `cacert`, `client_cert`/`client_key`, and `record`/`replay` paths (including paths supplied by a config file or an implicit `suzi.toml`) are confined to the server root, and `@download` destinations are confined there too and must name a file location (the root directory itself is rejected). `run_requests` validates `body_limit`, TLS cert/key pairs, `timeout`, and `oauth_login_timeout` before running. Cancellation stops a run before its next request (an in-flight HTTP call still finishes), and MCP server shutdown is bounded to 5 seconds total.
+Missing or malformed config, an unknown `env`, invalid argument types, or a selection matching no requests return a tool error without running requests. `list_requests`, `describe_requests`, and `run_requests` return their JSON payload as text content and carry the same value in `structuredContent`. All three tools reject paths outside the server root and ignore non-`.http` files. In `run_requests`, `config`, `env_file`, `cacert`, `client_cert`/`client_key`, and `record`/`replay` paths (including paths supplied by a config file or an implicit `suzi.toml`) are confined to the server root, and `@download` destinations are confined there too and must name a file location (the root directory itself is rejected). `run_requests` validates `body_limit`, TLS cert/key pairs, `timeout`, and `oauth_login_timeout` before running. Cancellation stops a run before its next request (an in-flight HTTP call still finishes), and MCP server shutdown is bounded to 5 seconds total.
 
 ### Examples
 
@@ -126,15 +127,19 @@ Missing or malformed config, an unknown `env`, invalid argument types, or a sele
 {"name": "run_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"], "env": "dev", "dry_run": true}}
 ```
 
+```json
+{"name": "describe_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"]}}
+```
+
 ### Protocol compatibility
 
-Peers negotiating an MCP protocol version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because the SDK strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using `2026-07-28` or newer receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both legacy and newer peers.
+Peers negotiating an MCP protocol version before `2026-07-28` do not receive `structuredContent` for `list_requests` or `describe_requests`, because the SDK strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the array. Peers using `2026-07-28` or newer receive the arrays in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both legacy and newer peers.
 
 ## Security model for agents
 
 - **Same core, same redaction.** The MCP server and installed skill direct agents to run suzi, not to reimplement HTTP calls. Known secret values are redacted from list results, run results, JSON, human output, JUnit, and errors; response credential scanning adds discovered credentials to the known set before rendering.
 - **Never expose raw artifacts.** `--record` fixtures, `# @download` files, and `.suzi/sessions/` directories hold raw data. Keep them out of prompts, PRs, agent context, and git. The embedded skill instructs agents not to print or commit them.
-- **Treat remote runs as mutating.** `run_requests` and `suzi run` can change state on the target server. Prefer `dry_run=true` or `list_requests` while authoring; run live requests only when intended.
+- **Treat remote runs as mutating.** `run_requests` and `suzi run` can change state on the target server. Prefer `dry_run=true`, `list_requests`, or `describe_requests` while authoring; run live requests only when intended.
 - **Local surfaces use loopback guards.** `suzi ui` is loopback-only and prints a per-start access token in its startup URL; `/` and the API require that token (as `X-Suzi-Token` header or `token` query parameter) in addition to Host/Origin checks. Do not expose it through proxies or port forwarding, or share the startup URL/token. `suzi mcp` speaks stdio and has the same network reach as the process that launches it; file paths passed to its tools and `@download` destinations are confined to the server working-directory root, so keep untrusted `.http` files and config content in a dedicated workspace.
 
 Next: [Local UI](ui.html) or the complete [MCP and skill reference](reference.html).

@@ -11,7 +11,8 @@ suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]...
 
-suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]
+suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
+suzi schema [--json]
 
 suzi secret set NAME
 suzi secret list
@@ -157,10 +158,21 @@ Human output is one line per request:
 
 `--json` prints an array of `{file, name, method, url, tags}`. `{{secret:NAME}}` in URLs prints as `***`; plain placeholders stay literal; untagged requests have `tags: []`.
 
+`--detailed` requires `--json` and prints one masked metadata object per request: `file`, 1-based `index` (matching `suzi run` targeting and the UI API), `name`, `method`, redacted `url`, `tags`, `headers` (`[{name, value}]`), `body_type` (`none`, `json`, `text`, `graphql`, `form`, or `body_file`), `body_template`, `required_variables` (`[{name, secret}]` from URL, headers, body, OAuth, GraphQL, and form templates), `provided_variables` (`[{name, source}]` from file variables and declared captures), `assertions` (`[{expr}]`), `captures` (`[{name, kind, expr}]` where `kind` is `status`, `jsonpath`, `header`, or `body_regex`), masked `oauth` (flow, token URL, client ID, client secret, scope, and flow-specific fields), `graphql` (`variables`/`operation` or `null`), `form` (`[{kind, name, value|path}]`), `download`, `body_file`, `timeout`, `redirects`, `retry` (`{attempts, delay_ms, backoff}`), and `mutating`. `mutating` is `true` for non-GET requests, `@download`, or `@oauth` without an explicit `Authorization` header. Secret placeholders become `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No secret is resolved. Plain `list --json` output is unchanged.
+
+```bash
+suzi list api.http --detailed --json
+```
+
 ```bash
 suzi list api.http
 suzi list . --tag smoke --json
+suzi list . --detailed --json | jq '.[0]'
 ```
+
+## suzi schema
+
+`suzi schema [--json]` prints the supported `.http` directives and `suzi.toml` settings. `--json` emits one deterministic JSON document (`schema_version: 1`) with `http` directive entries (`name`, `syntax`, `repeatable`, `description`) and `config.tables`/settings (`name`, `type`, `default`, `description`). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without `--json`, the same schema prints as human-readable text.
 
 ## suzi secret and session
 
@@ -206,7 +218,7 @@ suzi install --harness cursor --skill
 
 ## suzi mcp
 
-`suzi mcp` runs a stdio MCP server exposing `list_requests` and `run_requests`. Both return the same JSON payload as text content and, where the protocol allows, `structuredContent`. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, and `run_requests`. Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
 
 ## suzi ui
 

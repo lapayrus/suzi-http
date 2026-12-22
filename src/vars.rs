@@ -27,6 +27,37 @@ pub fn mask_secret_refs(input: &str) -> String {
         .into_owned()
 }
 
+/// Collect `(name, is_secret)` references from `{{...}}` placeholders in `input`.
+/// Built-in `$` variables and empty names are skipped; a plain variable with a `??` fallback
+/// reports the variable name.
+pub fn template_refs(input: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for m in TEMPLATE_RE.find_iter(input) {
+        let full = m.as_str();
+        let inner = full[2..full.len() - 2].trim();
+        if let Some(rest) = inner.strip_prefix("secret:") {
+            if inner.contains("??") {
+                continue;
+            }
+            let name = rest.trim();
+            if !name.is_empty() {
+                out.push((name.to_string(), true));
+            }
+        } else if inner.is_empty() || inner.starts_with('$') {
+            continue;
+        } else {
+            let name = inner
+                .split_once("??")
+                .map(|(name, _)| name.trim())
+                .unwrap_or(inner);
+            if !name.is_empty() {
+                out.push((name.to_string(), false));
+            }
+        }
+    }
+    out
+}
+
 /// Parse a dotenv-style file into a key/value map. Errors are formatted as `path:line: message`.
 /// Supports blank lines, full-line `#` comments, optional leading `export `, single-quoted literal
 /// values, double-quoted values with `\n`, `\r`, `\t`, `\"`, `\\` escapes, and trimmed unquoted

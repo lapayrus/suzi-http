@@ -4,7 +4,7 @@
 
 ## suzi.toml
 
-`suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` overrides it and `--env <name>` selects a `[environments.<name>]` table. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
+`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#configuration) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` overrides it and `--env <name>` selects a `[environments.<name>]` table. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
 
 A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit `2`) before any request or network call.
 
@@ -128,7 +128,7 @@ Set `[secrets] backend = "keyring"` in `suzi.toml`. `secret set`, `secret list`,
 
 ### What gets redacted
 
-Known values are replaced with `***` in every string suzi renders: URLs, request headers/body, response headers/body, `--dry-run` output, JSON output, JUnit XML, error messages, MCP results, and UI results. Known values include:
+Known values are replaced with `***` in every string suzi renders: URLs, request headers/body, response headers/body, `--dry-run` output, JSON output, JUnit XML, error messages, MCP results, and UI results. `suzi list --detailed --json` and MCP `describe_requests` never resolve variables or secrets; secret placeholders and OAuth sensitive fields are masked as `***` in their metadata. Known values include:
 
 - Resolved secret values (including env-file `SUZI_SECRET_<NAME>` values) and captured values.
 - Cookie values received via `Set-Cookie`, loaded from a session, or sent in explicit `Cookie` request headers.
