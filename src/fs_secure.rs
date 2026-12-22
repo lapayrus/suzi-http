@@ -117,7 +117,7 @@ impl Dir {
                 self.0.as_raw_fd(),
                 c.as_ptr(),
                 flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                mode as libc::mode_t,
+                mode as libc::c_uint,
             )
         };
         if fd < 0 {
