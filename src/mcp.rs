@@ -69,6 +69,9 @@ struct RunRequestsArgs {
     /// Only run requests whose name equals one listed name; empty or omitted means no name filter
     #[serde(default)]
     request: Option<Vec<String>>,
+    /// Include earlier same-file capture dependencies of selected requests transitively (default false)
+    #[serde(default)]
+    with_deps: Option<bool>,
     /// Named environment from `suzi.toml`
     #[serde(default)]
     env: Option<String>,
@@ -169,7 +172,7 @@ impl SuziServer {
 
     #[tool(
         name = "describe_requests",
-        description = "Describe requests from .http files matching a glob pattern with masked structured metadata: method, redacted URL, headers, body type/template, tags, assertions, captures, required/provided variables, OAuth/GraphQL/form/download directives, mutating flag, 1-based request index, and file. Secret placeholders are shown as *** and other placeholders stay literal; raw secret values are never resolved or exposed.",
+        description = "Describe requests from .http files matching a glob pattern with masked structured metadata: method, redacted URL, headers, body type/template, tags, assertions, captures, required/provided variables, static requires/provides dependency lists, OAuth/GraphQL/form/download directives, mutating flag, 1-based request index, and file. Secret placeholders are shown as *** and other placeholders stay literal; raw secret values are never resolved or exposed.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -199,7 +202,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -379,6 +382,7 @@ fn run_requests_impl_with_cancel(
     options.fail_fast = args.fail_fast.unwrap_or(false);
     options.tags = args.tags.clone().unwrap_or_default();
     options.request_names = args.request.clone().unwrap_or_default();
+    options.with_deps = args.with_deps.unwrap_or(false);
     options.env = args.env.clone();
     options.config = args.config.as_ref().map(PathBuf::from);
     options.env_file_override = args.env_file.as_ref().map(PathBuf::from);

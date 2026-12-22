@@ -80,6 +80,9 @@ pub enum Command {
         /// Only run requests matching any of these names (repeatable)
         #[arg(long, value_name = "NAME")]
         request: Vec<String>,
+        /// Include earlier same-file capture dependencies of selected requests (transitively)
+        #[arg(long)]
+        with_deps: bool,
         /// Print OAuth authorization URLs without opening a browser
         #[arg(long)]
         no_browser: bool,
@@ -252,6 +255,7 @@ pub fn execute(cli: Cli) -> i32 {
             env,
             tag,
             request,
+            with_deps,
             no_browser,
             oauth_login_timeout,
             session,
@@ -274,6 +278,7 @@ pub fn execute(cli: Cli) -> i32 {
             env,
             tag,
             request,
+            with_deps,
             no_browser,
             oauth_login_timeout,
             session,
@@ -353,6 +358,7 @@ fn run_command(
     env: Option<String>,
     tag: Vec<String>,
     request: Vec<String>,
+    with_deps: bool,
     no_browser: bool,
     oauth_login_timeout: Option<u64>,
     session: Option<String>,
@@ -376,6 +382,7 @@ fn run_command(
     options.env = env;
     options.tags = tag;
     options.request_names = request;
+    options.with_deps = with_deps;
     options.no_browser = no_browser;
     options.oauth_login_timeout_secs =
         oauth_login_timeout.unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
@@ -724,6 +731,7 @@ mod tests {
                 env,
                 tag,
                 request,
+                with_deps,
                 no_browser,
                 oauth_login_timeout,
                 session,
@@ -746,6 +754,7 @@ mod tests {
                 assert_eq!(env, None);
                 assert!(tag.is_empty());
                 assert!(request.is_empty());
+                assert!(!with_deps);
                 assert!(!no_browser);
                 assert_eq!(oauth_login_timeout, None);
                 assert_eq!(session, None);
@@ -788,6 +797,7 @@ mod tests {
             "login",
             "--request",
             "me",
+            "--with-deps",
             "--no-browser",
             "--oauth-login-timeout",
             "45",
@@ -815,6 +825,7 @@ mod tests {
                 env,
                 tag,
                 request,
+                with_deps,
                 no_browser,
                 oauth_login_timeout,
                 session,
@@ -837,6 +848,7 @@ mod tests {
                 assert_eq!(env.as_deref(), Some("dev"));
                 assert_eq!(tag, vec!["smoke", "auth"]);
                 assert_eq!(request, vec!["login", "me"]);
+                assert!(with_deps);
                 assert!(no_browser);
                 assert_eq!(oauth_login_timeout, Some(45));
                 assert_eq!(session.as_deref(), Some("ci"));
@@ -882,6 +894,7 @@ mod tests {
         assert!(!help.to_string().contains("--insecure"));
         assert!(help.to_string().contains("--tag <TAG>"));
         assert!(help.to_string().contains("--request <NAME>"));
+        assert!(help.to_string().contains("--with-deps"));
         let cli = Cli::try_parse_from(["suzi", "list"]).unwrap();
         assert!(matches!(
             cli.command,

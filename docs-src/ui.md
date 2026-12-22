@@ -16,6 +16,7 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 - Lists each request with its file, name, method, URL, and tags.
 - Targets individual rows and filtered selections by exact request identity (`file` + 1-based `index`), so duplicate request names across files stay distinct.
 - Filters by text and by tag, and provides Dry-run and Run actions for an individual request or for the current filtered selection.
+- Opt-in **With deps** checkbox (default off) sends `with_deps: true` so selected requests prepend their earlier same-file capture dependencies transitively; unresolved dependency errors and warnings appear in the result panel.
 - Environment selector populated from the working directory's `suzi.toml` via `/api/environments`.
 - Redacted JSON result panel using the same output document as `suzi run --json`.
 - Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.
@@ -69,12 +70,13 @@ The optional JSON body accepts:
 | `request` | array of exact request names | OR within the list; empty or omitted means no name filter. |
 | `targets` | array of `{"file": string, "index": positive integer}` objects | OR within the list; each pair selects the exact request at that 1-based index within its file; empty or omitted means no target filter. |
 | `env` | string | Environment from `suzi.toml`. |
+| `with_deps` | boolean, default `false` | Prepend earlier same-file capture producers needed by selected requests, transitively, preserving order and deduplicating. Fails closed with `400` for self/later-order cycles or cross-file producers; added potentially mutating requests produce redacted top-level `warnings` in the result document. |
 
 When multiple selection fields (`tags`, `request`, `targets`) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.
 
-Malformed JSON, non-object bodies, wrong field types, an invalid target (`file` missing/empty or `index` missing/non-positive), an unknown environment, or a selection matching no requests return `400` JSON without starting a run. A completed run returns `200` even when requests or assertions fail; the `summary` reports `passed` and `failed`.
+Malformed JSON, non-object bodies, wrong field types, an invalid target (`file` missing/empty or `index` missing/non-positive), an unknown environment, a selection matching no requests, or unresolved dependencies with `with_deps: true` return `400` JSON without starting a run. A completed run returns `200` even when requests or assertions fail; the `summary` reports `passed` and `failed`, and optional top-level `warnings` lists redacted dependency-expansion warnings when expansion added a potentially mutating request.
 
-The UI's individual row buttons send `targets` for that row; filtered selections send `targets` for the visible rows when a text filter is active.
+The UI's individual row buttons send `targets` for that row; filtered selections send `targets` for the visible rows when a text filter is active. Every UI run includes `with_deps` from the checkbox state (default `false`); the UI has no mutation guard and surfaces warnings from the result document.
 
 ```bash
 TOKEN=<token-from-startup-url>

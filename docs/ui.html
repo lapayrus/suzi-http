@@ -67,6 +67,7 @@ suzi ui api/ --port 8080
 <li>Lists each request with its file, name, method, URL, and tags.</li>
 <li>Targets individual rows and filtered selections by exact request identity (<code>file</code> + 1-based <code>index</code>), so duplicate request names across files stay distinct.</li>
 <li>Filters by text and by tag, and provides Dry-run and Run actions for an individual request or for the current filtered selection.</li>
+<li>Opt-in <strong>With deps</strong> checkbox (default off) sends <code>with_deps: true</code> so selected requests prepend their earlier same-file capture dependencies transitively; unresolved dependency errors and warnings appear in the result panel.</li>
 <li>Environment selector populated from the working directory&#39;s <code>suzi.toml</code> via <code>/api/environments</code>.</li>
 <li>Redacted JSON result panel using the same output document as <code>suzi run --json</code>.</li>
 <li>Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.</li>
@@ -130,10 +131,15 @@ suzi ui api/ --port 8080
 <td>string</td>
 <td>Environment from <code>suzi.toml</code>.</td>
 </tr>
+<tr>
+<td><code>with_deps</code></td>
+<td>boolean, default <code>false</code></td>
+<td>Prepend earlier same-file capture producers needed by selected requests, transitively, preserving order and deduplicating. Fails closed with <code>400</code> for self/later-order cycles or cross-file producers; added potentially mutating requests produce redacted top-level <code>warnings</code> in the result document.</td>
+</tr>
 </tbody></table>
 <p>When multiple selection fields (<code>tags</code>, <code>request</code>, <code>targets</code>) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.</p>
-<p>Malformed JSON, non-object bodies, wrong field types, an invalid target (<code>file</code> missing/empty or <code>index</code> missing/non-positive), an unknown environment, or a selection matching no requests return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>.</p>
-<p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active.</p>
+<p>Malformed JSON, non-object bodies, wrong field types, an invalid target (<code>file</code> missing/empty or <code>index</code> missing/non-positive), an unknown environment, a selection matching no requests, or unresolved dependencies with <code>with_deps: true</code> return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>, and optional top-level <code>warnings</code> lists redacted dependency-expansion warnings when expansion added a potentially mutating request.</p>
+<p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active. Every UI run includes <code>with_deps</code> from the checkbox state (default <code>false</code>); the UI has no mutation guard and surfaces warnings from the result document.</p>
 <pre><code class="language-bash">TOKEN=&lt;token-from-startup-url&gt;
 curl -sS \
   -H &quot;X-Suzi-Token: $TOKEN&quot; \

@@ -242,7 +242,25 @@
   }
   .actions {
     display: flex;
+    align-items: center;
     gap: 8px;
+  }
+  .deps-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 650;
+    letter-spacing: 0;
+    text-transform: none;
+    white-space: nowrap;
+  }
+  .deps-toggle input {
+    width: auto;
+    min-height: 0;
+    margin: 0;
   }
   .button {
     display: inline-flex;
@@ -633,6 +651,10 @@
         </select>
       </div>
       <div class="actions">
+        <label class="deps-toggle" title="Include earlier same-file capture dependencies of selected requests">
+          <input id="with-deps" type="checkbox">
+          With deps
+        </label>
         <button id="dry-run" class="button ghost" type="button" disabled>Dry-run</button>
         <button id="run" class="button primary" type="button" disabled>Run</button>
       </div>
@@ -670,6 +692,7 @@
   var runButton = document.getElementById("run");
   var filterText = document.getElementById("filter-text");
   var filterTag = document.getElementById("filter-tag");
+  var withDeps = document.getElementById("with-deps");
   var environmentSelect = document.getElementById("environment");
   var countEl = document.getElementById("request-count");
   var allRequests = [];
@@ -963,7 +986,7 @@
   }
 
   function basePayload(dryRun) {
-    var payload = { dry_run: dryRun };
+    var payload = { dry_run: dryRun, with_deps: withDeps.checked };
     if (environmentSelect.value !== "") {
       payload.env = environmentSelect.value;
     }

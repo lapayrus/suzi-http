@@ -409,6 +409,7 @@ struct RunBody {
     request_names: Vec<String>,
     request_targets: Vec<RequestTarget>,
     env: Option<String>,
+    with_deps: bool,
 }
 
 fn parse_string_array(
@@ -474,6 +475,7 @@ fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
             request_names: Vec::new(),
             request_targets: Vec::new(),
             env: None,
+            with_deps: false,
         });
     }
     let value: serde_json::Value = serde_json::from_str(text)
@@ -494,12 +496,18 @@ fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
         Some(serde_json::Value::String(value)) => Some(value.clone()),
         Some(_) => return Err("`env` must be a string".to_string()),
     };
+    let with_deps = match object.get("with_deps") {
+        None => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => return Err("`with_deps` must be a boolean".to_string()),
+    };
     Ok(RunBody {
         dry_run,
         tags,
         request_names,
         request_targets,
         env,
+        with_deps,
     })
 }
 
@@ -561,6 +569,7 @@ fn route_request(
             options.request_names = body.request_names;
             options.request_targets = body.request_targets;
             options.env = body.env;
+            options.with_deps = body.with_deps;
             match run::run_path(path, &options) {
                 Ok(output) => HttpResponse::json(200, output::render_json(&output)),
                 Err(RunFailure::Parse(err)) => HttpResponse::error(400, err.to_string()),
@@ -669,6 +678,7 @@ mod tests {
             request_names: Vec::new(),
             request_targets: Vec::new(),
             env: None,
+            with_deps: false,
         };
         assert_eq!(parse_run_body(b"").unwrap(), default(false));
         assert_eq!(parse_run_body(b" \n\t").unwrap(), default(false));
@@ -684,7 +694,7 @@ mod tests {
         assert_eq!(parse_run_body(br#"{"tags": []}"#).unwrap(), default(false));
         assert_eq!(
             parse_run_body(
-                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "targets": [{"file": "a.http", "index": 2}], "env": "dev", "unknown": 1}"#
+                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "targets": [{"file": "a.http", "index": 2}], "env": "dev", "with_deps": true, "unknown": 1}"#
             )
             .unwrap(),
             RunBody {
@@ -696,6 +706,7 @@ mod tests {
                     index: 2,
                 }],
                 env: Some("dev".to_string()),
+                with_deps: true,
             }
         );
         for bad in [
@@ -721,6 +732,8 @@ mod tests {
             r#"{"env": 5}"#,
             r#"{"env": null}"#,
             r#"{"env": ["dev"]}"#,
+            r#"{"with_deps": "true"}"#,
+            r#"{"with_deps": null}"#,
             "{bad",
         ] {
             assert!(
@@ -874,6 +887,7 @@ mod tests {
             "id=\"filter-text\"",
             "id=\"filter-tag\"",
             "id=\"environment\"",
+            "id=\"with-deps\"",
             "Dry-run",
             "Run",
             "Tags",
@@ -884,6 +898,7 @@ mod tests {
             "X-Suzi-Token",
             "sessionStorage",
             "payload.targets",
+            "with_deps: withDeps.checked",
         ] {
             assert!(INDEX_HTML.contains(needle), "index.html missing `{needle}`");
         }
@@ -1152,6 +1167,68 @@ mod tests {
             let parsed: Value = serde_json::from_str(&response.body).unwrap();
             assert!(parsed["error"].is_string(), "{body} -> {}", response.body);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_runs_with_deps_and_surfaces_warnings() {
+        let dir = temp_dir("with-deps-routes");
+        std::fs::write(
+            dir.join("a.http"),
+            "# @name login\n# @capture token = jsonpath $.access_token\nPOST https://example.invalid/login\n###\n# @name me\nGET https://example.invalid/me?t={{token}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.http"),
+            "# @name get-users\nGET https://example.invalid/users?t={{token}}\n",
+        )
+        .unwrap();
+
+        let run = |body: &str| {
+            route_request(
+                "POST",
+                "/api/run",
+                &json_headers(),
+                body.as_bytes(),
+                &dir,
+                &dir,
+            )
+        };
+
+        let response = run(r#"{"dry_run":true,"request":["me"],"with_deps":true}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            doc["results"].as_array().unwrap().len(),
+            2,
+            "{}",
+            response.body
+        );
+        assert_eq!(doc["results"][0]["name"], "login");
+        assert_eq!(doc["results"][1]["name"], "me");
+        assert!(
+            doc["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("potentially mutating request `login` (method POST)")
+        );
+
+        let response = run(r#"{"dry_run":true,"request":["me"]}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let doc: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            doc["summary"],
+            json!({"total": 1, "passed": 0, "failed": 1})
+        );
+        assert!(doc.get("warnings").is_none());
+
+        let response = run(r#"{"dry_run":true,"request":["get-users"],"with_deps":true}"#);
+        assert_eq!(response.status, 400, "{}", response.body);
+        let parsed: Value = serde_json::from_str(&response.body).unwrap();
+        let error = parsed["error"].as_str().unwrap();
+        assert!(error.contains("another file"), "{error}");
+        assert!(error.contains("a.http"), "{error}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
