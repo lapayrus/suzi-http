@@ -10,6 +10,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Serialized persisted-session runs per session name across concurrent CLI, UI, and MCP runs using a process- and cross-process-safe lock under `.suzi/session-locks/` (ignored via `.suzi/.gitignore`), keeping different sessions concurrent and keeping lock files out of `session list`.
 - Hardened `suzi ui`: the startup URL now carries a per-start token required on `/` and all `/api/*` routes (`X-Suzi-Token` header or `token` query parameter), `/api/requests` includes each request's 1-based `index`, `/api/run` accepts exact `targets` (`file` + `index`) so duplicate request names across files are distinct, every response sends framing-protection headers, concurrent connections are capped at 32, and request-header reads time out after 5 seconds.
 
 ## [2.1.0] - 2026-12-22

@@ -249,7 +249,7 @@ GET {{base}}/reports/latest
 
 When a response sends `Set-Cookie`, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit `Cookie` header is needed. Without a session, the jar is in-memory only and is not persisted across runs.
 
-With `--session <NAME>` or `[defaults] session`, accepted cookies and OAuth token cache entries persist under `.suzi/sessions/<NAME>/` and are reused by later live runs. Session directories are `0700` and files `0600` on Unix; `.suzi/.gitignore` is updated to ignore `sessions/`. Session files hold raw tokens and cookies — never commit, copy, or print them. See [Sessions](configuration.html#sessions) for lifecycle and commands.
+With `--session <NAME>` or `[defaults] session`, accepted cookies and OAuth token cache entries persist under `.suzi/sessions/<NAME>/` and are reused by later live runs. Session directories are `0700` and files `0600` on Unix; `.suzi/.gitignore` is updated to ignore `sessions/` and `session-locks/`. Concurrent live runs for the same session serialize load through save; runs on distinct sessions remain concurrent. Session files hold raw tokens and cookies — never commit, copy, or print them. See [Sessions](configuration.html#sessions) for lifecycle and commands.
 
 ## Fixtures and replay
 

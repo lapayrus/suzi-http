@@ -185,7 +185,8 @@ JSON key, entropy, and Base64 scanning requires a valid JSON body (trimmed start
 
 Live runs persist cookies and OAuth tokens only when you opt in with `--session <NAME>` or `[defaults] session` in `suzi.toml`. CLI `--session` overrides config. Names must match `[A-Za-z0-9_.-]+`; invalid names are config errors (exit `2`).
 
-- State lives under `.suzi/sessions/<NAME>/`; directories are mode `0700` and files mode `0600` on Unix. `.suzi/.gitignore` is updated to ignore `sessions/`.
+- State lives under `.suzi/sessions/<NAME>/`; directories are mode `0700` and files mode `0600` on Unix. `.suzi/.gitignore` is updated to ignore `sessions/` and `session-locks/`.
+- Concurrent live runs for the same session serialize from lock acquisition through load, run, and save using a lock file under `.suzi/session-locks/<NAME>.lock` (directories mode `0700`, files mode `0600` on Unix). Runs on different session names do not block each other, and lock files are never listed as sessions or read as session state.
 - A live run loads state before any request. A missing session is empty; malformed or corrupt state is a config error (exit `2`) before any request.
 - Runs reuse valid cached OAuth tokens and matching cookies, and can refresh expired tokens with persisted refresh tokens.
 - Updated state is saved after the run even when requests or assertions fail or `--fail-fast` stops early. Save failures are config errors (exit `2`).

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::secrets::{GITIGNORE_FILE, STORE_DIR};
 
 pub const SESSIONS_DIR: &str = "sessions";
+pub const LOCKS_DIR: &str = "session-locks";
 pub const STATE_FILE: &str = "state.json";
 
 /// Session names match `[A-Za-z0-9_.-]+` and must also be safe path components.
@@ -82,6 +83,14 @@ fn session_dir(root: &Path, name: &str) -> PathBuf {
 
 fn state_path(dir: &Path) -> PathBuf {
     dir.join(STATE_FILE)
+}
+
+fn locks_root(root: &Path) -> PathBuf {
+    root.join(STORE_DIR).join(LOCKS_DIR)
+}
+
+fn lock_path(root: &Path, name: &str) -> PathBuf {
+    locks_root(root).join(format!("{name}.lock"))
 }
 
 fn symlink_error(path: &Path, what: &str) -> String {
@@ -183,24 +192,89 @@ fn ensure_sessions_gitignore(root: &Path) -> Result<(), String> {
             }
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-            if content.lines().any(|line| line.trim() == "sessions/") {
+            let missing: Vec<&str> = ["sessions/", "session-locks/"]
+                .into_iter()
+                .filter(|entry| !content.lines().any(|line| line.trim() == *entry))
+                .collect();
+            if missing.is_empty() {
                 return Ok(());
             }
             let mut updated = content;
             if !updated.is_empty() && !updated.ends_with('\n') {
                 updated.push('\n');
             }
-            updated.push_str("sessions/\n");
+            for entry in missing {
+                updated.push_str(entry);
+                updated.push('\n');
+            }
             fs::write(&path, updated)
                 .map_err(|e| format!("failed to write `{}`: {e}", path.display()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::write(
             &path,
-            format!("{}\nsessions/\n", crate::secrets::STORE_FILE),
+            format!(
+                "{}\nsessions/\nsession-locks/\n",
+                crate::secrets::STORE_FILE
+            ),
         )
         .map_err(|e| format!("failed to write `{}`: {e}", path.display())),
         Err(e) => Err(format!("failed to inspect `{}`: {e}", path.display())),
     }
+}
+
+/// Serialize load-to-save session runs across threads and processes.
+#[derive(Debug)]
+pub struct SessionLock {
+    file: fs::File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Acquire the lock for a session path. Blocks until any run on the same session finishes.
+pub fn lock(root: &Path, name: &str) -> Result<SessionLock, String> {
+    validate_name(name)?;
+    ensure_private_dir(&root.join(STORE_DIR), "session storage directory")?;
+    ensure_sessions_gitignore(root)?;
+    let locks_dir = locks_root(root);
+    ensure_private_dir(&locks_dir, "session lock directory")?;
+    let path = lock_path(root, name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(symlink_error(&path, "session lock"));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "session lock path `{}` is not a file",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect session lock `{}`: {e}",
+                path.display()
+            ));
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("failed to open session lock `{}`: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock session `{name}`: {e}"))?;
+    Ok(SessionLock { file })
 }
 
 /// Load session state. A missing session is empty; corrupt data or symlinks are config errors.
@@ -522,6 +596,34 @@ mod tests {
         let err = load(&root, "type").unwrap_err();
         assert!(err.contains("corrupt"), "{err}");
         assert!(!err.contains("cookie-secret-value"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn session_locks_are_outside_sessions_and_reject_symlinks() {
+        let root = std::env::temp_dir().join(format!("suzi-session-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let guard = lock(&root, "alpha").unwrap();
+        assert!(list(&root).unwrap().is_empty());
+        let lock_path = root.join(".suzi/session-locks/alpha.lock");
+        assert!(lock_path.is_file());
+        let ignore = fs::read_to_string(root.join(".suzi/.gitignore")).unwrap();
+        assert!(ignore.lines().any(|line| line.trim() == "session-locks/"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(
+                fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let outside = root.join("outside");
+            fs::write(&outside, "x").unwrap();
+            symlink(&outside, root.join(".suzi/session-locks/link.lock")).unwrap();
+            let err = lock(&root, "link").unwrap_err();
+            assert!(err.contains("refusing to follow symlink"), "{err}");
+        }
+        drop(guard);
         fs::remove_dir_all(&root).unwrap();
     }
 }
