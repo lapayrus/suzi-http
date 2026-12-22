@@ -129,6 +129,14 @@ pub enum Command {
         /// Check whether the installed skill matches the embedded skill
         #[arg(long, conflicts_with = "stdout")]
         check: bool,
+        /// Harnesses whose project skill paths to check (repeatable; default claude)
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "check",
+            conflicts_with = "stdout"
+        )]
+        harness: Vec<String>,
     },
     /// Run the stdio MCP server
     Mcp,
@@ -276,7 +284,11 @@ pub fn execute(cli: Cli) -> i32 {
             SessionCommand::List => session_list_command(),
             SessionCommand::Rm { name } => session_rm_command(&name),
         },
-        Command::Skill { stdout, check } => skill_command(stdout, check),
+        Command::Skill {
+            stdout,
+            check,
+            harness,
+        } => skill_command(stdout, check, &harness),
         Command::Completions { shell } => completions_command(shell),
         Command::Mcp => crate::mcp::serve(),
         Command::Install {
@@ -564,7 +576,7 @@ fn completions_command(shell: Shell) -> i32 {
     0
 }
 
-fn skill_command(stdout: bool, check: bool) -> i32 {
+fn skill_command(stdout: bool, check: bool, harnesses: &[String]) -> i32 {
     if stdout {
         print!("{}", skill::content());
         return 0;
@@ -574,27 +586,41 @@ fn skill_command(stdout: bool, check: bool) -> i32 {
         Err(code) => return code,
     };
     if check {
-        return match skill::check_skill(&root) {
-            Ok(skill::SkillStatus::UpToDate) => 0,
-            Ok(skill::SkillStatus::Missing) => {
-                eprintln!(
-                    "error: skill is missing at {}; run `suzi skill` to install it",
-                    skill::SKILL_REL_PATH
-                );
-                1
-            }
-            Ok(skill::SkillStatus::Stale) => {
-                eprintln!(
-                    "error: skill is stale at {}; run `suzi skill` to update it",
-                    skill::SKILL_REL_PATH
-                );
-                1
-            }
+        let targets = match install::skill_check_paths(harnesses) {
+            Ok(targets) => targets,
             Err(err) => {
                 eprintln!("error: {err}");
-                2
+                return 2;
             }
         };
+        let mut failed = false;
+        for (harness, relative) in targets {
+            let hint = if harness == "claude" {
+                "suzi skill".to_string()
+            } else {
+                format!("suzi install --harness {harness} --skill")
+            };
+            match skill::check_skill_at(&root.join(relative)) {
+                Ok(skill::SkillStatus::UpToDate) => {}
+                Ok(skill::SkillStatus::Missing) => {
+                    eprintln!(
+                        "error: skill is missing at {relative} ({harness}); run `{hint}` to install it"
+                    );
+                    failed = true;
+                }
+                Ok(skill::SkillStatus::Stale) => {
+                    eprintln!(
+                        "error: skill is stale at {relative} ({harness}); run `{hint}` to update it"
+                    );
+                    failed = true;
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return 2;
+                }
+            }
+        }
+        return if failed { 1 } else { 0 };
     }
     match skill::write_skill(&root) {
         Ok(_) => {
@@ -852,17 +878,30 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: true,
-                check: false
-            }
+                check: false,
+                ref harness
+            } if harness.is_empty()
         ));
         let cli = Cli::try_parse_from(["suzi", "skill", "--check"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Skill {
                 stdout: false,
-                check: true
-            }
+                check: true,
+                ref harness
+            } if harness.is_empty()
         ));
+        let cli = Cli::try_parse_from(["suzi", "skill", "--check", "--harness", "codex"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Skill {
+                stdout: false,
+                check: true,
+                ref harness
+            } if harness == &vec!["codex".to_string()]
+        ));
+        let err = Cli::try_parse_from(["suzi", "skill", "--harness", "codex"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "skill", "--stdout", "--check"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let cli = Cli::try_parse_from(["suzi", "secret", "set", "NAME"]).unwrap();

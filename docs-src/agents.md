@@ -46,12 +46,12 @@ suzi install --harness cline --mcp --global
 | --- | --- | --- | --- | --- | --- | --- |
 | Claude Code | `claude` (`claude-code`) | `.claude/skills/suzi/SKILL.md` | `.mcp.json` | `~/.claude/skills/suzi/SKILL.md` | `~/.claude.json` | JSON `mcpServers.suzi`, `"type":"stdio"` |
 | Codex | `codex` (`codex-cli`) | `.agents/skills/suzi/SKILL.md` | `.codex/config.toml` | `~/.agents/skills/suzi/SKILL.md` | `~/.codex/config.toml` | TOML `mcp_servers.suzi` |
-| OpenCode | `opencode` (`open-code`) | `.opencode/skills/suzi/SKILL.md` | First existing of `opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`; otherwise `opencode.json` | `~/.config/opencode/skills/suzi/SKILL.md` | First existing `~/.config/opencode/opencode.json` or `.jsonc`; otherwise `opencode.json` | JSON `mcp.servers.suzi`, `"type":"local"` |
+| OpenCode | `opencode` (`open-code`) | `.opencode/skills/suzi/SKILL.md` | First existing of `opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`; otherwise `opencode.json` | `~/.config/opencode/skills/suzi/SKILL.md` | First existing `~/.config/opencode/opencode.json` or `.jsonc`; otherwise `opencode.json` | JSON/JSONC `mcp.servers.suzi`, `"type":"local"` |
 | omp | `omp` | `.omp/skills/suzi/SKILL.md` | `.omp/mcp.json` | `~/.omp/agent/skills/suzi/SKILL.md` | `~/.omp/agent/mcp.json` | JSON `mcpServers.suzi`, `command`/`args` |
 | Pi | `pi` | `.pi/skills/suzi/SKILL.md` | `.pi/mcp.json` | `~/.pi/agent/skills/suzi/SKILL.md` | `~/.pi/agent/mcp.json` | JSON `mcpServers.suzi`, `command`/`args` |
 | Cursor | `cursor` | `.cursor/skills/suzi/SKILL.md` | `.cursor/mcp.json` | `~/.cursor/skills/suzi/SKILL.md` | `~/.cursor/mcp.json` | JSON `mcpServers.suzi`, `"type":"stdio"` |
 | Gemini CLI | `gemini` (`gemini-cli`) | `.gemini/skills/suzi/SKILL.md` | `.gemini/settings.json` | `~/.gemini/skills/suzi/SKILL.md` | `~/.gemini/settings.json` | JSON `mcpServers.suzi`, `command`/`args` |
-| GitHub Copilot CLI | `copilot` (`github-copilot`, `copilot-cli`) | `.github/skills/suzi/SKILL.md` | `.github/mcp.json` | `~/.copilot/skills/suzi/SKILL.md` | `~/.copilot/mcp-config.json` | JSON `mcpServers.suzi`, `"type":"local"` |
+| GitHub Copilot CLI | `copilot` (`github-copilot`, `copilot-cli`) | `.github/skills/suzi/SKILL.md` | `.github/mcp.json` | `~/.copilot/skills/suzi/SKILL.md` (`$COPILOT_HOME` override) | `~/.copilot/mcp-config.json` (`$COPILOT_HOME` override) | JSON `mcpServers.suzi`, `"type":"local"` |
 | Cline | `cline` | `.cline/skills/suzi/SKILL.md` | Not supported (global only) | `~/.cline/skills/suzi/SKILL.md` | `~/.cline/data/settings/cline_mcp_settings.json` (override with `CLINE_MCP_SETTINGS_PATH`) | JSON `mcpServers.suzi`, Cline entry |
 | Devin | `devin` (`windsurf`) | `.devin/skills/suzi/SKILL.md` | `.devin/mcp_config.json` | `~/.config/devin/skills/suzi/SKILL.md` | `~/.config/devin/mcp_config.json` | JSON `mcpServers.suzi`, `command`/`args` |
 
@@ -74,12 +74,12 @@ Cline MCP settings are global-only: requesting `--harness cline --mcp` in projec
 - **GitHub Copilot CLI** uses `"type": "local"` with `command: "suzi"`, `args: ["mcp"]` under `mcpServers.suzi`.
 - **Cline** writes `{"command":"suzi","args":["mcp"],"disabled":false,"autoApprove":[]}` under `mcpServers.suzi`.
 - **omp, Pi, Gemini CLI, and Devin** use `mcpServers.suzi` with `command: "suzi"` and `args: ["mcp"]`.
-- **OpenCode** writes `mcp.servers.suzi = {"type":"local","command":["suzi","mcp"]}` in JSON.
+- **OpenCode** writes `mcp.servers.suzi = {"type":"local","command":["suzi","mcp"]}` in JSON. Existing `.jsonc` configs accept `//` line comments, `/* */` block comments, and trailing commas; the merged file is rewritten as strict JSON.
 - **Codex** writes `[mcp_servers.suzi]` with `command = "suzi"` and `args = ["mcp"]` in TOML.
 
 ### Merge, errors, and output
 
-Config writes are atomic (temp file + rename), create missing parent directories, and preserve existing file permissions. Existing JSON/TOML files are merged: other servers and settings are preserved, and only the `suzi` entry is added or updated. Malformed or non-object configs are left untouched and reported, for example:
+Config writes are atomic (temp file + rename), create missing parent directories, and preserve existing file permissions. Existing JSON/TOML files are merged: other servers and settings are preserved, and only the `suzi` entry is added or updated. GitHub Copilot CLI global skill and MCP paths use `$COPILOT_HOME` when set (empty is ignored), otherwise `~/.copilot`. Malformed or non-object configs are left untouched and reported, for example:
 
 - `<path>: mcpServers must be a JSON object`
 - `<path>: mcp must be a JSON object`
@@ -96,11 +96,12 @@ Each installed item prints `installed <component> for <harness>: <path>`. Failur
 suzi skill            # write .claude/skills/suzi/SKILL.md (overwrites stale copies)
 suzi skill --stdout   # print the embedded skill
 suzi skill --check    # compare installed copy with embedded skill
+suzi skill --check --harness codex  # check Codex's .agents/skills/suzi/SKILL.md
 ```
 
 - `suzi skill` writes `SKILL.md` under `.claude/skills/suzi/` in the working directory, creating directories as needed. Use `suzi install` to target other harnesses or global scope.
 - `--stdout` prints the embedded Markdown to stdout and is useful for piping into custom agents or prompts.
-- `--check` exits `0` when the installed file matches the embedded skill, `1` when it is missing or stale (stderr names the path and says to run `suzi skill`), and `2` for usage errors such as `--stdout --check` or read/config errors. Use it in CI or before relying on the skill.
+- `--check` defaults to Claude Code's `.claude/skills/suzi/SKILL.md`: exit `0` when the installed file matches the embedded skill, `1` when missing or stale (stderr names the path and says to run `suzi skill`), and `2` for usage errors such as `--stdout --check`, `--harness` without `--check`, or read/config errors. Pass repeatable or comma-separated `--harness <NAME>` (aliases accepted) to check each selected harness's project skill path instead; errors for non-Claude harnesses suggest `suzi install --harness <harness> --skill`.
 - The embedded skill carries portable frontmatter (`name: suzi`, `description: ...`), the `.http` syntax and directive reference, command rules, redaction limits, and the agent workflow.
 - The canonical source is [`src/skill/skill.md`](https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md). `suzi skill --stdout` is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.
 

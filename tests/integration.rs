@@ -2928,6 +2928,111 @@ fn skill_check_match_missing_stale_and_conflict() {
 }
 
 #[test]
+fn skill_check_harness_checks_non_claude_install_paths() {
+    let dir = TestDir::new("skillcheckharness");
+    let out = suzi(dir.path(), &["install", "--harness", "codex", "--skill"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let out = suzi(dir.path(), &["skill", "--check", "--harness", "codex"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+
+    let out = suzi(dir.path(), &["skill", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains(".claude/skills/suzi/SKILL.md"));
+
+    let codex_skill = dir.path().join(".agents/skills/suzi/SKILL.md");
+    fs::write(&codex_skill, "stale").unwrap();
+    let out = suzi(dir.path(), &["skill", "--check", "--harness", "codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("stale"), "stderr was: {err}");
+    assert!(
+        err.contains(".agents/skills/suzi/SKILL.md"),
+        "stderr was: {err}"
+    );
+    assert!(
+        err.contains("suzi install --harness codex --skill"),
+        "stderr was: {err}"
+    );
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "skill",
+            "--check",
+            "--harness",
+            "codex",
+            "--harness",
+            "opencode",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains(".agents/skills/suzi/SKILL.md"),
+        "stderr was: {err}"
+    );
+    assert!(
+        err.contains(".opencode/skills/suzi/SKILL.md"),
+        "stderr was: {err}"
+    );
+
+    let out = suzi(dir.path(), &["skill", "--harness", "codex"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = suzi(dir.path(), &["skill", "--check", "--harness", "bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("unknown harness `bogus`"));
+}
+
+#[test]
+fn install_opencode_jsonc_and_copilot_home_global_paths() {
+    let dir = TestDir::new("installjsonccopilot");
+    dir.write(
+        "opencode.jsonc",
+        r#"{
+  // preserve this comment's settings
+  "theme": "keep",
+  "url": "https://example.com//path",
+  "note": "say \" // hi /* not comment */",
+  "glob": "http://x/*y*/z",
+  "mcp": {"other": {"url": "http://x//y",},},
+}"#,
+    );
+    let out = suzi(dir.path(), &["install", "--harness", "opencode", "--mcp"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!dir.path().join("opencode.json").exists());
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("opencode.jsonc")).unwrap())
+            .unwrap();
+    assert_eq!(config["theme"], "keep");
+    assert_eq!(config["url"], "https://example.com//path");
+    assert_eq!(config["note"], "say \" // hi /* not comment */");
+    assert_eq!(config["glob"], "http://x/*y*/z");
+    assert_eq!(config["mcp"]["other"]["url"], "http://x//y");
+    assert_eq!(config["mcp"]["servers"]["suzi"]["type"], "local");
+
+    let home = TestDir::new("installcopilot-home");
+    let copilot_home = TestDir::new("installcopilot-env");
+    let out = suzi_with_env(
+        dir.path(),
+        &["install", "--global", "--harness", "copilot"],
+        &[
+            ("HOME", &home.path().display().to_string()),
+            ("COPILOT_HOME", &copilot_home.path().display().to_string()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(copilot_home.path().join("skills/suzi/SKILL.md").is_file());
+    let config: Value = serde_json::from_str(
+        &fs::read_to_string(copilot_home.path().join("mcp-config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["mcpServers"]["suzi"]["type"], "local");
+    assert!(!home.path().join(".copilot").exists());
+}
+
+#[test]
 fn skill_check_non_file_path_is_config_error() {
     let dir = TestDir::new("skillcheckio");
     let skill_path = dir.path().join(".claude/skills/suzi/SKILL.md");

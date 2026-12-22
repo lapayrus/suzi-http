@@ -247,6 +247,18 @@ fn alias(input: &str) -> &str {
     }
 }
 
+pub(crate) fn skill_check_paths(
+    harness_args: &[String],
+) -> Result<Vec<(&'static str, &'static str)>, String> {
+    if harness_args.is_empty() {
+        return Ok(vec![("claude", skill::SKILL_REL_PATH)]);
+    }
+    Ok(parse_harness_args(harness_args)?
+        .into_iter()
+        .map(|harness| (harness.id, harness.skill_project))
+        .collect())
+}
+
 fn parse_harness_args(args: &[String]) -> Result<Vec<&'static Harness>, String> {
     let mut selected: Vec<&'static Harness> = Vec::new();
     for raw in args {
@@ -384,7 +396,9 @@ fn install_selected(
         if selection.skill {
             let path = match selection.scope {
                 Scope::Project => root.join(harness.skill_project),
-                Scope::Global => home.expect("checked").join(harness.skill_global),
+                Scope::Global => {
+                    global_harness_path(harness, home.expect("checked"), harness.skill_global)
+                }
             };
             match AtomicTarget::open(base, &path, "skill install")
                 .and_then(|target| target.write_atomic(skill::content().as_bytes()))
@@ -443,6 +457,9 @@ fn resolve_mcp_path(
             {
                 return Some(PathBuf::from(path));
             }
+            if harness.id == "copilot" {
+                return Some(global_harness_path(harness, home, harness.mcp_global));
+            }
             if harness.mcp_format == Format::OpenCode {
                 Some(opencode_global_path(home))
             } else {
@@ -450,6 +467,18 @@ fn resolve_mcp_path(
             }
         }
     }
+}
+
+fn global_harness_path(harness: &Harness, home: &Path, relative: &str) -> PathBuf {
+    if harness.id == "copilot" {
+        let base = std::env::var_os("COPILOT_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".copilot"));
+        let relative = relative.strip_prefix(".copilot/").unwrap_or(relative);
+        return base.join(relative);
+    }
+    home.join(relative)
 }
 
 fn first_existing(paths: &[PathBuf], fallback: PathBuf) -> PathBuf {
@@ -817,6 +846,15 @@ fn read_json_object(target: &AtomicTarget) -> Result<Map<String, Value>, String>
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
+    let text = if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc"))
+    {
+        strip_jsonc(&text)
+    } else {
+        text
+    };
     let value: Value = serde_json::from_str(&text).map_err(|err| {
         format!(
             "failed to parse {}: {err}",
@@ -830,6 +868,97 @@ fn read_json_object(target: &AtomicTarget) -> Result<Map<String, Value>, String>
             crate::run::normalize_display_path(path)
         )),
     }
+}
+
+fn strip_jsonc(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            out.push(byte);
+            i += 1;
+            if byte == b'\\' {
+                if i < bytes.len() {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            i += 1;
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            loop {
+                if i >= bytes.len() {
+                    break;
+                }
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            out.push(b' ');
+        } else {
+            out.push(byte);
+            i += 1;
+        }
+    }
+    let mut cleaned = Vec::with_capacity(out.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < out.len() {
+        let byte = out[i];
+        if in_string {
+            cleaned.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            cleaned.push(byte);
+            i += 1;
+        } else if byte == b',' {
+            let mut next = i + 1;
+            while next < out.len() && out[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if matches!(out.get(next).copied(), Some(b'}' | b']')) {
+                i += 1;
+            } else {
+                cleaned.push(byte);
+                i += 1;
+            }
+        } else {
+            cleaned.push(byte);
+            i += 1;
+        }
+    }
+    String::from_utf8(cleaned).unwrap_or_else(|_| text.to_string())
 }
 
 fn write_json(target: &AtomicTarget, value: &Value) -> Result<(), String> {
@@ -1256,6 +1385,103 @@ mod tests {
             json!(["suzi", "mcp"])
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opencode_jsonc_comments_trailing_commas_and_string_slashes() {
+        let root = temp_dir("jsonc");
+        fs::write(
+            root.join("opencode.jsonc"),
+            r#"{
+  // line comment with } and ,
+  "theme": "keep",
+  /* block comment */
+  "url": "https://example.com//path",
+  "note": "say \" // hi /* not comment */",
+  "glob": "http://x/*y*/z",
+  "list": [1, 2,],
+  "mcp": {
+    "other": {"url": "http://x//y",},
+  },
+}"#,
+        )
+        .unwrap();
+        let report = install_selected(
+            &Selection {
+                scope: Scope::Project,
+                harnesses: vec![find("opencode")],
+                skill: false,
+                mcp: true,
+            },
+            &root,
+            None,
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(
+            report
+                .installed
+                .iter()
+                .any(|item| item.path.ends_with("opencode.jsonc"))
+        );
+        assert!(!root.join("opencode.json").exists());
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("opencode.jsonc")).unwrap())
+                .unwrap();
+        assert_eq!(config["theme"], "keep");
+        assert_eq!(config["url"], "https://example.com//path");
+        assert_eq!(config["note"], "say \" // hi /* not comment */");
+        assert_eq!(config["glob"], "http://x/*y*/z");
+        assert_eq!(config["list"], json!([1, 2]));
+        assert_eq!(config["mcp"]["other"]["url"], "http://x//y");
+        assert_eq!(config["mcp"]["servers"]["suzi"]["type"], "local");
+        assert_eq!(
+            config["mcp"]["servers"]["suzi"]["command"],
+            json!(["suzi", "mcp"])
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_jsonc_preserves_newlines_in_block_comments() {
+        let stripped = strip_jsonc("{\n/* one\ntwo\nthree */\n\"x\": }");
+        let err = serde_json::from_str::<Value>(&stripped).unwrap_err();
+        assert_eq!(err.line(), 5);
+    }
+
+    #[test]
+    fn copilot_global_paths_honor_copilot_home() {
+        let _guard = CLINE_ENV_LOCK.lock().unwrap();
+        let root = temp_dir("copilotroot");
+        let home = temp_dir("copilothome");
+        let copilot_home = temp_dir("copilothome-env");
+        // SAFETY: guarded by CLINE_ENV_LOCK; unique test path.
+        unsafe { std::env::set_var("COPILOT_HOME", &copilot_home) };
+        let report = install_selected(
+            &Selection {
+                scope: Scope::Global,
+                harnesses: vec![find("copilot")],
+                skill: true,
+                mcp: true,
+            },
+            &root,
+            Some(&home),
+        )
+        .unwrap();
+        // SAFETY: guarded by CLINE_ENV_LOCK; cleanup.
+        unsafe { std::env::remove_var("COPILOT_HOME") };
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(copilot_home.join("skills/suzi/SKILL.md").is_file());
+        let config: Value = serde_json::from_str(
+            &fs::read_to_string(copilot_home.join("mcp-config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["mcpServers"]["suzi"]["type"], "local");
+        assert_eq!(config["mcpServers"]["suzi"]["command"], "suzi");
+        assert!(!home.join(".copilot").exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&copilot_home);
     }
 
     #[test]
