@@ -185,9 +185,10 @@ See [Configuration](configuration.html#secrets-and-redaction) for backends and r
 suzi skill              # write embedded skill to .claude/skills/suzi/SKILL.md
 suzi skill --stdout     # print the skill instead
 suzi skill --check      # exit 0 if installed copy matches embedded skill
+suzi skill --check --harness codex  # check Codex project skill path
 ```
 
-`suzi skill` creates directories and overwrites a stale copy. `--check` compares the installed `.claude/skills/suzi/SKILL.md` with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable or non-file installed path). Use `suzi skill --check` in CI to detect a stale installed skill.
+`suzi skill` creates directories and overwrites a stale copy. `--check` defaults to comparing the installed `.claude/skills/suzi/SKILL.md` with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable or non-file installed path). Pass repeatable or comma-separated `--harness <NAME>` names (aliases accepted) with `--check` to check each selected harness's project skill path instead (for example `.agents/skills/suzi/SKILL.md` for Codex); the fix hint is `suzi install --harness <name> --skill`. `--harness` requires `--check`. Use `suzi skill --check` in CI to detect a stale installed skill.
 
 ## suzi install
 
@@ -201,6 +202,7 @@ suzi install --harness cursor --skill
 ```
 
 - Supported harnesses, path table, aliases, merge behavior, and defaults are in [Coding agents](agents.html).
+- OpenCode `.jsonc` configs accept `//` and `/* */` comments and trailing commas (rewritten as strict JSON on install). GitHub Copilot CLI global skill/MCP paths honor `$COPILOT_HOME` when set (empty ignored), otherwise `~/.copilot`.
 
 ## suzi mcp
 

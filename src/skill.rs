@@ -17,14 +17,18 @@ pub fn content() -> &'static str {
 
 /// Compare the installed skill under `root` with the embedded content.
 pub fn check_skill(root: &Path) -> Result<SkillStatus, String> {
-    let dest = root.join(SKILL_REL_PATH);
-    match fs::read_to_string(&dest) {
+    check_skill_at(&root.join(SKILL_REL_PATH))
+}
+
+/// Compare a specific installed skill file with the embedded content.
+pub fn check_skill_at(dest: &Path) -> Result<SkillStatus, String> {
+    match fs::read_to_string(dest) {
         Ok(installed) if installed == SKILL => Ok(SkillStatus::UpToDate),
         Ok(_) => Ok(SkillStatus::Stale),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SkillStatus::Missing),
         Err(e) => Err(format!(
             "failed to read {}: {e}",
-            crate::run::normalize_display_path(&dest)
+            crate::run::normalize_display_path(dest)
         )),
     }
 }
