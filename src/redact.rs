@@ -50,42 +50,62 @@ impl Redactor {
             .collect();
         let mut out = String::with_capacity(input.len());
         let mut pos = 0;
-        let mut redact_end = 0usize;
-        let mut in_span = false;
         while pos < input.len() {
             let rest = &input[pos..];
             let ch = rest.chars().next().unwrap();
             let step = ch.len_utf8();
-            if in_span && pos >= redact_end {
-                in_span = false;
-            }
-            let inside_redaction = in_span && pos < redact_end;
             let mut matched = 0;
             for (index, matcher) in self.matchers.iter().enumerate() {
-                if let Some(anchor) = &anchors[index] {
-                    if inside_redaction {
-                        if !anchor.may_extend(pos, redact_end) {
-                            continue;
-                        }
-                    } else if !anchor.may_match(pos) {
-                        continue;
-                    }
+                if let Some(anchor) = &anchors[index]
+                    && !anchor.may_match(pos)
+                {
+                    continue;
                 }
                 matched = matched.max(matcher.match_at(rest));
             }
-            if inside_redaction {
-                redact_end = redact_end.max(pos + matched);
+            if matched == 0 {
+                out.push(ch);
                 pos += step;
                 continue;
             }
-            if matched > 0 {
-                out.push_str("***");
-                in_span = true;
-                redact_end = pos + matched;
-            } else {
-                out.push(ch);
+            let mut span_end = pos + matched;
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            if pos + step < span_end {
+                ranges.push((pos + step, span_end));
             }
-            pos += step;
+            while let Some((lo, hi)) = ranges.pop() {
+                let mut cursor = hi;
+                while cursor > lo {
+                    let prev = input[..cursor].chars().next_back().unwrap();
+                    cursor -= prev.len_utf8();
+                    if cursor < lo {
+                        break;
+                    }
+                    let mut candidate = 0;
+                    for (index, matcher) in self.matchers.iter().enumerate() {
+                        if let Some(anchor) = &anchors[index]
+                            && !anchor.may_extend(cursor, span_end)
+                        {
+                            continue;
+                        }
+                        candidate = candidate.max(matcher.match_at(&input[cursor..]));
+                    }
+                    if candidate > 0 {
+                        let extended = cursor + candidate;
+                        if extended > span_end {
+                            let old_end = span_end;
+                            span_end = extended;
+                            if lo < cursor {
+                                ranges.push((lo, cursor));
+                            }
+                            ranges.push((old_end, span_end));
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push_str("***");
+            pos = span_end;
         }
         out
     }
@@ -922,6 +942,37 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert_eq!(r.redact("pass%20word"), "***");
         assert_eq!(r.redact("https://x/?q=pass+word"), "https://x/?q=***");
         assert_eq!(r.redact("{\"pass\":\"pass+word\"}"), "{\"pass\":\"***\"}");
+
+        let long = format!("{} {}", "a".repeat(32), "b".repeat(31));
+        let long_plus = long.replace(' ', "+");
+        let long_redactor = Redactor::new(vec![long]);
+        assert_eq!(long_redactor.redact(&long_plus), "***");
+    }
+
+    #[test]
+    fn redacts_long_anchored_overlapping_values() {
+        let first = "a".repeat(64);
+        let second = format!("{}{}", "a".repeat(32), "b".repeat(32));
+        let input = format!("{}{}", "a".repeat(64), "b".repeat(32));
+        let r = Redactor::new(vec![first, second]);
+        assert_eq!(r.redact(&input), "***");
+    }
+
+    #[test]
+    fn redacts_duplicated_large_value_quickly() {
+        use std::time::{Duration, Instant};
+
+        let big = "a\"b\\".repeat(10_000);
+        let r = Redactor::new(vec![big.clone()]);
+        let input = format!("x{big}{big}y");
+        let started = Instant::now();
+        let output = r.redact(&input);
+        let elapsed = started.elapsed();
+        assert_eq!(output, "x***y");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "redaction took {elapsed:?}"
+        );
     }
 
     #[test]

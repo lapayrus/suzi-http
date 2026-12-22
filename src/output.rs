@@ -44,6 +44,7 @@ pub fn render_human(output: &RunOutput) -> String {
 /// Render human-readable output, optionally with indented response details.
 pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
     let redactor = Redactor::new(output.known_values.iter().cloned());
+    let header_redactor = header_name_redactor(&output.known_values);
     let mut lines: Vec<String> = Vec::new();
     for result in &output.results {
         if output.dry_run && result.error.is_none() {
@@ -57,7 +58,7 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
                 for (name, value) in &request.headers {
                     lines.push(format!(
                         "  {}: {}",
-                        redactor.redact(name),
+                        header_redactor.redact(name),
                         redactor.redact(value)
                     ));
                 }
@@ -75,7 +76,13 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
                 && !output.dry_run
                 && let Some(response) = &result.response
             {
-                push_verbose_response_lines(&mut lines, response, &redactor, output.body_limit);
+                push_verbose_response_lines(
+                    &mut lines,
+                    response,
+                    &redactor,
+                    &header_redactor,
+                    output.body_limit,
+                );
             }
         }
     }
@@ -161,17 +168,30 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     }
 }
 
+fn header_name_redactor(known_values: &std::collections::BTreeSet<String>) -> Redactor {
+    let mut values = Vec::with_capacity(known_values.len() * 2);
+    for value in known_values {
+        values.push(value.clone());
+        let lower = value.to_ascii_lowercase();
+        if lower != *value {
+            values.push(lower);
+        }
+    }
+    Redactor::new(values)
+}
+
 fn push_verbose_response_lines(
     lines: &mut Vec<String>,
     response: &ResponseResult,
     redactor: &Redactor,
+    header_redactor: &Redactor,
     limit: BodyLimit,
 ) {
     lines.push(format!("  status: {}", response.status));
     for (name, value) in &response.headers {
         lines.push(format!(
             "  {}: {}",
-            redactor.redact(name).to_ascii_lowercase(),
+            header_redactor.redact(name).to_ascii_lowercase(),
             redactor.redact(value)
         ));
     }
@@ -188,6 +208,7 @@ fn push_verbose_response_lines(
 /// Build the JSON document value with all known values redacted and bodies truncated.
 pub fn to_json_value(output: &RunOutput) -> Value {
     let redactor = Redactor::new(output.known_values.iter().cloned());
+    let header_redactor = header_name_redactor(&output.known_values);
     let results: Vec<Value> = output
         .results
         .iter()
@@ -228,7 +249,9 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                 let headers: serde_json::Map<String, Value> = response
                     .headers
                     .iter()
-                    .map(|(name, value)| (redactor.redact(name), json!(redactor.redact(value))))
+                    .map(|(name, value)| {
+                        (header_redactor.redact(name), json!(redactor.redact(value)))
+                    })
                     .collect();
                 let (body, truncated, download) = if let Some(download) = &response.download {
                     (
@@ -1016,10 +1039,16 @@ Summary: 1 passed, 1 failed, 2 total
             headers: BTreeMap::from([
                 ("X-s3cr3t-Header".into(), "Bearer pass+word".into()),
                 ("X-Other".into(), "pass+word".into()),
+                ("x-mixedcasetok-id".into(), "keep".into()),
             ]),
             body: "{\"password\":\"pass+word\"}".into(),
             download: None,
         });
+        let known = BTreeSet::from([
+            "s3cr3t".to_string(),
+            "pass word".to_string(),
+            "MixedCaseTok".to_string(),
+        ]);
         let output = RunOutput {
             results: vec![result],
             summary: Summary {
@@ -1027,14 +1056,16 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string(), "pass word".to_string()]),
+            known_values: known.clone(),
             dry_run: false,
             body_limit: BodyLimit::Full,
         };
         let human = render_human_verbose(&output, true);
         assert!(human.contains("  x-***-header: Bearer ***\n"), "{human}");
+        assert!(human.contains("  x-***-id: keep\n"), "{human}");
         assert!(!human.contains("s3cr3t"));
         assert!(!human.contains("pass+word"));
+        assert!(!human.contains("mixedcasetok"));
         let value = to_json_value(&output);
         assert_eq!(
             value["results"][0]["response"]["headers"]["X-***-Header"],
@@ -1042,17 +1073,25 @@ Summary: 1 passed, 1 failed, 2 total
         );
         assert_eq!(value["results"][0]["response"]["headers"]["X-Other"], "***");
         assert_eq!(
+            value["results"][0]["response"]["headers"]["x-***-id"],
+            "keep"
+        );
+        assert_eq!(
             value["results"][0]["response"]["body"],
             "{\"password\":\"***\"}"
         );
         let json = render_json(&output);
         assert!(!json.contains("s3cr3t"));
         assert!(!json.contains("pass+word"));
+        assert!(!json.contains("mixedcasetok"));
 
         let mut dry = base_result();
         dry.status = None;
         dry.dry_run_request = Some(DryRunRequest {
-            headers: vec![("X-s3cr3t-Dry".into(), "pass+word".into())],
+            headers: vec![
+                ("X-s3cr3t-Dry".into(), "pass+word".into()),
+                ("X-MixedCaseTok-Dry".into(), "pass+word".into()),
+            ],
             body: Some("pass+word".into()),
         });
         let dry_output = RunOutput {
@@ -1062,7 +1101,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string(), "pass word".to_string()]),
+            known_values: known,
             dry_run: true,
             body_limit: BodyLimit::default(),
         };
@@ -1070,5 +1109,6 @@ Summary: 1 passed, 1 failed, 2 total
         assert!(dry_human.contains("  X-***-Dry: ***\n"), "{dry_human}");
         assert!(!dry_human.contains("s3cr3t"));
         assert!(!dry_human.contains("pass+word"));
+        assert!(!dry_human.contains("mixedcasetok"));
     }
 }
