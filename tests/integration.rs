@@ -537,11 +537,12 @@ const BROTLI_BODY: &[u8] = &[
     125, 3,
 ];
 
-fn http_get(addr: &str, path: &str) -> (u16, BTreeMap<String, String>, String) {
+fn http_get(ui: &UiChild, path: &str) -> (u16, BTreeMap<String, String>, String) {
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nX-Suzi-Token: {}\r\nConnection: close\r\n\r\n",
+        ui.addr, ui.addr, ui.token
     );
-    http_call(addr, &request)
+    http_call(&ui.addr, &request)
 }
 
 fn http_call(addr: &str, request: &str) -> (u16, BTreeMap<String, String>, String) {
@@ -580,12 +581,26 @@ fn http_call(addr: &str, request: &str) -> (u16, BTreeMap<String, String>, Strin
     (status, headers, body)
 }
 
-fn http_post(addr: &str, path: &str, body: &str) -> (u16, BTreeMap<String, String>, String) {
+fn http_post(ui: &UiChild, path: &str, body: &str) -> (u16, BTreeMap<String, String>, String) {
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nX-Suzi-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        ui.addr,
+        ui.addr,
+        ui.token,
         body.len()
     );
-    http_call(addr, &request)
+    http_call(&ui.addr, &request)
+}
+
+fn assert_framing(headers: &BTreeMap<String, String>) {
+    assert_eq!(
+        headers.get("x-frame-options").map(String::as_str),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers.get("content-security-policy").map(String::as_str),
+        Some("frame-ancestors 'none'")
+    );
 }
 
 fn assert_no_cors(headers: &BTreeMap<String, String>) {
@@ -601,6 +616,7 @@ struct UiChild {
     child: std::process::Child,
     url: String,
     addr: String,
+    token: String,
     stderr: Option<ChildStderr>,
 }
 
@@ -657,14 +673,24 @@ impl UiChild {
             panic!("suzi ui exited without printing a URL (status {status:?}): {err_text}");
         }
         let url = line.trim().to_string();
-        let addr = url
+        let rest = url
             .strip_prefix("http://")
-            .unwrap_or_else(|| panic!("unexpected suzi ui URL: {url:?}"))
+            .unwrap_or_else(|| panic!("unexpected suzi ui URL: {url:?}"));
+        let (origin, query) = rest
+            .split_once('?')
+            .unwrap_or_else(|| panic!("suzi ui URL missing startup token: {url:?}"));
+        let addr = origin.strip_suffix('/').unwrap_or(origin).to_string();
+        let token = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("token="))
+            .filter(|token| !token.is_empty())
+            .unwrap_or_else(|| panic!("suzi ui URL missing startup token: {url:?}"))
             .to_string();
         Self {
             child,
             url,
             addr,
+            token,
             stderr,
         }
     }
@@ -707,13 +733,15 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         ui.url
     );
     assert!(
-        !ui.url.ends_with(":0"),
+        !ui.addr.ends_with(":0"),
         "ephemeral port must be resolved: {}",
-        ui.url
+        ui.addr
     );
-    let addr = ui.addr.clone();
+    assert_eq!(ui.token.len(), 64, "startup token length");
+    assert!(ui.token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(ui.url.ends_with(&format!("/?token={}", ui.token)));
 
-    let (status, headers, html) = http_get(&addr, "/");
+    let (status, headers, html) = http_get(&ui, "/");
     assert_eq!(status, 200, "{html}");
     assert_eq!(
         headers.get("content-type").map(String::as_str),
@@ -723,6 +751,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         headers.get("x-content-type-options").map(String::as_str),
         Some("nosniff")
     );
+    assert_framing(&headers);
     assert_no_cors(&headers);
     for needle in [
         "Dry-run",
@@ -734,6 +763,8 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         "/api/requests",
         "/api/environments",
         "/api/run",
+        "X-Suzi-Token",
+        "payload.targets",
     ] {
         assert!(html.contains(needle), "HTML missing `{needle}`: {html}");
     }
@@ -744,7 +775,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         );
     }
 
-    let (status, headers, body) = http_get(&addr, "/api/requests");
+    let (status, headers, body) = http_get(&ui, "/api/requests");
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         headers.get("content-type").map(String::as_str),
@@ -756,6 +787,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         listed,
         serde_json::json!([{
             "file": "a.http",
+            "index": 1,
             "name": "ping",
             "method": "GET",
             "url": format!("{base}/login?t=***&q={{{{plain}}}}"),
@@ -763,7 +795,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         }])
     );
     assert!(!body.contains(secret));
-    let (status, _, override_body) = http_get(&addr, "/api/requests?path=/etc");
+    let (status, _, override_body) = http_get(&ui, "/api/requests?path=/etc");
     assert_eq!(status, 200);
     assert_eq!(
         override_body, body,
@@ -771,12 +803,13 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
     );
 
     let hits_before = server.request_count();
-    let (status, headers, body) = http_post(&addr, "/api/run", r#"{"dry_run":true}"#);
+    let (status, headers, body) = http_post(&ui, "/api/run", r#"{"dry_run":true}"#);
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         headers.get("content-type").map(String::as_str),
         Some("application/json")
     );
+    assert_framing(&headers);
     assert_no_cors(&headers);
     let dry_doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -808,7 +841,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
     assert!(!stdout(&cli_out).contains(secret));
 
     for bad_body in ["{bad", "[]", r#"{"dry_run":"yes"}"#] {
-        let (status, headers, body) = http_post(&addr, "/api/run", bad_body);
+        let (status, headers, body) = http_post(&ui, "/api/run", bad_body);
         assert_eq!(status, 400, "{bad_body} -> {body}");
         assert_eq!(
             headers.get("content-type").map(String::as_str),
@@ -824,7 +857,7 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         "bad bodies must not run"
     );
 
-    let (status, _, body) = http_post(&addr, "/api/run", "");
+    let (status, _, body) = http_post(&ui, "/api/run", "");
     assert_eq!(status, 200, "{body}");
     let live_doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -852,23 +885,24 @@ fn local_browser_ui_lists_dry_runs_redacts_and_errors() {
         "live run should have sent the resolved secret"
     );
 
-    let (status, headers, body) = http_get(&addr, "/nope");
+    let (status, headers, body) = http_get(&ui, "/nope");
     assert_eq!(status, 404);
     assert_eq!(
         headers.get("content-type").map(String::as_str),
         Some("application/json")
     );
+    assert_framing(&headers);
     assert_no_cors(&headers);
     let error: Value = serde_json::from_str(&body).unwrap();
     assert!(error["error"].is_string(), "{body}");
 
-    let (status, headers, body) = http_post(&addr, "/", "");
+    let (status, headers, body) = http_post(&ui, "/", "");
     assert_eq!(status, 405);
     assert_eq!(headers.get("allow").map(String::as_str), Some("GET"));
     assert_no_cors(&headers);
     assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
 
-    let (status, headers, body) = http_get(&addr, "/api/run");
+    let (status, headers, body) = http_get(&ui, "/api/run");
     assert_eq!(status, 405);
     assert_eq!(headers.get("allow").map(String::as_str), Some("POST"));
     assert_no_cors(&headers);
@@ -900,10 +934,9 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     );
     let envs = [("SUZI_SECRET_UI_SEL_TOK", secret)];
     let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &envs);
-    let addr = ui.addr.clone();
     let hits_before = server.request_count();
 
-    let (status, _, html) = http_get(&addr, "/");
+    let (status, _, html) = http_get(&ui, "/");
     assert_eq!(status, 200);
     for needle in [
         "Tags",
@@ -929,7 +962,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
         );
     }
 
-    let (status, _, body) = http_get(&addr, "/api/requests");
+    let (status, _, body) = http_get(&ui, "/api/requests");
     assert_eq!(status, 200, "{body}");
     let listed: Value = serde_json::from_str(&body).unwrap();
     let items = listed.as_array().unwrap();
@@ -941,14 +974,14 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     assert_eq!(items[3]["tags"], serde_json::json!([]));
     assert!(!body.contains(secret));
 
-    let (status, _, body) = http_get(&addr, "/api/environments");
+    let (status, _, body) = http_get(&ui, "/api/environments");
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
         serde_json::json!({"environments": ["dev", "prod"]})
     );
 
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"tags":["smoke"]}"#);
+    let (status, _, body) = http_post(&ui, "/api/run", r#"{"dry_run":true,"tags":["smoke"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -957,14 +990,14 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     );
     assert_eq!(doc["results"][0]["name"], "ping");
 
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"request":["login"]}"#);
+    let (status, _, body) = http_post(&ui, "/api/run", r#"{"dry_run":true,"request":["login"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(doc["summary"]["total"], 1);
     assert_eq!(doc["results"][0]["name"], "login");
 
     let (status, _, body) = http_post(
-        &addr,
+        &ui,
         "/api/run",
         r#"{"dry_run":true,"tags":["auth"],"request":["echo"],"env":"dev"}"#,
     );
@@ -979,7 +1012,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     assert!(!body.contains(secret));
 
     let (status, _, body) = http_post(
-        &addr,
+        &ui,
         "/api/run",
         r#"{"dry_run":true,"tags":["auth"],"env":"prod","unknown":123}"#,
     );
@@ -995,7 +1028,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     assert!(!body.contains(secret));
 
     let (status, _, body) = http_post(
-        &addr,
+        &ui,
         "/api/run",
         r#"{"dry_run":true,"tags":[],"request":[]}"#,
     );
@@ -1004,7 +1037,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
     assert_eq!(doc["summary"]["total"], 4);
     assert_eq!(doc["summary"]["failed"], 1);
 
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true,"request":["echo"]}"#);
+    let (status, _, body) = http_post(&ui, "/api/run", r#"{"dry_run":true,"request":["echo"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -1017,7 +1050,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
         "dry-runs must not send HTTP"
     );
 
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"request":["echo"],"env":"prod"}"#);
+    let (status, _, body) = http_post(&ui, "/api/run", r#"{"request":["echo"],"env":"prod"}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -1053,7 +1086,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
         r#"{"env":5}"#,
         r#"{"env":null}"#,
     ] {
-        let (status, headers, body) = http_post(&addr, "/api/run", body);
+        let (status, headers, body) = http_post(&ui, "/api/run", body);
         assert_eq!(status, 400, "{body} -> {body}");
         assert_eq!(
             headers.get("content-type").map(String::as_str),
@@ -1069,7 +1102,7 @@ fn local_browser_ui_selection_environments_tags_and_redaction() {
         "rejected or selection-only requests must not send HTTP"
     );
 
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"request":["fail"]}"#);
+    let (status, _, body) = http_post(&ui, "/api/run", r#"{"request":["fail"]}"#);
     assert_eq!(status, 200, "{body}");
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -1090,6 +1123,7 @@ fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
     dir.write("a.http", &format!("GET {}/ping\n", server.base()));
     let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &[]);
     let addr = ui.addr.clone();
+    let token = ui.token.clone();
     let port = addr.rsplit_once(':').unwrap().1;
     let hits_before = server.request_count();
 
@@ -1174,21 +1208,21 @@ fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
         (
             "missing content-type",
             format!(
-                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Suzi-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ),
             415,
         ),
         (
             "wrong content-type",
             format!(
-                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Suzi-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ),
             415,
         ),
         (
             "duplicate content-type",
             format!(
-                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Suzi-Token: {token}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ),
             415,
         ),
@@ -1206,6 +1240,7 @@ fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
             Some("nosniff"),
             "{label}"
         );
+        assert_framing(&headers);
         assert_eq!(
             headers.get("connection").map(String::as_str),
             Some("close"),
@@ -1226,28 +1261,28 @@ fn local_browser_ui_rejects_bad_host_origin_and_content_type() {
     let (status, _, body) = http_call(
         &addr,
         &format!(
-            "GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\n\r\n"
+            "GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://localhost:{port}\r\nX-Suzi-Token: {token}\r\nConnection: close\r\n\r\n"
         ),
     );
     assert_eq!(status, 200, "{body}");
     let (status, _, body) = http_call(
         &addr,
         &format!(
-            "GET /api/requests HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            "GET /api/requests HTTP/1.1\r\nHost: localhost:{port}\r\nX-Suzi-Token: {token}\r\nConnection: close\r\n\r\n"
         ),
     );
     assert_eq!(status, 200, "absent Origin should be allowed: {body}");
     let (status, _, body) = http_call(
         &addr,
         &format!(
-            "GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: HTTP://LOCALHOST:{port}\r\nConnection: close\r\n\r\n"
+            "GET /api/requests HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: HTTP://LOCALHOST:{port}\r\nX-Suzi-Token: {token}\r\nConnection: close\r\n\r\n"
         ),
     );
     assert_eq!(
         status, 200,
         "origin scheme/host compare case-insensitively: {body}"
     );
-    let (status, _, body) = http_post(&addr, "/api/run", "");
+    let (status, _, body) = http_post(&ui, "/api/run", "");
     assert_eq!(status, 200, "{body}");
     assert_eq!(server.request_count(), hits_before + 1);
     ui.stop();
@@ -1272,18 +1307,224 @@ fn local_browser_ui_bind_error_and_missing_path() {
     drop(listener);
 
     let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0", "missing-dir"], &[]);
-    let addr = ui.addr.clone();
-    let (status, _, body) = http_get(&addr, "/api/requests");
+    let (status, _, body) = http_get(&ui, "/api/requests");
     assert_eq!(status, 404);
     let error: Value = serde_json::from_str(&body).unwrap();
     assert!(error["error"].is_string(), "{body}");
-    let (status, _, body) = http_post(&addr, "/api/run", r#"{"dry_run":true}"#);
+    let (status, _, body) = http_post(&ui, "/api/run", r#"{"dry_run":true}"#);
     assert_eq!(status, 404);
     let error: Value = serde_json::from_str(&body).unwrap();
     assert!(error["error"].is_string(), "{body}");
-    let (status, _, _) = http_get(&addr, "/");
+    let (status, _, _) = http_get(&ui, "/");
     assert_eq!(status, 200);
     ui.stop();
+}
+
+#[test]
+fn local_browser_ui_requires_startup_token_on_all_routes() {
+    let dir = TestDir::new("uitoken");
+    let server = TestServer::start();
+    dir.write("a.http", &format!("GET {}/ping\n", server.base()));
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &[]);
+    let addr = ui.addr.clone();
+    let token = ui.token.clone();
+    let hits_before = server.request_count();
+
+    let post_body = format!(
+        "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let wrong_header = format!(
+        "GET /api/requests HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Suzi-Token: wrong\r\nConnection: close\r\n\r\n"
+    );
+    let wrong_query = format!(
+        "GET /api/requests?token=wrong HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+    );
+    let missing_index = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+    );
+    for (label, request, expected_error) in [
+        ("missing route token", post_body.as_str(), "missing token"),
+        ("wrong header token", wrong_header.as_str(), "invalid token"),
+        ("wrong query token", wrong_query.as_str(), "invalid token"),
+        (
+            "missing index token",
+            missing_index.as_str(),
+            "missing token",
+        ),
+    ] {
+        let (status, headers, body) = http_call(&addr, request);
+        assert_eq!(status, 401, "{label}: {body}");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json"),
+            "{label}"
+        );
+        assert_framing(&headers);
+        assert_no_cors(&headers);
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["error"], expected_error, "{label}");
+    }
+    assert_eq!(
+        server.request_count(),
+        hits_before,
+        "unauthenticated requests must not run"
+    );
+
+    let startup_request = format!(
+        "GET /?token={token} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+    );
+    let (status, headers, body) = http_call(&addr, &startup_request);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Dry-run"));
+    assert_framing(&headers);
+    let query_request = format!(
+        "GET /api/requests?token={token} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, body) = http_call(&addr, &query_request);
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http_get(&ui, "/api/requests");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.request_count(), hits_before);
+
+    let (_, stderr_text) = ui.stop();
+    assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
+}
+
+#[test]
+fn local_browser_ui_targets_exact_request_identity_across_duplicate_names() {
+    let dir = TestDir::new("uitarget");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "a.http",
+        &format!("# @name ping\nGET {base}/first\n###\n# @name ping\nGET {base}/second\n"),
+    );
+    dir.write(
+        "nested/b.http",
+        &format!("# @name ping\nGET {base}/other\n"),
+    );
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &[]);
+    let hits_before = server.request_count();
+
+    let (status, _, body) = http_get(&ui, "/api/requests");
+    assert_eq!(status, 200, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([
+            {
+                "file": "a.http",
+                "index": 1,
+                "name": "ping",
+                "method": "GET",
+                "url": format!("{base}/first"),
+                "tags": [],
+            },
+            {
+                "file": "a.http",
+                "index": 2,
+                "name": "ping",
+                "method": "GET",
+                "url": format!("{base}/second"),
+                "tags": [],
+            },
+            {
+                "file": "nested/b.http",
+                "index": 1,
+                "name": "ping",
+                "method": "GET",
+                "url": format!("{base}/other"),
+                "tags": [],
+            }
+        ])
+    );
+
+    let run = |body: &str| http_post(&ui, "/api/run", body);
+    let (status, _, body) =
+        run(r#"{"dry_run":true,"targets":[{"file":"nested/b.http","index":1}]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 1, "failed": 0})
+    );
+    assert_eq!(doc["results"][0]["file"], "nested/b.http");
+    assert_eq!(doc["results"][0]["name"], "ping");
+    assert_eq!(doc["results"][0]["url"], format!("{base}/other"));
+
+    let (status, _, body) = run(r#"{"dry_run":true,"targets":[{"file":"a.http","index":2}]}"#);
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"]["total"], 1);
+    assert_eq!(doc["results"][0]["url"], format!("{base}/second"));
+
+    let (status, _, body) = run(
+        r#"{"dry_run":true,"targets":[{"file":"a.http","index":1},{"file":"nested/b.http","index":1}]}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["summary"]["total"], 2);
+    assert_eq!(doc["results"][0]["url"], format!("{base}/first"));
+    assert_eq!(doc["results"][1]["url"], format!("{base}/other"));
+
+    for bad in [
+        r#"{"dry_run":true,"targets":"a.http"}"#,
+        r#"{"dry_run":true,"targets":[{"file":"a.http","index":0}]}"#,
+        r#"{"dry_run":true,"targets":[{"file":"a.http","index":"1"}]}"#,
+        r#"{"dry_run":true,"targets":[{"file":"a.http"}]}"#,
+        r#"{"dry_run":true,"targets":[{"file":"a.http","index":99}]}"#,
+        r#"{"dry_run":true,"targets":[{"file":"missing.http","index":1}]}"#,
+    ] {
+        let (status, _, body) = run(bad);
+        assert_eq!(status, 400, "{bad} -> {body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert!(error["error"].is_string(), "{body}");
+    }
+    assert_eq!(
+        server.request_count(),
+        hits_before,
+        "dry-runs and rejected targets must not send HTTP"
+    );
+
+    let (_, stderr_text) = ui.stop();
+    assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
+}
+
+#[test]
+fn local_browser_ui_caps_concurrent_connections() {
+    let dir = TestDir::new("uicap");
+    dir.write("a.http", "GET https://example.invalid/ping\n");
+    let mut ui = UiChild::start(dir.path(), &["ui", "--port", "0"], &[]);
+    let mut held = Vec::new();
+    for _ in 0..suzi_http::ui::MAX_CONCURRENT_CONNECTIONS {
+        let mut stream = TcpStream::connect(&ui.addr).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let partial = format!("GET / HTTP/1.1\r\nHost: {}\r\n", ui.addr);
+        stream.write_all(partial.as_bytes()).unwrap();
+        held.push(stream);
+    }
+    let request = format!(
+        "GET /api/requests HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nX-Suzi-Token: {}\r\nConnection: close\r\n\r\n",
+        ui.addr, ui.addr, ui.token
+    );
+    let (status, headers, body) = http_call(&ui.addr, &request);
+    assert_eq!(status, 503, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("too many concurrent connections"),
+        "{body}"
+    );
+    assert_framing(&headers);
+    assert_no_cors(&headers);
+    drop(held);
+
+    let (_, stderr_text) = ui.stop();
+    assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
 }
 
 fn read_request<R: Read>(stream: &mut R) -> Option<Recorded> {

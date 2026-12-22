@@ -172,6 +172,8 @@ pub struct RunOptions {
     pub tags: Vec<String>,
     /// Only run requests matching any of these names; empty means no name filter.
     pub request_names: Vec<String>,
+    /// Only run requests matching any of these exact file/index targets; empty means no target filter.
+    pub request_targets: Vec<RequestTarget>,
     /// Print OAuth authorization URLs without launching a browser.
     pub no_browser: bool,
     /// Allow interactive browser OAuth flows to wait for a callback.
@@ -207,6 +209,7 @@ impl RunOptions {
             client_key_override: None,
             tags: Vec::new(),
             request_names: Vec::new(),
+            request_targets: Vec::new(),
             no_browser: false,
             allow_interactive_oauth: true,
             oauth_login_timeout_secs: DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS,
@@ -215,6 +218,13 @@ impl RunOptions {
             confine_paths_to_root: false,
         }
     }
+}
+
+/// Exact 1-based request identity within a parsed `.http` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestTarget {
+    pub file: String,
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,12 +243,21 @@ pub fn selection_matches(request: &Request, tags: &[String], request_names: &[St
     tag_ok && name_ok
 }
 
-fn selection_description(tags: &[String], request_names: &[String]) -> String {
+fn selection_description(
+    tags: &[String],
+    request_names: &[String],
+    request_targets: &[RequestTarget],
+) -> String {
     let mut parts: Vec<String> = tags.iter().map(|tag| format!("--tag `{tag}`")).collect();
     parts.extend(
         request_names
             .iter()
             .map(|name| format!("--request `{name}`")),
+    );
+    parts.extend(
+        request_targets
+            .iter()
+            .map(|target| format!("target `{}#{}`", target.file, target.index)),
     );
     parts.join(", ")
 }
@@ -574,10 +593,21 @@ pub fn run_file_groups_with_cancel(
         parsed_files.push(file);
     }
 
-    if !options.tags.is_empty() || !options.request_names.is_empty() {
+    if !options.tags.is_empty()
+        || !options.request_names.is_empty()
+        || !options.request_targets.is_empty()
+    {
         for file in &mut parsed_files {
+            let display = file.path.clone();
+            let mut index = 0;
             file.requests.retain(|request| {
-                selection_matches(request, &options.tags, &options.request_names)
+                index += 1;
+                let target_ok = options.request_targets.is_empty()
+                    || options
+                        .request_targets
+                        .iter()
+                        .any(|target| target.file == display && target.index == index);
+                target_ok && selection_matches(request, &options.tags, &options.request_names)
             });
         }
         if parsed_files
@@ -588,7 +618,11 @@ pub fn run_file_groups_with_cancel(
         {
             return Err(RunFailure::Config(format!(
                 "no requests match selection: {}",
-                selection_description(&options.tags, &options.request_names)
+                selection_description(
+                    &options.tags,
+                    &options.request_names,
+                    &options.request_targets
+                )
             )));
         }
     }

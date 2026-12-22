@@ -674,6 +674,28 @@
   var countEl = document.getElementById("request-count");
   var allRequests = [];
   var busy = false;
+  var token = "";
+  try {
+    var queryToken = new URLSearchParams(window.location.search).get("token");
+    if (queryToken) {
+      token = queryToken;
+      sessionStorage.setItem("suzi-ui-token", token);
+    } else {
+      token = sessionStorage.getItem("suzi-ui-token") || "";
+    }
+  } catch (err) {
+    token = "";
+  }
+
+  function requestHeaders(extra) {
+    var headers = { "X-Suzi-Token": token };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) {
+        headers[key] = extra[key];
+      });
+    }
+    return headers;
+  }
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -882,7 +904,7 @@
 
   async function loadEnvironments() {
     try {
-      var response = await fetch("/api/environments");
+      var response = await fetch("/api/environments", { headers: requestHeaders() });
       var text = await response.text();
       var data = JSON.parse(text);
       if (!response.ok) {
@@ -912,7 +934,7 @@
   async function loadRequests() {
     setStatus("Loading requests...");
     try {
-      var response = await fetch("/api/requests");
+      var response = await fetch("/api/requests", { headers: requestHeaders() });
       var text = await response.text();
       var data;
       try {
@@ -956,13 +978,19 @@
       payload.tags = [tag];
     }
     if (query) {
-      var names = [];
+      var targets = [];
+      var seen = {};
       visibleRequests().forEach(function (item) {
-        if (item && typeof item.name === "string" && names.indexOf(item.name) === -1) {
-          names.push(item.name);
+        if (!item || typeof item.file !== "string" || !Number.isInteger(item.index)) {
+          return;
+        }
+        var key = item.file + "#" + item.index;
+        if (!seen[key]) {
+          seen[key] = true;
+          targets.push({ file: item.file, index: item.index });
         }
       });
-      payload.request = names;
+      payload.targets = targets;
     }
     return payload;
   }
@@ -978,7 +1006,7 @@
     try {
       var response = await fetch("/api/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: requestHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload)
       });
       var text = await response.text();
@@ -1010,7 +1038,11 @@
 
   function runSingleRequest(item, dryRun) {
     var payload = basePayload(dryRun);
-    payload.request = [item.name];
+    if (item && typeof item.file === "string" && Number.isInteger(item.index)) {
+      payload.targets = [{ file: item.file, index: item.index }];
+    } else {
+      payload.request = [item.name];
+    }
     postRun(payload, dryRun ? "Running dry-run..." : "Running requests...");
   }
 
