@@ -532,6 +532,21 @@ fn parse_file_var(line: &str) -> Result<(String, String), String> {
 /// Non-overlapping outer `{{...}}` ranges (byte offsets, end exclusive), supporting nested
 /// templates such as `{{base64:{{secret:TOKEN}}}}`. Linear even for unclosed inputs.
 pub(crate) fn template_ranges(input: &str) -> Vec<(usize, usize)> {
+    template_scan(input).0
+}
+
+/// Like `template_ranges`, but reject an unclosed opener when another template range would
+/// resolve — otherwise `{{base64:{{secret:TOKEN}}` would resolve the inner secret and leave
+/// mangled credentials as literal text.
+pub(crate) fn template_ranges_checked(input: &str) -> Result<Vec<(usize, usize)>, String> {
+    let (ranges, unclosed) = template_scan(input);
+    if unclosed && !ranges.is_empty() {
+        return Err("malformed template: unclosed `{{`".to_string());
+    }
+    Ok(ranges)
+}
+
+fn template_scan(input: &str) -> (Vec<(usize, usize)>, bool) {
     let mut stack = Vec::new();
     let mut pairs = Vec::new();
     let mut i = 0;
@@ -551,6 +566,7 @@ pub(crate) fn template_ranges(input: &str) -> Vec<(usize, usize)> {
             i += ch.len_utf8();
         }
     }
+    let unclosed = !stack.is_empty();
     pairs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut out: Vec<(usize, usize)> = Vec::new();
     for pair in pairs {
@@ -558,7 +574,7 @@ pub(crate) fn template_ranges(input: &str) -> Vec<(usize, usize)> {
             out.push(pair);
         }
     }
-    out
+    (out, unclosed)
 }
 
 fn split_template_aware(input: &str) -> Vec<&str> {
@@ -1444,6 +1460,19 @@ GET https://a.example/y
         );
         assert_eq!(parse_request_line("GET /{{ {{"), None);
         assert_eq!(parse_request_line("GET /{{x}}"), Some(("GET", "/{{x}}")));
+    }
+
+    #[test]
+    fn checked_template_ranges_rejects_unclosed_nested_template() {
+        assert!(template_ranges_checked("{{unclosed").unwrap().is_empty());
+        let err = template_ranges_checked("{{base64:{{secret:TOKEN}}").unwrap_err();
+        assert!(err.contains("unclosed `{{`"), "{err}");
+        assert_eq!(
+            template_ranges_checked("{{base64:{{secret:TOKEN}}}}")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

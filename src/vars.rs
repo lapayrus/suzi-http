@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::parser::template_ranges;
+use crate::parser::{template_ranges, template_ranges_checked};
 use crate::secrets;
 
 const TRANSFORMS: [&str; 3] = ["base64", "urlencode", "json"];
@@ -254,7 +254,7 @@ impl<'a> Vars<'a> {
         input: &str,
         known: &mut BTreeSet<String>,
     ) -> Result<(String, bool), String> {
-        let ranges = template_ranges(input);
+        let ranges = template_ranges_checked(input)?;
         if ranges.is_empty() {
             return Ok((input.to_string(), false));
         }
@@ -664,6 +664,24 @@ mod tests {
             vars.resolve("{foo} {{unclosed", &mut known).unwrap(),
             "{foo} {{unclosed"
         );
+    }
+
+    #[test]
+    fn unbalanced_nested_template_errors_before_resolving_inner_secret() {
+        let captures = BTreeMap::new();
+        let file_vars = BTreeMap::new();
+        let store = BTreeMap::from([(
+            "unclosed_secret".to_string(),
+            "raw-unclosed-secret".to_string(),
+        )]);
+        let vars = Vars::new(&captures, &file_vars, &store);
+        let mut known = BTreeSet::new();
+        let err = vars
+            .resolve("{{base64:{{secret:unclosed_secret}}", &mut known)
+            .unwrap_err();
+        assert!(err.contains("unclosed `{{`"), "{err}");
+        assert!(!err.contains("raw-unclosed-secret"), "{err}");
+        assert!(known.is_empty());
     }
 
     #[test]

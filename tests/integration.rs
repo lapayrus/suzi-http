@@ -16920,6 +16920,34 @@ GET {base}/redact-echo?t={{{{base64}}}}
 }
 
 #[test]
+fn unclosed_nested_template_fails_before_request_without_leaking() {
+    let dir = TestDir::new("unclosed-template");
+    let secret = "raw-unclosed-template-secret-109";
+    let envs = [("SUZI_SECRET_UNCLOSED_TOKEN_109", secret)];
+    for (file, source) in [
+        (
+            "unclosed.http",
+            "GET https://example.test/?q={{base64:{{secret:UNCLOSED_TOKEN_109}}",
+        ),
+        (
+            "unclosed-auth.http",
+            "# @auth basic user={{base64:{{secret:UNCLOSED_TOKEN_109}} password=x\nGET https://example.test/auth",
+        ),
+    ] {
+        dir.write(file, source);
+        let out = suzi_with_env(dir.path(), &["run", file, "--json"], &envs);
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let error = doc["results"][0]["error"].as_str().unwrap();
+        assert!(
+            error.contains("malformed template: unclosed `{{`"),
+            "{error}"
+        );
+        assert_no_leaks(&out, &[secret], "unclosed-template");
+    }
+}
+
+#[test]
 fn basic_auth_detailed_list_metadata_is_masked() {
     let dir = TestDir::new("auth-detail");
     dir.write(
