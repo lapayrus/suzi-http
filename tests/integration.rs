@@ -5404,17 +5404,24 @@ fn mcp_handles_concurrent_calls_and_cancels_between_requests() {
             }
         }),
         serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ] {
+        writeln!(stdin, "{msg}").unwrap();
+    }
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(5_200));
+    let before_cancel = server.request_count();
+    writeln!(
+        stdin,
+        "{}",
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {"name": "run_requests", "arguments": {"pattern": cancel_pattern, "timeout": 5}}
-        }),
-    ] {
-        writeln!(stdin, "{msg}").unwrap();
-    }
+        })
+    )
+    .unwrap();
     stdin.flush().unwrap();
-    let before_cancel = server.request_count();
     let deadline = Instant::now() + Duration::from_secs(5);
     while server.request_count() == before_cancel {
         assert!(Instant::now() < deadline, "slow request was never sent");

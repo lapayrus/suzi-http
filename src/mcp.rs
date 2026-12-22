@@ -224,11 +224,11 @@ fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, 
         if !key.starts_with(&canonical_root) || !key.is_file() {
             continue;
         }
-        if !seen.insert(key) {
+        if !seen.insert(key.clone()) {
             continue;
         }
         let display = run::normalize_display_path(&path);
-        files.push((display, path));
+        files.push((display, key));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
@@ -356,33 +356,23 @@ pub fn serve() -> i32 {
             return 2;
         }
     };
-    let shutdown_deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
     let code = runtime.block_on(async {
         let server = SuziServer::new();
         match server.serve(rmcp::transport::stdio()).await {
-            Ok(running) => {
-                let remaining =
-                    shutdown_deadline.saturating_duration_since(std::time::Instant::now());
-                match tokio::time::timeout(remaining, running.waiting()).await {
-                    Ok(Ok(_)) => 0,
-                    Ok(Err(err)) => {
-                        eprintln!("error: MCP server stopped unexpectedly: {err}");
-                        2
-                    }
-                    Err(_) => {
-                        eprintln!("error: MCP server shutdown timed out");
-                        2
-                    }
+            Ok(running) => match running.waiting().await {
+                Ok(_) => 0,
+                Err(err) => {
+                    eprintln!("error: MCP server stopped unexpectedly: {err}");
+                    2
                 }
-            }
+            },
             Err(err) => {
                 eprintln!("error: failed to start MCP server: {err}");
                 2
             }
         }
     });
-    runtime
-        .shutdown_timeout(shutdown_deadline.saturating_duration_since(std::time::Instant::now()));
+    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
     code
 }
 
@@ -722,6 +712,30 @@ mod tests {
         assert_eq!(items.len(), 1, "{listed}");
         assert!(items[0]["file"].as_str().unwrap().ends_with("inside.http"));
         assert!(!listed.to_string().contains("outside-marker"));
+        #[cfg(unix)]
+        {
+            fs::write(
+                dir.join("payload.http"),
+                "GET https://inside.example/body\n",
+            )
+            .unwrap();
+            let outside_link_dir = outside.join("linkdir");
+            fs::create_dir_all(&outside_link_dir).unwrap();
+            std::os::unix::fs::symlink(
+                dir.join("payload.http"),
+                outside_link_dir.join("link.http"),
+            )
+            .unwrap();
+            let pattern = format!("{}/link.http", outside_link_dir.display());
+            let files = matching_files(&pattern, &dir).unwrap();
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(
+                files[0].1,
+                fs::canonicalize(dir.join("payload.http")).unwrap()
+            );
+            let content = fs::read_to_string(&files[0].1).unwrap();
+            assert!(content.contains("inside.example"));
+        }
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }
