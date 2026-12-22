@@ -29,29 +29,126 @@ pub fn env_var_name(name: &str) -> String {
     format!("SUZI_SECRET_{}", name.to_ascii_uppercase())
 }
 
-fn ensure_gitignore(root: &Path) -> Result<(), String> {
-    let dir = root.join(STORE_DIR);
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let gitignore = dir.join(GITIGNORE_FILE);
-    if !gitignore.exists() {
-        fs::write(&gitignore, format!("{STORE_FILE}\n"))
-            .map_err(|e| format!("failed to write {}: {e}", gitignore.display()))?;
-    }
+fn symlink_error(path: &Path, what: &str) -> String {
+    format!(
+        "refusing to follow symlink for {what}: `{}`",
+        path.display()
+    )
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        format!(
+            "failed to set permissions on {what} `{}`: {e}",
+            path.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32, _what: &str) -> Result<(), String> {
     Ok(())
+}
+
+fn ensure_store_dir(root: &Path) -> Result<(), String> {
+    let path = root.join(STORE_DIR);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(symlink_error(&path, "secret store directory"));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "secret store directory `{}` is not a directory",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return ensure_store_dir(root);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create secret store directory `{}`: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect secret store directory `{}`: {e}",
+                path.display()
+            ));
+        }
+    }
+    set_mode(&path, 0o700, "secret store directory")
+}
+
+fn ensure_gitignore(root: &Path) -> Result<(), String> {
+    ensure_store_dir(root)?;
+    let dir = root.join(STORE_DIR);
+    let gitignore = dir.join(GITIGNORE_FILE);
+    match fs::symlink_metadata(&gitignore) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(symlink_error(&gitignore, "secret store gitignore"));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "secret store gitignore `{}` is not a file",
+                    gitignore.display()
+                ));
+            }
+            let content = fs::read_to_string(&gitignore)
+                .map_err(|e| format!("failed to read `{}`: {e}", gitignore.display()))?;
+            let last_rule = content
+                .lines()
+                .map(|line| line.trim_end_matches(' '))
+                .rfind(|line| !line.is_empty() && !line.starts_with('#'));
+            if last_rule == Some(STORE_FILE) {
+                return Ok(());
+            }
+            let mut updated = content;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(STORE_FILE);
+            updated.push('\n');
+            fs::write(&gitignore, updated)
+                .map_err(|e| format!("failed to write `{}`: {e}", gitignore.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(&gitignore, format!("{STORE_FILE}\n"))
+                .map_err(|e| format!("failed to write `{}`: {e}", gitignore.display()))
+        }
+        Err(e) => Err(format!("failed to inspect `{}`: {e}", gitignore.display())),
+    }
 }
 
 /// Load the local secret store under `root`. Missing store = empty map.
 pub fn load_store(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    ensure_gitignore(root)?;
     let path = root.join(STORE_DIR).join(STORE_FILE);
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let _ = ensure_gitignore(root);
-            return Ok(BTreeMap::new());
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
-    let _ = ensure_gitignore(root);
     let doc: StoreDoc = toml::from_str(&content).map_err(|e| {
         let location = e
             .span()
@@ -91,30 +188,48 @@ pub fn save_store(root: &Path, secrets: &BTreeMap<String, String>) -> Result<(),
     ensure_gitignore(root)?;
     let dir = root.join(STORE_DIR);
     let path = dir.join(STORE_FILE);
-    let tmp = dir.join(format!("{STORE_FILE}.tmp"));
     let content = toml::to_string(&StoreDoc {
         secrets: secrets.clone(),
     })
     .map_err(|e| format!("failed to serialize secret store: {e}"))?;
-    if tmp.exists() {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("failed to generate secret store temp name: {e}"))?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_dir = dir.join(format!(".{STORE_FILE}-tmp-{}-{suffix}", std::process::id()));
+    let tmp = tmp_dir.join(STORE_FILE);
+    let write_result = (|| -> Result<(), String> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&tmp_dir)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_dir.display()))?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+        set_mode(&tmp, 0o600, "secret store temp file")?;
+        file.write_all(content.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, &path).map_err(|e| format!("failed to replace {}: {e}", path.display()))
+    })();
+    if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&tmp)
-        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-    file.write_all(content.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, &path).map_err(|e| format!("failed to replace {}: {e}", path.display()))?;
-    Ok(())
+    let _ = fs::remove_dir(&tmp_dir);
+    write_result
 }
 
 pub fn set_secret(root: &Path, name: &str, value: &str) -> Result<(), String> {
@@ -567,7 +682,100 @@ mod tests {
             "secrets.local.toml\n"
         );
         assert!(list_secret_names(&root).unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(root.join(".suzi"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn existing_gitignore_gets_missing_entry_and_non_file_is_rejected() {
+        let root = temp_root("existingignore");
+        fs::create_dir_all(root.join(".suzi")).unwrap();
+        fs::write(
+            root.join(".suzi/.gitignore"),
+            "sessions/\n secrets.local.toml\nsecrets.local.toml\t",
+        )
+        .unwrap();
+        assert!(load_store(&root).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+            "sessions/\n secrets.local.toml\nsecrets.local.toml\t\nsecrets.local.toml\n"
+        );
+        assert!(load_store(&root).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+            "sessions/\n secrets.local.toml\nsecrets.local.toml\t\nsecrets.local.toml\n"
+        );
+        fs::write(root.join(".suzi/.gitignore"), "secrets.local.toml   ").unwrap();
+        assert!(load_store(&root).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+            "secrets.local.toml   "
+        );
+        for negated in [
+            "secrets.local.toml\n!secrets.local.toml",
+            "secrets.local.toml\n!/secrets.local.toml",
+            "secrets.local.toml\n!*.toml",
+            "secrets.local.toml\n# comment\n!*.toml",
+        ] {
+            fs::write(root.join(".suzi/.gitignore"), negated).unwrap();
+            assert!(load_store(&root).unwrap().is_empty());
+            assert_eq!(
+                fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+                format!("{negated}\nsecrets.local.toml\n")
+            );
+        }
+
+        fs::remove_file(root.join(".suzi/.gitignore")).unwrap();
+        fs::create_dir_all(root.join(".suzi/.gitignore")).unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("not a file"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_store_dir_and_gitignore() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("symlinkdir");
+        let outside = temp_root("symlinkoutside");
+        symlink(&outside, root.join(".suzi")).unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("refusing to follow symlink"), "{err}");
+        assert!(!outside.join(".gitignore").exists());
+        assert!(!outside.join("secrets.local.toml").exists());
+        fs::remove_file(root.join(".suzi")).unwrap();
+
+        fs::create_dir_all(root.join(".suzi")).unwrap();
+        let target = outside.join("gitignore-target");
+        fs::write(&target, "outside\n").unwrap();
+        symlink(&target, root.join(".suzi/.gitignore")).unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("refusing to follow symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "outside\n");
+        fs::remove_file(root.join(".suzi/.gitignore")).unwrap();
+
+        let dangling = outside.join("dangling-ignore");
+        symlink(&dangling, root.join(".suzi/.gitignore")).unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("refusing to follow symlink"), "{err}");
+        assert!(!dangling.exists());
+        fs::remove_file(root.join(".suzi/.gitignore")).unwrap();
+
+        fs::remove_dir(root.join(".suzi")).unwrap();
+        fs::write(root.join(".suzi"), "not-a-dir").unwrap();
+        let err = load_store(&root).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]
@@ -600,6 +808,12 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         assert!(!root.join(".suzi/secrets.local.toml.tmp").exists());
+        let mut entries: Vec<String> = fs::read_dir(root.join(".suzi"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [".gitignore", "secrets.local.toml"]);
         fs::remove_dir_all(&root).unwrap();
     }
 

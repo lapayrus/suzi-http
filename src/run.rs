@@ -455,7 +455,15 @@ pub fn run_file_groups(
 
     let file_store = match secret_backend {
         crate::config::SecretBackend::File => {
-            Some(secrets::load_store(&options.root).map_err(RunFailure::Config)?)
+            let store_dir_absent = matches!(
+                fs::symlink_metadata(options.root.join(secrets::STORE_DIR)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            if options.dry_run && store_dir_absent {
+                Some(BTreeMap::new())
+            } else {
+                Some(secrets::load_store(&options.root).map_err(RunFailure::Config)?)
+            }
         }
         crate::config::SecretBackend::Keyring => None,
     };
