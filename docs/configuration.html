@@ -56,9 +56,9 @@
 </aside>
 <main id="main">
 <h1 id="configuration">Configuration</h1>
-<p><code>suzi</code> discovers project settings in <code>suzi.toml</code> in the working directory. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of <code>.http</code> files so they can differ per machine and never enter git.</p>
+<p><code>suzi</code> discovers project settings in <code>suzi.toml</code> in the working directory by default, or upward when you opt in with <code>--discover-config</code>. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of <code>.http</code> files so they can differ per machine and never enter git.</p>
 <h2 id="suzitoml">suzi.toml</h2>
-<p><code>suzi schema --json</code> prints the deterministic schema for <code>suzi.toml</code> tables/settings and <code>.http</code> directives; this page and the <a href="reference.html#configuration">reference</a> describe the same rules in prose. <code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default. <code>--config &lt;path&gt;</code> overrides it and <code>--env &lt;name&gt;</code> selects a <code>[environments.&lt;name&gt;]</code> table. The config also applies to <code>--dry-run</code>, <code>--replay</code>, <code>--record</code>, JSON/human/JUnit output, MCP <code>run_requests</code>, and UI runs.</p>
+<p><code>suzi schema --json</code> prints the deterministic schema for <code>suzi.toml</code> tables/settings and <code>.http</code> directives; this page and the <a href="reference.html#configuration">reference</a> describe the same rules in prose. <code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default. <code>--config &lt;path&gt;</code> always overrides it, <code>--discover-config</code> opts into searching parent directories for the closest <code>suzi.toml</code> (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing <code>.git</code> or the filesystem root), and <code>--env &lt;name&gt;</code> selects a <code>[environments.&lt;name&gt;]</code> table. <code>suzi env list [--json]</code> and <code>suzi config show [--json]</code> use the same config selection rules; <code>config show</code> always redacts every <code>env_vars</code> value as <code>***</code>. In MCP <code>run_requests</code>, <code>discover_config</code>/<code>--discover-config</code> is confined to the server root, so it never reads a parent outside the workspace. The config also applies to <code>--dry-run</code>, <code>--replay</code>, <code>--record</code>, JSON/human/JUnit output, MCP <code>run_requests</code>, and UI runs.</p>
 <p>A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown <code>--env</code> is a config error (exit <code>2</code>) before any request or network call.</p>
 <pre><code class="language-toml">[defaults]
 timeout_secs = 30
@@ -116,6 +116,9 @@ base_url = &quot;https://api.example.com&quot;
 <p>Relative <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>, and <code>client_key</code> paths in the config resolve from the config file&#39;s directory. CLI paths and the secret store root (<code>.suzi/</code> under the working directory, or the keyring project scope) stay relative to the working directory — even when <code>--config</code> points elsewhere.</p>
 <p>Example:</p>
 <pre><code class="language-bash">suzi run api.http --env dev --config config/dev-suzi.toml
+suzi run service.http --discover-config  # closest parent suzi.toml, e.g. repo root
+suzi env list --json
+suzi config show --json --env dev        # env_vars values are always ***
 </code></pre>
 <h2 id="env-files">Env files</h2>
 <p><code>--env-file &lt;path&gt;</code> or <code>env_file</code> in <code>suzi.toml</code> loads a dotenv-style file into a per-run map without modifying the process environment. The CLI <code>--env-file</code> overrides the selected environment&#39;s <code>env_file</code> and <code>[defaults] env_file</code>.</p>
@@ -160,7 +163,7 @@ EMPTY=
 <h3 id="file-backend">File backend</h3>
 <p><code>[secrets] backend = &quot;file&quot;</code> (the default) stores secrets in <code>.suzi/secrets.local.toml</code> relative to the working directory. Writes are atomic with mode <code>0600</code>, and <code>.suzi/.gitignore</code> is created to ignore the store. The root <code>.suzi/</code> remains the working directory even with <code>--config</code> elsewhere.</p>
 <pre><code class="language-bash">suzi secret set api_token       # hidden prompt on a TTY; one line on piped stdin
-suzi secret list                # sorted names only
+suzi secret list                # sorted names only; MCP list_secrets returns names only too
 suzi secret rm api_token        # idempotent; prints only the name
 </code></pre>
 <p><code>secret rm</code> rewrites the store atomically without that entry (or does nothing if absent). The file backend is plaintext on disk: restrict permissions, never commit it, and prefer <code>keyring</code> where an OS credential store is available.</p>

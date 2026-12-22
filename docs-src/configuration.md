@@ -1,10 +1,10 @@
 # Configuration
 
-`suzi` discovers project settings in `suzi.toml` in the working directory. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of `.http` files so they can differ per machine and never enter git.
+`suzi` discovers project settings in `suzi.toml` in the working directory by default, or upward when you opt in with `--discover-config`. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of `.http` files so they can differ per machine and never enter git.
 
 ## suzi.toml
 
-`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#configuration) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` overrides it and `--env <name>` selects a `[environments.<name>]` table. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
+`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#configuration) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` always overrides it, `--discover-config` opts into searching parent directories for the closest `suzi.toml` (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing `.git` or the filesystem root), and `--env <name>` selects a `[environments.<name>]` table. `suzi env list [--json]` and `suzi config show [--json]` use the same config selection rules; `config show` always redacts every `env_vars` value as `***`. In MCP `run_requests`, `discover_config`/`--discover-config` is confined to the server root, so it never reads a parent outside the workspace. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
 
 A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit `2`) before any request or network call.
 
@@ -53,6 +53,9 @@ Example:
 
 ```bash
 suzi run api.http --env dev --config config/dev-suzi.toml
+suzi run service.http --discover-config  # closest parent suzi.toml, e.g. repo root
+suzi env list --json
+suzi config show --json --env dev        # env_vars values are always ***
 ```
 
 ## Env files
@@ -111,7 +114,7 @@ Missing plain variables fail the request before any HTTP call.
 
 ```bash
 suzi secret set api_token       # hidden prompt on a TTY; one line on piped stdin
-suzi secret list                # sorted names only
+suzi secret list                # sorted names only; MCP list_secrets returns names only too
 suzi secret rm api_token        # idempotent; prints only the name
 ```
 

@@ -314,10 +314,40 @@ fn parse_store(content: &str, path: &Path) -> Result<BTreeMap<String, String>, S
 }
 
 #[cfg(unix)]
-fn load_store_unix(root: &Path) -> Result<BTreeMap<String, String>, String> {
+fn open_existing_store_dir(root: &Path) -> Result<Option<crate::fs_secure::Dir>, String> {
     use crate::fs_secure;
 
-    let dir = ensure_gitignore_dir(root)?;
+    let dir_path = root.join(STORE_DIR);
+    let root_dir = fs_secure::Dir::open(root).map_err(|e| {
+        format!(
+            "failed to inspect secret store directory `{}`: {e}",
+            dir_path.display()
+        )
+    })?;
+    match root_dir.open_child(OsStr::new(STORE_DIR)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if fs_secure::is_symlink_error(&e) => {
+            Err(symlink_error(&dir_path, "secret store directory"))
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Err(format!(
+            "secret store directory `{}` is not a directory",
+            dir_path.display()
+        )),
+        Err(e) => Err(format!(
+            "failed to inspect secret store directory `{}`: {e}",
+            dir_path.display()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn read_store_from_dir(
+    dir: &crate::fs_secure::Dir,
+    root: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    use crate::fs_secure;
+
     let path = root.join(STORE_DIR).join(STORE_FILE);
     let mut file = match dir.open_file(OsStr::new(STORE_FILE), libc::O_RDONLY, 0) {
         Ok(file) => file,
@@ -339,9 +369,14 @@ fn load_store_unix(root: &Path) -> Result<BTreeMap<String, String>, String> {
     parse_store(&content, &path)
 }
 
+#[cfg(unix)]
+fn load_store_unix(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let dir = ensure_gitignore_dir(root)?;
+    read_store_from_dir(&dir, root)
+}
+
 #[cfg(not(unix))]
-fn load_store_portable(root: &Path) -> Result<BTreeMap<String, String>, String> {
-    ensure_gitignore(root)?;
+fn read_store_portable_existing(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let path = root.join(STORE_DIR).join(STORE_FILE);
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
@@ -349,6 +384,12 @@ fn load_store_portable(root: &Path) -> Result<BTreeMap<String, String>, String> 
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
     parse_store(&content, &path)
+}
+
+#[cfg(not(unix))]
+fn load_store_portable(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    ensure_gitignore(root)?;
+    read_store_portable_existing(root)
 }
 
 /// Load the local secret store under `root`. Missing store = empty map.
@@ -552,6 +593,21 @@ pub fn set_secret(root: &Path, name: &str, value: &str) -> Result<(), String> {
 pub fn list_secret_names(root: &Path) -> Result<Vec<String>, String> {
     let secrets = load_store(root)?;
     Ok(secrets.into_keys().collect())
+}
+
+/// List stored secret names without creating the store directory or `.gitignore`.
+pub fn list_secret_names_readonly(root: &Path) -> Result<Vec<String>, String> {
+    #[cfg(unix)]
+    {
+        match open_existing_store_dir(root)? {
+            Some(dir) => Ok(read_store_from_dir(&dir, root)?.into_keys().collect()),
+            None => Ok(Vec::new()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(read_store_portable_existing(root)?.into_keys().collect())
+    }
 }
 
 pub fn remove_secret(root: &Path, name: &str) -> Result<(), String> {
@@ -804,6 +860,17 @@ pub fn list_secret_names_for_backend(
 ) -> Result<Vec<String>, String> {
     match backend {
         SecretBackend::File => list_secret_names(root),
+        SecretBackend::Keyring => keyring_list_secret_names(root),
+    }
+}
+
+/// Names-only backend listing that never mutates local storage or .gitignore.
+pub fn list_secret_names_readonly_for_backend(
+    root: &Path,
+    backend: SecretBackend,
+) -> Result<Vec<String>, String> {
+    match backend {
+        SecretBackend::File => list_secret_names_readonly(root),
         SecretBackend::Keyring => keyring_list_secret_names(root),
     }
 }

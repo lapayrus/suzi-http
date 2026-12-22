@@ -156,6 +156,8 @@ pub struct RunOptions {
     pub replay: Option<PathBuf>,
     /// Explicit project config path from `--config`; None loads `<root>/suzi.toml` if present.
     pub config: Option<PathBuf>,
+    /// Search parent directories for `suzi.toml` when no explicit config is set (opt-in).
+    pub discover_config: bool,
     /// Selected `[environments.<NAME>]` from `--env`.
     pub env: Option<String>,
     /// CLI timeout override; precedes config and `timeout_secs`.
@@ -204,6 +206,7 @@ impl RunOptions {
             record: None,
             replay: None,
             config: None,
+            discover_config: false,
             env: None,
             timeout_override: None,
             body_limit_override: None,
@@ -893,7 +896,11 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn confine_path_to_root(root: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {
+pub(crate) fn confine_path_to_root(
+    root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
     let display = normalize_display_path(path);
     let outside = || format!("{label} `{display}` is outside the server root");
     let canonical_root = fs::canonicalize(root).map_err(|err| {
@@ -966,35 +973,14 @@ pub fn run_file_groups_with_cancel(
     };
     let config_path = match options.config.as_deref() {
         Some(path) => Some(confine_option(path, "--config")?),
-        None => {
-            if confine {
-                let implicit = options.root.join(crate::config::CONFIG_FILE);
-                match fs::canonicalize(&implicit) {
-                    Ok(canonical) => {
-                        let canonical_root = fs::canonicalize(&options.root).map_err(|err| {
-                            RunFailure::Config(format!(
-                                "failed to resolve server root `{}`: {err}",
-                                normalize_display_path(&options.root)
-                            ))
-                        })?;
-                        if !canonical.starts_with(&canonical_root) {
-                            return Err(RunFailure::Config(format!(
-                                "config `{}` is outside the server root",
-                                normalize_display_path(&implicit)
-                            )));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => {}
-                }
-            }
-            None
-        }
+        None => None,
     };
-    let config = crate::config::load(
+    let config = crate::config::load_with_discovery(
         config_path.as_deref(),
         &options.root,
         options.env.as_deref(),
+        options.discover_config,
+        confine,
     )
     .map_err(RunFailure::Config)?;
     let record = match options.record.as_deref() {
