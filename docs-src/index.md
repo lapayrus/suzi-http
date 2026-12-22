@@ -30,7 +30,7 @@
 
 - **Requests live in git.** No workspace import/export, no account, no cloud sync. Your API workflows are plain `.http` files next to the code they test.
 - **Secrets do not enter your terminal history or agent context.** A request says `{{secret:api_token}}`, never the value. `suzi` resolves it locally and replaces it with `***` in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.
-- **Built for agents.** `suzi install` adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and `suzi mcp` exposes `list_requests`, `describe_requests`, and `run_requests` over stdio. `suzi list --detailed --json` and `suzi schema --json` expose masked request metadata and the supported file/config schema; every command has a stable `--json` output.
+- **Built for agents.** `suzi install` adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and `suzi mcp` exposes `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` over stdio. `suzi list --detailed --json`, `suzi env list --json`, and `suzi config show --json` (fully redacted) expose masked project metadata; `suzi schema --json` documents the supported file/config schema, and every command has a stable `--json` output.
 - **Fits CI and local development.** One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.
 - **A local UI when you want one.** `suzi ui` serves a fast, light/dark, loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond `127.0.0.1`.
 
@@ -40,7 +40,7 @@
 | --- | --- | --- |
 | Requests live in | `.http` files in your repository | App-managed collections or workspaces |
 | Main interface | CLI, stdio MCP server, embedded agent skill, local browser UI | Desktop GUI plus separate collection runner for CI |
-| Secret handling | Named references resolved locally; known values redacted from all output; response credential scanning | Environment/variable stores in the app or external secret managers |
+| Secret handling | Named references resolved locally; known values redacted from all output; response credential scanning; names-only inspection (`env list`, `config show`, `secret list`, MCP discovery tools) | Environment/variable stores in the app or external secret managers |
 | Automation | `--json`, `--junit`, exit codes, tag/name selection, offline `--replay` | Collection runner/CLI companion or platform runner |
 | Footprint | One binary, no account, no cloud, no daemon | Desktop app or hosted platform |
 
@@ -69,7 +69,13 @@ suzi run api.http --json
 # Inspect masked request metadata and the directive/config schema
 suzi list api.http --detailed --json
 suzi schema --json
+
+# Inspect environment names and redacted effective config
+suzi env list --json
+suzi config show --json
 ```
+
+For monorepo service directories, `--discover-config` opts into finding the closest parent `suzi.toml` (explicit `--config` always wins; discovery stops at the nearest `.git` boundary).
 
 A minimal `api.http`:
 
@@ -102,7 +108,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 <a class="card" href="install.html"><strong>Install</strong><span>Prebuilt binaries for Linux, macOS, and Windows, SHA256SUMS verification, source builds, and shell completions.</span></a>
 <a class="card" href="http-files.html"><strong>.http files</strong><span>Variables, directives, assertions, captures, OAuth, GraphQL, multipart uploads, downloads, retries, and cookies.</span></a>
 <a class="card" href="cli.html"><strong>CLI</strong><span>Every command and flag, selection rules, JSON/JUnit output, exit codes, secret and session commands.</span></a>
-<a class="card" href="configuration.html"><strong>Configuration</strong><span><code>suzi.toml</code>, environments, env files, file and keyring secret stores, redaction, sessions, TLS, and fixtures.</span></a>
+<a class="card" href="configuration.html"><strong>Configuration</strong><span><code>suzi.toml</code> (including opt-in parent discovery), environment/config inspection, env files, file and keyring secret stores, redaction, sessions, TLS, and fixtures.</span></a>
 <a class="card" href="agents.html"><strong>Coding agents</strong><span>Install the skill and MCP server into ten harnesses and use suzi safely from an agent.</span></a>
 <a class="card" href="ui.html"><strong>Local UI</strong><span>Loopback-only browser UI and its JSON API: requests, environments, filtering, dry-run, and redacted results.</span></a>
 </div>
@@ -120,7 +126,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`), loopback-only `suzi ui` |
+| Agent and UI surfaces | Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, read-only `list_environments`, `list_secrets`, `list_sessions`), loopback-only `suzi ui` |
 
 ## How it works
 

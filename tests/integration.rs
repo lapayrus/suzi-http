@@ -4982,6 +4982,33 @@ fn assert_tool_annotations(tools: &[Value]) {
         })
     );
     assert_eq!(
+        annotations("list_environments"),
+        serde_json::json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
+        annotations("list_secrets"),
+        serde_json::json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
+        annotations("list_sessions"),
+        serde_json::json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
         annotations("run_requests"),
         serde_json::json!({
             "readOnlyHint": false,
@@ -5055,7 +5082,14 @@ fn mcp_stdio_protocol_and_tools() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["describe_requests", "list_requests", "run_requests"]
+        [
+            "describe_requests",
+            "list_environments",
+            "list_requests",
+            "list_secrets",
+            "list_sessions",
+            "run_requests"
+        ]
     );
     assert_tool_annotations(tools);
 
@@ -16977,4 +17011,449 @@ GET https://example.test/profile
             .iter()
             .any(|v| v["name"] == "AUTH_PASS_109" && v["secret"] == true)
     );
+}
+
+#[test]
+fn env_list_and_config_show_are_redacted_and_report_effective_settings() {
+    let dir = TestDir::new("env-config-show");
+    dir.write(
+        "suzi.toml",
+        r#"[defaults]
+timeout_secs = 45
+body_limit = 2048
+session = "cfg-session"
+env_file = ".env.default"
+cacert = "ca.pem"
+client_cert = "client.pem"
+client_key = "client.key"
+
+[secrets]
+backend = "file"
+
+[environments.prod]
+base_url = "http://prod-env-value.example"
+
+[environments.dev]
+env_file = ".env.dev"
+base_url = "http://dev-env-value.example"
+plain_note = "plain-env-marker-91"
+"#,
+    );
+
+    let out = suzi(dir.path(), &["env", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc, serde_json::json!({"environments": ["dev", "prod"]}));
+    assert!(!stdout(&out).contains("dev-env-value"));
+    assert!(!stderr(&out).contains("dev-env-value"));
+
+    let out = suzi(dir.path(), &["env", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "dev\nprod\n");
+
+    let out = suzi(dir.path(), &["config", "show", "--json", "--env", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "config": "suzi.toml",
+            "discovered": false,
+            "env": "dev",
+            "settings": {
+                "timeout_secs": 45,
+                "body_limit": 2048,
+                "session": "cfg-session",
+                "env_file": ".env.dev",
+                "cacert": "ca.pem",
+                "client_cert": "client.pem",
+                "client_key": "client.key",
+                "secret_backend": "file",
+                "env_vars": {"base_url": "***", "plain_note": "***"}
+            }
+        })
+    );
+    for rendered in [stdout(&out), stderr(&out)] {
+        assert!(!rendered.contains("dev-env-value"), "{rendered}");
+        assert!(!rendered.contains("plain-env-marker-91"), "{rendered}");
+    }
+
+    let out = suzi(dir.path(), &["config", "show", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["env"], Value::Null);
+    assert_eq!(doc["settings"]["env_vars"], serde_json::json!({}));
+    assert_eq!(doc["settings"]["timeout_secs"], 45);
+    assert_eq!(doc["settings"]["body_limit"], 2048);
+
+    let out = suzi(dir.path(), &["config", "show", "--env", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("config: suzi.toml"), "{human}");
+    assert!(human.contains("discovered: false"), "{human}");
+    assert!(human.contains("env: dev"), "{human}");
+    assert!(human.contains("timeout_secs: 45"), "{human}");
+    assert!(human.contains("  base_url: ***"), "{human}");
+    assert!(!human.contains("dev-env-value"), "{human}");
+    assert!(!human.contains("plain-env-marker-91"), "{human}");
+
+    dir.write("bad.toml", "[defaults]\ntimeout_secs = 0\n");
+    for args in [
+        vec!["env", "list", "--json", "--config", "bad.toml"],
+        vec!["config", "show", "--json", "--config", "bad.toml"],
+    ] {
+        let out = suzi(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{:?}", args);
+        assert!(stdout(&out).is_empty(), "{:?}: {}", args, stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("config `bad.toml`"), "{err}");
+        assert!(err.contains("timeout_secs must be greater than 0"), "{err}");
+    }
+
+    let out = suzi(
+        dir.path(),
+        &["config", "show", "--json", "--env", "missing"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("unknown environment `missing`"));
+}
+
+#[test]
+fn config_discovery_is_opt_in_closest_wins_and_stops_at_git_boundary() {
+    let dir = TestDir::new("discovery-upward");
+    dir.write(
+        "repo/suzi.toml",
+        r#"[environments.dev]
+base_url = "http://parent-config.invalid"
+"#,
+    );
+    dir.write("repo/.git/HEAD", "ref: refs/heads/main\n");
+    dir.write("repo/service/request.http", "GET {{base_url}}/ping\n");
+    let service = dir.path().join("repo/service");
+
+    let out = suzi(
+        &service,
+        &["run", "request.http", "--dry-run", "--env", "dev"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("unknown environment `dev`"));
+    assert!(!stderr(&out).contains("parent-config.invalid"));
+
+    let out = suzi(
+        &service,
+        &[
+            "run",
+            "request.http",
+            "--dry-run",
+            "--env",
+            "dev",
+            "--discover-config",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("http://parent-config.invalid/ping"));
+
+    let out = suzi(
+        &service,
+        &[
+            "config",
+            "show",
+            "--json",
+            "--env",
+            "dev",
+            "--discover-config",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let config_path = doc["config"].as_str().unwrap().replace('\\', "/");
+    assert!(
+        config_path.ends_with("/repo/suzi.toml"),
+        "unexpected config path: {config_path}"
+    );
+    assert_eq!(doc["discovered"], true);
+    assert_eq!(
+        doc["settings"]["env_vars"],
+        serde_json::json!({"base_url": "***"})
+    );
+    assert!(!stdout(&out).contains("parent-config.invalid"));
+
+    let out = suzi(&service, &["env", "list", "--json", "--discover-config"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc, serde_json::json!({"environments": ["dev"]}));
+
+    dir.write(
+        "repo/service/suzi.toml",
+        r#"[environments.dev]
+base_url = "http://closest-config.invalid"
+"#,
+    );
+    let out = suzi(
+        &service,
+        &[
+            "config",
+            "show",
+            "--json",
+            "--env",
+            "dev",
+            "--discover-config",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["config"], "suzi.toml");
+    assert_eq!(doc["discovered"], false);
+
+    dir.write(
+        "repo/explicit.toml",
+        r#"[environments.dev]
+base_url = "http://explicit-config.invalid"
+"#,
+    );
+    let out = suzi(
+        &service,
+        &[
+            "config",
+            "show",
+            "--json",
+            "--env",
+            "dev",
+            "--discover-config",
+            "--config",
+            "../explicit.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["config"], "../explicit.toml");
+    assert_eq!(doc["discovered"], false);
+    assert_eq!(
+        doc["settings"]["env_vars"],
+        serde_json::json!({"base_url": "***"})
+    );
+    let out = suzi(
+        &service,
+        &[
+            "run",
+            "request.http",
+            "--dry-run",
+            "--env",
+            "dev",
+            "--discover-config",
+            "--config",
+            "../explicit.toml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("http://explicit-config.invalid/ping"));
+
+    dir.write(
+        "outer/suzi.toml",
+        r#"[environments.dev]
+base_url = "http://above-git.invalid"
+"#,
+    );
+    dir.write("outer/inner/.git/HEAD", "ref: refs/heads/main\n");
+    dir.write(
+        "outer/inner/service/request.http",
+        "GET {{base_url}}/ping\n",
+    );
+    let inner_service = dir.path().join("outer/inner/service");
+    let out = suzi(
+        &inner_service,
+        &[
+            "run",
+            "request.http",
+            "--dry-run",
+            "--env",
+            "dev",
+            "--discover-config",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("unknown environment `dev`"));
+    assert!(!stderr(&out).contains("above-git.invalid"));
+
+    dir.write("badrepo/suzi.toml", "[defaults]\nunknown_setting = true\n");
+    dir.write(
+        "badrepo/service/request.http",
+        "GET http://example.invalid/\n",
+    );
+    let bad_service = dir.path().join("badrepo/service");
+    let out = suzi(&bad_service, &["config", "show", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout(&out)).unwrap()["config"],
+        Value::Null
+    );
+    let out = suzi(
+        &bad_service,
+        &["config", "show", "--json", "--discover-config"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("failed to parse config"), "{err}");
+    assert!(err.contains("badrepo/suzi.toml"), "{err}");
+    assert!(err.contains("unknown field"), "{err}");
+}
+
+#[test]
+fn mcp_discovery_tools_return_names_only_and_redact_values() {
+    let dir = TestDir::new("mcp-discovery");
+    dir.write(
+        "suzi.toml",
+        r#"[defaults]
+timeout_secs = 33
+
+[secrets]
+backend = "file"
+
+[environments.qa]
+base_url = "http://mcp-env-only.example"
+
+[environments.dev]
+base_url = "http://mcp-dev-only.example"
+"#,
+    );
+    dir.write(
+        ".suzi/secrets.local.toml",
+        "[secrets]\nzeta = \"secret-zeta-value-4d2\"\nalpha = \"secret-alpha-value-7c9\"\n",
+    );
+    dir.write(
+        ".suzi/sessions/s2/session.json",
+        r#"{"cookie":"session-secret-value-two-88b"}"#,
+    );
+    dir.write(
+        ".suzi/sessions/s1/session.json",
+        r#"{"cookie":"session-secret-value-one-99a"}"#,
+    );
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_secrets", "arguments": {}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_sessions", "arguments": {}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "list_environments"}}),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let expected = [
+        (2_i64, serde_json::json!({"environments": ["dev", "qa"]})),
+        (3, serde_json::json!({"secrets": ["alpha", "zeta"]})),
+        (4, serde_json::json!({"sessions": ["s1", "s2"]})),
+        (5, serde_json::json!({"environments": ["dev", "qa"]})),
+    ];
+    for (id, payload) in &expected {
+        let call = &responses[id]["result"];
+        assert_eq!(call["isError"], false, "id {id}: {call}");
+        let parsed: Value =
+            serde_json::from_str(call["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(&parsed, payload, "id {id}");
+        assert_eq!(&call["structuredContent"], payload, "id {id}");
+    }
+    for leak in [
+        "mcp-env-only.example",
+        "mcp-dev-only.example",
+        "secret-zeta-value-4d2",
+        "secret-alpha-value-7c9",
+        "session-secret-value-two-88b",
+        "session-secret-value-one-99a",
+    ] {
+        assert!(!stdout_text.contains(leak), "stdout leaked {leak}");
+        assert!(!stderr_text.contains(leak), "stderr leaked {leak}");
+    }
+    assert!(
+        !dir.path().join(".suzi/.gitignore").exists(),
+        "read-only MCP discovery must not mutate .suzi/.gitignore"
+    );
+
+    let bad = TestDir::new("mcp-discovery-malformed");
+    bad.write("suzi.toml", "[defaults]\nunknown_key = 1\n");
+    let input = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "0.1.0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(&bad, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    let call = &responses[&2]["result"];
+    assert_eq!(call["isError"], true, "{call}");
+    let text = call["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("failed to parse config"), "{text}");
+    assert!(text.contains("unknown field"), "{text}");
+    assert!(call.get("structuredContent").is_none(), "{call}");
+}
+
+#[test]
+fn mcp_discover_config_does_not_read_parent_of_server_root() {
+    let dir = TestDir::new("mcp-discovery-confined");
+    dir.write(
+        "repo/suzi.toml",
+        r#"[environments.dev]
+base_url = "http://mcp-parent-outside.invalid"
+"#,
+    );
+    dir.write("repo/service/request.http", "GET {{base_url}}/ping\n");
+    let service = dir.path().join("repo/service");
+    let input = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "0.1.0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "request.http", "dry_run": true, "env": "dev", "discover_config": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    cmd.current_dir(&service)
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    let run_call = &responses[&2]["result"];
+    assert_eq!(run_call["isError"], true, "{run_call}");
+    let text = run_call["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unknown environment `dev`"), "{text}");
+    assert!(run_call.get("structuredContent").is_none(), "{run_call}");
+    let env_call = &responses[&3]["result"];
+    assert_eq!(env_call["isError"], false, "{env_call}");
+    let env_doc: Value =
+        serde_json::from_str(env_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(env_doc, serde_json::json!({"environments": []}));
+    assert!(!stdout_text.contains("mcp-parent-outside.invalid"));
+    assert!(!stderr_text.contains("mcp-parent-outside.invalid"));
 }

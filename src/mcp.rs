@@ -78,6 +78,9 @@ struct RunRequestsArgs {
     /// Explicit config path (relative paths resolve from the current directory)
     #[serde(default)]
     config: Option<String>,
+    /// Search parent directories for suzi.toml when config is omitted (confined to the server root; default false)
+    #[serde(default)]
+    discover_config: Option<bool>,
     /// Stop after the first failed request (default false)
     #[serde(default)]
     fail_fast: Option<bool>,
@@ -118,6 +121,15 @@ struct RunRequestsArgs {
     #[serde(default)]
     allow_mutating: Option<bool>,
 }
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct ListEnvironmentsArgs {}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct ListSecretsArgs {}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct ListSessionsArgs {}
 
 #[derive(Debug, Clone)]
 pub struct SuziServer {
@@ -201,8 +213,95 @@ impl SuziServer {
     }
 
     #[tool(
+        name = "list_environments",
+        description = "List environment names defined under [environments.<name>] in the project suzi.toml. Returns names only, never environment variable values.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_environments(
+        &self,
+        Parameters(args): Parameters<Lenient<ListEnvironmentsArgs>>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        let _args = args.0?;
+        let cancelled = context.ct.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err("request cancelled".to_string());
+            }
+            let root = current_root()?;
+            list_environments_impl(&root)
+        })
+        .await
+        .map_err(|e| format!("list_environments task failed: {e}"))??;
+        Ok(CallToolResult::structured(value))
+    }
+
+    #[tool(
+        name = "list_secrets",
+        description = "List stored secret names from the configured secret backend for the server working-directory root. Returns names only, never values, and does not read secret values.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_secrets(
+        &self,
+        Parameters(args): Parameters<Lenient<ListSecretsArgs>>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        let _args = args.0?;
+        let cancelled = context.ct.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err("request cancelled".to_string());
+            }
+            let root = current_root()?;
+            list_secrets_impl(&root)
+        })
+        .await
+        .map_err(|e| format!("list_secrets task failed: {e}"))??;
+        Ok(CallToolResult::structured(value))
+    }
+
+    #[tool(
+        name = "list_sessions",
+        description = "List persisted session names under the server working-directory root. Returns names only, never session contents.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_sessions(
+        &self,
+        Parameters(args): Parameters<Lenient<ListSessionsArgs>>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        let _args = args.0?;
+        let cancelled = context.ct.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err("request cancelled".to_string());
+            }
+            let root = current_root()?;
+            list_sessions_impl(&root)
+        })
+        .await
+        .map_err(|e| format!("list_sessions task failed: {e}"))??;
+        Ok(CallToolResult::structured(value))
+    }
+
+    #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -233,7 +332,7 @@ impl SuziServer {
 impl ServerHandler for SuziServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "suzi-http: list, describe, and run requests from .http files. Secrets are resolved locally and redacted from all output.",
+            "suzi-http: list, describe, and run requests from .http files, and discover environment, secret, and session names. Secrets are resolved locally and redacted from all output.",
         )
     }
 }
@@ -290,6 +389,27 @@ fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<ParsedRequest>, 
         }
     }
     Ok(out)
+}
+
+fn current_root() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))
+}
+
+fn list_environments_impl(root: &Path) -> Result<serde_json::Value, String> {
+    let environments = crate::config::environment_names_with_options(None, root, false, true)?;
+    Ok(json!({ "environments": environments }))
+}
+
+fn list_secrets_impl(root: &Path) -> Result<serde_json::Value, String> {
+    let settings = crate::config::load_with_discovery(None, root, None, false, true)?;
+    let secrets =
+        crate::secrets::list_secret_names_readonly_for_backend(root, settings.secret_backend)?;
+    Ok(json!({ "secrets": secrets }))
+}
+
+fn list_sessions_impl(root: &Path) -> Result<serde_json::Value, String> {
+    let sessions = crate::session::list(root)?;
+    Ok(json!({ "sessions": sessions }))
 }
 
 fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json::Value, String> {
@@ -385,6 +505,7 @@ fn run_requests_impl_with_cancel(
     options.with_deps = args.with_deps.unwrap_or(false);
     options.env = args.env.clone();
     options.config = args.config.as_ref().map(PathBuf::from);
+    options.discover_config = args.discover_config.unwrap_or(false);
     options.env_file_override = args.env_file.as_ref().map(PathBuf::from);
     options.session_override = args.session.clone();
     options.timeout_override = args.timeout;

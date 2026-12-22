@@ -129,23 +129,146 @@ fn resolve_relative(base_dir: &Path, value: &str) -> PathBuf {
     }
 }
 
-fn load_raw(explicit: Option<&Path>, root: &Path) -> Result<(RawConfig, PathBuf, String), String> {
-    let (config_path, implicit) = match explicit {
-        Some(path) => {
-            let path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                root.join(path)
-            };
-            (path, false)
-        }
-        None => (root.join(CONFIG_FILE), true),
+#[derive(Debug, Clone)]
+struct ConfigLocation {
+    path: Option<PathBuf>,
+    display: String,
+    discovered: bool,
+}
+
+fn check_config_confined(path: &Path, root: &Path, display: &str) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(root).map_err(|err| {
+        format!(
+            "failed to resolve server root `{}`: {err}",
+            display_path(root, root)
+        )
+    })?;
+    match fs::canonicalize(path) {
+        Ok(canonical) if canonical.starts_with(&canonical_root) => Ok(()),
+        Ok(_) => Err(format!("config `{display}` is outside the server root")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to resolve config `{display}`: {err}")),
+    }
+}
+
+/// Walk upward from `root` for the closest `suzi.toml`, stopping at `.git` or the filesystem root.
+/// With `confine_to_root`, only `root/suzi.toml` is considered and symlinks outside `root` are rejected.
+fn discover_upward(root: &Path, confine_to_root: bool) -> Result<(Option<PathBuf>, bool), String> {
+    let start = fs::canonicalize(root).map_err(|err| {
+        format!(
+            "failed to resolve working directory `{}` for config discovery: {err}",
+            display_path(root, root)
+        )
+    })?;
+    let boundary = if confine_to_root {
+        Some(start.clone())
+    } else {
+        None
     };
-    let display = display_path(&config_path, root);
-    let content = match fs::read_to_string(&config_path) {
-        Ok(content) => Some(content),
-        Err(err) if implicit && err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("failed to read config `{display}`: {err}")),
+    for dir in start.ancestors() {
+        let candidate = dir.join(CONFIG_FILE);
+        let display = display_path(&candidate, root);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                if let Some(boundary) = &boundary {
+                    let canonical = fs::canonicalize(&candidate)
+                        .map_err(|err| format!("failed to resolve config `{display}`: {err}"))?;
+                    if !canonical.starts_with(boundary) {
+                        return Err(format!("config `{display}` is outside the server root"));
+                    }
+                }
+                return Ok((Some(candidate), dir != start));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("failed to inspect config `{display}`: {err}"));
+            }
+        }
+        if confine_to_root || dir.join(".git").exists() {
+            break;
+        }
+    }
+    Ok((None, false))
+}
+
+fn resolve_location(
+    explicit: Option<&Path>,
+    root: &Path,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<ConfigLocation, String> {
+    if let Some(path) = explicit {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        let display = display_path(&path, root);
+        if confine_to_root {
+            check_config_confined(&path, root, &display)?;
+        }
+        return Ok(ConfigLocation {
+            path: Some(path),
+            display,
+            discovered: false,
+        });
+    }
+    if discover {
+        let (found, discovered) = discover_upward(root, confine_to_root)?;
+        if let Some(path) = found {
+            let display = display_path(&path, root);
+            return Ok(ConfigLocation {
+                path: Some(path),
+                display,
+                discovered,
+            });
+        }
+        return Ok(ConfigLocation {
+            path: None,
+            display: CONFIG_FILE.to_string(),
+            discovered: false,
+        });
+    }
+    let path = root.join(CONFIG_FILE);
+    let display = display_path(&path, root);
+    let exists = match fs::symlink_metadata(&path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!("failed to inspect config `{display}`: {err}"));
+        }
+    };
+    if !exists {
+        return Ok(ConfigLocation {
+            path: None,
+            display,
+            discovered: false,
+        });
+    }
+    if confine_to_root {
+        check_config_confined(&path, root, &display)?;
+    }
+    Ok(ConfigLocation {
+        path: Some(path),
+        display,
+        discovered: false,
+    })
+}
+
+fn read_raw_with_options(
+    explicit: Option<&Path>,
+    root: &Path,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<(RawConfig, ConfigLocation), String> {
+    let location = resolve_location(explicit, root, discover, confine_to_root)?;
+    let display = &location.display;
+    let content = match location.path.as_deref() {
+        Some(path) => Some(
+            fs::read_to_string(path)
+                .map_err(|err| format!("failed to read config `{display}`: {err}"))?,
+        ),
+        None => None,
     };
     let raw: RawConfig = match content {
         Some(content) => toml::from_str(&content)
@@ -157,9 +280,9 @@ fn load_raw(explicit: Option<&Path>, root: &Path) -> Result<(RawConfig, PathBuf,
             "config `{display}`: [defaults] timeout_secs must be greater than 0 seconds"
         ));
     }
-    let _ = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), &display)?;
+    let _ = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display)?;
     if let Some(backend) = raw.secrets.backend.as_ref() {
-        SecretBackend::parse(backend, &display)?;
+        SecretBackend::parse(backend, display)?;
     }
     if let Some(session) = raw.defaults.session.as_deref()
         && !crate::session::is_valid_name(session)
@@ -183,17 +306,18 @@ fn load_raw(explicit: Option<&Path>, root: &Path) -> Result<(RawConfig, PathBuf,
             }
         }
     }
-    Ok((raw, config_path, display))
+    Ok((raw, location))
 }
 
-/// Load `<root>/suzi.toml` (or an explicit `--config` path) and select `[environments.<env_name>]`.
-/// A missing implicit config is empty; an explicit missing/unreadable/malformed config is an error.
-pub fn load(
+fn load_with_options(
     explicit: Option<&Path>,
     root: &Path,
     env_name: Option<&str>,
-) -> Result<ConfigSettings, String> {
-    let (raw, config_path, display) = load_raw(explicit, root)?;
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<(ConfigSettings, ConfigLocation), String> {
+    let (raw, location) = read_raw_with_options(explicit, root, discover, confine_to_root)?;
+    let display = &location.display;
 
     let mut environments = BTreeMap::new();
     for (name, env) in raw.environments {
@@ -206,10 +330,14 @@ pub fn load(
         environments.insert(name, (env.env_file, vars));
     }
 
-    let base_dir = config_path.parent().unwrap_or(root);
-    let body_limit = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), &display)?;
+    let base_dir = location
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(root);
+    let body_limit = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display)?;
     let secret_backend = match raw.secrets.backend.as_ref() {
-        Some(value) => SecretBackend::parse(value, &display)?,
+        Some(value) => SecretBackend::parse(value, display)?,
         None => SecretBackend::default(),
     };
     let mut settings = ConfigSettings {
@@ -250,13 +378,100 @@ pub fn load(
         }
         settings.env_vars = vars;
     }
-    Ok(settings)
+    Ok((settings, location))
+}
+
+/// Load `<root>/suzi.toml` (or an explicit `--config` path) and select `[environments.<env_name>]`.
+/// A missing implicit config is empty; an explicit missing/unreadable/malformed config is an error.
+pub fn load(
+    explicit: Option<&Path>,
+    root: &Path,
+    env_name: Option<&str>,
+) -> Result<ConfigSettings, String> {
+    load_with_options(explicit, root, env_name, false, false).map(|(settings, _)| settings)
+}
+
+/// Load config with optional opt-in upward discovery and optional server-root confinement.
+pub fn load_with_discovery(
+    explicit: Option<&Path>,
+    root: &Path,
+    env_name: Option<&str>,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<ConfigSettings, String> {
+    load_with_options(explicit, root, env_name, discover, confine_to_root)
+        .map(|(settings, _)| settings)
 }
 
 /// Sorted `[environments.<name>]` names from the implicit project config; missing config is empty.
 pub fn environment_names(root: &Path) -> Result<Vec<String>, String> {
-    let (raw, _, _) = load_raw(None, root)?;
+    environment_names_with_options(None, root, false, false)
+}
+
+/// Sorted environment names with optional explicit config, discovery, and confinement.
+pub fn environment_names_with_options(
+    explicit: Option<&Path>,
+    root: &Path,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<Vec<String>, String> {
+    let (raw, _) = read_raw_with_options(explicit, root, discover, confine_to_root)?;
     Ok(raw.environments.into_keys().collect())
+}
+
+fn display_option(path: Option<&Path>, root: &Path) -> serde_json::Value {
+    match path {
+        Some(path) => serde_json::Value::String(display_path(path, root)),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// Redacted effective settings document for `suzi config show --json` and MCP discovery.
+pub fn show_value(
+    explicit: Option<&Path>,
+    root: &Path,
+    env_name: Option<&str>,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<serde_json::Value, String> {
+    let (settings, location) =
+        load_with_options(explicit, root, env_name, discover, confine_to_root)?;
+    let timeout_secs = settings
+        .timeout_secs
+        .unwrap_or(crate::run::DEFAULT_TIMEOUT_SECS);
+    let body_limit = match settings.body_limit.unwrap_or_default() {
+        BodyLimit::Bytes(bytes) => serde_json::json!(bytes),
+        BodyLimit::Full => serde_json::json!("full"),
+    };
+    let secret_backend = match settings.secret_backend {
+        SecretBackend::File => "file",
+        SecretBackend::Keyring => "keyring",
+    };
+    let env_vars: BTreeMap<&str, &str> = settings
+        .env_vars
+        .keys()
+        .map(|key| (key.as_str(), "***"))
+        .collect();
+    let config = match &location.path {
+        Some(_) => serde_json::Value::String(location.display),
+        None => serde_json::Value::Null,
+    };
+    Ok(serde_json::json!({
+        "config": config,
+        "discovered": location.discovered,
+        "env": env_name,
+        "settings": {
+            "timeout_secs": timeout_secs,
+            "body_limit": body_limit,
+            "session": settings.session,
+            "env_file": display_option(settings.env_file.as_deref(), root),
+            "cacert": display_option(settings.cacert.as_deref(), root),
+            "client_cert": display_option(settings.client_cert.as_deref(), root),
+            "client_key": display_option(settings.client_key.as_deref(), root),
+            "secret_backend": secret_backend,
+            "env_vars": env_vars,
+        },
+    }))
 }
 
 #[cfg(test)]

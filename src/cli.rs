@@ -71,6 +71,9 @@ pub enum Command {
         /// Load project config from PATH instead of ./suzi.toml
         #[arg(long, value_name = "PATH")]
         config: Option<std::path::PathBuf>,
+        /// Search parent directories for suzi.toml when --config is not set
+        #[arg(long)]
+        discover_config: bool,
         /// Select [environments.<NAME>] from the project config
         #[arg(long, value_name = "NAME")]
         env: Option<String>,
@@ -116,6 +119,16 @@ pub enum Command {
         /// Print the schema as a single JSON document
         #[arg(long)]
         json: bool,
+    },
+    /// List configured environments
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
+    /// Inspect effective configuration
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     /// Manage locally stored secrets
     Secret {
@@ -178,6 +191,43 @@ pub enum Command {
         /// TCP port on 127.0.0.1 (default: 0 for an ephemeral port)
         #[arg(long, value_name = "PORT", default_value_t = 0)]
         port: u16,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvCommand {
+    /// List [environments.<NAME>] names from the project config
+    List {
+        /// Print environment names as a JSON object
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        location: ConfigLocationArgs,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ConfigLocationArgs {
+    /// Load project config from PATH instead of ./suzi.toml
+    #[arg(long, value_name = "PATH")]
+    config: Option<std::path::PathBuf>,
+    /// Search parent directories for suzi.toml when --config is not set
+    #[arg(long)]
+    discover_config: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print redacted effective configuration settings
+    Show {
+        /// Print settings as a single JSON document
+        #[arg(long)]
+        json: bool,
+        /// Select [environments.<NAME>] from the project config
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+        #[command(flatten)]
+        location: ConfigLocationArgs,
     },
 }
 
@@ -252,6 +302,7 @@ pub fn execute(cli: Cli) -> i32 {
             record,
             replay,
             config,
+            discover_config,
             env,
             tag,
             request,
@@ -275,6 +326,7 @@ pub fn execute(cli: Cli) -> i32 {
             record,
             replay,
             config,
+            discover_config,
             env,
             tag,
             request,
@@ -291,6 +343,23 @@ pub fn execute(cli: Cli) -> i32 {
             detailed,
         } => list_command(&path, &tag, &request, json, detailed),
         Command::Schema { json } => schema_command(json),
+        Command::Env { command } => match command {
+            EnvCommand::List { json, location } => {
+                env_list_command(json, location.config.as_deref(), location.discover_config)
+            }
+        },
+        Command::Config { command } => match command {
+            ConfigCommand::Show {
+                json,
+                env,
+                location,
+            } => config_show_command(
+                json,
+                env.as_deref(),
+                location.config.as_deref(),
+                location.discover_config,
+            ),
+        },
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name),
             SecretCommand::List => secret_list_command(),
@@ -355,6 +424,7 @@ fn run_command(
     record: Option<std::path::PathBuf>,
     replay: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
+    discover_config: bool,
     env: Option<String>,
     tag: Vec<String>,
     request: Vec<String>,
@@ -379,6 +449,7 @@ fn run_command(
     options.record = record;
     options.replay = replay;
     options.config = config;
+    options.discover_config = discover_config;
     options.env = env;
     options.tags = tag;
     options.request_names = request;
@@ -455,6 +526,94 @@ fn schema_command(json: bool) -> i32 {
         print!("{}", crate::schema::render_schema_human());
     }
     0
+}
+
+fn env_list_command(json: bool, config: Option<&std::path::Path>, discover_config: bool) -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match crate::config::environment_names_with_options(config, &root, discover_config, false) {
+        Ok(environments) => {
+            if json {
+                println!("{}", serde_json::json!({ "environments": environments }));
+            } else {
+                let mut stdout = std::io::stdout();
+                for name in environments {
+                    if writeln!(stdout, "{name}").is_err() {
+                        return 2;
+                    }
+                }
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+fn config_show_command(
+    json: bool,
+    env: Option<&str>,
+    config: Option<&std::path::Path>,
+    discover_config: bool,
+) -> i32 {
+    let root = match current_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match crate::config::show_value(config, &root, env, discover_config, false) {
+        Ok(value) => {
+            if json {
+                println!("{value}");
+            } else {
+                print!("{}", render_config_show_human(&value));
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
+fn show_scalar(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "none".to_string(),
+        serde_json::Value::String(value) => value.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn render_config_show_human(value: &serde_json::Value) -> String {
+    let settings = &value["settings"];
+    let mut lines = vec![
+        format!("config: {}", show_scalar(&value["config"])),
+        format!("discovered: {}", value["discovered"]),
+        format!("env: {}", show_scalar(&value["env"])),
+    ];
+    for key in [
+        "timeout_secs",
+        "body_limit",
+        "session",
+        "env_file",
+        "cacert",
+        "client_cert",
+        "client_key",
+        "secret_backend",
+    ] {
+        lines.push(format!("{key}: {}", show_scalar(&settings[key])));
+    }
+    lines.push("env_vars:".to_string());
+    if let Some(vars) = settings["env_vars"].as_object() {
+        for (key, value) in vars {
+            lines.push(format!("  {key}: {}", show_scalar(value)));
+        }
+    }
+    lines.join("\n") + "\n"
 }
 
 fn secret_backend(root: &std::path::Path) -> Result<crate::config::SecretBackend, i32> {
@@ -728,6 +887,7 @@ mod tests {
                 record,
                 replay,
                 config,
+                discover_config,
                 env,
                 tag,
                 request,
@@ -751,6 +911,7 @@ mod tests {
                 assert_eq!(record, None);
                 assert_eq!(replay, None);
                 assert_eq!(config, None);
+                assert!(!discover_config);
                 assert_eq!(env, None);
                 assert!(tag.is_empty());
                 assert!(request.is_empty());
@@ -787,6 +948,7 @@ mod tests {
             "fixtures",
             "--config",
             "suzi.toml",
+            "--discover-config",
             "--env",
             "dev",
             "--tag",
@@ -822,6 +984,7 @@ mod tests {
                 record,
                 replay,
                 config,
+                discover_config,
                 env,
                 tag,
                 request,
@@ -845,6 +1008,7 @@ mod tests {
                 assert_eq!(record, Some(std::path::PathBuf::from("fixtures")));
                 assert_eq!(replay, None);
                 assert_eq!(config, Some(std::path::PathBuf::from("suzi.toml")));
+                assert!(discover_config);
                 assert_eq!(env.as_deref(), Some("dev"));
                 assert_eq!(tag, vec!["smoke", "auth"]);
                 assert_eq!(request, vec!["login", "me"]);

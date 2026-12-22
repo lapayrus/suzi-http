@@ -61,7 +61,7 @@
          [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
          [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
-         [--config &lt;path&gt;] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
+         [--config &lt;path&gt;] [--discover-config] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
          [--no-browser] [--oauth-login-timeout &lt;secs&gt;]
          [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--with-deps]
 
@@ -71,6 +71,9 @@ suzi schema [--json]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
+
+suzi env list [--json] [--config &lt;path&gt;] [--discover-config]
+suzi config show [--json] [--env &lt;name&gt;] [--config &lt;path&gt;] [--discover-config]
 
 suzi session list
 suzi session rm NAME
@@ -176,7 +179,11 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--config &lt;path&gt;</code></td>
-<td>Load project config from <code>&lt;path&gt;</code> instead of <code>./suzi.toml</code>. Relative paths resolve from the current directory.</td>
+<td>Load project config from <code>&lt;path&gt;</code> instead of <code>./suzi.toml</code>. Relative paths resolve from the current directory. Always wins over discovery.</td>
+</tr>
+<tr>
+<td><code>--discover-config</code></td>
+<td>Opt in to searching the current directory and its parents for the closest <code>suzi.toml</code> (monorepo service runs). Discovery stops after checking the nearest ancestor containing <code>.git</code> or the filesystem root. Default off: only <code>./suzi.toml</code> is considered.</td>
 </tr>
 <tr>
 <td><code>--env &lt;name&gt;</code></td>
@@ -283,6 +290,18 @@ suzi list . --detailed --json | jq &#39;.[0]&#39;
 </code></pre>
 <h2 id="suzi-schema">suzi schema</h2>
 <p><code>suzi schema [--json]</code> prints the supported <code>.http</code> directives and <code>suzi.toml</code> settings. <code>--json</code> emits one deterministic JSON document (<code>schema_version: 1</code>) with <code>http</code> directive entries (<code>name</code>, <code>syntax</code>, <code>repeatable</code>, <code>description</code>) and <code>config.tables</code>/settings (<code>name</code>, <code>type</code>, <code>default</code>, <code>description</code>). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without <code>--json</code>, the same schema prints as human-readable text.</p>
+<h2 id="suzi-env-and-config">suzi env and config</h2>
+<pre><code class="language-bash">suzi env list                          # environment names, sorted
+suzi env list --json                   # {&quot;environments&quot;:[&quot;dev&quot;,&quot;prod&quot;]}
+suzi config show                       # effective redacted settings
+suzi config show --json --env dev      # select an environment; env_vars values are ***
+suzi config show --discover-config     # opt in to closest parent suzi.toml
+</code></pre>
+<ul>
+<li><code>env list</code> prints <code>[environments.&lt;name&gt;]</code> names from the effective config only (never values), one per line, or <code>{&quot;environments&quot;:[...]}</code> with <code>--json</code>.</li>
+<li><code>config show</code> prints the effective settings, config path (<code>null</code> when no config), whether it was discovered, selected environment, resolved config paths, secret backend, and <code>env_vars</code>. Every <code>env_vars</code> value is always redacted as <code>***</code>; secret values are never read or printed. <code>--json</code> emits <code>{&quot;config&quot;:...,&quot;discovered&quot;:...,&quot;env&quot;:...,&quot;settings&quot;:{&quot;timeout_secs&quot;:...,&quot;body_limit&quot;:...,&quot;session&quot;:...,&quot;env_file&quot;:...,&quot;cacert&quot;:...,&quot;client_cert&quot;:...,&quot;client_key&quot;:...,&quot;secret_backend&quot;:...,&quot;env_vars&quot;:{...}}}</code>.</li>
+<li><code>--config</code>/<code>--discover-config</code> follow the same rules as <code>run</code>: explicit <code>--config</code> wins; discovery is opt-in, picks the closest <code>suzi.toml</code>, and stops at the nearest <code>.git</code> directory boundary. Malformed configs exit <code>2</code> with an actionable error naming the config path.</li>
+</ul>
 <h2 id="suzi-secret-and-session">suzi secret and session</h2>
 <pre><code class="language-bash">suzi secret set api_token       # hidden TTY prompt, or one line from piped stdin
 suzi secret list                # names sorted, never values
@@ -316,7 +335,7 @@ suzi install --harness cursor --skill
 <li>OpenCode <code>.jsonc</code> configs accept <code>//</code> and <code>/* */</code> comments and trailing commas (rewritten as strict JSON on install). GitHub Copilot CLI global skill/MCP paths honor <code>$COPILOT_HOME</code> when set (empty ignored), otherwise <code>~/.copilot</code>.</li>
 </ul>
 <h2 id="suzi-mcp">suzi mcp</h2>
-<p><code>suzi mcp</code> runs a stdio MCP server exposing <code>list_requests</code>, <code>describe_requests</code>, and <code>run_requests</code>. Each returns the same JSON payload as text content and, where the protocol allows, <code>structuredContent</code>; <code>describe_requests</code> returns the same masked metadata objects as <code>suzi list --detailed --json</code> and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (<code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>), config-derived paths, and <code>@download</code> destinations are confined to the server working directory. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token require <code>allow_mutating: true</code>; browser OAuth is refused unless <code>no_browser: false</code> and <code>allow_mutating: true</code> are passed. Run options mirror <code>suzi run</code> flags (<code>env_file</code>, <code>session</code>, <code>timeout</code>, <code>body_limit</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>, <code>no_browser</code>, <code>oauth_login_timeout</code>). Cancellation is observed between requests, and concurrent tool calls are supported. See <a href="agents.html#mcp-server">Coding agents</a> for tool schemas, annotations, and examples.</p>
+<p><code>suzi mcp</code> runs a stdio MCP server exposing <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, <code>structuredContent</code>; <code>describe_requests</code> returns the same masked metadata objects as <code>suzi list --detailed --json</code> and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (<code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>), config-derived paths, and <code>@download</code> destinations are confined to the server working directory. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token require <code>allow_mutating: true</code>; browser OAuth is refused unless <code>no_browser: false</code> and <code>allow_mutating: true</code> are passed. Run options mirror <code>suzi run</code> flags (<code>env_file</code>, <code>session</code>, <code>timeout</code>, <code>body_limit</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>, <code>no_browser</code>, <code>oauth_login_timeout</code>), plus <code>discover_config</code> (default <code>false</code>, confined to the server root). <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See <a href="agents.html#mcp-server">Coding agents</a> for tool schemas, annotations, and examples.</p>
 <h2 id="suzi-ui">suzi ui</h2>
 <pre><code class="language-bash">suzi ui [PATH] [--port &lt;PORT&gt;]
 </code></pre>

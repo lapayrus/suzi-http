@@ -7,7 +7,7 @@ suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose
          [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
-         [--config <path>] [--env <name>] [--session <NAME>]
+         [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
 
@@ -17,6 +17,9 @@ suzi schema [--json]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
+
+suzi env list [--json] [--config <path>] [--discover-config]
+suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]
 
 suzi session list
 suzi session rm NAME
@@ -76,7 +79,8 @@ suzi run api.http --tag smoke --request get-users
 | `--client-cert <PEM>` | Present a client certificate chain for mutual TLS on every live request, including OAuth token acquisition/refresh. Must be paired with `--client-key` (CLI pair overrides config pair). Read/validate before any request (including `--dry-run`). |
 | `--client-key <PEM>` | Matching private key for `--client-cert`. Invalid, mismatched, or unreadable identity files are config errors (exit `2`); key contents never print. `--replay` skips reading certificate/key files (structural pairing still validated). |
 | `--env-file <path>` | Load a dotenv-style file into a per-run variable map without modifying the process environment. Overrides environment/config `env_file`. Format and errors are described in [Configuration](configuration.html#env-files). |
-| `--config <path>` | Load project config from `<path>` instead of `./suzi.toml`. Relative paths resolve from the current directory. |
+| `--config <path>` | Load project config from `<path>` instead of `./suzi.toml`. Relative paths resolve from the current directory. Always wins over discovery. |
+| `--discover-config` | Opt in to searching the current directory and its parents for the closest `suzi.toml` (monorepo service runs). Discovery stops after checking the nearest ancestor containing `.git` or the filesystem root. Default off: only `./suzi.toml` is considered. |
 | `--env <name>` | Select `[environments.<name>]` from the project config. Unknown environment exits `2` before any request. |
 | `--session <NAME>` | Persist cookies and OAuth tokens across live runs under `.suzi/sessions/<NAME>/`. Name must match `[A-Za-z0-9_.-]+`; CLI overrides `[defaults] session`. State loads before any request; corrupt state exits `2`; updated state is saved even when requests fail or `--fail-fast` stops. Concurrent live runs sharing a session serialize load through save; distinct sessions remain concurrent. See [Sessions](configuration.html#sessions). |
 | `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
@@ -178,6 +182,20 @@ suzi list . --detailed --json | jq '.[0]'
 
 `suzi schema [--json]` prints the supported `.http` directives and `suzi.toml` settings. `--json` emits one deterministic JSON document (`schema_version: 1`) with `http` directive entries (`name`, `syntax`, `repeatable`, `description`) and `config.tables`/settings (`name`, `type`, `default`, `description`). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without `--json`, the same schema prints as human-readable text.
 
+## suzi env and config
+
+```bash
+suzi env list                          # environment names, sorted
+suzi env list --json                   # {"environments":["dev","prod"]}
+suzi config show                       # effective redacted settings
+suzi config show --json --env dev      # select an environment; env_vars values are ***
+suzi config show --discover-config     # opt in to closest parent suzi.toml
+```
+
+- `env list` prints `[environments.<name>]` names from the effective config only (never values), one per line, or `{"environments":[...]}` with `--json`.
+- `config show` prints the effective settings, config path (`null` when no config), whether it was discovered, selected environment, resolved config paths, secret backend, and `env_vars`. Every `env_vars` value is always redacted as `***`; secret values are never read or printed. `--json` emits `{"config":...,"discovered":...,"env":...,"settings":{"timeout_secs":...,"body_limit":...,"session":...,"env_file":...,"cacert":...,"client_cert":...,"client_key":...,"secret_backend":...,"env_vars":{...}}}`.
+- `--config`/`--discover-config` follow the same rules as `run`: explicit `--config` wins; discovery is opt-in, picks the closest `suzi.toml`, and stops at the nearest `.git` directory boundary. Malformed configs exit `2` with an actionable error naming the config path.
+
 ## suzi secret and session
 
 ```bash
@@ -222,7 +240,7 @@ suzi install --harness cursor --skill
 
 ## suzi mcp
 
-`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, and `run_requests`. Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
 
 ## suzi ui
 
