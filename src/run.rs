@@ -174,10 +174,14 @@ pub struct RunOptions {
     pub request_names: Vec<String>,
     /// Print OAuth authorization URLs without launching a browser.
     pub no_browser: bool,
+    /// Allow interactive browser OAuth flows to wait for a callback.
+    pub allow_interactive_oauth: bool,
     /// Seconds to wait for the browser OAuth callback.
     pub oauth_login_timeout_secs: u64,
     /// Explicit session name from `--session`; precedes `[defaults] session`.
     pub session_override: Option<String>,
+    /// Reject live non-GET requests unless explicitly allowed (MCP safety guard).
+    pub mutation_guard: bool,
 }
 
 impl RunOptions {
@@ -202,8 +206,10 @@ impl RunOptions {
             tags: Vec::new(),
             request_names: Vec::new(),
             no_browser: false,
+            allow_interactive_oauth: true,
             oauth_login_timeout_secs: DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS,
             session_override: None,
+            mutation_guard: false,
         }
     }
 }
@@ -335,6 +341,15 @@ pub fn run_file_groups(
     files: Vec<(String, PathBuf)>,
     options: &RunOptions,
 ) -> Result<RunOutput, RunFailure> {
+    run_file_groups_with_cancel(files, options, || false)
+}
+
+/// Like [`run_file_groups`], checking `is_cancelled` before each live/dry/replay request.
+pub fn run_file_groups_with_cancel(
+    files: Vec<(String, PathBuf)>,
+    options: &RunOptions,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<RunOutput, RunFailure> {
     let config = crate::config::load(
         options.config.as_deref(),
         &options.root,
@@ -446,6 +461,36 @@ pub fn run_file_groups(
                 "no requests match selection: {}",
                 selection_description(&options.tags, &options.request_names)
             )));
+        }
+    }
+
+    if !options.dry_run && options.replay.is_none() {
+        for file in &parsed_files {
+            for request in &file.requests {
+                if options.mutation_guard && !request.method.eq_ignore_ascii_case("GET") {
+                    return Err(RunFailure::Config(format!(
+                        "live non-GET request `{}` ({}) is blocked; pass allow_mutating=true or use dry_run=true",
+                        request.name, request.method
+                    )));
+                }
+                let has_auth = request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+                if !options.allow_interactive_oauth
+                    && !has_auth
+                    && request
+                        .directives
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|oauth| matches!(&oauth.grant, OAuthGrant::Browser { .. }))
+                {
+                    return Err(RunFailure::Config(
+                        "interactive browser OAuth is disabled; pass no_browser=false to allow it"
+                            .to_string(),
+                    ));
+                }
+            }
         }
     }
 
@@ -566,6 +611,9 @@ pub fn run_file_groups(
 
     for file in &parsed_files {
         for request in &file.requests {
+            if is_cancelled() {
+                return Err(RunFailure::Config("run cancelled".to_string()));
+            }
             let (result, raw_body) = if let Some(replay_dir) = replay_dir {
                 let (resolved, fatal) = {
                     let vars = Vars::new(&captures, &file.file_vars, store)

@@ -269,16 +269,16 @@ suzi skill --check    # compare installed copy with embedded skill
 </thead>
 <tbody><tr>
 <td><code>list_requests(pattern?, tags?, request?)</code></td>
-<td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td>
+<td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>. Matched files must resolve inside the server&#39;s working-directory root; <code>../</code>, outside absolute paths, and symlinks to outside files are excluded. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td>
 <td>Read-only, non-destructive, idempotent, closed-world</td>
 </tr>
 <tr>
-<td><code>run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?)</code></td>
-<td>Runs matching requests through the normal pipeline and returns the same JSON document as <code>suzi run --json</code>. <code>dry_run=true</code> resolves variables and prints requests without sending HTTP or mutating anything. <code>env</code> selects a <code>suzi.toml</code> environment; <code>config</code> is an explicit config path relative to the server&#39;s working directory; <code>fail_fast</code> defaults to <code>false</code>.</td>
+<td><code>run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?, env_file?, session?, timeout?, body_limit?, cacert?, client_cert?, client_key?, record?, replay?, no_browser?, oauth_login_timeout?, allow_mutating?)</code></td>
+<td>Runs matching requests through the normal pipeline and returns the same JSON document as <code>suzi run --json</code>. Extra fields mirror the corresponding <code>suzi run</code> flags. <code>dry_run=true</code> resolves variables and prints requests without sending HTTP or mutating anything. Live non-GET requests are rejected unless <code>allow_mutating=true</code>; browser OAuth is rejected by default (<code>no_browser=true</code>) instead of opening a browser or waiting for a callback, unless <code>no_browser=false</code>. Cancellation is checked between requests; concurrent tool calls can run in parallel.</td>
 <td>Mutating/destructive, open-world — prefer <code>dry_run=true</code> when unsure</td>
 </tr>
 </tbody></table>
-<p>Missing or malformed config, an unknown <code>env</code>, invalid argument types, or a selection matching no requests return a tool error without running requests. <code>list_requests</code> and <code>run_requests</code> return their JSON payload as text content and carry the same value in <code>structuredContent</code>.</p>
+<p>Missing or malformed config, an unknown <code>env</code>, invalid argument types, or a selection matching no requests return a tool error without running requests. <code>list_requests</code> and <code>run_requests</code> return their JSON payload as text content and carry the same value in <code>structuredContent</code>. Both tools reject paths outside the server root and ignore non-<code>.http</code> files. <code>run_requests</code> validates <code>body_limit</code>, TLS cert/key pairs, <code>timeout</code>, and <code>oauth_login_timeout</code> before running. Cancellation stops a run before its next request (an in-flight HTTP call still finishes), and MCP server shutdown is bounded to 5 seconds.</p>
 <h3 id="examples">Examples</h3>
 <pre><code class="language-json">{&quot;name&quot;: &quot;list_requests&quot;, &quot;arguments&quot;: {&quot;tags&quot;: [&quot;smoke&quot;], &quot;request&quot;: [&quot;login&quot;]}}
 </code></pre>

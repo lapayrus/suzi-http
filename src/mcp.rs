@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,6 +14,7 @@ use crate::run::{self, RunOptions};
 use crate::vars;
 
 const DEFAULT_PATTERN: &str = "**/*.http";
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wraps tool arguments so schema/type errors become MCP tool errors instead of JSON-RPC protocol errors.
 #[derive(Debug)]
@@ -53,7 +55,7 @@ struct ListRequestsArgs {
     request: Option<Vec<String>>,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 struct RunRequestsArgs {
     /// Glob pattern for .http files (default `**/*.http` over the current directory)
     #[serde(default)]
@@ -76,6 +78,42 @@ struct RunRequestsArgs {
     /// Stop after the first failed request (default false)
     #[serde(default)]
     fail_fast: Option<bool>,
+    /// Dotenv-style env file providing plain variables and secrets
+    #[serde(default)]
+    env_file: Option<String>,
+    /// Session name for cookies and OAuth tokens
+    #[serde(default)]
+    session: Option<String>,
+    /// Request timeout override in seconds (must be greater than 0)
+    #[serde(default)]
+    timeout: Option<u64>,
+    /// Response body display limit in bytes or `full`
+    #[serde(default)]
+    body_limit: Option<String>,
+    /// PEM CA certificate bundle trusted for HTTPS requests
+    #[serde(default)]
+    cacert: Option<String>,
+    /// Client certificate path (requires client_key)
+    #[serde(default)]
+    client_cert: Option<String>,
+    /// Client private key path (requires client_cert)
+    #[serde(default)]
+    client_key: Option<String>,
+    /// Record completed responses as fixtures under this directory
+    #[serde(default)]
+    record: Option<String>,
+    /// Replay saved fixtures from this directory without network calls
+    #[serde(default)]
+    replay: Option<String>,
+    /// Disable launching a browser for OAuth (default true; browser OAuth fails unless false)
+    #[serde(default)]
+    no_browser: Option<bool>,
+    /// Seconds to wait for an OAuth browser callback (must be greater than 0)
+    #[serde(default)]
+    oauth_login_timeout: Option<u64>,
+    /// Allow live non-GET requests (default false; live runs are GET-only by default)
+    #[serde(default)]
+    allow_mutating: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,14 +150,26 @@ impl SuziServer {
     async fn list_requests(
         &self,
         Parameters(args): Parameters<Lenient<ListRequestsArgs>>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
         let args = args.0?;
-        list_requests_impl(&args).map(CallToolResult::structured)
+        let cancelled = context.ct.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err("request cancelled".to_string());
+            }
+            let root = std::env::current_dir()
+                .map_err(|e| format!("failed to determine current directory: {e}"))?;
+            list_requests_impl(&args, &root)
+        })
+        .await
+        .map_err(|e| format!("list_requests task failed: {e}"))??;
+        Ok(CallToolResult::structured(value))
     }
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Optionally filter by tags/request names, select a named env or config path, or fail fast. With dry_run=true it resolves variables and prints requests without sending HTTP or mutating anything; otherwise it sends real HTTP requests.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -130,13 +180,15 @@ impl SuziServer {
     async fn run_requests(
         &self,
         Parameters(args): Parameters<Lenient<RunRequestsArgs>>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
         let args = args.0?;
+        let cancelled = context.ct.clone();
         // reqwest::blocking builds its own Tokio runtime; keep it off the MCP runtime threads.
         let value = tokio::task::spawn_blocking(move || {
             let root = std::env::current_dir()
                 .map_err(|e| format!("failed to determine current directory: {e}"))?;
-            run_requests_impl(&args, root)
+            run_requests_impl_with_cancel(&args, root, || cancelled.is_cancelled())
         })
         .await
         .map_err(|e| format!("run_requests task failed: {e}"))??;
@@ -153,20 +205,25 @@ impl ServerHandler for SuziServer {
     }
 }
 
-fn matching_files(pattern: &str) -> Result<Vec<(String, PathBuf)>, String> {
+fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|e| format!("failed to resolve server root: {e}"))?;
     let entries =
         glob::glob(pattern).map_err(|e| format!("invalid glob pattern `{pattern}`: {e}"))?;
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| format!("failed to scan paths matching `{pattern}`: {e}"))?;
-        if !path.is_file() {
-            continue;
-        }
         if path.extension().and_then(|e| e.to_str()) != Some("http") {
             continue;
         }
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let key = match fs::canonicalize(&path) {
+            Ok(key) => key,
+            Err(_) => continue,
+        };
+        if !key.starts_with(&canonical_root) || !key.is_file() {
+            continue;
+        }
         if !seen.insert(key) {
             continue;
         }
@@ -192,9 +249,9 @@ fn parsed_requests(
     Ok(out)
 }
 
-fn list_requests_impl(args: &ListRequestsArgs) -> Result<serde_json::Value, String> {
+fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json::Value, String> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
-    let files = matching_files(pattern)?;
+    let files = matching_files(pattern, root)?;
     let tags = args.tags.as_deref().unwrap_or(&[]);
     let names = args.request.as_deref().unwrap_or(&[]);
     let mut out = Vec::new();
@@ -237,11 +294,27 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
     Ok(serde_json::Value::Array(out))
 }
 
+#[cfg(test)]
 fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json::Value, String> {
+    run_requests_impl_with_cancel(args, root, || false)
+}
+
+fn run_requests_impl_with_cancel(
+    args: &RunRequestsArgs,
+    root: PathBuf,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<serde_json::Value, String> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
-    let files = matching_files(pattern)?;
+    let files = matching_files(pattern, &root)?;
     if files.is_empty() {
         return Err(format!("no .http files match `{pattern}`"));
+    }
+    let no_browser = args.no_browser.unwrap_or(true);
+    let oauth_login_timeout = args
+        .oauth_login_timeout
+        .unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
+    if oauth_login_timeout == 0 {
+        return Err("oauth login timeout must be greater than 0 seconds".to_string());
     }
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
@@ -250,7 +323,22 @@ fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json
     options.request_names = args.request.clone().unwrap_or_default();
     options.env = args.env.clone();
     options.config = args.config.as_ref().map(PathBuf::from);
-    match run::run_file_groups(files, &options) {
+    options.env_file_override = args.env_file.as_ref().map(PathBuf::from);
+    options.session_override = args.session.clone();
+    options.timeout_override = args.timeout;
+    if let Some(value) = &args.body_limit {
+        options.body_limit_override = Some(crate::output::BodyLimit::parse(value)?);
+    }
+    options.cacert_override = args.cacert.as_ref().map(PathBuf::from);
+    options.client_cert_override = args.client_cert.as_ref().map(PathBuf::from);
+    options.client_key_override = args.client_key.as_ref().map(PathBuf::from);
+    options.record = args.record.as_ref().map(PathBuf::from);
+    options.replay = args.replay.as_ref().map(PathBuf::from);
+    options.no_browser = no_browser;
+    options.allow_interactive_oauth = !no_browser;
+    options.oauth_login_timeout_secs = oauth_login_timeout;
+    options.mutation_guard = !args.allow_mutating.unwrap_or(false);
+    match run::run_file_groups_with_cancel(files, &options, is_cancelled) {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
         Err(err) => Err(err.to_string()),
     }
@@ -267,13 +355,17 @@ pub fn serve() -> i32 {
             return 2;
         }
     };
-    runtime.block_on(async {
+    let code = runtime.block_on(async {
         let server = SuziServer::new();
         match server.serve(rmcp::transport::stdio()).await {
-            Ok(running) => match running.waiting().await {
-                Ok(_) => 0,
-                Err(err) => {
+            Ok(running) => match tokio::time::timeout(SHUTDOWN_TIMEOUT, running.waiting()).await {
+                Ok(Ok(_)) => 0,
+                Ok(Err(err)) => {
                     eprintln!("error: MCP server stopped unexpectedly: {err}");
+                    2
+                }
+                Err(_) => {
+                    eprintln!("error: MCP server shutdown timed out");
                     2
                 }
             },
@@ -282,7 +374,9 @@ pub fn serve() -> i32 {
                 2
             }
         }
-    })
+    });
+    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+    code
 }
 
 #[cfg(test)]
@@ -316,7 +410,7 @@ mod tests {
             pattern: Some(pattern.clone()),
             ..Default::default()
         };
-        let value = list_requests_impl(&args).unwrap();
+        let value = list_requests_impl(&args, &dir).unwrap();
         let items = value.as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items[0]["file"].as_str().unwrap().ends_with("b.http"));
@@ -330,13 +424,13 @@ mod tests {
             pattern: Some(format!("{}/**/*.nothing", dir.display())),
             ..Default::default()
         };
-        assert_eq!(list_requests_impl(&empty).unwrap(), json!([]));
+        assert_eq!(list_requests_impl(&empty, &dir).unwrap(), json!([]));
 
         let invalid = ListRequestsArgs {
             pattern: Some("[".into()),
             ..Default::default()
         };
-        assert!(list_requests_impl(&invalid).is_err());
+        assert!(list_requests_impl(&invalid, &dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -408,7 +502,7 @@ mod tests {
             tags: Some(vec!["smoke".into()]),
             ..Default::default()
         };
-        let value = list_requests_impl(&by_tag).unwrap();
+        let value = list_requests_impl(&by_tag, &dir).unwrap();
         let items = value.as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["name"], "first");
@@ -423,7 +517,11 @@ mod tests {
             request: Some(vec!["named".into()]),
         };
         assert_eq!(
-            list_requests_impl(&both).unwrap().as_array().unwrap().len(),
+            list_requests_impl(&both, &dir)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
             1
         );
 
@@ -432,7 +530,7 @@ mod tests {
             request: Some(vec!["named".into(), "other".into()]),
             ..Default::default()
         };
-        let names: Vec<serde_json::Value> = list_requests_impl(&by_name)
+        let names: Vec<serde_json::Value> = list_requests_impl(&by_name, &dir)
             .unwrap()
             .as_array()
             .unwrap()
@@ -447,7 +545,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            list_requests_impl(&no_tags)
+            list_requests_impl(&no_tags, &dir)
                 .unwrap()
                 .as_array()
                 .unwrap()
@@ -566,8 +664,220 @@ mod tests {
         fs::write(dir.join("a.http"), "GET https://x/a\n").unwrap();
         std::os::unix::fs::symlink(dir.join("a.http"), dir.join("link.http")).unwrap();
         let pattern = format!("{}/**/*.http", dir.display());
-        let files = matching_files(&pattern).unwrap();
+        let files = matching_files(&pattern, &dir).unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_files_confines_paths_to_server_root() {
+        let dir = temp_dir("traverse-root");
+        let outside = temp_dir("traverse-outside");
+        fs::write(
+            outside.join("outside.http"),
+            "GET https://outside.example/leak?m=outside-marker\n",
+        )
+        .unwrap();
+        fs::write(dir.join("inside.http"), "GET https://inside.example/ok\n").unwrap();
+        let outside_abs = format!("{}/**/*.http", outside.display());
+        let outside_rel = format!(
+            "{}/../{}/**/*.http",
+            dir.display(),
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        for pattern in [outside_abs, outside_rel] {
+            let args = ListRequestsArgs {
+                pattern: Some(pattern.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                list_requests_impl(&args, &dir).unwrap(),
+                json!([]),
+                "pattern {pattern}"
+            );
+            let run = RunRequestsArgs {
+                pattern: Some(pattern.clone()),
+                dry_run: Some(true),
+                ..Default::default()
+            };
+            let err = run_requests_impl(&run, dir.clone()).unwrap_err();
+            assert!(err.contains("no .http files match"), "{err}");
+            assert!(!err.contains("outside-marker"), "{err}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("outside.http"), dir.join("link.http")).unwrap();
+        let args = ListRequestsArgs {
+            pattern: Some(format!("{}/**/*.http", dir.display())),
+            ..Default::default()
+        };
+        let listed = list_requests_impl(&args, &dir).unwrap();
+        let items = listed.as_array().unwrap();
+        assert_eq!(items.len(), 1, "{listed}");
+        assert!(items[0]["file"].as_str().unwrap().ends_with("inside.http"));
+        assert!(!listed.to_string().contains("outside-marker"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn mutation_guard_and_browser_oauth_defaults() {
+        let dir = temp_dir("guards");
+        fs::write(
+            dir.join("post.http"),
+            "# @name post\nPOST https://example.invalid/change\n",
+        )
+        .unwrap();
+        let pattern = format!("{}/post.http", dir.display());
+        let dry = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            ..Default::default()
+        };
+        let value = run_requests_impl(&dry, dir.clone()).unwrap();
+        assert_eq!(value["results"][0]["method"], "POST");
+
+        let live = RunRequestsArgs {
+            pattern: Some(pattern),
+            ..Default::default()
+        };
+        let err = run_requests_impl(&live, dir.clone()).unwrap_err();
+        assert!(err.contains("live non-GET request"), "{err}");
+        assert!(err.contains("allow_mutating=true"), "{err}");
+        assert!(err.contains("dry_run=true"), "{err}");
+
+        fs::write(
+            dir.join("browser.http"),
+            "# @name browser\n\
+             # @oauth browser https://example.invalid/token authorize_url=https://example.invalid/auth client_id=c\n\
+             GET https://example.invalid/protected\n",
+        )
+        .unwrap();
+        let browser_pattern = format!("{}/browser.http", dir.display());
+        let browser_live = RunRequestsArgs {
+            pattern: Some(browser_pattern.clone()),
+            ..Default::default()
+        };
+        let err = run_requests_impl(&browser_live, dir.clone()).unwrap_err();
+        assert!(
+            err.contains("interactive browser OAuth is disabled"),
+            "{err}"
+        );
+        assert!(err.contains("no_browser=false"), "{err}");
+        let browser_dry = RunRequestsArgs {
+            pattern: Some(browser_pattern),
+            dry_run: Some(true),
+            ..Default::default()
+        };
+        assert!(run_requests_impl(&browser_dry, dir.clone()).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_request_options_are_wired_and_validated() {
+        let dir = temp_dir("options");
+        let env_file = dir.join("vars.env");
+        fs::write(&env_file, "PLAIN_OPT=from-env-file\n").unwrap();
+        fs::write(
+            dir.join("opts.http"),
+            "GET https://example.invalid/x?p={{PLAIN_OPT}}&t={{secret:mcp_opts_tok}}\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("SUZI_SECRET_MCP_OPTS_TOK", "mcp-opts-secret") };
+        let pattern = format!("{}/opts.http", dir.display());
+        let good = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            env_file: Some(env_file.display().to_string()),
+            session: Some("opts-session".into()),
+            timeout: Some(5),
+            body_limit: Some("128".into()),
+            oauth_login_timeout: Some(30),
+            ..Default::default()
+        };
+        let value = run_requests_impl(&good, dir.clone()).unwrap();
+        let url = value["results"][0]["url"].as_str().unwrap();
+        assert_eq!(url, "https://example.invalid/x?p=from-env-file&t=***");
+        assert!(!value.to_string().contains("mcp-opts-secret"));
+        assert!(!dir.join(".suzi/sessions").exists());
+        unsafe { std::env::remove_var("SUZI_SECRET_MCP_OPTS_TOK") };
+
+        let base = RunRequestsArgs {
+            pattern: Some(pattern.clone()),
+            dry_run: Some(true),
+            ..Default::default()
+        };
+        let bad_limit = RunRequestsArgs {
+            body_limit: Some("lots".into()),
+            ..base.clone()
+        };
+        assert!(
+            run_requests_impl(&bad_limit, dir.clone())
+                .unwrap_err()
+                .contains("invalid body limit")
+        );
+        let zero_timeout = RunRequestsArgs {
+            timeout: Some(0),
+            ..base.clone()
+        };
+        assert!(
+            run_requests_impl(&zero_timeout, dir.clone())
+                .unwrap_err()
+                .contains("timeout must be greater than 0")
+        );
+        let zero_oauth = RunRequestsArgs {
+            oauth_login_timeout: Some(0),
+            ..base.clone()
+        };
+        assert!(
+            run_requests_impl(&zero_oauth, dir.clone())
+                .unwrap_err()
+                .contains("oauth login timeout must be greater than 0")
+        );
+        let missing_key = RunRequestsArgs {
+            client_cert: Some("cert.pem".into()),
+            ..base.clone()
+        };
+        let err = run_requests_impl(&missing_key, dir.clone()).unwrap_err();
+        assert!(
+            err.contains("--client-cert and --client-key must be provided together"),
+            "{err}"
+        );
+        let record_and_replay = RunRequestsArgs {
+            record: Some("fixtures".into()),
+            replay: Some("fixtures".into()),
+            ..base
+        };
+        let err = run_requests_impl(&record_and_replay, dir.clone()).unwrap_err();
+        assert!(
+            err.contains("--record and --replay cannot be combined"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_stops_between_requests() {
+        let dir = temp_dir("cancel");
+        fs::write(
+            dir.join("two.http"),
+            "# @name one\nGET https://x/one\n###\n# @name two\nGET https://x/two\n",
+        )
+        .unwrap();
+        let args = RunRequestsArgs {
+            pattern: Some(format!("{}/two.http", dir.display())),
+            dry_run: Some(true),
+            ..Default::default()
+        };
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let err = run_requests_impl_with_cancel(&args, dir.clone(), || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .unwrap_err();
+        assert_eq!(err, "run cancelled");
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let before = run_requests_impl_with_cancel(&args, dir.clone(), || true).unwrap_err();
+        assert_eq!(before, "run cancelled");
         let _ = fs::remove_dir_all(&dir);
     }
 }
