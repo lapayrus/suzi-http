@@ -1,0 +1,233 @@
+use serde_json::{Value, json};
+
+/// Supported `.http` directives and `suzi.toml` settings, with deterministic key/directive order.
+pub fn schema_value() -> Value {
+    json!({
+        "schema_version": 1,
+        "http": {
+            "file": "*.http",
+            "file_variables": {
+                "syntax": "@name = value",
+                "location": "before the first request and any ### separator",
+                "name_pattern": "[A-Za-z_][A-Za-z0-9_]*",
+                "description": "File-scoped plain variables; duplicate names last wins; values are literal and are not template-expanded.",
+            },
+            "request_separator": {
+                "syntax": "### [name]",
+                "description": "Starts a new request; an optional name applies unless # @name is present (which wins).",
+            },
+            "request_line": {
+                "syntax": "METHOD URL",
+                "description": "Uppercase RFC token method followed by the request URL.",
+            },
+            "directives": [
+                {
+                    "name": "name",
+                    "syntax": "# @name <name>",
+                    "repeatable": false,
+                    "description": "Request display name; defaults to <file-stem>#<1-based-index>.",
+                },
+                {
+                    "name": "tag",
+                    "syntax": "# @tag <name>",
+                    "repeatable": true,
+                    "description": "Tag matching [A-Za-z0-9_.-]+; repeated tags are deduplicated and used by --tag selection.",
+                },
+                {
+                    "name": "assert",
+                    "syntax": "# @assert status (==|!=) <int> | jsonpath <expr> (==|!=|contains|matches) <literal> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>",
+                    "repeatable": true,
+                    "description": "Assertion evaluated in order against the response; a jsonpath matches or body matches value is a regular expression, and a jsonpath/header literal is compared after scalar rendering.",
+                },
+                {
+                    "name": "capture",
+                    "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern>",
+                    "repeatable": true,
+                    "description": "Capture a response value into a run-scoped variable for later requests.",
+                },
+                {
+                    "name": "timeout",
+                    "syntax": "# @timeout <secs>",
+                    "repeatable": false,
+                    "description": "Positive integer timeout in seconds overriding --timeout/config for this request and its @oauth token acquisition.",
+                },
+                {
+                    "name": "redirects",
+                    "syntax": "# @redirects <N>",
+                    "repeatable": false,
+                    "description": "Integer 0..=100 overriding the default redirect limit of 10; 0 returns the redirect response itself.",
+                },
+                {
+                    "name": "retry",
+                    "syntax": "# @retry <attempts> [delay=<N>ms|<N>s] [backoff=<1..10>]",
+                    "repeatable": false,
+                    "description": "Total attempts 2..=10 (default delay 250ms, factor 1); retries transport errors and statuses 429, 500, 502, 503, 504.",
+                },
+                {
+                    "name": "oauth",
+                    "syntax": "# @oauth browser <token-url> authorize_url=<url> client_id=<value> [client_secret=<value>] [scope=<scope>] | client_credentials <token-url> client_id=<value> client_secret=<value> [scope=<scope>] | refresh_token <token-url> client_id=<value> [client_secret=<value>] refresh_token=<value> [scope=<scope>] | authorization_code <token-url> client_id=<value> [client_secret=<value>] code=<value> redirect_uri=<value> [code_verifier=<value>] [scope=<scope>]",
+                    "repeatable": false,
+                    "description": "Acquire a bearer token before the request via the selected OAuth grant; values support {{name}} and {{secret:NAME}}.",
+                },
+                {
+                    "name": "graphql",
+                    "syntax": "# @graphql",
+                    "repeatable": false,
+                    "description": "Send the resolved body as a GraphQL JSON query; supports @graphql-variables and @graphql-operation.",
+                },
+                {
+                    "name": "graphql-variables",
+                    "syntax": "# @graphql-variables <json>",
+                    "repeatable": false,
+                    "description": "JSON object of GraphQL variables; requires @graphql and supports templates.",
+                },
+                {
+                    "name": "graphql-operation",
+                    "syntax": "# @graphql-operation <name>",
+                    "repeatable": false,
+                    "description": "GraphQL operationName; requires @graphql and supports templates.",
+                },
+                {
+                    "name": "body-file",
+                    "syntax": "# @body-file <path>",
+                    "repeatable": false,
+                    "description": "Send the exact raw bytes of a file relative to the .http file directory; cannot combine with a literal body or form directives.",
+                },
+                {
+                    "name": "form-field",
+                    "syntax": "# @form-field <name>=<value>",
+                    "repeatable": true,
+                    "description": "Multipart text field; order is preserved across @form-field and @form-file, and values support templates.",
+                },
+                {
+                    "name": "form-file",
+                    "syntax": "# @form-file <name>=<path>",
+                    "repeatable": true,
+                    "description": "Multipart file field; path follows @body-file relative/confined rules and sends raw bytes.",
+                },
+                {
+                    "name": "download",
+                    "syntax": "# @download <path>",
+                    "repeatable": false,
+                    "description": "Stream raw response bytes to a literal destination path; relative to the working directory or absolute.",
+                },
+            ],
+        },
+        "config": {
+            "file": "suzi.toml",
+            "tables": [
+                {
+                    "name": "defaults",
+                    "settings": [
+                        {
+                            "name": "timeout_secs",
+                            "type": "integer (> 0)",
+                            "default": 30,
+                            "description": "Default HTTP timeout in seconds.",
+                        },
+                        {
+                            "name": "body_limit",
+                            "type": "non-negative integer | \"full\"",
+                            "default": 4096,
+                            "description": "Maximum response body bytes in JSON and verbose human output; full disables truncation.",
+                        },
+                        {
+                            "name": "session",
+                            "type": "string matching [A-Za-z0-9_.-]+",
+                            "default": null,
+                            "description": "Session name for persisted cookies and OAuth tokens.",
+                        },
+                        {
+                            "name": "env_file",
+                            "type": "path",
+                            "default": null,
+                            "description": "Dotenv-style file providing plain variables and SUZI_SECRET_* values.",
+                        },
+                        {
+                            "name": "cacert",
+                            "type": "path",
+                            "default": null,
+                            "description": "PEM CA certificate bundle trusted for HTTPS requests.",
+                        },
+                        {
+                            "name": "client_cert",
+                            "type": "path",
+                            "default": null,
+                            "description": "PEM client certificate chain for mutual TLS (requires client_key).",
+                        },
+                        {
+                            "name": "client_key",
+                            "type": "path",
+                            "default": null,
+                            "description": "PEM client private key for mutual TLS (requires client_cert).",
+                        },
+                    ],
+                },
+                {
+                    "name": "secrets",
+                    "settings": [
+                        {
+                            "name": "backend",
+                            "type": "\"file\" | \"keyring\"",
+                            "default": "file",
+                            "description": "Secret storage backend: local .suzi/secrets.local.toml or the project-scoped OS keyring.",
+                        },
+                    ],
+                },
+                {
+                    "name": "environments.<name>",
+                    "settings": [
+                        {
+                            "name": "env_file",
+                            "type": "path",
+                            "default": null,
+                            "description": "Env file for the selected environment.",
+                        },
+                        {
+                            "name": "<VAR>",
+                            "type": "string",
+                            "default": null,
+                            "description": "Plain variable; keys match [A-Za-z_][A-Za-z0-9_]* and values must be strings.",
+                        },
+                    ],
+                },
+            ],
+        },
+    })
+}
+
+pub fn schema_json() -> String {
+    schema_value().to_string()
+}
+
+pub fn render_schema_human() -> String {
+    let schema = schema_value();
+    let mut out = String::from("Schema version 1\n\n.http directives:\n");
+    for directive in schema["http"]["directives"].as_array().unwrap() {
+        let repeatable = if directive["repeatable"].as_bool().unwrap_or(false) {
+            " (repeatable)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  {}{}\n      {}\n",
+            directive["syntax"].as_str().unwrap(),
+            repeatable,
+            directive["description"].as_str().unwrap()
+        ));
+    }
+    out.push_str("\nsuzi.toml settings:\n");
+    for table in schema["config"]["tables"].as_array().unwrap() {
+        out.push_str(&format!("  [{}]\n", table["name"].as_str().unwrap()));
+        for setting in table["settings"].as_array().unwrap() {
+            out.push_str(&format!(
+                "    {} ({}, default: {}) — {}\n",
+                setting["name"].as_str().unwrap(),
+                setting["type"].as_str().unwrap(),
+                setting["default"],
+                setting["description"].as_str().unwrap()
+            ));
+        }
+    }
+    out
+}

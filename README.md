@@ -17,7 +17,7 @@ _Watch the [product demo (MP4)](docs/demo.mp4): write, debug, agent MCP, and sec
 
 - **Requests live in git.** No workspace import/export, no account, no cloud sync. Your API workflows are plain `.http` files next to the code they test.
 - **Secrets do not enter your terminal history or agent context.** A request says `{{secret:api_token}}`, never the value. `suzi` resolves the value locally and replaces it with `***` in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.
-- **Built for agents.** `suzi install` interactively adds the embedded agent skill and/or MCP server to the harnesses you choose — Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, and Devin — and `suzi mcp` exposes `list_requests` and `run_requests` over stdio. Every command has a stable `--json` output.
+- **Built for agents.** `suzi install` interactively adds the embedded agent skill and/or MCP server to the harnesses you choose — Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, and Devin — and `suzi mcp` exposes `list_requests`, `describe_requests`, and `run_requests` over stdio. `suzi list --detailed --json` and `suzi schema --json` expose masked request metadata and the supported file/config schema; every command has a stable `--json` output.
 - **Fits CI and local development.** One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.
 - **A local UI when you want one.** `suzi ui` serves a fast, minimalist, light/dark loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond `127.0.0.1`.
 
@@ -99,6 +99,8 @@ suzi run api.http --dry-run --request login  # resolve and redact, send nothing
 suzi run api.http                     # live run with assertions and captures
 suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending
+suzi list api.http --detailed --json  # masked request metadata
+suzi schema --json                    # deterministic directive/config schema
 suzi run api.http --record fixtures   # save responses for offline replay
 suzi run api.http --replay fixtures   # replay with no network
 ```
@@ -109,7 +111,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 | Area | Capabilities |
 |---|---|
-| Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `suzi list`, shell completions |
+| Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `suzi list` (including masked `--detailed --json` metadata), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
 | Assertions and captures | Status, JSONPath, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
@@ -118,7 +120,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server with `list_requests`/`run_requests`, modern loopback-only `suzi ui` |
+| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`), modern loopback-only `suzi ui` |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 
@@ -154,7 +156,7 @@ Fixtures, downloaded files, and persisted session directories are intentionally 
 | `src/run.rs` | Request execution, assertions, captures, OAuth, cookies, retries, replay |
 | `src/output.rs`, `src/redact.rs` | Human, JSON, and JUnit renderers |
 | `src/config.rs`, `src/session.rs` | `suzi.toml` loading and persisted session state |
-| `src/cli.rs` | Command parsing, reports, exit codes |
+| `src/cli.rs`, `src/schema.rs` | Command parsing, reports, exit codes, `.http`/`suzi.toml` schema |
 | `src/skill.rs`, `src/skill/skill.md`, `src/install.rs`, `src/mcp.rs`, `src/ui.rs` | Agent skill, harness installer, MCP server, loopback UI |
 | `tests/integration.rs` | Offline end-to-end tests using in-process loopback servers |
 

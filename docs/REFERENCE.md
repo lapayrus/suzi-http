@@ -91,6 +91,10 @@ suzi run api.http --request login --request get-users
 # List matching requests without resolving variables or sending HTTP
 suzi list api.http --tag smoke
 suzi list api.http --json
+suzi list api.http --detailed --json
+
+# Print the deterministic `.http` directive and `suzi.toml` schema
+suzi schema --json
 
 # Select a named environment from ./suzi.toml
 suzi run api.http --env dev
@@ -139,7 +143,8 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 
 ```
 suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--env <name>] [--session <NAME>] [--tag <tag>]... [--request <name>]...
-suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]
+suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
+suzi schema [--json]
 suzi secret set NAME
 suzi secret list
 suzi secret rm NAME
@@ -154,7 +159,8 @@ suzi ui [PATH] [--port <PORT>]
 
 - `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
 - `--tag <tag>` (repeatable) selects requests having any listed tag; `--request <name>` (repeatable) selects requests whose name equals any listed name. With both flags, a request must match at least one tag AND at least one name. Selection is applied after all files parse (parse errors still abort before any HTTP call); if no requests match, suzi exits `2` naming the filters before any HTTP call. Selection does not auto-run capture dependencies: running a later request without its earlier capture fails like any missing variable. With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests. Without selection flags, `run` keeps its existing all-requests behavior.
-- `list` parses `.http` files and prints matching requests without resolving variables or sending HTTP. `--json` prints an array of `{file,name,method,url,tags}`; URLs mask `{{secret:NAME}}` as `***` and keep plain placeholders literal. Human output is one line per request: `<file>  <name>  <METHOD>  <url>`, followed by `  tags=<comma-joined>` when tags exist. `list` exits `0` even when no request matches; parse/config errors exit `2`.
+- `list` parses `.http` files and prints matching requests without resolving variables or sending HTTP. `--json` prints an array of `{file,name,method,url,tags}`; URLs mask `{{secret:NAME}}` as `***` and keep plain placeholders literal. Human output is one line per request: `<file>  <name>  <METHOD>  <url>`, followed by `  tags=<comma-joined>` when tags exist. `list` exits `0` even when no request matches; parse/config errors exit `2`. `--detailed` requires `--json` and returns masked metadata per request: `file`, 1-based `index`, `name`, `method`, redacted `url`, `tags`, `headers` (`[{name,value}]`), `body_type` (`none`/`json`/`text`/`graphql`/`form`/`body_file`), `body_template`, `required_variables` (`[{name,secret}]`), `provided_variables` (`[{name,source}]` with `file`/`capture`), `assertions` (`[{expr}]`), `captures` (`[{name,kind,expr}]`), masked `oauth`, `graphql`, `form`, `download`, `body_file`, `timeout`, `redirects`, `retry`, and `mutating` (non-GET, `@download`, or `@oauth` without an explicit `Authorization` header). Secret placeholders are `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No variable or secret is resolved.
+- `schema [--json]` prints the supported `.http` directives and `suzi.toml` settings; `--json` emits one deterministic `schema_version: 1` document with `http` directives and `config.tables` settings. Human mode prints the same content without JSON.
 - Exit codes: `0` all passed, `1` any request/assert failed or variable missing, `2` usage/parse/config error.
 - `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
 - `--no-browser`: for the browser OAuth grant, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. `--oauth-login-timeout <secs>`: seconds to wait for that callback (positive integer, default `300`; `0` or non-integers are usage errors, exit `2`). Explicit `Authorization` headers skip browser OAuth entirely, and `--dry-run`/`--replay` skip the flow without binding a listener or printing a URL.
@@ -260,7 +266,7 @@ GET {{base}}/flaky
 
 ## File format
 
-See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @tag <name>` (repeatable, `[A-Za-z0-9_.-]+`, duplicates deduplicated, invalid/empty values are parse errors), `# @assert status`/`jsonpath`/`header`/`body`/`duration` (including `matches` regex operators and duration `<`/`<=`/`>`/`>=` ms thresholds), `# @capture ... = status`/`body regex`/`jsonpath`/`header`, `# @timeout <secs>`, `# @retry <attempts> [delay=<duration>] [backoff=<factor>]`, `# @oauth client_credentials|refresh_token|authorization_code|browser ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `# @body-file`/`# @form-field`/`# @form-file`, `# @download <path>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
+See `src/skill/skill.md` (or `suzi skill --stdout`) for the full directive reference, or run `suzi schema --json` for the machine-readable directive/config schema: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @tag <name>` (repeatable, `[A-Za-z0-9_.-]+`, duplicates deduplicated, invalid/empty values are parse errors), `# @assert status`/`jsonpath`/`header`/`body`/`duration` (including `matches` regex operators and duration `<`/`<=`/`>`/`>=` ms thresholds), `# @capture ... = status`/`body regex`/`jsonpath`/`header`, `# @timeout <secs>`, `# @retry <attempts> [delay=<duration>] [backoff=<factor>]`, `# @oauth client_credentials|refresh_token|authorization_code|browser ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `# @body-file`/`# @form-field`/`# @form-file`, `# @download <path>`, `{{name}}`, and `{{secret:NAME}}`. Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
 
 Variables support built-ins and defaults wherever `{{name}}` resolves (URLs, header values, bodies, and GraphQL/OAuth directive values): `{{$uuid}}` (lowercase hyphenated UUID v4), `{{$timestamp}}` (Unix epoch seconds as decimal text), `{{$isoTimestamp}}` (UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`), `{{$randomInt <min> <max>}}` (inclusive range; bounds are non-negative decimal integers with `min <= max`), and plain defaults `{{name ?? <fallback>}}` (spaces around `??` optional; used only when `name` is unavailable from captures/file/process/config/env-file; trimmed literal fallback may be empty and cannot contain nested templates). Repeated identical built-in expressions in one request share one value; the next request gets fresh values and different expressions resolve independently. Unknown `$name`, malformed built-ins, invalid bounds, or `{{secret:NAME ?? ...}}` fail the request before any HTTP call with an error naming the expression (exit `1`). Built-in values and defaults are not known secrets and are not redacted unless captured; `--dry-run` shows generated/resolved values as with normal variables.
 
@@ -396,9 +402,10 @@ GET {{base}}/oauth/protected
 
 ## MCP server
 
-`suzi mcp` runs a stdio MCP server with two tools:
+`suzi mcp` runs a stdio MCP server with three tools:
 
 - `list_requests(pattern?, tags?, request?)` — returns `[{file,name,method,url,tags}]` for matching `.http` files (default pattern `**/*.http`). Matched files are confined to the server's working-directory root: `../`, absolute paths outside it, and symlinks to outside files are excluded. `tags` matches requests having any listed tag (OR; empty or omitted means no tag filter); `request` matches exact request names (OR; empty or omitted means no name filter). When both are present, a request must match both filters. Requests without tags report `tags: []`. Secret placeholders become `***`; other placeholders stay literal. Annotated read-only, non-destructive, idempotent, and closed-world.
+- `describe_requests(pattern?, tags?, request?)` — returns the same masked structured metadata objects as `suzi list --detailed --json` for matching `.http` files, including 1-based `index`, redacted `url`, headers, body type/template, tags, assertions, captures, required/provided variables, OAuth/GraphQL/form/download directives, and `mutating`. Uses the same pattern/filter semantics, root confinement, and cancellation as `list_requests`; never resolves or exposes secrets. Annotated read-only, non-destructive, idempotent, and closed-world.
 - `run_requests(pattern?, dry_run?, tags?, request?, env?, config?, fail_fast?, env_file?, session?, timeout?, body_limit?, cacert?, client_cert?, client_key?, record?, replay?, no_browser?, oauth_login_timeout?, allow_mutating?)` — returns the same JSON document as `suzi run --json`. `tags`/`request` use the same selection semantics as `list_requests` and `suzi run --tag/--request`; `env` selects `[environments.<name>]` from `suzi.toml`; `config` supplies an explicit config path (relative paths resolve from the server's working directory); the remaining fields mirror the corresponding `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). All caller-supplied and config-derived paths (`config`, `env_file`, `cacert`, `client_cert`, `client_key`, `record`, `replay`) and `@download` destinations are confined to the server working-directory root; paths outside it (including through symlinks) return an error or fail the request, and an `@download` destination must name a file location (the root directory itself is rejected). Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token are rejected by default unless `allow_mutating=true`; browser OAuth is non-interactive by default (`no_browser=true`) and returns a tool error instead of blocking, unless `no_browser=false` and `allow_mutating=true` are set. `fail_fast` stops after the first failed request (default `false`). Missing/malformed config, an unknown `env`, invalid argument types, or no matching requests return a tool error without running requests. Cancellation is checked between requests (in-flight HTTP is not aborted) and concurrent tool calls are supported; server shutdown is bounded to 5 seconds. Annotated mutating/destructive and open-world; `dry_run=true` is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.
 
 Example tool arguments:
@@ -408,10 +415,14 @@ Example tool arguments:
 ```
 
 ```json
+{"name": "describe_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"]}}
+```
+
+```json
 {"name": "run_requests", "arguments": {"pattern": "api/**/*.http", "tags": ["smoke"], "env": "dev", "dry_run": true}}
 ```
 
-Both tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests`, because rmcp strips non-object structured output for legacy peers and the list payload is an array; the text content still carries the array. Peers using the `2026-07-28` inline lifecycle receive the array in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both.
+All three tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests` or `describe_requests`, because rmcp strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the arrays. Peers using the `2026-07-28` inline lifecycle receive the arrays in `structuredContent` too. `run_requests` returns an object, so its `structuredContent` is available to both.
 
 ## Local browser UI
 

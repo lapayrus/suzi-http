@@ -168,6 +168,36 @@ impl SuziServer {
     }
 
     #[tool(
+        name = "describe_requests",
+        description = "Describe requests from .http files matching a glob pattern with masked structured metadata: method, redacted URL, headers, body type/template, tags, assertions, captures, required/provided variables, OAuth/GraphQL/form/download directives, mutating flag, 1-based request index, and file. Secret placeholders are shown as *** and other placeholders stay literal; raw secret values are never resolved or exposed.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn describe_requests(
+        &self,
+        Parameters(args): Parameters<Lenient<ListRequestsArgs>>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        let args = args.0?;
+        let cancelled = context.ct.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err("request cancelled".to_string());
+            }
+            let root = std::env::current_dir()
+                .map_err(|e| format!("failed to determine current directory: {e}"))?;
+            describe_requests_impl(&args, &root)
+        })
+        .await
+        .map_err(|e| format!("describe_requests task failed: {e}"))??;
+        Ok(CallToolResult::structured(value))
+    }
+
+    #[tool(
         name = "run_requests",
         description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
@@ -200,7 +230,7 @@ impl SuziServer {
 impl ServerHandler for SuziServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "suzi-http: list and run requests from .http files. Secrets are resolved locally and redacted from all output.",
+            "suzi-http: list, describe, and run requests from .http files. Secrets are resolved locally and redacted from all output.",
         )
     }
 }
@@ -234,16 +264,26 @@ fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, 
     Ok(files)
 }
 
-fn parsed_requests(
-    files: Vec<(String, PathBuf)>,
-) -> Result<Vec<(String, usize, parser::Request)>, String> {
+type ParsedRequest = (
+    String,
+    usize,
+    std::collections::BTreeMap<String, String>,
+    parser::Request,
+);
+
+fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<ParsedRequest>, String> {
     let mut out = Vec::new();
     for (display, path) in files {
         let content =
             fs::read_to_string(&path).map_err(|e| format!("failed to read `{display}`: {e}"))?;
         let parsed = parser::parse_str(&display, &content).map_err(|e| e.to_string())?;
         for (index, request) in parsed.requests.into_iter().enumerate() {
-            out.push((display.clone(), index + 1, request));
+            out.push((
+                display.clone(),
+                index + 1,
+                parsed.file_vars.clone(),
+                request,
+            ));
         }
     }
     Ok(out)
@@ -255,7 +295,7 @@ fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json
     let tags = args.tags.as_deref().unwrap_or(&[]);
     let names = args.request.as_deref().unwrap_or(&[]);
     let mut out = Vec::new();
-    for (display, _, request) in parsed_requests(files)? {
+    for (display, _, _, request) in parsed_requests(files)? {
         if !run::selection_matches(&request, tags, names) {
             continue;
         }
@@ -266,6 +306,23 @@ fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json
             "url": vars::mask_secret_refs(&request.url_template),
             "tags": request.tags,
         }));
+    }
+    Ok(serde_json::Value::Array(out))
+}
+
+fn describe_requests_impl(
+    args: &ListRequestsArgs,
+    root: &Path,
+) -> Result<serde_json::Value, String> {
+    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
+    let files = matching_files(pattern, root)?;
+    let tags = args.tags.as_deref().unwrap_or(&[]);
+    let names = args.request.as_deref().unwrap_or(&[]);
+    let mut out = Vec::new();
+    for (display, index, file_vars, request) in parsed_requests(files)? {
+        if run::selection_matches(&request, tags, names) {
+            out.push(run::request_detail(&display, index, &file_vars, &request));
+        }
     }
     Ok(serde_json::Value::Array(out))
 }
@@ -281,7 +338,7 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
         .collect();
     let out = parsed_requests(files)?
         .into_iter()
-        .map(|(display, index, request)| {
+        .map(|(display, index, _, request)| {
             json!({
                 "file": display,
                 "index": index,

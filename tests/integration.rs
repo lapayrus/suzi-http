@@ -4973,6 +4973,15 @@ fn assert_tool_annotations(tools: &[Value]) {
         })
     );
     assert_eq!(
+        annotations("describe_requests"),
+        serde_json::json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
         annotations("run_requests"),
         serde_json::json!({
             "readOnlyHint": false,
@@ -5044,7 +5053,10 @@ fn mcp_stdio_protocol_and_tools() {
 
     let tools = responses[&2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_requests", "run_requests"]);
+    assert_eq!(
+        names,
+        ["describe_requests", "list_requests", "run_requests"]
+    );
     assert_tool_annotations(tools);
 
     let call = &responses[&3]["result"];
@@ -5171,6 +5183,156 @@ fn mcp_stdio_inline_2026_07_28_returns_structured_content() {
     );
     assert!(!stdout_text.contains("inline-mcp-secret-456"));
     assert!(!stderr_text.contains("inline-mcp-secret-456"));
+}
+
+#[test]
+fn mcp_stdio_describe_requests_metadata_filters_and_root_confinement() {
+    let dir = TestDir::new("mcpdescribe");
+    let outside = TestDir::new("mcpdescribe-outside");
+    let request_file = dir.write(
+        "a.http",
+        "\
+@base = http://example.test
+# @name login
+# @tag smoke
+# @assert status == 200
+# @capture token = jsonpath $.token
+POST {{base}}/login?token={{secret:tok}}
+Authorization: Bearer {{secret:tok}}
+Content-Type: application/json
+
+{\"token\":\"{{secret:tok}}\"}
+
+###
+# @name other
+GET {{base}}/other
+",
+    );
+    dir.write(
+        "other.http",
+        "# @name plain\nGET http://example.test/plain\n",
+    );
+    outside.write(
+        "outside.http",
+        "GET http://outside.example/leak?m=outside-detail-marker\n",
+    );
+    let pattern = format!("{}/**/*.http", dir.path().display());
+    let outside_pattern = format!("{}/**/*.http", outside.path().display());
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "describe_requests",
+                "arguments": {
+                    "pattern": pattern,
+                    "tags": ["smoke"],
+                    "request": ["login"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "describe_requests", "arguments": {"pattern": outside_pattern}}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "describe_requests", "arguments": {"pattern": "["}}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "describe_requests",
+                "arguments": {"pattern": pattern, "tags": ["nope"]}
+            }
+        }),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(
+        &dir,
+        &[("SUZI_SECRET_TOK", "raw-mcp-describe-secret-777")],
+        &input,
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let call = &responses[&1]["result"];
+    assert_eq!(call["isError"], false);
+    let described: Value =
+        serde_json::from_str(call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        described,
+        serde_json::json!([{
+            "file": request_file.display().to_string().replace('\\', "/"),
+            "index": 1,
+            "name": "login",
+            "method": "POST",
+            "url": "{{base}}/login?token=***",
+            "tags": ["smoke"],
+            "headers": [
+                {"name": "Authorization", "value": "Bearer ***"},
+                {"name": "Content-Type", "value": "application/json"}
+            ],
+            "body_type": "json",
+            "body_template": "{\"token\":\"***\"}",
+            "required_variables": [
+                {"name": "base", "secret": false},
+                {"name": "tok", "secret": true}
+            ],
+            "provided_variables": [
+                {"name": "base", "source": "file"},
+                {"name": "token", "source": "capture"}
+            ],
+            "assertions": [{"expr": "status == 200"}],
+            "captures": [{"name": "token", "kind": "jsonpath", "expr": "$.token"}],
+            "oauth": null,
+            "graphql": null,
+            "form": [],
+            "download": null,
+            "body_file": null,
+            "timeout": null,
+            "redirects": null,
+            "retry": null,
+            "mutating": true
+        }])
+    );
+
+    let outside_call = &responses[&2]["result"];
+    assert_eq!(outside_call["isError"], false);
+    assert_eq!(outside_call["content"][0]["text"], "[]");
+    let invalid_call = &responses[&3]["result"];
+    assert_eq!(invalid_call["isError"], true);
+    let filtered_call = &responses[&4]["result"];
+    assert_eq!(filtered_call["isError"], false);
+    assert_eq!(filtered_call["content"][0]["text"], "[]");
+
+    let combined = format!("{stdout_text}{stderr_text}");
+    assert!(
+        !combined.contains("raw-mcp-describe-secret-777"),
+        "raw secret leaked into MCP output"
+    );
+    assert!(
+        !combined.contains("outside-detail-marker"),
+        "outside-root request leaked into MCP output"
+    );
 }
 
 #[test]
@@ -9088,6 +9250,268 @@ GET {{base}}/health
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     assert!(stderr(&out).contains("no .http files"), "{}", stderr(&out));
+}
+
+#[test]
+fn list_detailed_json_exposes_masked_metadata_and_preserves_plain_list() {
+    let dir = TestDir::new("listdetailed");
+    dir.write(
+        "detail.http",
+        "\
+@base = http://example.test
+@file_var = from-file
+
+# @name login
+# @tag smoke
+# @tag auth
+# @assert status == 200
+# @assert body contains \"{{secret:api_token}}\"
+# @capture token = jsonpath $.token
+# @capture session_id = header X-Session
+# @timeout 12
+# @redirects 3
+# @retry 3 delay=2s backoff=2
+# @oauth client_credentials http://auth.example/token client_id=cli client_secret={{secret:oauth_secret}} scope=read
+# @download out.bin
+POST {{base}}/login?token={{secret:api_token}}&file={{file_var}}
+Authorization: Bearer {{secret:api_token}}
+X-Plain: {{plain_env}}
+Content-Type: application/json
+
+{\"user\":\"{{username}}\",\"token\":\"{{secret:api_token}}\"}
+
+###
+# @name form
+# @tag upload
+# @form-field note={{form_note}}
+# @form-file avatar=avatar.png
+# @assert jsonpath $.ok == true
+POST {{base}}/form
+Content-Type: multipart/form-data
+
+###
+# @name file
+# @assert header Content-Type == application/json
+# @body-file payload.json
+GET {{base}}/payload?key={{secret:upload_key}}
+Content-Type: application/json
+
+###
+# @name graph
+# @graphql
+# @graphql-variables {\"id\":\"{{graph_id}}\"}
+# @graphql-operation GetItem
+POST {{base}}/graphql
+Content-Type: application/json
+
+query GetItem($id: ID!) { item(id: $id) { id } }
+
+###
+# @name plain
+GET {{base}}/plain?access={{ secret:api_token }}
+",
+    );
+
+    let envs = [
+        ("SUZI_SECRET_API_TOKEN", "raw-detail-secret-xyz"),
+        ("SUZI_SECRET_OAUTH_SECRET", "raw-oauth-secret-xyz"),
+        ("PLAIN_ENV", "plain-secret-value"),
+    ];
+    let out = suzi_with_env(
+        dir.path(),
+        &["list", "detail.http", "--detailed", "--json"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let items = doc.as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(
+        items[0],
+        serde_json::json!({
+            "file": "detail.http",
+            "index": 1,
+            "name": "login",
+            "method": "POST",
+            "url": "{{base}}/login?token=***&file={{file_var}}",
+            "tags": ["smoke", "auth"],
+            "headers": [
+                {"name": "Authorization", "value": "Bearer ***"},
+                {"name": "X-Plain", "value": "{{plain_env}}"},
+                {"name": "Content-Type", "value": "application/json"}
+            ],
+            "body_type": "json",
+            "body_template": "{\"user\":\"{{username}}\",\"token\":\"***\"}",
+            "required_variables": [
+                {"name": "api_token", "secret": true},
+                {"name": "base", "secret": false},
+                {"name": "file_var", "secret": false},
+                {"name": "oauth_secret", "secret": true},
+                {"name": "plain_env", "secret": false},
+                {"name": "username", "secret": false}
+            ],
+            "provided_variables": [
+                {"name": "base", "source": "file"},
+                {"name": "file_var", "source": "file"},
+                {"name": "session_id", "source": "capture"},
+                {"name": "token", "source": "capture"}
+            ],
+            "assertions": [
+                {"expr": "status == 200"},
+                {"expr": "body contains \"***\""}
+            ],
+            "captures": [
+                {"name": "token", "kind": "jsonpath", "expr": "$.token"},
+                {"name": "session_id", "kind": "header", "expr": "X-Session"}
+            ],
+            "oauth": {
+                "flow": "client_credentials",
+                "token_url": "http://auth.example/token",
+                "client_id": "cli",
+                "client_secret": "***",
+                "scope": "read"
+            },
+            "graphql": null,
+            "form": [],
+            "download": "out.bin",
+            "body_file": null,
+            "timeout": 12,
+            "redirects": 3,
+            "retry": {"attempts": 3, "delay_ms": 2000, "backoff": 2},
+            "mutating": true
+        })
+    );
+    assert_eq!(items[1]["index"], 2);
+    assert_eq!(items[1]["name"], "form");
+    assert_eq!(items[1]["body_type"], "form");
+    assert_eq!(items[1]["body_template"], Value::Null);
+    assert_eq!(items[1]["mutating"], true);
+    assert_eq!(
+        items[1]["required_variables"],
+        serde_json::json!([
+            {"name": "base", "secret": false},
+            {"name": "form_note", "secret": false}
+        ])
+    );
+    assert_eq!(
+        items[1]["form"],
+        serde_json::json!([
+            {"kind": "field", "name": "note", "value": "{{form_note}}"},
+            {"kind": "file", "name": "avatar", "path": "avatar.png"}
+        ])
+    );
+    assert_eq!(
+        items[1]["assertions"],
+        serde_json::json!([{"expr": "jsonpath $.ok == true"}])
+    );
+    assert_eq!(items[2]["body_type"], "body_file");
+    assert_eq!(items[2]["body_file"], "payload.json");
+    assert_eq!(items[2]["mutating"], false);
+    assert_eq!(items[2]["url"], "{{base}}/payload?key=***");
+    assert_eq!(
+        items[2]["required_variables"],
+        serde_json::json!([
+            {"name": "base", "secret": false},
+            {"name": "upload_key", "secret": true}
+        ])
+    );
+    assert_eq!(items[3]["body_type"], "graphql");
+    assert_eq!(
+        items[3]["body_template"],
+        "query GetItem($id: ID!) { item(id: $id) { id } }"
+    );
+    assert_eq!(
+        items[3]["graphql"],
+        serde_json::json!({
+            "variables": "{\"id\":\"{{graph_id}}\"}",
+            "operation": "GetItem"
+        })
+    );
+    assert!(items[3]["oauth"].is_null());
+    assert_eq!(items[3]["mutating"], true);
+    assert_eq!(items[4]["name"], "plain");
+    assert_eq!(items[4]["index"], 5);
+    assert_eq!(items[4]["body_type"], "none");
+    assert_eq!(items[4]["url"], "{{base}}/plain?access=***");
+    assert_eq!(items[4]["mutating"], false);
+    assert_eq!(items[4]["oauth"], Value::Null);
+    assert_eq!(items[4]["graphql"], Value::Null);
+    assert_eq!(items[4]["download"], Value::Null);
+    assert_eq!(items[4]["timeout"], Value::Null);
+
+    let text = stdout(&out);
+    for raw in [
+        "raw-detail-secret-xyz",
+        "raw-oauth-secret-xyz",
+        "plain-secret-value",
+    ] {
+        assert!(!text.contains(raw), "raw value leaked: {raw}");
+    }
+
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "list",
+            "detail.http",
+            "--detailed",
+            "--json",
+            "--tag",
+            "smoke",
+            "--request",
+            "login",
+        ],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let filtered = json(&out);
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["name"], "login");
+    assert_eq!(filtered[0]["index"], 1);
+
+    let plain = suzi_with_env(dir.path(), &["list", "detail.http", "--json"], &envs);
+    assert_eq!(plain.status.code(), Some(0), "stderr: {}", stderr(&plain));
+    let legacy = json(&plain);
+    assert_eq!(legacy[0].as_object().unwrap().len(), 5);
+    assert_eq!(
+        legacy[0]["url"],
+        "{{base}}/login?token=***&file={{file_var}}"
+    );
+
+    let out = suzi_with_env(dir.path(), &["list", "detail.http", "--detailed"], &envs);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+}
+
+#[test]
+fn schema_json_matches_snapshot_and_is_deterministic() {
+    let dir = TestDir::new("schema-snapshot");
+    let first = suzi(dir.path(), &["schema", "--json"]);
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+    assert!(stderr(&first).is_empty());
+    let second = suzi(dir.path(), &["schema", "--json"]);
+    assert_eq!(second.status.code(), Some(0), "stderr: {}", stderr(&second));
+    assert_eq!(stdout(&first), stdout(&second));
+    assert!(stdout(&first).ends_with('\n'));
+
+    let actual: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let expected: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/schema-v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual["schema_version"], 1);
+
+    let human = suzi(dir.path(), &["schema"]);
+    assert_eq!(human.status.code(), Some(0), "stderr: {}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("Schema version 1"));
+    assert!(text.contains("# @oauth"));
+    assert!(text.contains("# @capture"));
+    assert!(text.contains("timeout_secs (integer (> 0), default: 30)"));
+    assert!(text.contains("body_limit (non-negative integer | \"full\", default: 4096)"));
+    assert!(text.contains("environments.<name>"));
+    assert!(text.contains("# @tag") && text.contains("(repeatable)"));
+    assert!(text.contains("default: null"));
 }
 
 #[test]

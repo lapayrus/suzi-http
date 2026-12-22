@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `suzi list --detailed --json` and read-only MCP tool `describe_requests` expose masked structured request metadata (including 1-based `index`, headers, body type/template, tags, assertions, captures, required/provided variables, OAuth/GraphQL/form/download directives, and `mutating`) without resolving or exposing secrets; existing `list --json`/`list_requests` output is unchanged.
+- `suzi schema --json` emits a deterministic schema of `.http` directives and `suzi.toml` settings with a stable snapshot fixture.
 - Comprehensive documentation site under `docs/` (GitHub Pages) covering installation, `.http` files, CLI, configuration, coding-agent integration, local UI, versions, contributing, and the full reference, built from Markdown sources in `docs-src/`.
 
 ### Changed

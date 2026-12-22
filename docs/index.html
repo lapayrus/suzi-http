@@ -72,7 +72,7 @@
 <ul>
 <li><strong>Write and run:</strong> author <code>api.http</code> with file variables, assertions, and captures, then run it in verbose mode.</li>
 <li><strong>Debug:</strong> a failed JSONPath assertion shows the expression and actual value; fix the assertion and rerun.</li>
-<li><strong>Agent:</strong> a coding agent calls <code>list_requests</code> and <code>run_requests</code> over MCP and reports only redacted values.</li>
+<li><strong>Agent:</strong> a coding agent calls <code>list_requests</code>, <code>describe_requests</code>, and <code>run_requests</code> over MCP and reports only redacted values.</li>
 <li><strong>Secrets:</strong> <code>{{secret:api_token}}</code> resolves locally from a project secret store; known values are redacted in raw, URL-encoded, JSON-escaped, and Base64 forms.</li>
 <li><strong>Every surface:</strong> the local browser UI and CI output — JUnit, JSON, record, and replay — share the same pipeline.</li>
 <li><strong>Outro:</strong> download v2.1.0 and start with <code>suzi install</code>.</li>
@@ -81,7 +81,7 @@
 <ul>
 <li><strong>Requests live in git.</strong> No workspace import/export, no account, no cloud sync. Your API workflows are plain <code>.http</code> files next to the code they test.</li>
 <li><strong>Secrets do not enter your terminal history or agent context.</strong> A request says <code>{{secret:api_token}}</code>, never the value. <code>suzi</code> resolves it locally and replaces it with <code>***</code> in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.</li>
-<li><strong>Built for agents.</strong> <code>suzi install</code> adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and <code>suzi mcp</code> exposes <code>list_requests</code> and <code>run_requests</code> over stdio. Every command has a stable <code>--json</code> output.</li>
+<li><strong>Built for agents.</strong> <code>suzi install</code> adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and <code>suzi mcp</code> exposes <code>list_requests</code>, <code>describe_requests</code>, and <code>run_requests</code> over stdio. <code>suzi list --detailed --json</code> and <code>suzi schema --json</code> expose masked request metadata and the supported file/config schema; every command has a stable <code>--json</code> output.</li>
 <li><strong>Fits CI and local development.</strong> One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.</li>
 <li><strong>A local UI when you want one.</strong> <code>suzi ui</code> serves a fast, light/dark, loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond <code>127.0.0.1</code>.</li>
 </ul>
@@ -137,6 +137,10 @@ suzi run api.http --dry-run
 
 # Machine-readable output for scripts and agents
 suzi run api.http --json
+
+# Inspect masked request metadata and the directive/config schema
+suzi list api.http --detailed --json
+suzi schema --json
 </code></pre>
 <p>A minimal <code>api.http</code>:</p>
 <pre><code class="language-http">@base = http://localhost:3000
@@ -177,7 +181,7 @@ Authorization: Bearer {{token}}
 </thead>
 <tbody><tr>
 <td>Files and selection</td>
-<td>Plain <code>.http</code> files, file variables, <code>###</code> separators, <code># @name</code>, <code># @tag</code>, <code>--tag</code>/<code>--request</code> filters, <code>suzi list</code>, shell completions</td>
+<td>Plain <code>.http</code> files, file variables, <code>###</code> separators, <code># @name</code>, <code># @tag</code>, <code>--tag</code>/<code>--request</code> filters, <code>suzi list</code> (including masked <code>--detailed --json</code> metadata), <code>suzi schema --json</code>, shell completions</td>
 </tr>
 <tr>
 <td>Variables</td>
@@ -213,7 +217,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Agent and UI surfaces</td>
-<td>Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (<code>suzi skill</code>, <code>suzi skill --check [--harness NAME]</code>), stdio MCP server, loopback-only <code>suzi ui</code></td>
+<td>Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (<code>suzi skill</code>, <code>suzi skill --check [--harness NAME]</code>), stdio MCP server (<code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>), loopback-only <code>suzi ui</code></td>
 </tr>
 </tbody></table>
 <h2 id="how-it-works">How it works</h2>
