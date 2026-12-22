@@ -5476,8 +5476,13 @@ fn mcp_blocks_downloads_by_default_and_confines_download_destinations() {
         "inside.http",
         &format!("# @name inside\n# @download downloads/out.bin\nGET {base}/download-binary\n"),
     );
+    dir.write(
+        "dot.http",
+        &format!("# @name dot\n# @download .\nGET {base}/download-binary\n"),
+    );
     let outside_pattern = format!("{}/outside.http", dir.path().display());
     let inside_pattern = format!("{}/inside.http", dir.path().display());
+    let dot_pattern = format!("{}/dot.http", dir.path().display());
     let messages = [
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -5493,6 +5498,7 @@ fn mcp_blocks_downloads_by_default_and_confines_download_destinations() {
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_pattern}}}),
         serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": outside_pattern, "allow_mutating": true}}}),
         serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": inside_pattern, "allow_mutating": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": dot_pattern, "allow_mutating": true}}}),
     ];
     let mut input = messages
         .iter()
@@ -5542,7 +5548,16 @@ fn mcp_blocks_downloads_by_default_and_confines_download_destinations() {
         inside_doc["results"][0]["response"]["download"]["bytes"],
         expected.len()
     );
-    assert_eq!(server.request_count() - before, 2);
+
+    let dot = &responses[&4]["result"];
+    assert_eq!(dot["isError"], false, "{dot}");
+    let dot_doc: Value = serde_json::from_str(dot["content"][0]["text"].as_str().unwrap()).unwrap();
+    let dot_error = dot_doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        dot_error.contains("must be inside the server root"),
+        "{dot_doc}"
+    );
+    assert_eq!(server.request_count() - before, 3);
 }
 
 #[test]

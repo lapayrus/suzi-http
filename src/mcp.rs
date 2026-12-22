@@ -111,7 +111,7 @@ struct RunRequestsArgs {
     /// Seconds to wait for an OAuth browser callback (must be greater than 0)
     #[serde(default)]
     oauth_login_timeout: Option<u64>,
-    /// Allow live non-GET requests and `@download` writes (default false; live runs are GET-only by default)
+    /// Allow live non-GET requests, `@download` writes, and OAuth token exchanges (default false; live runs are GET-only without OAuth token acquisition by default)
     #[serde(default)]
     allow_mutating: Option<bool>,
 }
@@ -169,7 +169,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, and oauth controls. With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -356,27 +356,33 @@ pub fn serve() -> i32 {
             return 2;
         }
     };
+    let shutdown_deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
     let code = runtime.block_on(async {
         let server = SuziServer::new();
         match server.serve(rmcp::transport::stdio()).await {
-            Ok(running) => match tokio::time::timeout(SHUTDOWN_TIMEOUT, running.waiting()).await {
-                Ok(Ok(_)) => 0,
-                Ok(Err(err)) => {
-                    eprintln!("error: MCP server stopped unexpectedly: {err}");
-                    2
+            Ok(running) => {
+                let remaining =
+                    shutdown_deadline.saturating_duration_since(std::time::Instant::now());
+                match tokio::time::timeout(remaining, running.waiting()).await {
+                    Ok(Ok(_)) => 0,
+                    Ok(Err(err)) => {
+                        eprintln!("error: MCP server stopped unexpectedly: {err}");
+                        2
+                    }
+                    Err(_) => {
+                        eprintln!("error: MCP server shutdown timed out");
+                        2
+                    }
                 }
-                Err(_) => {
-                    eprintln!("error: MCP server shutdown timed out");
-                    2
-                }
-            },
+            }
             Err(err) => {
                 eprintln!("error: failed to start MCP server: {err}");
                 2
             }
         }
     });
-    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+    runtime
+        .shutdown_timeout(shutdown_deadline.saturating_duration_since(std::time::Instant::now()));
     code
 }
 
@@ -765,11 +771,43 @@ mod tests {
         );
         assert!(err.contains("no_browser=false"), "{err}");
         let browser_dry = RunRequestsArgs {
-            pattern: Some(browser_pattern),
+            pattern: Some(browser_pattern.clone()),
             dry_run: Some(true),
             ..Default::default()
         };
         assert!(run_requests_impl(&browser_dry, dir.clone()).is_ok());
+
+        let browser_interactive = RunRequestsArgs {
+            pattern: Some(browser_pattern),
+            no_browser: Some(false),
+            ..Default::default()
+        };
+        let err = run_requests_impl(&browser_interactive, dir.clone()).unwrap_err();
+        assert!(err.contains("OAuth token exchange"), "{err}");
+        assert!(err.contains("allow_mutating=true"), "{err}");
+
+        fs::write(
+            dir.join("oauth.http"),
+            "# @name oauth\n\
+             # @oauth client_credentials https://example.invalid/token client_id=c client_secret=s\n\
+             GET https://example.invalid/protected\n",
+        )
+        .unwrap();
+        let oauth_pattern = format!("{}/oauth.http", dir.display());
+        let oauth_live = RunRequestsArgs {
+            pattern: Some(oauth_pattern.clone()),
+            ..Default::default()
+        };
+        let err = run_requests_impl(&oauth_live, dir.clone()).unwrap_err();
+        assert!(err.contains("OAuth token exchange"), "{err}");
+        assert!(err.contains("allow_mutating=true"), "{err}");
+        assert!(err.contains("dry_run=true"), "{err}");
+        let oauth_dry = RunRequestsArgs {
+            pattern: Some(oauth_pattern),
+            dry_run: Some(true),
+            ..Default::default()
+        };
+        assert!(run_requests_impl(&oauth_dry, dir.clone()).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -630,6 +630,12 @@ pub fn run_file_groups_with_cancel(
                             .to_string(),
                     ));
                 }
+                if options.mutation_guard && !has_auth && request.directives.oauth.is_some() {
+                    return Err(RunFailure::Config(format!(
+                        "live request with OAuth token exchange `{}` is blocked; pass allow_mutating=true or use dry_run=true",
+                        request.name
+                    )));
+                }
             }
         }
     }
@@ -3194,8 +3200,21 @@ impl Drop for StagedDownload {
 fn prepare_download(root: &Path, raw_path: &str, confine: bool) -> Result<StagedDownload, String> {
     let display = normalize_display_path(Path::new(raw_path));
     let destination = if confine {
-        confine_path_to_root(root, Path::new(raw_path), "download destination")
-            .map_err(|err| format!("failed to download `{display}`: {err}"))?
+        let confined = confine_path_to_root(root, Path::new(raw_path), "download destination")
+            .map_err(|err| format!("failed to download `{display}`: {err}"))?;
+        let canonical_root = fs::canonicalize(root).map_err(|err| {
+            format!("failed to download `{display}`: failed to resolve server root: {err}")
+        })?;
+        if confined == canonical_root
+            || !confined
+                .parent()
+                .is_some_and(|parent| parent.starts_with(&canonical_root))
+        {
+            return Err(format!(
+                "failed to download `{display}`: download destination must be inside the server root"
+            ));
+        }
+        confined
     } else {
         let path = Path::new(raw_path);
         if path.is_absolute() {
