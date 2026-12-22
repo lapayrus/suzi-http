@@ -236,7 +236,7 @@ POST {{base}}/upload
 GET {{base}}/reports/latest
 ```
 
-- `<path>` is literal (no templates); relative paths resolve from the working directory, absolute paths are allowed. After a completed response, suzi creates missing parent directories and streams the exact raw response bytes to a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode), syncs, and renames over existing files. Downloads may exceed the 4 MiB in-memory response cap; assertions/captures evaluate up to the first 4 MiB. Write errors are per-request failures naming the path; HTTP has already been sent.
+- `<path>` is literal (no templates); relative paths resolve from the working directory, absolute paths are allowed. After a completed response, suzi creates missing parent directories and streams the exact raw response bytes to a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode), syncs, and renames over existing files. Downloads may exceed the 4 MiB in-memory response cap; response credential scanning and assertions/captures inspect only the first 4 MiB of the body (sensitive response headers are always scanned). Write errors are per-request failures naming the path; HTTP has already been sent.
 
 - Assertions/captures still evaluate status, headers, and up to the first 4 MiB of the lossy UTF-8 body view. Normal output never embeds raw downloaded bytes:
 

@@ -146,7 +146,7 @@ body: {"user":"me","api_key":"***"}
 
 ### Response credential scanning
 
-After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run's known values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output.
+After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run's known values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
 
 Sensitive headers (case-insensitive):
 

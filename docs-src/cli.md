@@ -119,7 +119,7 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
 - `response` is omitted unless the HTTP call completed.
 - Response header names are lowercased; duplicate values are joined with `, `.
 - Bodies are redacted then truncated to the effective body limit; `truncated` is `true` iff bytes were removed.
-- With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded). Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures see up to the first 4 MiB.
+- With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded). Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).
 - URLs and errors use the same redaction as human output.
 
 Example pipeline:

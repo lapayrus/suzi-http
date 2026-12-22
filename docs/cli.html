@@ -240,7 +240,7 @@ suzi run api.http --tag smoke --request get-users
 <li><code>response</code> is omitted unless the HTTP call completed.</li>
 <li>Response header names are lowercased; duplicate values are joined with <code>, </code>.</li>
 <li>Bodies are redacted then truncated to the effective body limit; <code>truncated</code> is <code>true</code> iff bytes were removed.</li>
-<li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded). Downloads stream to a private random temp file (<code>0600</code> on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures see up to the first 4 MiB.</li>
+<li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded). Downloads stream to a private random temp file (<code>0600</code> on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).</li>
 <li>URLs and errors use the same redaction as human output.</li>
 </ul>
 <p>Example pipeline:</p>
