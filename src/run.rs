@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{
     Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 use jsonpath_rust::JsonPath;
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::output::BodyLimit;
 use crate::parser::{
-    AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, FormPart,
-    JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
+    AssertTarget, Assertion, AuthDirective, Capture, CaptureSource, Directives, DurationOp, EqOp,
+    FormPart, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
 };
 use crate::redact::{Redactor, collect_response_credentials};
 use crate::secrets;
@@ -475,6 +475,14 @@ fn sensitive_optional(value: &Option<String>) -> Value {
     }
 }
 
+fn auth_detail(auth: &AuthDirective) -> Value {
+    json!({
+        "scheme": "basic",
+        "user": masked(&auth.user),
+        "password": "***",
+    })
+}
+
 fn oauth_detail(oauth: &OAuthDirective) -> Value {
     match &oauth.grant {
         OAuthGrant::ClientCredentials {
@@ -550,6 +558,10 @@ fn for_each_request_template<'a>(request: &'a Request, mut visit: impl FnMut(&'a
     }
     if let Some(body) = &request.body {
         visit(body);
+    }
+    if let Some(auth) = &request.directives.auth {
+        visit(&auth.user);
+        visit(&auth.password);
     }
     if let Some(oauth) = &request.directives.oauth {
         visit(&oauth.token_url);
@@ -768,6 +780,7 @@ pub fn request_detail(
         "provides": provides,
         "assertions": assertions,
         "captures": captures,
+        "auth": directives.auth.as_ref().map(auth_detail),
         "oauth": directives.oauth.as_ref().map(oauth_detail),
         "graphql": if directives.graphql {
             json!({
@@ -1268,6 +1281,7 @@ pub fn run_file_groups_with_cancel(
             if is_cancelled() {
                 return Err(RunFailure::Config("run cancelled".to_string()));
             }
+            let mut recorded_auth_values: Vec<String> = Vec::new();
             let (result, raw_body) = if let Some(replay_dir) = replay_dir {
                 let (resolved, fatal) = {
                     let vars = Vars::new(&captures, &file.file_vars, store)
@@ -1369,6 +1383,7 @@ pub fn run_file_groups_with_cancel(
                 }
                 match prepared {
                     Ok((resolved, oauth)) => {
+                        recorded_auth_values = resolved.auth_values.clone();
                         let redirect_limit =
                             request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                         let all_clients = clients.as_mut().expect("clients built for non-dry run");
@@ -1415,14 +1430,21 @@ pub fn run_file_groups_with_cancel(
                 && let Some(response) = &result.response
             {
                 let raw = raw_body.as_deref().unwrap_or(response.body.as_bytes());
+                let sanitized_raw;
+                let raw = if recorded_auth_values.is_empty() {
+                    raw
+                } else {
+                    sanitized_raw = sanitize_fixture_bytes(raw, &recorded_auth_values);
+                    &sanitized_raw
+                };
                 let needs_base64 =
                     request.directives.download.is_some() || std::str::from_utf8(raw).is_err();
                 let (body, body_base64) = if needs_base64 {
                     (String::new(), Some(STANDARD.encode(raw)))
                 } else {
-                    (response.body.clone(), None)
+                    (String::from_utf8_lossy(raw).into_owned(), None)
                 };
-                fixtures.push(Fixture {
+                let mut fixture = Fixture {
                     file: result.file.clone(),
                     name: result.name.clone(),
                     method: result.method.clone(),
@@ -1431,7 +1453,15 @@ pub fn run_file_groups_with_cancel(
                     headers: response.headers.clone(),
                     body,
                     body_base64,
-                });
+                };
+                if !recorded_auth_values.is_empty() {
+                    let redactor = Redactor::new(recorded_auth_values.iter().cloned());
+                    fixture.url = redactor.redact(&fixture.url);
+                    for value in fixture.headers.values_mut() {
+                        *value = redactor.redact(value);
+                    }
+                }
+                fixtures.push(fixture);
             }
             let failed = !result.passed();
             results.push(result);
@@ -1891,6 +1921,7 @@ struct ResolvedRequest {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     dry_body: Option<String>,
+    auth_values: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1918,6 +1949,65 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers
         .iter()
         .any(|(header, _)| header.eq_ignore_ascii_case(name))
+}
+
+fn apply_basic_auth(
+    auth: &AuthDirective,
+    headers: &mut Vec<(String, String)>,
+    vars: &Vars<'_>,
+    known: &mut BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    if has_header(headers, "authorization") {
+        return Ok(Vec::new());
+    }
+    let user = vars.resolve(&auth.user, known)?;
+    known.insert(user.clone());
+    let password = vars.resolve(&auth.password, known)?;
+    known.insert(password.clone());
+    let token = STANDARD.encode(format!("{user}:{password}"));
+    known.insert(token.clone());
+    headers.push(("Authorization".to_string(), format!("Basic {token}")));
+    Ok(vec![user, password, token])
+}
+
+fn sanitize_fixture_bytes(raw: &[u8], values: &[String]) -> Vec<u8> {
+    let redactor = Redactor::new(values.iter().cloned());
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return redactor.redact(text).into_bytes();
+    }
+    let mut needles: Vec<Vec<u8>> = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        let bytes = value.as_bytes();
+        needles.push(bytes.to_vec());
+        needles.push(STANDARD.encode(bytes).into_bytes());
+        needles.push(STANDARD_NO_PAD.encode(bytes).into_bytes());
+        needles.push(URL_SAFE.encode(bytes).into_bytes());
+        needles.push(URL_SAFE_NO_PAD.encode(bytes).into_bytes());
+    }
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    let mut out = raw.to_vec();
+    for needle in needles {
+        out = replace_bytes(&out, &needle, b"***");
+    }
+    out
+}
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut index = 0;
+    while index < haystack.len() {
+        if haystack[index..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            index += needle.len();
+        } else {
+            out.push(haystack[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 fn set_content_type(headers: &mut Vec<(String, String)>, value: String) {
@@ -2095,6 +2185,13 @@ fn resolve_request(
             Err(err) => return Err((err, url)),
         }
     }
+    let auth_values = if mode == BodyMode::Live
+        && let Some(auth) = &request.directives.auth
+    {
+        apply_basic_auth(auth, &mut headers, vars, known).map_err(|err| (err, url.clone()))?
+    } else {
+        Vec::new()
+    };
 
     if let Some(path) = &request.directives.body_file {
         if !has_header(&headers, "content-type") {
@@ -2123,6 +2220,7 @@ fn resolve_request(
             headers,
             body,
             dry_body,
+            auth_values,
         });
     }
 
@@ -2199,6 +2297,7 @@ fn resolve_request(
             headers,
             body,
             dry_body,
+            auth_values,
         });
     }
 
@@ -2262,6 +2361,7 @@ fn resolve_request(
         headers,
         body,
         dry_body,
+        auth_values,
     })
 }
 

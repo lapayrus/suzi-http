@@ -130,6 +130,12 @@
         "syntax": "# @oauth browser <token-url> authorize_url=<url> client_id=<value> [client_secret=<value>] [scope=<scope>] | client_credentials <token-url> client_id=<value> client_secret=<value> [scope=<scope>] | refresh_token <token-url> client_id=<value> [client_secret=<value>] refresh_token=<value> [scope=<scope>] | authorization_code <token-url> client_id=<value> [client_secret=<value>] code=<value> redirect_uri=<value> [code_verifier=<value>] [scope=<scope>]"
       },
       {
+        "description": "Resolve user and password templates and add Authorization: Basic <base64(user:password)> unless an explicit Authorization header is present; skipped in dry-run and replay.",
+        "name": "auth",
+        "repeatable": false,
+        "syntax": "# @auth basic user=<template> password=<template>"
+      },
+      {
         "description": "Send the resolved body as a GraphQL JSON query; supports @graphql-variables and @graphql-operation.",
         "name": "graphql",
         "repeatable": false,

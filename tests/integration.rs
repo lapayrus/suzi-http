@@ -5306,6 +5306,7 @@ GET {{base}}/other
             "assertions": [{"expr": "status == 200"}],
             "captures": [{"name": "token", "kind": "jsonpath", "expr": "$.token"}],
             "oauth": null,
+            "auth": null,
             "graphql": null,
             "form": [],
             "download": null,
@@ -9822,6 +9823,7 @@ GET {{base}}/plain?access={{ secret:api_token }}
                 "client_secret": "***",
                 "scope": "read"
             },
+            "auth": null,
             "graphql": null,
             "form": [],
             "download": "out.bin",
@@ -9956,6 +9958,7 @@ fn schema_json_matches_snapshot_and_is_deterministic() {
     assert_eq!(human.status.code(), Some(0), "stderr: {}", stderr(&human));
     let text = stdout(&human);
     assert!(text.contains("Schema version 1"));
+    assert!(text.contains("# @auth basic user=<template> password=<template>"));
     assert!(text.contains("# @oauth"));
     assert!(text.contains("# @capture"));
     assert!(text.contains("timeout_secs (integer (> 0), default: 30)"));
@@ -16425,4 +16428,525 @@ fn completions_generate_scripts_and_usage_errors() {
     assert!(err.contains("invalid value 'tcsh'"), "stderr was: {err}");
 
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn basic_auth_templates_transforms_and_redaction_across_outputs() {
+    let dir = TestDir::new("auth-transforms-redact");
+    let server = TestServer::start();
+    let base = server.base();
+    let user = "alice-user-109";
+    let pass = "pa ss-w?rd&=1\"09";
+    let envs = [
+        ("SUZI_SECRET_AUTH_USER_109", user),
+        ("SUZI_SECRET_AUTH_PASS_109", pass),
+    ];
+    let urlencode = |value: &str| -> String {
+        value
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    };
+    let quoted_pass = serde_json::to_string(pass).unwrap();
+    let json_pass = &quoted_pass[1..quoted_pass.len() - 1];
+    let urlencoded_user = urlencode(user);
+    let encoded_user = STANDARD.encode(urlencoded_user.as_bytes());
+    let encoded_pass = STANDARD.encode(json_pass.as_bytes());
+    let body_value = urlencode(pass);
+    let token = STANDARD.encode(format!("{user}:{pass}"));
+    let file = r#"# @name echo
+# @auth basic user={{secret:AUTH_USER_109}} password={{secret:AUTH_PASS_109}}
+# @assert status == 200
+# @assert header x-echo-custom == nope
+POST %BASE%/redact-echo?u={{base64:{{urlencode:{{secret:AUTH_USER_109}}}}}}&p={{base64:{{json:{{secret:AUTH_PASS_109}}}}}}
+X-Custom: {{base64:{{json:{{secret:AUTH_PASS_109}}}}}}
+Content-Type: text/plain
+
+body={{urlencode:{{secret:AUTH_PASS_109}}}}
+"#
+    .replace("%BASE%", &base);
+    dir.write("echo.http", &file);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "echo.http", "--verbose", "--junit", "report.xml"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let human = stdout(&out);
+    assert!(human.contains("FAIL  echo  200"), "{human}");
+    assert!(human.contains("***"), "{human}");
+    assert!(human.contains("(actual: ***)"), "{human}");
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(xml.contains("x-echo-custom"), "{xml}");
+    assert!(xml.contains("***"), "{xml}");
+    let leaks = vec![
+        user,
+        pass,
+        token.as_str(),
+        urlencoded_user.as_str(),
+        body_value.as_str(),
+        json_pass,
+        encoded_user.as_str(),
+        encoded_pass.as_str(),
+    ];
+    assert_no_leaks(&out, &leaks, "human");
+    assert!(!xml.contains(user), "junit leaked user: {xml}");
+    assert!(!xml.contains(pass), "junit leaked password: {xml}");
+    assert!(!xml.contains(&token), "junit leaked token: {xml}");
+    assert!(!xml.contains(&encoded_user), "junit leaked user: {xml}");
+    assert!(!xml.contains(&encoded_pass), "junit leaked password: {xml}");
+
+    assert_eq!(server.request_count(), 1);
+    let requests = server.requests();
+    let recorded = &requests[0];
+    assert_eq!(
+        recorded.headers.get("authorization").map(String::as_str),
+        Some(format!("Basic {token}").as_str())
+    );
+    assert_eq!(
+        recorded.headers.get("x-custom").map(String::as_str),
+        Some(encoded_pass.as_str())
+    );
+    assert_eq!(recorded.body, format!("body={body_value}"));
+    assert!(recorded.target.contains("u="), "{}", recorded.target);
+    assert!(recorded.target.contains("p="), "{}", recorded.target);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "echo.http", "--json", "--junit", "report-json.xml"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200);
+    let url = result["url"].as_str().unwrap();
+    assert!(url.contains("u=***"), "{url}");
+    assert!(url.contains("p=***"), "{url}");
+    assert_eq!(result["assertions"][0]["passed"], true);
+    assert_eq!(result["assertions"][1]["passed"], false);
+    assert_eq!(result["assertions"][1]["actual"], "***");
+    assert_eq!(result["response"]["headers"]["x-echo-custom"], "***");
+    assert!(result["response"]["body"].as_str().unwrap().contains("***"));
+    assert_no_leaks(&out, &leaks, "json");
+    let xml = fs::read_to_string(dir.path().join("report-json.xml")).unwrap();
+    assert!(xml.contains("***"), "{xml}");
+    for leak in &leaks {
+        assert!(!xml.contains(leak), "junit leaked {leak:?}: {xml}");
+    }
+
+    let out = suzi_with_env(dir.path(), &["run", "echo.http", "--dry-run"], &envs);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let dry = stdout(&out);
+    assert!(dry.contains("DRY-RUN  echo"), "{dry}");
+    assert!(dry.contains("u=***"), "{dry}");
+    assert!(dry.contains("p=***"), "{dry}");
+    assert!(dry.contains("X-Custom: ***"), "{dry}");
+    assert!(dry.contains("body=***"), "{dry}");
+    assert!(!dry.contains("Authorization"), "{dry}");
+    assert_no_leaks(&out, &leaks, "dry-run");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn basic_auth_capture_chain_and_transform_credentials_are_redacted() {
+    let dir = TestDir::new("auth-capture-chain");
+    let server = TestServer::start();
+    let base = server.base();
+    let password = "capture-pass-109";
+    let captured = "tok-secret-9f3a";
+    let encoded_password = STANDARD.encode(password);
+    let token = STANDARD.encode(format!("{captured}:{encoded_password}"));
+    dir.write(
+        "capture.http",
+        &format!(
+            "\
+# @name login
+# @capture token = jsonpath $.access_token
+GET {base}/login
+
+###
+# @name echo
+# @auth basic user={{{{token}}}} password={{{{base64:{{{{secret:AUTH_CAPTURE_PASS_109}}}}}}}}
+# @assert status == 200
+POST {base}/redact-echo
+Content-Type: text/plain
+
+ok
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_AUTH_CAPTURE_PASS_109", password)];
+    let out = suzi_with_env(dir.path(), &["run", "capture.http", "--json"], &envs);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].headers.get("authorization").map(String::as_str),
+        Some(format!("Basic {token}").as_str())
+    );
+    let leaks = vec![
+        password,
+        captured,
+        encoded_password.as_str(),
+        token.as_str(),
+    ];
+    assert_no_leaks(&out, &leaks, "capture-chain");
+}
+
+#[test]
+fn basic_auth_explicit_authorization_header_wins_case_insensitively() {
+    let dir = TestDir::new("auth-precedence");
+    let server = TestServer::start();
+    let base = server.base();
+    let explicit = "explicit-token-109";
+    dir.write(
+        "explicit.http",
+        &format!(
+            "\
+# @auth basic user={{{{secret:AUTH_MISSING_USER_109}}}} password={{{{secret:AUTH_MISSING_PASS_109}}}}
+POST {base}/redact-echo
+authorization: Bearer {{{{secret:EXPLICIT_TOK_109}}}}
+Content-Type: text/plain
+
+hello
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_EXPLICIT_TOK_109", explicit)];
+    let out = suzi_with_env(dir.path(), &["run", "explicit.http", "--json"], &envs);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {explicit}").as_str())
+    );
+    assert!(
+        !recorded[0]
+            .headers
+            .get("authorization")
+            .unwrap()
+            .contains("Basic")
+    );
+    assert_no_leaks(&out, &[explicit], "explicit-auth");
+    let text = stdout(&out);
+    assert!(!text.contains("AUTH_MISSING_USER_109"), "{text}");
+    assert!(!text.contains("AUTH_MISSING_PASS_109"), "{text}");
+    assert!(!text.contains("SUZI_SECRET_AUTH_MISSING"), "{text}");
+}
+
+#[test]
+fn basic_auth_missing_secret_fails_before_sending_and_names_variable() {
+    let dir = TestDir::new("auth-missing");
+    let server = TestServer::start();
+    let base = server.base();
+    let resolved_user = "secret-user-value-109";
+    dir.write(
+        "missing.http",
+        &format!(
+            "\
+# @name missing
+# @auth basic user={{{{secret:AUTH_RESOLVED_USER_109}}}} password={{{{secret:AUTH_MISSING_PASS_109}}}}
+POST {base}/redact-echo
+
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_AUTH_RESOLVED_USER_109", resolved_user)];
+    let out = suzi_with_env(dir.path(), &["run", "missing.http", "--json"], &envs);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], Value::Null);
+    assert!(result.get("response").is_none(), "{result}");
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("missing secret `AUTH_MISSING_PASS_109`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("SUZI_SECRET_AUTH_MISSING_PASS_109"),
+        "{error}"
+    );
+    assert!(!error.contains(resolved_user), "{error}");
+    assert_no_leaks(&out, &[resolved_user], "missing-secret");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi_with_env(dir.path(), &["run", "missing.http", "--verbose"], &envs);
+    assert_eq!(out.status.code(), Some(1));
+    let human = stdout(&out);
+    assert!(human.contains("FAIL  missing"), "{human}");
+    assert!(
+        human.contains("SUZI_SECRET_AUTH_MISSING_PASS_109"),
+        "{human}"
+    );
+    assert_no_leaks(&out, &[resolved_user], "missing-secret-human");
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "missing-var.http",
+        &format!(
+            "\
+# @auth basic user={{{{AUTH_MISSING_VAR_109}}}} password=literal
+POST {base}/redact-echo
+
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "missing-var.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let error = doc["results"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("missing variable `AUTH_MISSING_VAR_109`"),
+        "{error}"
+    );
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn basic_auth_recorded_fixtures_and_dry_run_replay_are_secret_safe() {
+    let dir = TestDir::new("auth-record-replay");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "auth-fixture-secret-109";
+    let token = STANDARD.encode(format!("alice:{secret}"));
+    dir.write(
+        "auth.http",
+        &format!(
+            "\
+# @name echo
+# @auth basic user=alice password={{{{secret:AUTH_FIXTURE_PASS_109}}}}
+# @assert status == 200
+POST {base}/redact-echo
+X-Custom: alice
+Content-Type: text/plain
+
+hello
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_AUTH_FIXTURE_PASS_109", secret)];
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "auth.http", "--record", "fixtures", "--json"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].headers.get("authorization").map(String::as_str),
+        Some(format!("Basic {token}").as_str())
+    );
+    assert_eq!(
+        recorded[0].headers.get("x-custom").map(String::as_str),
+        Some("alice")
+    );
+    let leaks = vec![secret, "alice", token.as_str()];
+    assert_no_leaks(&out, &leaks, "record");
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(
+        doc["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("***")
+    );
+    assert_eq!(
+        doc["results"][0]["response"]["headers"]["x-echo-custom"],
+        "***"
+    );
+
+    let fixture_dir = dir.path().join("fixtures");
+    let mut fixture_text = String::new();
+    let mut fixture_count = 0;
+    for entry in fs::read_dir(&fixture_dir).unwrap() {
+        let entry = entry.unwrap();
+        fixture_count += 1;
+        fixture_text.push_str(&fs::read_to_string(entry.path()).unwrap());
+    }
+    assert_eq!(fixture_count, 1);
+    for leak in &leaks {
+        assert!(
+            !fixture_text.contains(leak),
+            "fixture leaked {leak:?}: {fixture_text}"
+        );
+    }
+    let fixture: Value = serde_json::from_str(&fixture_text).unwrap();
+    assert!(fixture["body"].as_str().unwrap().contains("***"));
+    assert_eq!(fixture["headers"]["x-echo-custom"], "***");
+
+    let out = suzi(
+        dir.path(),
+        &["run", "auth.http", "--replay", "fixtures", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(
+        doc["results"][0]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("***")
+    );
+    assert_eq!(
+        doc["results"][0]["response"]["headers"]["x-echo-custom"],
+        "***"
+    );
+    assert_no_leaks(&out, &leaks, "replay");
+    assert_eq!(server.request_count(), 1);
+
+    let out = suzi(dir.path(), &["run", "auth.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["results"][0]["status"], Value::Null);
+    assert!(doc["results"][0].get("response").is_none(), "{doc}");
+    assert!(doc["results"][0].get("dry_run_request").is_none(), "{doc}");
+    assert_no_leaks(&out, &leaks, "dry-run-json");
+
+    let out = suzi(dir.path(), &["run", "auth.http", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        !text.to_ascii_lowercase().contains("authorization"),
+        "{text}"
+    );
+    let dry_leaks: Vec<&str> = leaks
+        .iter()
+        .copied()
+        .filter(|value| *value != "alice")
+        .collect();
+    assert_no_leaks(&out, &dry_leaks, "dry-run-human");
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn auth_and_transform_errors_are_reported_before_sending() {
+    let dir = TestDir::new("auth-errors");
+    let server = TestServer::start();
+    let base = server.base();
+
+    dir.write(
+        "duplicate.http",
+        &format!(
+            "\
+# @auth basic user=a password=b
+# @auth basic user=a password=b
+GET {base}/redact-echo
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "duplicate.http"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("duplicate @auth directive"), "{err}");
+    assert!(err.contains("duplicate.http:2:"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "malformed.http",
+        &format!(
+            "\
+# @auth digest user=a password=b
+GET {base}/redact-echo
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "malformed.http"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("malformed @auth directive"), "{err}");
+    assert!(err.contains("malformed.http:1:"), "{err}");
+    assert_eq!(server.request_count(), 0);
+
+    let secret = "raw-transform-secret-109";
+    dir.write(
+        "unknown-transform.http",
+        &format!(
+            "\
+GET {base}/redact-echo?t={{{{bogus:{{{{secret:TRANSFORM_TOKEN_109}}}}}}}}
+"
+        ),
+    );
+    let envs = [("SUZI_SECRET_TRANSFORM_TOKEN_109", secret)];
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "unknown-transform.http", "--json"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let error = doc["results"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("unknown template transform `bogus`"),
+        "{error}"
+    );
+    assert_no_leaks(&out, &[secret], "unknown-transform");
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "malformed-transform.http",
+        &format!(
+            "\
+GET {base}/redact-echo?t={{{{base64}}}}
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "malformed-transform.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let error = doc["results"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("malformed template transform `{{base64}}`"),
+        "{error}"
+    );
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn basic_auth_detailed_list_metadata_is_masked() {
+    let dir = TestDir::new("auth-detail");
+    dir.write(
+        "detail.http",
+        "\
+# @name auth-detail
+# @auth basic user={{secret:AUTH_USER_109}} password={{secret:AUTH_PASS_109}}
+GET https://example.test/profile
+",
+    );
+    let out = suzi(dir.path(), &["list", "detail.http", "--detailed", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let detail = &doc[0];
+    assert_eq!(
+        detail["auth"],
+        serde_json::json!({"scheme": "basic", "user": "***", "password": "***"})
+    );
+    let required = detail["required_variables"].as_array().unwrap();
+    assert!(
+        required
+            .iter()
+            .any(|v| v["name"] == "AUTH_USER_109" && v["secret"] == true)
+    );
+    assert!(
+        required
+            .iter()
+            .any(|v| v["name"] == "AUTH_PASS_109" && v["secret"] == true)
+    );
 }

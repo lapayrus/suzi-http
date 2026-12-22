@@ -51,6 +51,7 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @timeout <secs>` | Positive integer seconds, overriding `--timeout`/config for this request, its `@oauth` token acquisition, and refreshes. Duplicate directives are parse errors. |
 | `# @redirects <N>` | Integer `0..=100`, overriding the default limit of `10`. `0` disables redirect following and returns the redirect response; `N > 0` follows up to `N` redirects. OAuth token acquisition always uses `10`. |
 | `# @retry <attempts> [delay=<duration>] [backoff=<factor>]` | Retries transient failures. Attempts `2..=10` total including the first; duration is positive integer plus `ms` or `s` (default `250ms`); backoff factor is integer `1..=10` (default `1`). |
+| `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
 
 ### Retries
 
@@ -96,7 +97,7 @@ Assertions still run when captures fail; failed assertions still allow captures 
 
 ## Variables and templates
 
-`{{name}}` (plain variable) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth directive values, and form field values.
+`{{name}}` (plain variable) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, and form field values.
 
 ### Plain variable precedence
 
@@ -140,6 +141,27 @@ X-Retry: {{retry_token ?? none}}
 
 {"owner": "{{$isoTimestamp}}", "port": {{$randomInt 8000 8999}}}
 ```
+
+### Template transforms
+
+Templates can be nested inside three transforms:
+
+| Transform | Output |
+| --- | --- |
+| `{{base64:<template>}}` | Standard Base64 with `=` padding of the UTF-8 template value. |
+| `{{urlencode:<template>}}` | RFC 3986 percent encoding of UTF-8 bytes: unreserved `A-Za-z0-9-_.~` stay literal, others become uppercase `%XX`. |
+| `{{json:<template>}}` | JSON string contents for the template value (without surrounding quotes): quotes, backslashes, and control characters are escaped; Unicode is preserved. |
+
+Transforms resolve nested templates first, including secrets, captures, built-ins, defaults, and other transforms (for example `{{base64:{{secret:TOKEN}}}}`). Empty operands produce empty output. Unknown transforms or malformed transform syntax fail before any HTTP call and never include resolved values. Outputs derived from a secret or capture are known values and redacted everywhere, including when echoed back in a response.
+
+## Basic auth
+
+```http
+# @auth basic user={{secret:api_user}} password={{secret:api_password}}
+GET {{base}}/api/profile
+```
+
+`# @auth basic user=<template> password=<template>` requires both fields once; values support variables, secrets, captures, built-ins, defaults, and template transforms. On a live request, unless an explicit `Authorization` header already exists in any case spelling (which skips resolving the directive's values), suzi resolves both fields and adds `Authorization: Basic <base64(user:password)>` using standard padded Base64. Missing variables/secrets fail before any HTTP call, naming only the variable/secret and its environment hint, never a resolved value. Resolved user/password and the generated Basic token are known values redacted from every rendered field, including URLs, response headers/bodies, JSON, JUnit, dry-run, fixtures, and errors. `--dry-run` and `--replay` skip `@auth` resolution and automatic header injection like `@oauth`; explicit headers are kept, and missing auth secrets do not fail dry-run/replay. See [Record and replay](configuration.html#record-and-replay) for how `@auth` fixtures are sanitized.
 
 ## OAuth 2
 
@@ -253,9 +275,9 @@ With `--session <NAME>` or `[defaults] session`, accepted cookies and OAuth toke
 
 ## Fixtures and replay
 
-`--record <dir>` runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. `--replay <dir>` evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition. Missing/malformed fixtures are per-request failures naming the path; other requests still run unless `--fail-fast`.
+`--record <dir>` runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. For `@auth` requests, resolved auth values are redacted from the saved URL, headers, and body (including binary bodies); other fixture content remains raw. `--replay <dir>` evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition and `@auth` resolution/injection (explicit headers are kept; missing auth secrets do not fail replay). Missing/malformed fixtures are per-request failures naming the path; other requests still run unless `--fail-fast`.
 
-**Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.** Do not commit, share, or print them. See [Record and replay](configuration.html#record-and-replay) for the fixture format and rules.
+- **Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.** Except that fixtures recorded for requests using `@auth` have resolved auth values redacted from saved URL, headers, and body (including binary bodies), do not commit, share, or print fixtures. See [Record and replay](configuration.html#record-and-replay) for the fixture format and rules.
 
 ```bash
 suzi run api.http --record fixtures
