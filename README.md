@@ -95,7 +95,8 @@ Authorization: Bearer {{token}}
 Then run it:
 
 ```bash
-suzi run api.http --dry-run --request login  # resolve and redact, send nothing
+suzi run api.http --dry-run --request login
+suzi run api.http --dry-run --request me --with-deps  # include earlier same-file capture producers
 suzi run api.http                     # live run with assertions and captures
 suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending
@@ -111,7 +112,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 | Area | Capabilities |
 |---|---|
-| Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `suzi list` (including masked `--detailed --json` metadata), `suzi schema --json`, shell completions |
+| Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
 | Assertions and captures | Status, JSONPath, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
@@ -120,7 +121,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`), modern loopback-only `suzi ui` |
+| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`), modern loopback-only `suzi ui` (with opt-in With deps control) |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 

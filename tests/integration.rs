@@ -5301,6 +5301,8 @@ GET {{base}}/other
                 {"name": "base", "source": "file"},
                 {"name": "token", "source": "capture"}
             ],
+            "requires": [],
+            "provides": ["token"],
             "assertions": [{"expr": "status == 200"}],
             "captures": [{"name": "token", "kind": "jsonpath", "expr": "$.token"}],
             "oauth": null,
@@ -9169,6 +9171,453 @@ GET {base}/me?token={{{{token}}}}
 }
 
 #[test]
+fn selection_with_deps_prepends_transitive_producers_warns_and_redacts() {
+    let dir = TestDir::new("withdeps");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "chain.http",
+        &format!(
+            "\
+# @name login
+# @capture token = jsonpath $.access_token
+POST {base}/login
+Content-Type: application/json
+
+{{}}
+###
+# @name profile
+# @capture user_id = jsonpath $.data.id
+GET {base}/me
+Authorization: Bearer {{{{token}}}}
+###
+# @name get-users
+# @assert jsonpath $.data.id == \"u1\"
+GET {base}/me?user={{{{user_id}}}}&token={{{{token}}}}
+Authorization: Bearer {{{{token}}}}
+"
+        ),
+    );
+
+    let default_out = suzi(
+        dir.path(),
+        &["run", "chain.http", "--request", "get-users", "--json"],
+    );
+    assert_eq!(
+        default_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr(&default_out)
+    );
+    let default_doc = json(&default_out);
+    assert_eq!(default_doc["summary"]["total"], 1);
+    assert_eq!(default_doc["results"][0]["name"], "get-users");
+    assert!(
+        default_doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing variable `user_id`")
+    );
+    assert!(default_doc.get("warnings").is_none());
+    assert_eq!(server.request_count(), 0);
+
+    let dry_out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "chain.http",
+            "--request",
+            "get-users",
+            "--with-deps",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        dry_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr(&dry_out)
+    );
+    let dry_doc = json(&dry_out);
+    let names: Vec<&str> = dry_doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["login", "profile", "get-users"]);
+    assert_eq!(
+        dry_doc["summary"],
+        serde_json::json!({"total": 3, "passed": 1, "failed": 2})
+    );
+    assert!(
+        dry_doc["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("potentially mutating request `login` (method POST)")
+    );
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "chain.http",
+            "--request",
+            "get-users",
+            "--with-deps",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let names: Vec<&str> = doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["login", "profile", "get-users"]);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 3, "passed": 3, "failed": 0})
+    );
+    assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
+    assert!(
+        doc["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("potentially mutating request `login` (method POST)")
+    );
+    assert_eq!(server.request_count(), 3);
+    let recorded = server.requests();
+    assert_eq!(recorded[1].target, "/me");
+    assert_eq!(
+        recorded[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-secret-9f3a")
+    );
+    assert_eq!(
+        recorded[2].headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-secret-9f3a")
+    );
+    assert!(recorded[2].target.contains("user=u1"));
+    assert!(recorded[2].target.contains("token=tok-secret-9f3a"));
+    let profile_body = doc["results"][1]["response"]["body"].as_str().unwrap();
+    assert!(profile_body.contains("Bearer ***"), "{profile_body}");
+    let users_body = doc["results"][2]["response"]["body"].as_str().unwrap();
+    assert!(users_body.contains("\"id\":\"***\""), "{users_body}");
+    let combined = format!("{}{}{}", stdout(&out), stderr(&out), doc);
+    assert!(!combined.contains("tok-secret-9f3a"));
+
+    let human_out = suzi(
+        dir.path(),
+        &["run", "chain.http", "--request", "get-users", "--with-deps"],
+    );
+    assert_eq!(
+        human_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&human_out)
+    );
+    let human = stdout(&human_out);
+    assert!(
+        human.contains(
+            "WARN  dependency expansion added potentially mutating request `login` (method POST) in `chain.http`"
+        ),
+        "{human}"
+    );
+    assert!(human.contains("Summary: 3 passed, 0 failed, 3 total"));
+    assert!(!format!("{human}{}", stderr(&human_out)).contains("tok-secret-9f3a"));
+    assert_eq!(server.request_count(), 6);
+}
+
+#[test]
+fn selection_with_deps_fails_closed_on_cross_file_and_unresolvable_producers() {
+    let dir = TestDir::new("withdeps-cross");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "a.http",
+        &format!("# @name login\n# @capture token = jsonpath $.access_token\nPOST {base}/login\n"),
+    );
+    dir.write(
+        "b.http",
+        &format!("# @name get-users\nGET {base}/me?token={{{{token}}}}\n"),
+    );
+
+    let cross = suzi(
+        dir.path(),
+        &[
+            "run",
+            ".",
+            "--request",
+            "get-users",
+            "--with-deps",
+            "--json",
+        ],
+    );
+    assert_eq!(cross.status.code(), Some(2), "stderr: {}", stderr(&cross));
+    let cross_err = stderr(&cross);
+    assert!(cross_err.contains("another file"), "{cross_err}");
+    assert!(cross_err.contains("a.http"), "{cross_err}");
+    assert!(cross_err.contains("cross file boundaries"), "{cross_err}");
+    assert!(stdout(&cross).is_empty());
+    assert_eq!(server.request_count(), 0);
+
+    let dir = TestDir::new("withdeps-unresolved");
+    dir.write(
+        "later.http",
+        &format!(
+            "# @name get-users\nGET {base}/me?token={{{{token}}}}\n\
+             ###\n# @name login\n# @capture token = jsonpath $.access_token\nPOST {base}/login\n"
+        ),
+    );
+    dir.write(
+        "self.http",
+        &format!(
+            "# @name weird\n# @capture token = jsonpath $.access_token\nGET {base}/me?token={{{{token}}}}\n"
+        ),
+    );
+    dir.write(
+        "cycle.http",
+        &format!(
+            "# @name first\n# @capture a = jsonpath $.access_token\nGET {base}/me?b={{{{b}}}}\n\
+             ###\n# @name second\n# @capture b = jsonpath $.data.id\nGET {base}/me?a={{{{a}}}}\n"
+        ),
+    );
+    dir.write(
+        "external.http",
+        &format!("# @name external\nGET {base}/me?q={{{{external_var}}}}\n"),
+    );
+
+    let later = suzi(
+        dir.path(),
+        &["run", "later.http", "--request", "get-users", "--with-deps"],
+    );
+    assert_eq!(later.status.code(), Some(2), "stderr: {}", stderr(&later));
+    let later_err = stderr(&later);
+    assert!(later_err.contains("only occurs later"), "{later_err}");
+    assert!(later_err.contains("login"), "{later_err}");
+    assert!(later_err.contains("reorder"), "{later_err}");
+
+    let cycle = suzi(
+        dir.path(),
+        &["run", "cycle.http", "--request", "second", "--with-deps"],
+    );
+    assert_eq!(cycle.status.code(), Some(2), "stderr: {}", stderr(&cycle));
+    let cycle_err = stderr(&cycle);
+    assert!(cycle_err.contains("only occurs later"), "{cycle_err}");
+    assert!(cycle_err.contains("dependency ordering conflict or cycle"));
+
+    let self_cycle = suzi(
+        dir.path(),
+        &["run", "self.http", "--request", "weird", "--with-deps"],
+    );
+    assert_eq!(
+        self_cycle.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr(&self_cycle)
+    );
+    let self_err = stderr(&self_cycle);
+    assert!(
+        self_err.contains("cannot consume a capture it produces itself"),
+        "{self_err}"
+    );
+    assert!(stdout(&self_cycle).is_empty());
+    assert_eq!(server.request_count(), 0);
+
+    let external = suzi(
+        dir.path(),
+        &[
+            "run",
+            "external.http",
+            "--request",
+            "external",
+            "--with-deps",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        external.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr(&external)
+    );
+    let external_doc = json(&external);
+    assert_eq!(external_doc["summary"]["total"], 1);
+    assert!(
+        external_doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing variable `external_var`")
+    );
+    assert!(external_doc.get("warnings").is_none());
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn mcp_with_deps_surfaces_warnings_respects_mutation_guard_and_keeps_default() {
+    let dir = TestDir::new("mcpdeps");
+    let server = TestServer::start();
+    let base = server.base();
+    let file = dir.write(
+        "chain.http",
+        &format!(
+            "\
+# @name login
+# @capture token = jsonpath $.access_token
+POST {base}/login
+Content-Type: application/json
+
+{{}}
+###
+# @name get-users
+GET {base}/me
+Authorization: Bearer {{{{token}}}}
+"
+        ),
+    );
+    let pattern = file.display().to_string().replace('\\', "/");
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "0.1.0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {
+                "pattern": pattern,
+                "request": ["get-users"],
+                "with_deps": true,
+                "dry_run": true
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {
+                "pattern": pattern,
+                "request": ["get-users"],
+                "with_deps": true
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {
+                "pattern": pattern,
+                "request": ["get-users"],
+                "with_deps": true,
+                "allow_mutating": true
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "run_requests", "arguments": {
+                "pattern": pattern,
+                "request": ["get-users"],
+                "dry_run": true
+            }}
+        }),
+    );
+
+    let (status, stdout_text, stderr_text) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+
+    let dry_call = &responses[&1]["result"];
+    assert_eq!(dry_call["isError"], false, "{dry_call}");
+    let dry: Value =
+        serde_json::from_str(dry_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dry["summary"]["total"], 2);
+    let dry_names: Vec<&str> = dry["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(dry_names, ["login", "get-users"]);
+    assert!(
+        dry["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("potentially mutating request `login` (method POST)")
+    );
+
+    let guarded = &responses[&2]["result"];
+    assert_eq!(guarded["isError"], true, "{guarded}");
+    let guarded_text = guarded["content"][0]["text"].as_str().unwrap();
+    assert!(
+        guarded_text.contains("live non-GET request `login` (POST) is blocked"),
+        "{guarded_text}"
+    );
+    assert!(
+        guarded_text.contains("allow_mutating=true"),
+        "{guarded_text}"
+    );
+
+    let live_call = &responses[&3]["result"];
+    assert_eq!(live_call["isError"], false, "{live_call}");
+    let live: Value =
+        serde_json::from_str(live_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        live["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert_eq!(live["results"][1]["name"], "get-users");
+    assert!(
+        live["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("potentially mutating request `login` (method POST)")
+    );
+    assert!(
+        live["results"][1]["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer ***")
+    );
+    assert_eq!(server.request_count(), 2);
+
+    let default_call = &responses[&4]["result"];
+    assert_eq!(default_call["isError"], false, "{default_call}");
+    let default: Value =
+        serde_json::from_str(default_call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        default["summary"],
+        serde_json::json!({"total": 1, "passed": 0, "failed": 1})
+    );
+    assert_eq!(default["results"][0]["name"], "get-users");
+    assert!(
+        default["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing variable `token`")
+    );
+    assert!(default.get("warnings").is_none());
+    assert_eq!(server.request_count(), 2);
+
+    let combined = format!("{stdout_text}{stderr_text}");
+    assert!(!combined.contains("tok-secret-9f3a"));
+}
+
+#[test]
 fn list_json_human_masking_filters_and_no_match() {
     let dir = TestDir::new("listcmd");
     dir.write(
@@ -9356,6 +9805,8 @@ GET {{base}}/plain?access={{ secret:api_token }}
                 {"name": "session_id", "source": "capture"},
                 {"name": "token", "source": "capture"}
             ],
+            "requires": ["plain_env", "username"],
+            "provides": ["session_id", "token"],
             "assertions": [
                 {"expr": "status == 200"},
                 {"expr": "body contains \"***\""}

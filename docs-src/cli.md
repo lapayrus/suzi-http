@@ -9,7 +9,7 @@ suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose
          [--env-file <path>] [--record <dir>] [--replay <dir>]
          [--config <path>] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
-         [--tag <tag>]... [--request <name>]...
+         [--tag <tag>]... [--request <name>]... [--with-deps]
 
 suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
 suzi schema [--json]
@@ -49,8 +49,10 @@ suzi ui [PATH] [--port <PORT>]
 - With both flags, a request must match at least one tag **and** at least one name (AND between groups).
 - Selection is applied after all files parse; parse errors still abort before any HTTP call.
 - If nothing matches, suzi exits `2` naming the filters before any HTTP call.
-- Selection does **not** auto-run capture dependencies. A selected request depending on an earlier capture fails with the usual missing-variable error.
-- With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests.
+- Selection does **not** auto-run capture dependencies by default. A selected request depending on an earlier capture fails with the usual missing-variable error.
+- `--with-deps` (opt-in, default off) statically computes each request's dependency names from plain `{{name}}` template references that are declared captures; file variables, built-ins, and `{{secret:NAME}}` references are not dependencies. For each selected request it transitively prepends the latest earlier same-file request that declares each needed capture, preserving original file order and deduplicating. It applies only when a selection filter (`--tag`/`--request`) is present; without selection flags, `run` still runs everything. Dependencies never cross files: a needed capture whose only producer is later in the same file (ordering conflict or cycle), the request itself (self-cycle), or a request in another file (cross-file boundary) fails closed with exit `2` and an actionable error naming the request, file, and producer before sending any request. A name with no producer anywhere is treated as an external variable and fails normally at run time if unresolved.
+- Dependency expansion warns when it adds a potentially mutating request (non-GET, `@download`, or `@oauth` without an explicit `Authorization` header): human output prints a redacted `WARN  dependency expansion added potentially mutating request ...` line, and `--json` includes a top-level `warnings` array only when non-empty. CLI runs proceed with the warning. MCP's live mutation guard (`allow_mutating: false`) still rejects the added mutating request unless `allow_mutating: true`, or `dry_run: true` runs without sending; warnings are returned whenever the run proceeds. The UI has no mutation guard and surfaces the warning in its result document (prefer Dry-run before Run).
+- With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests (including dependencies expanded by `--with-deps`).
 - Without selection flags, `run` runs everything.
 
 ```bash
@@ -81,6 +83,7 @@ suzi run api.http --tag smoke --request get-users
 | `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
 | `--tag <tag>` | Repeatable tag selection (see above). |
 | `--request <name>` | Repeatable exact-name selection (see above). |
+| `--with-deps` | Opt-in dependency-aware selection: transitively prepend earlier same-file capture producers needed by selected requests, preserving order and deduplicating. Fails closed (exit `2`) on cycles, later-only producers, and cross-file producers; warns for added potentially mutating requests. Only applies with `--tag`/`--request`. Default off. |
 | `--no-browser` | For browser OAuth, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. See OAuth in [`.http` files](http-files.html#oauth-2). |
 | `--oauth-login-timeout <secs>` | Seconds to wait for the browser OAuth callback. Positive integer, default `300`; `0` or non-integers are usage errors (exit `2`). |
 
@@ -121,7 +124,8 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
 - Response header names are lowercased; duplicate values are joined with `, `.
 - Bodies are redacted then truncated to the effective body limit; `truncated` is `true` iff bytes were removed.
 - With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded). Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).
-- URLs and errors use the same redaction as human output.
+- URLs, errors, and warnings use the same redaction as human output.
+- Top-level `warnings` is present only when dependency expansion added a potentially mutating request; it is an array of redacted warning strings. Human output prints matching `WARN  ...` lines before the summary.
 
 Example pipeline:
 
@@ -158,7 +162,7 @@ Human output is one line per request:
 
 `--json` prints an array of `{file, name, method, url, tags}`. `{{secret:NAME}}` in URLs prints as `***`; plain placeholders stay literal; untagged requests have `tags: []`.
 
-`--detailed` requires `--json` and prints one masked metadata object per request: `file`, 1-based `index` (matching `suzi run` targeting and the UI API), `name`, `method`, redacted `url`, `tags`, `headers` (`[{name, value}]`), `body_type` (`none`, `json`, `text`, `graphql`, `form`, or `body_file`), `body_template`, `required_variables` (`[{name, secret}]` from URL, headers, body, OAuth, GraphQL, and form templates), `provided_variables` (`[{name, source}]` from file variables and declared captures), `assertions` (`[{expr}]`), `captures` (`[{name, kind, expr}]` where `kind` is `status`, `jsonpath`, `header`, or `body_regex`), masked `oauth` (flow, token URL, client ID, client secret, scope, and flow-specific fields), `graphql` (`variables`/`operation` or `null`), `form` (`[{kind, name, value|path}]`), `download`, `body_file`, `timeout`, `redirects`, `retry` (`{attempts, delay_ms, backoff}`), and `mutating`. `mutating` is `true` for non-GET requests, `@download`, or `@oauth` without an explicit `Authorization` header. Secret placeholders become `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No secret is resolved. Plain `list --json` output is unchanged.
+`--detailed` requires `--json` and prints one masked metadata object per request: `file`, 1-based `index` (matching `suzi run` targeting and the UI API), `name`, `method`, redacted `url`, `tags`, `headers` (`[{name, value}]`), `body_type` (`none`, `json`, `text`, `graphql`, `form`, or `body_file`), `body_template`, `required_variables` (`[{name, secret}]` from URL, headers, body, OAuth, GraphQL, and form templates), `provided_variables` (`[{name, source}]` from file variables and declared captures), `requires` (sorted unique plain dependency names from request templates, excluding file variables, built-ins, and secrets), `provides` (sorted unique declared capture names), `assertions` (`[{expr}]`), `captures` (`[{name, kind, expr}]` where `kind` is `status`, `jsonpath`, `header`, or `body_regex`), masked `oauth` (flow, token URL, client ID, client secret, scope, and flow-specific fields), `graphql` (`variables`/`operation` or `null`), `form` (`[{kind, name, value|path}]`), `download`, `body_file`, `timeout`, `redirects`, `retry` (`{attempts, delay_ms, backoff}`), and `mutating`. `mutating` is `true` for non-GET requests, `@download`, or `@oauth` without an explicit `Authorization` header. Secret placeholders become `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No secret is resolved. Plain `list --json` output is unchanged.
 
 ```bash
 suzi list api.http --detailed --json

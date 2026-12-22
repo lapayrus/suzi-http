@@ -95,6 +95,9 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             }
         }
     }
+    for warning in &output.warnings {
+        lines.push(format!("WARN  {}", redactor.redact(warning)));
+    }
     lines.push(format!(
         "Summary: {} passed, {} failed, {} total",
         output.summary.passed, output.summary.failed, output.summary.total
@@ -298,14 +301,29 @@ pub fn to_json_value(output: &RunOutput) -> Value {
             Value::Object(obj)
         })
         .collect();
-    json!({
+    let mut document = json!({
         "results": results,
         "summary": {
             "total": output.summary.total,
             "passed": output.summary.passed,
             "failed": output.summary.failed,
         }
-    })
+    });
+    if !output.warnings.is_empty()
+        && let Some(object) = document.as_object_mut()
+    {
+        object.insert(
+            "warnings".into(),
+            json!(
+                output
+                    .warnings
+                    .iter()
+                    .map(|warning| redactor.redact(warning))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    document
 }
 
 pub fn render_json(output: &RunOutput) -> String {
@@ -468,6 +486,7 @@ mod tests {
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let human = render_human(&output);
         assert_eq!(
@@ -496,6 +515,7 @@ mod tests {
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let human = render_human(&output);
         assert!(human.starts_with("FAIL  ping  request failed: connection refused  5ms\n"));
@@ -530,6 +550,7 @@ mod tests {
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: true,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let human = render_human(&output);
         let expected = "\
@@ -562,6 +583,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: true,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let value = to_json_value(&output);
         assert_eq!(
@@ -614,6 +636,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let value = to_json_value(&output);
         assert_eq!(
@@ -663,6 +686,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let json_text = render_json(&output);
         assert!(!json_text.contains("s3cr3t"));
@@ -705,6 +729,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::from(["s3cr3t".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let value = to_json_value(&output);
         let body = value["results"][0]["response"]["body"].as_str().unwrap();
@@ -724,6 +749,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let value = to_json_value(&output);
         assert_eq!(
@@ -768,6 +794,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let xml = render_junit(&output);
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
@@ -806,6 +833,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let xml = render_junit(&output);
         assert!(!xml.contains("s3cr3t"), "{xml}");
@@ -854,6 +882,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let xml = render_junit(&output);
         for bad in [
@@ -928,6 +957,7 @@ Summary: 1 passed, 1 failed, 2 total
                 known_values: BTreeSet::new(),
                 dry_run: false,
                 body_limit,
+                warnings: Vec::new(),
             }
         };
 
@@ -985,6 +1015,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::Full,
+            warnings: Vec::new(),
         };
         let human = render_human_verbose(&output, true);
         let expected = [
@@ -1018,6 +1049,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: false,
             body_limit: BodyLimit::Bytes(3),
+            warnings: Vec::new(),
         };
         let human = render_human_verbose(&output, true);
         assert!(human.contains("  status: 200\n"));
@@ -1041,6 +1073,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: BTreeSet::new(),
             dry_run: true,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         assert_eq!(
             render_human_verbose(&dry_output, true),
@@ -1076,6 +1109,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: known.clone(),
             dry_run: false,
             body_limit: BodyLimit::Full,
+            warnings: Vec::new(),
         };
         let human = render_human_verbose(&output, true);
         assert!(human.contains("  x-***-header: Bearer ***\n"), "{human}");
@@ -1121,6 +1155,7 @@ Summary: 1 passed, 1 failed, 2 total
             known_values: known,
             dry_run: true,
             body_limit: BodyLimit::default(),
+            warnings: Vec::new(),
         };
         let dry_human = render_human(&dry_output);
         assert!(dry_human.contains("  x-***-dry: ***\n"), "{dry_human}");

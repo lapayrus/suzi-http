@@ -112,6 +112,8 @@ pub struct RunOutput {
     pub dry_run: bool,
     /// Resolved response body limit (CLI override > config > default).
     pub body_limit: BodyLimit,
+    /// Non-fatal notices, such as dependency expansion adding potentially mutating requests.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -186,6 +188,8 @@ pub struct RunOptions {
     pub mutation_guard: bool,
     /// Keep caller-supplied paths and `@download` destinations inside `root` (MCP safety guard).
     pub confine_paths_to_root: bool,
+    /// Include earlier same-file capture producers required by selected requests, transitively.
+    pub with_deps: bool,
 }
 
 impl RunOptions {
@@ -216,6 +220,7 @@ impl RunOptions {
             session_override: None,
             mutation_guard: false,
             confine_paths_to_root: false,
+            with_deps: false,
         }
     }
 }
@@ -260,6 +265,144 @@ fn selection_description(
             .map(|target| format!("target `{}#{}`", target.file, target.index)),
     );
     parts.join(", ")
+}
+
+fn expand_file_dependencies(
+    parsed_files: &[RequestFile],
+    file_idx: usize,
+    selected: &BTreeSet<usize>,
+) -> Result<BTreeSet<usize>, String> {
+    let file = &parsed_files[file_idx];
+    let mut needed = selected.clone();
+    let mut processed = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<usize> = selected.iter().copied().collect();
+    while let Some(index) = queue.pop_front() {
+        if !processed.insert(index) {
+            continue;
+        }
+        let request = &file.requests[index - 1];
+        for name in request_requires(request, &file.file_vars) {
+            let providers: Vec<usize> = file
+                .requests
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, candidate)| {
+                    request_provides(candidate)
+                        .contains(&name)
+                        .then_some(offset + 1)
+                })
+                .collect();
+            if let Some(&earlier) = providers.iter().filter(|provider| **provider < index).max() {
+                if needed.insert(earlier) {
+                    queue.push_back(earlier);
+                }
+                continue;
+            }
+            if providers.contains(&index) {
+                return Err(format!(
+                    "cannot resolve dependency `{{{{{name}}}}}` for request `{}` (#{index}) in `{}`: a request cannot consume a capture it produces itself (cycle); fix the dependency",
+                    request.name, file.path
+                ));
+            }
+            if let Some(&later) = providers.first() {
+                let producer = &file.requests[later - 1];
+                return Err(format!(
+                    "cannot resolve dependency `{{{{{name}}}}}` for request `{}` (#{index}) in `{}`: capture producer `{}` (#{later}) only occurs later in the file (dependency ordering conflict or cycle); --with-deps only prepends earlier requests — reorder the requests so the producer runs first",
+                    request.name, file.path, producer.name
+                ));
+            }
+            for (other_idx, other) in parsed_files.iter().enumerate() {
+                if other_idx == file_idx {
+                    continue;
+                }
+                for (offset, candidate) in other.requests.iter().enumerate() {
+                    if request_provides(candidate).contains(&name) {
+                        return Err(format!(
+                            "cannot resolve dependency `{{{{{name}}}}}` for request `{}` (#{index}) in `{}`: it is captured by `{}` (#{}) in another file `{}`; dependency captures do not cross file boundaries and --with-deps only pulls earlier requests from the same file — run the producing request explicitly or move it before this request in the same file",
+                            request.name,
+                            file.path,
+                            candidate.name,
+                            offset + 1,
+                            other.path
+                        ));
+                    }
+                }
+            }
+            // No capture producer anywhere: treat it as an external environment/config variable.
+        }
+    }
+    Ok(needed)
+}
+
+fn select_requests(
+    parsed_files: &mut [RequestFile],
+    options: &RunOptions,
+) -> Result<Vec<String>, RunFailure> {
+    let filters_active = !options.tags.is_empty()
+        || !options.request_names.is_empty()
+        || !options.request_targets.is_empty();
+    if !filters_active {
+        return Ok(Vec::new());
+    }
+    let selected: Vec<BTreeSet<usize>> = parsed_files
+        .iter()
+        .map(|file| {
+            file.requests
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, request)| {
+                    let index = offset + 1;
+                    let target_ok = options.request_targets.is_empty()
+                        || options
+                            .request_targets
+                            .iter()
+                            .any(|target| target.file == file.path && target.index == index);
+                    (target_ok && selection_matches(request, &options.tags, &options.request_names))
+                        .then_some(index)
+                })
+                .collect()
+        })
+        .collect();
+    let total: usize = selected.iter().map(BTreeSet::len).sum();
+    if total == 0 {
+        return Err(RunFailure::Config(format!(
+            "no requests match selection: {}",
+            selection_description(
+                &options.tags,
+                &options.request_names,
+                &options.request_targets
+            )
+        )));
+    }
+    let mut expanded = selected.clone();
+    let mut warnings = Vec::new();
+    if options.with_deps {
+        for file_idx in 0..parsed_files.len() {
+            expanded[file_idx] =
+                expand_file_dependencies(parsed_files, file_idx, &selected[file_idx])
+                    .map_err(RunFailure::Config)?;
+        }
+        for (file_idx, file) in parsed_files.iter().enumerate() {
+            for index in expanded[file_idx].difference(&selected[file_idx]) {
+                let request = &file.requests[index - 1];
+                if let Some(reason) = mutation_reason(request) {
+                    warnings.push(format!(
+                        "dependency expansion added potentially mutating request `{}` ({reason}) in `{}`",
+                        request.name, file.path
+                    ));
+                }
+            }
+        }
+    }
+    for (file_idx, file) in parsed_files.iter_mut().enumerate() {
+        let needed = &expanded[file_idx];
+        let mut index = 0;
+        file.requests.retain(|_| {
+            index += 1;
+            needed.contains(&index)
+        });
+    }
+    Ok(warnings)
 }
 
 fn visit_selected(
@@ -399,39 +542,27 @@ fn capture_detail(capture: &Capture) -> Value {
     json!({"name": capture.name, "kind": kind, "expr": expr})
 }
 
-/// Build the masked metadata document for one request; `index` is 1-based within `file`.
-pub fn request_detail(
-    file: &str,
-    index: usize,
-    file_vars: &BTreeMap<String, String>,
-    request: &Request,
-) -> Value {
-    let directives = &request.directives;
-    let mut required = BTreeSet::new();
-    let mut scan = |input: &str| {
-        for (name, secret) in crate::vars::template_refs(input) {
-            required.insert((name, secret));
-        }
-    };
-    scan(&request.url_template);
+/// Call `visit` with every template-bearing string in a request, including directives.
+fn for_each_request_template<'a>(request: &'a Request, mut visit: impl FnMut(&'a str)) {
+    visit(&request.url_template);
     for (_, value) in &request.headers {
-        scan(value);
+        visit(value);
     }
     if let Some(body) = &request.body {
-        scan(body);
+        visit(body);
     }
-    if let Some(oauth) = &directives.oauth {
-        scan(&oauth.token_url);
+    if let Some(oauth) = &request.directives.oauth {
+        visit(&oauth.token_url);
         match &oauth.grant {
             OAuthGrant::ClientCredentials {
                 client_id,
                 client_secret,
                 scope,
             } => {
-                scan(client_id);
-                scan(client_secret);
+                visit(client_id);
+                visit(client_secret);
                 if let Some(scope) = scope {
-                    scan(scope);
+                    visit(scope);
                 }
             }
             OAuthGrant::RefreshToken {
@@ -440,13 +571,13 @@ pub fn request_detail(
                 refresh_token,
                 scope,
             } => {
-                scan(client_id);
-                scan(refresh_token);
+                visit(client_id);
+                visit(refresh_token);
                 if let Some(value) = client_secret {
-                    scan(value);
+                    visit(value);
                 }
                 if let Some(scope) = scope {
-                    scan(scope);
+                    visit(scope);
                 }
             }
             OAuthGrant::AuthorizationCode {
@@ -457,17 +588,17 @@ pub fn request_detail(
                 code_verifier,
                 scope,
             } => {
-                scan(client_id);
-                scan(code);
-                scan(redirect_uri);
+                visit(client_id);
+                visit(code);
+                visit(redirect_uri);
                 if let Some(value) = client_secret {
-                    scan(value);
+                    visit(value);
                 }
                 if let Some(value) = code_verifier {
-                    scan(value);
+                    visit(value);
                 }
                 if let Some(scope) = scope {
-                    scan(scope);
+                    visit(scope);
                 }
             }
             OAuthGrant::Browser {
@@ -476,28 +607,89 @@ pub fn request_detail(
                 client_secret,
                 scope,
             } => {
-                scan(authorize_url);
-                scan(client_id);
+                visit(authorize_url);
+                visit(client_id);
                 if let Some(value) = client_secret {
-                    scan(value);
+                    visit(value);
                 }
                 if let Some(scope) = scope {
-                    scan(scope);
+                    visit(scope);
                 }
             }
         }
     }
-    if let Some(variables) = &directives.graphql_variables {
-        scan(variables);
+    if let Some(variables) = &request.directives.graphql_variables {
+        visit(variables);
     }
-    if let Some(operation) = &directives.graphql_operation {
-        scan(operation);
+    if let Some(operation) = &request.directives.graphql_operation {
+        visit(operation);
     }
-    for part in &directives.form {
+    for part in &request.directives.form {
         if let FormPart::Field { value, .. } = part {
-            scan(value);
+            visit(value);
         }
     }
+}
+
+/// Plain variable names a request needs from earlier captures or the environment.
+pub fn request_requires(request: &Request, file_vars: &BTreeMap<String, String>) -> Vec<String> {
+    let mut requires = BTreeSet::new();
+    for_each_request_template(request, |input| {
+        for (name, secret) in crate::vars::template_refs(input) {
+            if !secret && !name.starts_with('$') && !file_vars.contains_key(&name) {
+                requires.insert(name);
+            }
+        }
+    });
+    requires.into_iter().collect()
+}
+
+/// Capture names a request produces for later requests in the same file.
+pub fn request_provides(request: &Request) -> Vec<String> {
+    request
+        .directives
+        .captures
+        .iter()
+        .map(|capture| capture.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn has_authorization_header(request: &Request) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
+fn mutation_reason(request: &Request) -> Option<String> {
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return Some(format!("method {}", request.method));
+    }
+    if request.directives.download.is_some() {
+        return Some("@download".to_string());
+    }
+    if request.directives.oauth.is_some() && !has_authorization_header(request) {
+        return Some("OAuth token exchange".to_string());
+    }
+    None
+}
+
+/// Build the masked metadata document for one request; `index` is 1-based within `file`.
+pub fn request_detail(
+    file: &str,
+    index: usize,
+    file_vars: &BTreeMap<String, String>,
+    request: &Request,
+) -> Value {
+    let directives = &request.directives;
+    let mut required = BTreeSet::new();
+    for_each_request_template(request, |input| {
+        for (name, secret) in crate::vars::template_refs(input) {
+            required.insert((name, secret));
+        }
+    });
 
     let mut provided = BTreeSet::new();
     for name in file_vars.keys() {
@@ -506,6 +698,8 @@ pub fn request_detail(
     for capture in &directives.captures {
         provided.insert((capture.name.clone(), "capture"));
     }
+    let requires = request_requires(request, file_vars);
+    let provides = request_provides(request);
 
     let headers: Vec<Value> = request
         .headers
@@ -550,13 +744,7 @@ pub fn request_detail(
         "none"
     };
 
-    let has_auth = request
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    let mutating = !request.method.eq_ignore_ascii_case("GET")
-        || directives.download.is_some()
-        || (directives.oauth.is_some() && !has_auth);
+    let mutating = mutation_reason(request).is_some();
 
     json!({
         "file": file,
@@ -576,6 +764,8 @@ pub fn request_detail(
             .into_iter()
             .map(|(name, source)| json!({"name": name, "source": source}))
             .collect::<Vec<_>>(),
+        "requires": requires,
+        "provides": provides,
         "assertions": assertions,
         "captures": captures,
         "oauth": directives.oauth.as_ref().map(oauth_detail),
@@ -903,39 +1093,7 @@ pub fn run_file_groups_with_cancel(
         parsed_files.push(file);
     }
 
-    if !options.tags.is_empty()
-        || !options.request_names.is_empty()
-        || !options.request_targets.is_empty()
-    {
-        for file in &mut parsed_files {
-            let display = file.path.clone();
-            let mut index = 0;
-            file.requests.retain(|request| {
-                index += 1;
-                let target_ok = options.request_targets.is_empty()
-                    || options
-                        .request_targets
-                        .iter()
-                        .any(|target| target.file == display && target.index == index);
-                target_ok && selection_matches(request, &options.tags, &options.request_names)
-            });
-        }
-        if parsed_files
-            .iter()
-            .map(|file| file.requests.len())
-            .sum::<usize>()
-            == 0
-        {
-            return Err(RunFailure::Config(format!(
-                "no requests match selection: {}",
-                selection_description(
-                    &options.tags,
-                    &options.request_names,
-                    &options.request_targets
-                )
-            )));
-        }
-    }
+    let warnings = select_requests(&mut parsed_files, options)?;
 
     if !options.dry_run && replay.is_none() {
         for file in &parsed_files {
@@ -1328,6 +1486,7 @@ pub fn run_file_groups_with_cancel(
         known_values,
         dry_run: options.dry_run,
         body_limit,
+        warnings,
     })
 }
 
