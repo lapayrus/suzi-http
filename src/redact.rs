@@ -146,7 +146,15 @@ impl Redactor {
             let candidate_start = anchor
                 .ends
                 .partition_point(|&end| end.saturating_add(anchor.suffix_max_after) <= span_end);
-            for &anchor_end in anchor.ends[candidate_start..].iter().rev() {
+            let upper = anchor.ends.partition_point(|&end| {
+                end < span_end
+                    .saturating_add(anchor.prefix_before_max)
+                    .saturating_add(max_encoded_len(anchor_char))
+            });
+            if candidate_start >= upper {
+                continue;
+            }
+            for &anchor_end in anchor.ends[candidate_start..upper].iter().rev() {
                 if anchor_end.saturating_add(anchor.suffix_max_after) <= *best {
                     break;
                 }
@@ -158,8 +166,8 @@ impl Redactor {
                     let Some(anchor_start) = anchor_end.checked_sub(anchor_len) else {
                         continue;
                     };
-                    if anchor_start <= span_start.saturating_add(anchor.prefix_min)
-                        || anchor_start.saturating_sub(anchor.prefix_max) >= span_end
+                    if anchor_start <= span_start.saturating_add(anchor.prefix_before_min)
+                        || anchor_start.saturating_sub(anchor.prefix_before_max) >= span_end
                     {
                         continue;
                     }
@@ -185,16 +193,18 @@ impl Redactor {
 #[derive(Debug, Clone)]
 struct Anchor {
     char_index: usize,
-    prefix_min: usize,
-    prefix_max: usize,
+    end_min_offset: usize,
+    end_max_offset: usize,
+    prefix_before_min: usize,
+    prefix_before_max: usize,
     suffix_max_after: usize,
     ends: Vec<usize>,
 }
 
 impl Anchor {
     fn candidate_range(&self, pos: usize) -> Option<(usize, usize)> {
-        let low = pos.saturating_add(self.prefix_min);
-        let high = pos.saturating_add(self.prefix_max);
+        let low = pos.saturating_add(self.end_min_offset);
+        let high = pos.saturating_add(self.end_max_offset);
         let start = self.ends.partition_point(|&end| end < low);
         let end = self.ends.partition_point(|&end| end <= high);
         (start < end).then_some((start, end))
@@ -243,10 +253,14 @@ impl ValueMatcher {
         }
         ends.sort_unstable();
         ends.dedup();
+        let prefix_before_min = self.suffix_min[0] - self.suffix_min[index];
+        let prefix_before_max = self.suffix_max[0] - self.suffix_max[index];
         Some(Anchor {
             char_index: index,
-            prefix_min: self.suffix_min[0] - self.suffix_min[index + 1],
-            prefix_max: self.suffix_max[0] - self.suffix_max[index + 1],
+            end_min_offset: prefix_before_min + anchor_char.len_utf8(),
+            end_max_offset: prefix_before_max + max_encoded_len(anchor_char),
+            prefix_before_min,
+            prefix_before_max,
             suffix_max_after: self.suffix_max[index + 1],
             ends,
         })
@@ -420,11 +434,12 @@ impl ValueMatcher {
         span_end: usize,
     ) -> Vec<usize> {
         let mut positions = vec![anchor_start];
+        let mut next = Vec::new();
         for index in (0..anchor_index).rev() {
             let ch = self.chars[index];
             let remaining_min = self.suffix_min[0] - self.suffix_min[index];
             let remaining_max = self.suffix_max[0] - self.suffix_max[index];
-            let mut next = Vec::new();
+            next.clear();
             for &end in &positions {
                 let lengths = matching_lengths_ending(bytes, end, ch);
                 for &len in lengths.iter() {
@@ -445,9 +460,11 @@ impl ValueMatcher {
             if next.is_empty() {
                 return Vec::new();
             }
-            next.sort_unstable();
-            next.dedup();
-            positions = next;
+            if next.len() > 1 {
+                next.sort_unstable();
+                next.dedup();
+            }
+            std::mem::swap(&mut positions, &mut next);
         }
         positions.retain(|&start| start > span_start && start < span_end);
         positions
@@ -580,19 +597,57 @@ fn add_encodings(
     }
 }
 
+fn push_ending_length(lengths: &mut [usize; MAX_MATCH_LENGTHS], count: &mut usize, len: usize) {
+    if *count < MAX_MATCH_LENGTHS {
+        lengths[*count] = len;
+        *count += 1;
+    }
+}
+
+fn add_encoding_ends(
+    lengths: &mut [usize; MAX_MATCH_LENGTHS],
+    count: &mut usize,
+    bytes: &[u8],
+    end: usize,
+    ch: char,
+) {
+    let mut raw_buf = [0u8; 4];
+    let raw = ch.encode_utf8(&mut raw_buf).as_bytes();
+    if end >= raw.len() && &bytes[end - raw.len()..end] == raw {
+        push_ending_length(lengths, count, raw.len());
+    }
+    let percent_len = 3 * raw.len();
+    if let Some(start) = end.checked_sub(percent_len)
+        && matches_percent(bytes, start, raw)
+    {
+        push_ending_length(lengths, count, percent_len);
+    }
+    if let Some(code) = short_escape_byte(ch)
+        && end >= 2
+        && bytes[end - 2] == b'\\'
+        && bytes[end - 1] == code
+    {
+        push_ending_length(lengths, count, 2);
+    }
+    let mut unit_buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut unit_buf);
+    let unicode_len = 6 * units.len();
+    if let Some(start) = end.checked_sub(unicode_len)
+        && matches_unicode_escape(bytes, start, units)
+    {
+        push_ending_length(lengths, count, unicode_len);
+    }
+}
+
 fn matching_lengths_ending(bytes: &[u8], end: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
     let mut lengths = [0usize; MAX_MATCH_LENGTHS];
     let mut count = 0;
-    let max_len = max_encoded_len(ch).min(end);
-    for len in 1..=max_len {
-        let start = end - len;
-        if matching_lengths(bytes, start, ch).contains(&len) {
-            lengths[count] = len;
-            count += 1;
-            if count == MAX_MATCH_LENGTHS {
-                break;
-            }
-        }
+    add_encoding_ends(&mut lengths, &mut count, bytes, end, ch);
+    if ch == '\\' {
+        add_encoding_ends(&mut lengths, &mut count, bytes, end, '/');
+    }
+    if ch == ' ' && end >= 1 && bytes[end - 1] == b'+' {
+        push_ending_length(&mut lengths, &mut count, 1);
     }
     lengths
 }
@@ -1094,6 +1149,33 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let output = r.redact(&input);
         let elapsed = started.elapsed();
         assert_eq!(output, "x***y\\");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "redaction took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn redacts_overlap_when_anchor_leads_value() {
+        let first = format!("zx{}", "a".repeat(61));
+        let second = format!("x{}", "a".repeat(63));
+        let input = format!("zx{}", "a".repeat(63));
+        let r = Redactor::new(vec![first, second]);
+        assert_eq!(r.redact(&input), "***");
+    }
+
+    #[test]
+    fn redacts_many_repeated_anchored_matches_quickly() {
+        use std::time::{Duration, Instant};
+
+        let value = format!("{}b", "a".repeat(63));
+        let input = value.repeat(32_768);
+        let r = Redactor::new(vec![value]);
+        let started = Instant::now();
+        let output = r.redact(&input);
+        let elapsed = started.elapsed();
+        assert_eq!(output.len(), 3 * 32_768);
+        assert!(output.bytes().all(|byte| byte == b'*'));
         assert!(
             elapsed < Duration::from_secs(5),
             "redaction took {elapsed:?}"

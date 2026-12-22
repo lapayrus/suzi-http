@@ -45,6 +45,15 @@ pub fn render_human(output: &RunOutput) -> String {
 pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
     let redactor = Redactor::new(output.known_values.iter().cloned());
     let header_redactor = header_name_redactor(&output.known_values);
+    let redact_header_name = |name: &str| -> String {
+        let lower = name.to_ascii_lowercase();
+        let redacted = header_redactor.redact(&lower);
+        if redacted == lower {
+            name.to_string()
+        } else {
+            redacted
+        }
+    };
     let mut lines: Vec<String> = Vec::new();
     for result in &output.results {
         if output.dry_run && result.error.is_none() {
@@ -58,7 +67,7 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
                 for (name, value) in &request.headers {
                     lines.push(format!(
                         "  {}: {}",
-                        header_redactor.redact(name),
+                        redact_header_name(name),
                         redactor.redact(value)
                     ));
                 }
@@ -191,7 +200,7 @@ fn push_verbose_response_lines(
     for (name, value) in &response.headers {
         lines.push(format!(
             "  {}: {}",
-            header_redactor.redact(name).to_ascii_lowercase(),
+            header_redactor.redact(&name.to_ascii_lowercase()),
             redactor.redact(value)
         ));
     }
@@ -250,7 +259,10 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                     .headers
                     .iter()
                     .map(|(name, value)| {
-                        (header_redactor.redact(name), json!(redactor.redact(value)))
+                        (
+                            header_redactor.redact(&name.to_ascii_lowercase()),
+                            json!(redactor.redact(value)),
+                        )
                     })
                     .collect();
                 let (body, truncated, download) = if let Some(download) = &response.download {
@@ -1037,7 +1049,7 @@ Summary: 1 passed, 1 failed, 2 total
         result.response = Some(ResponseResult {
             status: 200,
             headers: BTreeMap::from([
-                ("X-s3cr3t-Header".into(), "Bearer pass+word".into()),
+                ("X-S3CR3T-Header".into(), "Bearer pass+word".into()),
                 ("X-Other".into(), "pass+word".into()),
                 ("x-mixedcasetok-id".into(), "keep".into()),
             ]),
@@ -1068,10 +1080,10 @@ Summary: 1 passed, 1 failed, 2 total
         assert!(!human.contains("mixedcasetok"));
         let value = to_json_value(&output);
         assert_eq!(
-            value["results"][0]["response"]["headers"]["X-***-Header"],
+            value["results"][0]["response"]["headers"]["x-***-header"],
             "Bearer ***"
         );
-        assert_eq!(value["results"][0]["response"]["headers"]["X-Other"], "***");
+        assert_eq!(value["results"][0]["response"]["headers"]["x-other"], "***");
         assert_eq!(
             value["results"][0]["response"]["headers"]["x-***-id"],
             "keep"
@@ -1089,7 +1101,7 @@ Summary: 1 passed, 1 failed, 2 total
         dry.status = None;
         dry.dry_run_request = Some(DryRunRequest {
             headers: vec![
-                ("X-s3cr3t-Dry".into(), "pass+word".into()),
+                ("X-S3CR3T-Dry".into(), "pass+word".into()),
                 ("X-MixedCaseTok-Dry".into(), "pass+word".into()),
             ],
             body: Some("pass+word".into()),
@@ -1106,7 +1118,7 @@ Summary: 1 passed, 1 failed, 2 total
             body_limit: BodyLimit::default(),
         };
         let dry_human = render_human(&dry_output);
-        assert!(dry_human.contains("  X-***-Dry: ***\n"), "{dry_human}");
+        assert!(dry_human.contains("  x-***-dry: ***\n"), "{dry_human}");
         assert!(!dry_human.contains("s3cr3t"));
         assert!(!dry_human.contains("pass+word"));
         assert!(!dry_human.contains("mixedcasetok"));
