@@ -22,9 +22,6 @@ impl SecretBackend {
         match value {
             toml::Value::String(s) if s == "file" => Ok(Self::File),
             toml::Value::String(s) if s == "keyring" => Ok(Self::Keyring),
-            toml::Value::String(s) => Err(format!(
-                "config `{display}`: [secrets] backend must be \"file\" or \"keyring\" (got \"{s}\")"
-            )),
             _ => Err(format!(
                 "config `{display}`: [secrets] backend must be \"file\" or \"keyring\""
             )),
@@ -326,8 +323,7 @@ fn read_raw_with_options(
         && !crate::session::is_valid_name(session)
     {
         return Err(format!(
-            "config `{display}`: {}",
-            crate::session::invalid_name_message(session)
+            "config `{display}`: [defaults] invalid session name (must match [A-Za-z0-9_.-]+)"
         ));
     }
     for (name, env) in &raw.environments {

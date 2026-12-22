@@ -17455,33 +17455,80 @@ fn discovery_malformed_config_errors_do_not_leak_values() {
     assert!(err.contains("unknown field"), "{err}");
     assert!(err.contains("unknown_setting"), "{err}");
 
-    let bad = TestDir::new("discovery-redact-mcp");
-    bad.write(
-        "suzi.toml",
-        &format!("[defaults]\ntimeout_secs = \"{secret}\"\n"),
-    );
-    let input = format!(
-        "{}\n{}\n{}\n",
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "0.1.0"}}}),
-        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
-    );
-    let (status, stdout_text, stderr_text) = run_mcp_session(&bad, &[], &input);
-    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
-    assert!(
-        !stdout_text.contains(secret),
-        "stdout leaked secret: {stdout_text}"
-    );
-    assert!(
-        !stderr_text.contains(secret),
-        "stderr leaked secret: {stderr_text}"
-    );
-    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
-    let call = &responses[&2]["result"];
-    assert_eq!(call["isError"], true, "{call}");
-    let text = call["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("failed to parse config"), "{text}");
-    assert!(text.contains("invalid TOML"), "{text}");
+    let backend_secret = "secret-backend-value-110";
+    let session_secret = "secret session value 110";
+    for (file, marker, content, expected) in [
+        (
+            "bad-backend.toml",
+            backend_secret,
+            format!("[secrets]\nbackend = \"{backend_secret}\"\n"),
+            "must be \"file\" or \"keyring\"",
+        ),
+        (
+            "bad-session.toml",
+            session_secret,
+            format!("[defaults]\nsession = \"{session_secret}\"\n"),
+            "invalid session name",
+        ),
+    ] {
+        dir.write(file, &content);
+        for args in [
+            vec!["config", "show", "--json", "--config", file],
+            vec!["env", "list", "--config", file],
+        ] {
+            let out = suzi(dir.path(), &args);
+            assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+            assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+            let err = stderr(&out);
+            assert!(err.contains(expected), "{err}");
+            assert_no_leaks(&out, &[marker], "semantic config");
+        }
+    }
+
+    for (idx, (marker, content, expected)) in [
+        (
+            secret,
+            format!("[defaults]\ntimeout_secs = \"{secret}\"\n"),
+            "invalid TOML",
+        ),
+        (
+            backend_secret,
+            format!("[secrets]\nbackend = \"{backend_secret}\"\n"),
+            "must be \"file\" or \"keyring\"",
+        ),
+        (
+            session_secret,
+            format!("[defaults]\nsession = \"{session_secret}\"\n"),
+            "invalid session name",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = TestDir::new(&format!("discovery-redact-mcp-{idx}"));
+        bad.write("suzi.toml", &content);
+        let input = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "0.1.0"}}}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
+        );
+        let (status, stdout_text, stderr_text) = run_mcp_session(&bad, &[], &input);
+        assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+        assert!(
+            !stdout_text.contains(marker),
+            "stdout leaked secret: {stdout_text}"
+        );
+        assert!(
+            !stderr_text.contains(marker),
+            "stderr leaked secret: {stderr_text}"
+        );
+        let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+        let call = &responses[&2]["result"];
+        assert_eq!(call["isError"], true, "{call}");
+        let text = call["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 #[test]
