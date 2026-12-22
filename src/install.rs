@@ -901,14 +901,19 @@ fn strip_jsonc(text: &str) -> String {
             }
         } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            loop {
+                if i >= bytes.len() {
+                    break;
+                }
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
                 i += 1;
             }
-            i = if i + 1 < bytes.len() {
-                i + 2
-            } else {
-                bytes.len()
-            };
             out.push(b' ');
         } else {
             out.push(byte);
@@ -1392,6 +1397,8 @@ mod tests {
   "theme": "keep",
   /* block comment */
   "url": "https://example.com//path",
+  "note": "say \" // hi /* not comment */",
+  "glob": "http://x/*y*/z",
   "list": [1, 2,],
   "mcp": {
     "other": {"url": "http://x//y",},
@@ -1423,6 +1430,8 @@ mod tests {
                 .unwrap();
         assert_eq!(config["theme"], "keep");
         assert_eq!(config["url"], "https://example.com//path");
+        assert_eq!(config["note"], "say \" // hi /* not comment */");
+        assert_eq!(config["glob"], "http://x/*y*/z");
         assert_eq!(config["list"], json!([1, 2]));
         assert_eq!(config["mcp"]["other"]["url"], "http://x//y");
         assert_eq!(config["mcp"]["servers"]["suzi"]["type"], "local");
@@ -1431,6 +1440,13 @@ mod tests {
             json!(["suzi", "mcp"])
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_jsonc_preserves_newlines_in_block_comments() {
+        let stripped = strip_jsonc("{\n/* one\ntwo\nthree */\n\"x\": }");
+        let err = serde_json::from_str::<Value>(&stripped).unwrap_err();
+        assert_eq!(err.line(), 5);
     }
 
     #[test]

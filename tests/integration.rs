@@ -2994,6 +2994,8 @@ fn install_opencode_jsonc_and_copilot_home_global_paths() {
   // preserve this comment's settings
   "theme": "keep",
   "url": "https://example.com//path",
+  "note": "say \" // hi /* not comment */",
+  "glob": "http://x/*y*/z",
   "mcp": {"other": {"url": "http://x//y",},},
 }"#,
     );
@@ -3005,6 +3007,8 @@ fn install_opencode_jsonc_and_copilot_home_global_paths() {
             .unwrap();
     assert_eq!(config["theme"], "keep");
     assert_eq!(config["url"], "https://example.com//path");
+    assert_eq!(config["note"], "say \" // hi /* not comment */");
+    assert_eq!(config["glob"], "http://x/*y*/z");
     assert_eq!(config["mcp"]["other"]["url"], "http://x//y");
     assert_eq!(config["mcp"]["servers"]["suzi"]["type"], "local");
 

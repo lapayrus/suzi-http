@@ -20,7 +20,7 @@ suzi secret rm NAME
 suzi session list
 suzi session rm NAME
 
-suzi skill [--stdout] [--check]
+suzi skill [--stdout] [--check] [--harness <NAME>]...
 suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
 suzi completions <SHELL>
 suzi mcp
