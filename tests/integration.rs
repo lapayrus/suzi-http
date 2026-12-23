@@ -3291,21 +3291,20 @@ fn install_opencode_jsonc_and_copilot_home_global_paths() {
     assert_eq!(config["mcp"]["servers"]["suzi"]["type"], "local");
 
     let home = TestDir::new("installcopilot-home");
-    let copilot_home = TestDir::new("installcopilot-env");
+    let copilot_home = home.path().join("custom-copilot");
     let out = suzi_with_env(
         dir.path(),
         &["install", "--global", "--harness", "copilot"],
         &[
             ("HOME", &home.path().display().to_string()),
-            ("COPILOT_HOME", &copilot_home.path().display().to_string()),
+            ("COPILOT_HOME", &copilot_home.display().to_string()),
         ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    assert!(copilot_home.path().join("skills/suzi/SKILL.md").is_file());
-    let config: Value = serde_json::from_str(
-        &fs::read_to_string(copilot_home.path().join("mcp-config.json")).unwrap(),
-    )
-    .unwrap();
+    assert!(copilot_home.join("skills/suzi/SKILL.md").is_file());
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(copilot_home.join("mcp-config.json")).unwrap())
+            .unwrap();
     assert_eq!(config["mcpServers"]["suzi"]["type"], "local");
     assert!(!home.path().join(".copilot").exists());
 }

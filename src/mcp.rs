@@ -1390,9 +1390,14 @@ mod tests {
         assert!(err.contains("outside the server root"), "{err}");
 
         let config = dir.join("suzi.toml");
+        let outside_env_toml = outside_env
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         fs::write(
             &config,
-            format!("[defaults]\nenv_file = \"{}\"\n", outside_env.display()),
+            format!("[defaults]\nenv_file = \"{outside_env_toml}\"\n"),
         )
         .unwrap();
         let via_config = RunRequestsArgs {

@@ -1475,7 +1475,7 @@ mod tests {
         let _guard = CLINE_ENV_LOCK.lock().unwrap();
         let root = temp_dir("copilotroot");
         let home = temp_dir("copilothome");
-        let copilot_home = temp_dir("copilothome-env");
+        let copilot_home = home.join("custom-copilot");
         // SAFETY: guarded by CLINE_ENV_LOCK; unique test path.
         unsafe { std::env::set_var("COPILOT_HOME", &copilot_home) };
         let report = install_selected(
@@ -1502,7 +1502,6 @@ mod tests {
         assert!(!home.join(".copilot").exists());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&copilot_home);
     }
 
     #[test]
