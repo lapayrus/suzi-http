@@ -4127,6 +4127,134 @@ fn parallel_jobs_reject_duplicate_download_destinations() {
 }
 
 #[test]
+fn parallel_jobs_reject_overlapping_download_destinations() {
+    let dir = TestDir::new("parallel-download-overlap");
+    let server = TestServer::start();
+    dir.write(
+        "one.http",
+        &format!(
+            "# @name directory\n# @download out\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name nested\n# @download out/file.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("overlapping @download destinations"), "{err}");
+    assert!(err.contains("out/file.bin"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_jobs_reject_symlink_aliased_download_destinations() {
+    let dir = TestDir::new("parallel-download-symlink");
+    let server = TestServer::start();
+    fs::create_dir_all(dir.path().join("real")).unwrap();
+    symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+    dir.write(
+        "one.http",
+        &format!(
+            "# @name real\n# @download real/out.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name alias\n# @download link/out.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("duplicate @download destination"), "{err}");
+    assert!(err.contains("out.bin"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn parallel_jobs_reject_download_destination_overlapping_file_inputs() {
+    for (label, directive) in [
+        ("body", "# @body-file shared.bin"),
+        ("form", "# @form-file upload=shared.bin"),
+    ] {
+        let dir = TestDir::new(&format!("parallel-download-read-{label}"));
+        let server = TestServer::start();
+        dir.write(
+            "write.http",
+            &format!(
+                "# @name writer\n# @download shared.bin\nGET {}/status/200\n",
+                server.base()
+            ),
+        );
+        dir.write(
+            "send.http",
+            &format!("# @name sender\n{directive}\nPOST {}/echo\n", server.base()),
+        );
+        let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{label}: {}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("cannot run @download destination"),
+            "{label}: {err}"
+        );
+        assert!(err.contains("shared.bin"), "{label}: {err}");
+        assert_eq!(server.request_count(), 0, "{label}");
+    }
+}
+
+#[test]
+fn parallel_jobs_fail_fast_skips_parallel_only_rejections() {
+    let dir = TestDir::new("parallel-fail-fast-skip");
+    let server = TestServer::start();
+    dir.write(
+        "duplicate.http",
+        &format!(
+            "\
+# @name first
+# @download shared.bin
+GET {}/status/200
+
+###
+# @name second
+# @download shared.bin
+GET {}/status/200
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "duplicate.http",
+            "--jobs",
+            "2",
+            "--fail-fast",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert_eq!(server.request_count(), 2);
+    assert!(dir.path().join("shared.bin").is_file());
+}
+
+#[test]
 fn parallel_jobs_continue_after_failure_without_fail_fast() {
     let dir = TestDir::new("parallel-continue");
     let server = ThreadedServer::start(|_req| json_response(200, r#"{"ok":true}"#));

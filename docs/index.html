@@ -215,7 +215,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Output and CI</td>
-<td>Human output, <code>--json</code>, <code>--verbose</code>, <code>--junit</code>, body limits, <code>--fail-fast</code>, stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td>
+<td>Human output, <code>--json</code>, <code>--verbose</code>, <code>--junit</code>, body limits, <code>--fail-fast</code>, opt-in parallel independent requests (<code>--jobs N</code>, ordered output, isolated cookies), stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td>
 </tr>
 <tr>
 <td>Fixtures and replay</td>
@@ -234,7 +234,7 @@ Authorization: Bearer {{token}}
 <ol>
 <li><strong>Parse first.</strong> All selected <code>.http</code> files are parsed before any request is sent. A parse error exits <code>2</code> with nothing on the wire.</li>
 <li><strong>Resolve deterministically.</strong> Plain variables prefer earlier captures, then file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.</li>
-<li><strong>Execute sequentially.</strong> Live requests use one shared <code>reqwest</code>/rustls client with cookies, redirects, retries, OAuth token handling, and optional persisted sessions. Captures from earlier requests become available to later ones.</li>
+<li><strong>Execute in order.</strong> Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. <code>--jobs N</code> runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order.</li>
 <li><strong>Evaluate and capture.</strong> Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.</li>
 <li><strong>Redact before rendering.</strong> Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.</li>
 <li><strong>Share one core.</strong> The CLI, <code>suzi mcp</code>, and <code>suzi ui</code> call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.</li>

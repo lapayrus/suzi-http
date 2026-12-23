@@ -1372,14 +1372,16 @@ pub fn run_file_groups_with_cancel(
             "jobs must be greater than 0".to_string(),
         ));
     }
-    if options.jobs > 1 {
+    let parallel = options.jobs > 1 && !options.fail_fast;
+    if parallel {
         if session_name.is_some() {
             return Err(RunFailure::Config(
                 "--jobs greater than 1 cannot be combined with sessions (`--session` or `[defaults] session`); run sequentially"
                     .to_string(),
             ));
         }
-        let mut download_destinations: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
+        let mut downloads: Vec<(PathBuf, String, &str, &str)> = Vec::new();
+        let mut file_reads: Vec<(PathBuf, &str, &str, &str)> = Vec::new();
         for file in &parsed_files {
             for request in &file.requests {
                 if request.directives.oauth.is_some() {
@@ -1394,6 +1396,33 @@ pub fn run_file_groups_with_cancel(
                             .to_string(),
                     ));
                 }
+                for (raw_path, label) in request
+                    .directives
+                    .body_file
+                    .as_deref()
+                    .map(|path| (path, "@body-file"))
+                    .into_iter()
+                    .chain(
+                        request
+                            .directives
+                            .form
+                            .iter()
+                            .filter_map(|part| match part {
+                                FormPart::File { path, .. } => Some((path.as_str(), "@form-file")),
+                                FormPart::Field { .. } => None,
+                            }),
+                    )
+                {
+                    let candidate = lexical_normalize_path(&file.base_dir.join(raw_path));
+                    let key = resolved_path_key(&candidate)
+                        .map_err(|err| {
+                            RunFailure::Config(format!(
+                                "--jobs greater than 1: failed to resolve {label} `{raw_path}` in `{}`: {err}",
+                                file.path
+                            ))
+                        })?;
+                    file_reads.push((key, raw_path, file.path.as_str(), request.name.as_str()));
+                }
                 if let Some(raw_path) = request.directives.download.as_deref() {
                     let destination = download_destination(
                         &options.root,
@@ -1401,19 +1430,37 @@ pub fn run_file_groups_with_cancel(
                         options.confine_paths_to_root,
                     )
                     .map_err(|err| RunFailure::Config(format!("--jobs greater than 1: {err}")))?;
-                    if let Some((previous_file, previous_name)) = download_destinations.insert(
-                        destination.clone(),
-                        (file.path.clone(), request.name.clone()),
-                    ) {
-                        return Err(RunFailure::Config(format!(
-                            "--jobs greater than 1 cannot run requests with duplicate @download destination `{}` (`{}` in `{}` and `{}` in `{}`); run sequentially",
-                            normalize_display_path(&destination),
-                            previous_name,
-                            previous_file,
-                            request.name,
-                            file.path
-                        )));
+                    let display = normalize_display_path(&destination);
+                    let key = resolved_path_key(&destination).map_err(|err| {
+                        RunFailure::Config(format!(
+                            "--jobs greater than 1: failed to resolve download destination `{display}`: {err}"
+                        ))
+                    })?;
+                    for (previous_key, previous_display, previous_file, previous_name) in &downloads
+                    {
+                        if key == *previous_key {
+                            return Err(RunFailure::Config(format!(
+                                "--jobs greater than 1 cannot run requests with duplicate @download destination `{display}` (`{previous_name}` in `{previous_file}` and `{}` in `{}`); run sequentially",
+                                request.name, file.path
+                            )));
+                        }
+                        if key.starts_with(previous_key) || previous_key.starts_with(&key) {
+                            return Err(RunFailure::Config(format!(
+                                "--jobs greater than 1 cannot run requests with overlapping @download destinations `{previous_display}` (`{previous_name}` in `{previous_file}`) and `{display}` (`{}` in `{}`); run sequentially",
+                                request.name, file.path
+                            )));
+                        }
                     }
+                    downloads.push((key, display, file.path.as_str(), request.name.as_str()));
+                }
+            }
+        }
+        for (download_key, download_display, download_file, download_name) in &downloads {
+            for (read_key, read_path, read_file, read_name) in &file_reads {
+                if download_key.starts_with(read_key) || read_key.starts_with(download_key) {
+                    return Err(RunFailure::Config(format!(
+                        "--jobs greater than 1 cannot run @download destination `{download_display}` (`{download_name}` in `{download_file}`) concurrently with file input `{read_path}` (`{read_name}` in `{read_file}`); run sequentially"
+                    )));
                 }
             }
         }
@@ -1604,14 +1651,14 @@ pub fn run_file_groups_with_cancel(
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
 
-    if options.jobs > 1 && !options.fail_fast {
+    if parallel {
         let jobs = usize::try_from(options.jobs).unwrap_or(usize::MAX);
         let tasks: Vec<(&RequestFile, &Request)> = parsed_files
             .iter()
             .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
             .collect();
         let ctx = &ctx;
-        'waves: for chunk in tasks.chunks(jobs) {
+        for chunk in tasks.chunks(jobs) {
             if is_cancelled() {
                 return Err(RunFailure::Config("run cancelled".to_string()));
             }
@@ -1652,11 +1699,7 @@ pub fn run_file_groups_with_cancel(
                         if let Some(fixture) = fixture {
                             fixtures.push(fixture);
                         }
-                        let failed = !result.passed();
                         results.push(result);
-                        if options.fail_fast && failed {
-                            break 'waves;
-                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -4004,6 +4047,35 @@ impl Drop for StagedDownload {
         if !self.committed {
             let _ = self.file.take();
             let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+fn resolved_path_key(path: &Path) -> std::io::Result<PathBuf> {
+    let mut existing = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(&existing) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err(err);
+                };
+                missing.push(name.to_os_string());
+                if !existing.pop() {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
 }
