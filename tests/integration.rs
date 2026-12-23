@@ -3889,6 +3889,12 @@ fn capture_failure_fails_request() {
         value["summary"],
         serde_json::json!({"total": 1, "passed": 0, "failed": 1})
     );
+
+    let out = suzi(dir.path(), &["run", "capfail.http"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(text.contains("FAIL  cap  200"), "{text}");
+    assert!(text.contains("  error: capture `token` failed"), "{text}");
 }
 
 #[test]
@@ -11215,7 +11221,7 @@ fn streaming_ndjson_directive_emits_incremental_human_output() {
         stream.write_all(b"{\"n\":1}\n").unwrap();
         stream.flush().unwrap();
         thread::sleep(Duration::from_millis(20));
-        stream.write_all(b"{\"n\":2}\n").unwrap();
+        stream.write_all(b"{\"n\":2} \t\r\n").unwrap();
         stream.flush().unwrap();
     });
     dir.write(
@@ -11231,6 +11237,59 @@ fn streaming_ndjson_directive_emits_incremental_human_output() {
     assert!(text.contains("  {\"n\":2}\n"));
     assert!(text.contains("Summary: 1 passed, 0 failed, 1 total"));
     assert!(stderr(&out).is_empty());
+}
+
+#[test]
+fn streaming_ndjson_discards_unterminated_trailing_line_at_eof() {
+    let dir = TestDir::new("stream-ndjson-eof");
+    let server = StreamingServer::start(|_req, stream| {
+        write_stream_headers(stream, "application/x-ndjson");
+        stream.write_all(b"{\"n\":1}\n{\"partial\":true}").unwrap();
+        stream.flush().unwrap();
+    });
+    dir.write(
+        "eof.http",
+        &format!("# @name eof\n# @stream\nGET {}/ndjson\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "eof.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let stream = &doc["results"][0]["response"]["stream"];
+    assert_eq!(stream["event_count"], 1);
+    let events = stream["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["data"], "{\"n\":1}");
+}
+
+#[test]
+fn streaming_capture_suppresses_incremental_events_and_redacts_aggregate() {
+    let dir = TestDir::new("stream-capture");
+    let server = StreamingServer::start(|_req, stream| {
+        write_stream_headers(stream, "application/x-ndjson");
+        stream.write_all(b"{\"ticket\":\"abc123\"}\n").unwrap();
+        stream.flush().unwrap();
+    });
+    dir.write(
+        "capture.http",
+        &format!(
+            "# @name captured\n# @stream\n# @capture ticket = jsonpath $.ticket\nGET {}/ndjson\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "capture.http", "--json"]);
+    let out_stdout = stdout(&out);
+    let out_stderr = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {out_stderr}");
+    assert!(!out_stdout.contains("abc123"), "{out_stdout}");
+    assert!(!out_stderr.contains("abc123"), "{out_stderr}");
+    assert!(!out_stderr.contains("STREAM"), "{out_stderr}");
+    let doc = json(&out);
+    let response = &doc["results"][0]["response"];
+    assert_eq!(
+        response["stream"]["events"][0]["data"],
+        "{\"ticket\":\"***\"}"
+    );
+    assert_eq!(response["body"], "{\"ticket\":\"***\"}\n");
 }
 
 #[test]
@@ -15371,7 +15430,7 @@ fn oauth_browser_parse_errors_and_cli_timeout_validation_exit_2() {
         "ok.http",
         &format!("# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize client_id=c\nGET {base}/oauth/browser/protected\n"),
     );
-    for value in ["0", "abc"] {
+    for value in ["0", "abc", "18446744073709551615"] {
         let out = suzi(
             dir.path(),
             &[
@@ -19243,4 +19302,74 @@ paths:
     assert_eq!(envelopes.len(), 1);
     assert_eq!(envelopes[0]["error"]["code"], "config");
     assert_eq!(envelopes[0]["error"]["context"]["command"], "import");
+}
+
+#[test]
+fn closed_stdout_pipe_exits_cleanly() {
+    let dir = TestDir::new("brokenpipe");
+    let mut many = String::new();
+    for i in 0..600 {
+        many.push_str(&format!(
+            "# @name req-{i}\nGET https://example.invalid/path?pad={}\n###\n",
+            "y".repeat(120)
+        ));
+    }
+    fs::write(dir.path.join("many.http"), many).unwrap();
+    let mut child = suzi_command(
+        dir.path(),
+        &["list", "many.http", "--json", "--detailed"],
+        &[],
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn closed_stdout_pipe_preserves_failed_run_exit_and_error_json() {
+    let dir = TestDir::new("brokenpipe-run");
+    let mut many = String::new();
+    for i in 0..600 {
+        many.push_str(&format!(
+            "# @name req-{i}\nGET http://127.0.0.1:1/{{{{missing_var_{i}}}}}\n###\n"
+        ));
+    }
+    fs::write(dir.path.join("many.http"), many).unwrap();
+    let mut child = suzi_command(
+        dir.path(),
+        &["--error-json", "run", "many.http", "--dry-run", "--json"],
+        &[],
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("\"command\":\"run\""), "stderr: {err}");
 }

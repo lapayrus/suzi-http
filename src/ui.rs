@@ -141,13 +141,17 @@ pub fn serve_with_error_json(path: &str, port: u16, error_json: bool) -> i32 {
             return 2;
         }
     };
-    println!("http://127.0.0.1:{}/?token={token}", local_addr.port());
-    if let Err(err) = std::io::stdout().flush() {
-        emit_ui_error(
-            error_json,
-            SuziError::io(format!("failed to print listening URL: {err}")),
-        );
-        return 2;
+    let url = format!("http://127.0.0.1:{}/?token={token}\n", local_addr.port());
+    match output::write_stdout(&url) {
+        Ok(()) => {}
+        Err(error) if error.is_broken_pipe() => return 0,
+        Err(error) => {
+            emit_ui_error(
+                error_json,
+                SuziError::io(format!("failed to print listening URL: {error}")),
+            );
+            return 2;
+        }
     }
     let config = ServerConfig {
         path: PathBuf::from(path),

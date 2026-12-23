@@ -1,9 +1,52 @@
+use std::io::Write;
+
 use serde_json::{Value, json};
 
 use crate::redact::Redactor;
 use crate::run::{EmittedStreamEvent, ListedRequest, RequestResult, ResponseResult, RunOutput};
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
+
+#[derive(Debug)]
+pub enum StdoutWriteError {
+    BrokenPipe,
+    Io(std::io::Error),
+}
+
+impl StdoutWriteError {
+    pub fn is_broken_pipe(&self) -> bool {
+        matches!(self, Self::BrokenPipe)
+    }
+}
+
+impl std::fmt::Display for StdoutWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrokenPipe => write!(f, "stdout pipe closed"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for StdoutWriteError {}
+
+/// Write UTF-8 output to stdout, surfacing a closed pipe separately so callers
+/// can exit cleanly when a downstream consumer stops reading.
+pub fn write_stdout(text: &str) -> Result<(), StdoutWriteError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .map_err(map_stdout_error)?;
+    stdout.flush().map_err(map_stdout_error)
+}
+
+fn map_stdout_error(err: std::io::Error) -> StdoutWriteError {
+    if err.kind() == std::io::ErrorKind::BrokenPipe {
+        StdoutWriteError::BrokenPipe
+    } else {
+        StdoutWriteError::Io(err)
+    }
+}
 
 /// Maximum response body bytes shown in JSON and verbose human output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,20 +210,18 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
         status_or_error,
         result.duration_ms
     ));
-    if let Some(response) = &result.response
-        && let Some(download) = response.download.as_ref()
+    if let Some(download) = result
+        .response
+        .as_ref()
+        .and_then(|response| response.download.as_ref())
     {
         lines.push(format!(
             "  download: {} ({} bytes)",
             redactor.redact(&download.path),
             download.bytes
         ));
-        if result.status.is_some()
-            && let Some(error) = &result.error
-        {
-            lines.push(format!("  error: {}", redactor.redact(error)));
-        }
-    } else if let Some(stream) = result
+    }
+    if let Some(stream) = result
         .response
         .as_ref()
         .and_then(|response| response.stream.as_ref())
@@ -190,11 +231,11 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
             redactor.redact(&stream.content_type),
             stream.event_count()
         ));
-        if result.status.is_some()
-            && let Some(error) = &result.error
-        {
-            lines.push(format!("  error: {}", redactor.redact(error)));
-        }
+    }
+    if result.status.is_some()
+        && let Some(error) = &result.error
+    {
+        lines.push(format!("  error: {}", redactor.redact(error)));
     }
     for assertion in &result.assertions {
         if !assertion.passed {

@@ -30,6 +30,21 @@ use crate::vars::Vars;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
+
+/// Reject zero or unrepresentable OAuth login timeout durations before they
+/// reach `Instant::now() + timeout`.
+pub fn validate_oauth_login_timeout(secs: u64) -> Result<(), String> {
+    if secs == 0 {
+        return Err("oauth login timeout must be greater than 0 seconds".to_string());
+    }
+    if Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .is_none()
+    {
+        return Err("oauth login timeout is too large".to_string());
+    }
+    Ok(())
+}
 /// Maximum response bytes buffered in memory per request. Larger bodies fail
 /// unless `@download` streams them to disk.
 pub const MAX_IN_MEMORY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -2683,28 +2698,37 @@ fn generate_oauth_random(byte_len: usize) -> Result<String, String> {
 
 fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
-    let mut command = {
+    let command = {
         let mut command = Command::new("open");
         command.arg(url);
         command
     };
     #[cfg(target_os = "windows")]
-    let mut command = {
+    let command = {
         let mut command = Command::new("cmd");
         command.args(["/C", "start", "", url]);
         command
     };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
+    let command = {
         let mut command = Command::new("xdg-open");
         command.arg(url);
         command
     };
-    let _ = command
+    spawn_browser_command(command);
+}
+
+fn spawn_browser_command(mut command: Command) {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn wait_for_oauth_callback(
@@ -2715,7 +2739,9 @@ fn wait_for_oauth_callback(
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("failed to configure OAuth callback listener: {err}"))?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "oauth login timeout is too large".to_string())?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -3539,7 +3565,7 @@ impl StreamDecoder {
 
     fn decode_line(&mut self, line: &str) -> Option<String> {
         match self.format {
-            StreamFormat::Ndjson => (!line.trim().is_empty()).then(|| line.to_string()),
+            StreamFormat::Ndjson => (!line.trim().is_empty()).then(|| line.trim_end().to_string()),
             StreamFormat::Sse => {
                 if line.is_empty() {
                     let event = if self.has_data {
@@ -3624,17 +3650,13 @@ fn read_stream_body(
     let mut decoder = StreamDecoder::new(format);
     let mut events = Vec::new();
     let mut read_error = None;
-    let mut clean_eof = false;
     let mut chunk = [0u8; 8192];
     loop {
         if (stream.is_cancelled)() {
             return Err(TargetSendError::Cancelled);
         }
         match response.read(&mut chunk) {
-            Ok(0) => {
-                clean_eof = true;
-                break;
-            }
+            Ok(0) => break,
             Ok(n) => {
                 let remaining = MAX_IN_MEMORY_BODY_BYTES.saturating_sub(bytes.len());
                 let accepted = n.min(remaining);
@@ -3666,16 +3688,6 @@ fn read_stream_body(
                 read_error = Some(format!("failed to read response body: {err}"));
                 break;
             }
-        }
-    }
-    if read_error.is_none() && clean_eof && format == StreamFormat::Ndjson && !pending.is_empty() {
-        let mut line_bytes = std::mem::take(&mut pending);
-        if line_bytes.last() == Some(&b'\r') {
-            line_bytes.pop();
-        }
-        let line = String::from_utf8_lossy(&line_bytes).into_owned();
-        if let Some(data) = decoder.decode_line(&line) {
-            push_stream_event(stream, &mut events, request_name, start, data)?;
         }
     }
     Ok((
@@ -3979,9 +3991,15 @@ fn run_live_resolved(
                 confine: confine_download,
             });
         let sent = {
+            let sink = request
+                .directives
+                .captures
+                .is_empty()
+                .then_some(stream_sink)
+                .flatten();
             let mut stream_ctx = (stream_mode != StreamMode::Off).then_some(StreamRead {
                 mode: stream_mode,
-                sink: stream_sink,
+                sink,
                 known_values: &mut *known_values,
                 is_cancelled,
             });
@@ -5478,5 +5496,39 @@ GET https://x/x
         assert!(!root.join(".suzi/secrets.local.toml").exists());
         assert!(!root.join(".suzi").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn browser_spawn_reaps_child_process() {
+        let pid_file =
+            std::env::temp_dir().join(format!("suzi-browser-reaper-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&pid_file);
+        let script = format!("echo $$ > '{}'; sleep 0.05", pid_file.display());
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        spawn_browser_command(command);
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(value) = text.trim().parse::<u32>()
+            {
+                pid = Some(value);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = pid.expect("browser helper did not start");
+        let proc_path = PathBuf::from(format!("/proc/{pid}"));
+        let mut reaped = false;
+        for _ in 0..300 {
+            if !proc_path.exists() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_file(&pid_file);
+        assert!(reaped, "browser helper process {pid} was not reaped");
     }
 }
