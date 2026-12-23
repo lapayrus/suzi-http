@@ -72,6 +72,11 @@ jobs:
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             bin="$bin.exe"
           fi
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
+            file "$bin" | grep -q 'arm64' || { echo "unexpected binary architecture: $(file "$bin")" >&2; exit 1; }
+            echo "verified arm64 cross-compiled binary"
+            exit 0
+          fi
           actual="$("$bin" --version)"
           expected="suzi ${{ steps.version.outputs.version }}"
           if [[ "$actual" != "$expected" ]]; then
