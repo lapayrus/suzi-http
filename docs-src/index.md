@@ -69,6 +69,7 @@ suzi run api.http --json
 # Inspect masked request metadata and the directive/config schema
 suzi list api.http --detailed --json
 suzi schema --json
+suzi import openapi spec.yaml --out requests
 
 # Inspect environment names and redacted effective config
 suzi env list --json
@@ -117,6 +118,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 | Area | Capabilities |
 | --- | --- |
+| Import | `suzi import <format> <FILE> [--out DIR]` (OpenAPI, Postman, HAR) bootstraps `.http` files with names, variables, example bodies, and status assertions; secrets are emitted only as `{{secret:NAME}}` placeholders and unsupported constructs warn |
 | Files and selection | Plain `.http` files, file variables, `###` separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `suzi list` (including masked `--detailed --json` metadata), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
 | Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |

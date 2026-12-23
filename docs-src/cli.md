@@ -13,6 +13,7 @@ suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose
 
 suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
 suzi schema [--json]
+suzi import <openapi|postman|har> <FILE> [--out <DIR>]
 
 suzi secret set NAME
 suzi secret list
@@ -206,6 +207,21 @@ suzi list . --detailed --json | jq '.[0]'
 ## suzi schema
 
 `suzi schema [--json]` prints the supported `.http` directives and `suzi.toml` settings. `--json` emits one deterministic JSON document (`schema_version: 1`) with `http` directive entries (`name`, `syntax`, `repeatable`, `description`) and `config.tables`/settings (`name`, `type`, `default`, `description`). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without `--json`, the same schema prints as human-readable text.
+
+## suzi import
+
+`suzi import <openapi|postman|har> <FILE> [--out <DIR>]` bootstraps `.http` files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without `--out`, the generated source is written to stdout; with `--out DIR`, the directory is created if needed and the file is written to `<sanitized-input-stem>.http`. Existing files are never overwritten (exit `2`).
+
+```bash
+suzi import openapi spec.yaml --out requests
+suzi import postman collection.json
+suzi import har session.har --out requests
+```
+
+- Generated files contain `# @name`, tags, headers, example bodies, status assertions (`# @assert status == N`), and file variables such as `@base`; output is validated by the normal parser before anything is written and works with `suzi list` and `suzi run --dry-run` once referenced `{{secret:NAME}}` values are configured.
+- Secrets are never copied. Sensitive headers, auth schemes, URL userinfo and sensitive query values, Postman variables, and sensitive JSON/form body fields become deterministic `{{secret:NAME}}` placeholders; set them with `suzi secret set NAME` or `SUZI_SECRET_<NAME>`.
+- Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with `warning: ...` lines on stderr.
+- Exit `0` on success; `2` for malformed input, no importable requests, invalid generated output, or output-path errors. With `--error-json`, structured errors include `context.command = "import"`.
 
 ## suzi env and config
 

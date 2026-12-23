@@ -141,6 +141,7 @@ suzi run api.http --json
 # Inspect masked request metadata and the directive/config schema
 suzi list api.http --detailed --json
 suzi schema --json
+suzi import openapi spec.yaml --out requests
 
 # Inspect environment names and redacted effective config
 suzi env list --json
@@ -185,6 +186,10 @@ Authorization: Bearer {{token}}
 </tr>
 </thead>
 <tbody><tr>
+<td>Import</td>
+<td><code>suzi import &lt;format&gt; &lt;FILE&gt; [--out DIR]</code> (OpenAPI, Postman, HAR) bootstraps <code>.http</code> files with names, variables, example bodies, and status assertions; secrets are emitted only as <code>{{secret:NAME}}</code> placeholders and unsupported constructs warn</td>
+</tr>
+<tr>
 <td>Files and selection</td>
 <td>Plain <code>.http</code> files, file variables, <code>###</code> separators, <code># @name</code>, <code># @tag</code>, <code>--tag</code>/<code>--request</code> filters, <code>suzi list</code> (including masked <code>--detailed --json</code> metadata), <code>suzi schema --json</code>, shell completions</td>
 </tr>

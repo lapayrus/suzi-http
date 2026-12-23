@@ -18785,3 +18785,139 @@ fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
         );
     }
 }
+
+#[test]
+fn import_openapi_postman_and_har_generate_usable_http_without_copying_secrets() {
+    let dir = TestDir::new("import");
+    let spec = r#"
+openapi: 3.0.3
+info:
+  title: Health
+  version: "1"
+servers:
+  - url: http://localhost:9999
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        "200":
+          description: ok
+"#;
+    fs::write(dir.path.join("spec.yaml"), spec).unwrap();
+
+    // stdout output and --out output both produce parseable, listable files.
+    let out = suzi(&dir.path, &["import", "openapi", "spec.yaml"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let imported = stdout(&out);
+    assert!(imported.contains("@base = http://localhost:9999"));
+    assert!(imported.contains("GET {{base}}/health"));
+    assert!(imported.contains("# @assert status == 200"));
+
+    let out = suzi(
+        &dir.path,
+        &["import", "openapi", "spec.yaml", "--out", "out"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let written = Path::new("out").join("spec.http");
+    assert!(stdout(&out).contains(&written.display().to_string()));
+    let generated = fs::read_to_string(dir.path.join("out/spec.http")).unwrap();
+    assert_eq!(generated, imported);
+
+    let out = suzi(&dir.path, &["list", "out/spec.http"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("health"));
+    let out = suzi(&dir.path, &["run", "--dry-run", "out/spec.http"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Existing output files are never overwritten.
+    let out = suzi(
+        &dir.path,
+        &["import", "openapi", "spec.yaml", "--out", "out"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(dir.path.join("out/spec.http")).unwrap(),
+        imported
+    );
+
+    // Postman: hardcoded secrets become placeholders and never reach stdout.
+    let postman = r#"{
+        "info": {"name": "Pets", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable": [{"key": "baseUrl", "value": "http://localhost:9999"}],
+        "item": [{
+            "name": "Create pet",
+            "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pets?api_key=hardcoded-query-secret-111",
+                "header": [{"key": "Authorization", "value": "Bearer hardcoded-header-secret-222"}],
+                "body": {"mode": "raw", "raw": "{\"name\":\"Rex\",\"password\":\"hardcoded-body-secret-333\"}", "options": {"raw": {"language": "json"}}}
+            }
+        }]
+    }"#;
+    fs::write(dir.path.join("pets.json"), postman).unwrap();
+    let out = suzi(
+        &dir.path,
+        &["import", "postman", "pets.json", "--out", "out"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let postman_http = fs::read_to_string(dir.path.join("out/pets.http")).unwrap();
+    assert!(postman_http.contains("{{secret:API_KEY}}"));
+    assert!(postman_http.contains("{{secret:PASSWORD}}"));
+    assert!(postman_http.contains("{{secret:"));
+    for secret in [
+        "hardcoded-query-secret-111",
+        "hardcoded-header-secret-222",
+        "hardcoded-body-secret-333",
+    ] {
+        assert!(!postman_http.contains(secret), "leaked {secret}");
+        assert!(!stdout(&out).contains(secret), "leaked {secret}");
+        assert!(!stderr(&out).contains(secret), "leaked {secret}");
+    }
+    let out = suzi(&dir.path, &["list", "out/pets.http"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // HAR: sanitized request remains listable and warnings go to stderr.
+    let har = r#"{
+        "log": {"entries": [{
+            "request": {
+                "method": "GET",
+                "url": "https://user:hardcoded-pass-444@api.example.com/items?access_token=hardcoded-token-555&q=hello",
+                "headers": [
+                    {"name": "Authorization", "value": "Bearer hardcoded-har-secret-666"},
+                    {"name": "Cookie", "value": "session=hardcoded-cookie-777"}
+                ],
+                "cookies": [{"name": "session", "value": "hardcoded-cookie-777"}]
+            },
+            "response": {"status": 204}
+        }]}
+    }"#;
+    fs::write(dir.path.join("archive.har"), har).unwrap();
+    let out = suzi(&dir.path, &["import", "har", "archive.har"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let har_http = stdout(&out);
+    assert!(har_http.contains("assert status == 204"));
+    assert!(stderr(&out).contains("warning:"), "{}", stderr(&out));
+    for secret in [
+        "hardcoded-pass-444",
+        "hardcoded-token-555",
+        "hardcoded-har-secret-666",
+        "hardcoded-cookie-777",
+    ] {
+        assert!(!har_http.contains(secret), "leaked {secret}");
+        assert!(!stderr(&out).contains(secret), "leaked {secret}");
+    }
+
+    // Structured errors use code=config and command=import.
+    fs::write(dir.path.join("bad.json"), "{not json").unwrap();
+    let out = suzi(
+        &dir.path,
+        &["import", "openapi", "bad.json", "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0]["error"]["code"], "config");
+    assert_eq!(envelopes[0]["error"]["context"]["command"], "import");
+}

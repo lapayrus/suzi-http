@@ -67,6 +67,7 @@
 
 suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json] [--detailed]
 suzi schema [--json]
+suzi import &lt;openapi|postman|har&gt; &lt;FILE&gt; [--out &lt;DIR&gt;]
 
 suzi secret set NAME
 suzi secret list
@@ -330,6 +331,18 @@ suzi list . --detailed --json | jq &#39;.[0]&#39;
 </code></pre>
 <h2 id="suzi-schema">suzi schema</h2>
 <p><code>suzi schema [--json]</code> prints the supported <code>.http</code> directives and <code>suzi.toml</code> settings. <code>--json</code> emits one deterministic JSON document (<code>schema_version: 1</code>) with <code>http</code> directive entries (<code>name</code>, <code>syntax</code>, <code>repeatable</code>, <code>description</code>) and <code>config.tables</code>/settings (<code>name</code>, <code>type</code>, <code>default</code>, <code>description</code>). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without <code>--json</code>, the same schema prints as human-readable text.</p>
+<h2 id="suzi-import">suzi import</h2>
+<p><code>suzi import &lt;openapi|postman|har&gt; &lt;FILE&gt; [--out &lt;DIR&gt;]</code> bootstraps <code>.http</code> files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without <code>--out</code>, the generated source is written to stdout; with <code>--out DIR</code>, the directory is created if needed and the file is written to <code>&lt;sanitized-input-stem&gt;.http</code>. Existing files are never overwritten (exit <code>2</code>).</p>
+<pre><code class="language-bash">suzi import openapi spec.yaml --out requests
+suzi import postman collection.json
+suzi import har session.har --out requests
+</code></pre>
+<ul>
+<li>Generated files contain <code># @name</code>, tags, headers, example bodies, status assertions (<code># @assert status == N</code>), and file variables such as <code>@base</code>; output is validated by the normal parser before anything is written and works with <code>suzi list</code> and <code>suzi run --dry-run</code> once referenced <code>{{secret:NAME}}</code> values are configured.</li>
+<li>Secrets are never copied. Sensitive headers, auth schemes, URL userinfo and sensitive query values, Postman variables, and sensitive JSON/form body fields become deterministic <code>{{secret:NAME}}</code> placeholders; set them with <code>suzi secret set NAME</code> or <code>SUZI_SECRET_&lt;NAME&gt;</code>.</li>
+<li>Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with <code>warning: ...</code> lines on stderr.</li>
+<li>Exit <code>0</code> on success; <code>2</code> for malformed input, no importable requests, invalid generated output, or output-path errors. With <code>--error-json</code>, structured errors include <code>context.command = &quot;import&quot;</code>.</li>
+</ul>
 <h2 id="suzi-env-and-config">suzi env and config</h2>
 <pre><code class="language-bash">suzi env list                          # environment names, sorted
 suzi env list --json                   # {&quot;environments&quot;:[&quot;dev&quot;,&quot;prod&quot;]}
