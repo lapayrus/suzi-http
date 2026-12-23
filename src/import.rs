@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -82,16 +84,30 @@ pub fn import_file(
             .map(sanitize_name)
             .unwrap_or_else(|| "imported".to_string());
         let target = dir.join(format!("{stem}.http"));
-        if target.exists() {
-            return Err(SuziError::config(format!(
-                "output file `{}` already exists; remove it or choose another --out directory",
-                target.display()
-            )));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes()).map_err(|err| {
+                    SuziError::io(format!("failed to write `{}`: {err}", target.display()))
+                })?;
+                Some(target)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(SuziError::config(format!(
+                    "output file `{}` already exists; remove it or choose another --out directory",
+                    target.display()
+                )));
+            }
+            Err(err) => {
+                return Err(SuziError::io(format!(
+                    "failed to write `{}`: {err}",
+                    target.display()
+                )));
+            }
         }
-        fs::write(&target, &content).map_err(|err| {
-            SuziError::io(format!("failed to write `{}`: {err}", target.display()))
-        })?;
-        Some(target)
     } else {
         None
     };
@@ -397,6 +413,11 @@ fn is_sensitive_key(key: &str) -> bool {
         "token"
             | "authorization"
             | "proxyauthorization"
+            | "auth"
+            | "key"
+            | "bearer"
+            | "jwt"
+            | "signature"
             | "cookie"
             | "setcookie"
             | "password"
@@ -458,7 +479,10 @@ fn redact_header_value(header: &str, value: &str) -> String {
     }
     let trimmed = value.trim();
     for (prefix, canonical) in [("Bearer ", "Bearer "), ("Basic ", "Basic ")] {
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             let secret = secret_ref_for_key(header);
             return format!("{canonical}{secret}");
         }
@@ -1089,10 +1113,16 @@ fn template_value(param: &OpenParam, header: bool) -> String {
         let secret = secret_ref_for_key(&param.name);
         if header && param.name.eq_ignore_ascii_case("authorization") {
             let sample = param.sample.trim();
-            if sample.len() >= 7 && sample[..7].eq_ignore_ascii_case("Bearer ") {
+            if sample
+                .get(..7)
+                .is_some_and(|head| head.eq_ignore_ascii_case("Bearer "))
+            {
                 return format!("Bearer {secret}");
             }
-            if sample.len() >= 6 && sample[..6].eq_ignore_ascii_case("Basic ") {
+            if sample
+                .get(..6)
+                .is_some_and(|head| head.eq_ignore_ascii_case("Basic "))
+            {
                 return format!("Basic {secret}");
             }
         }
@@ -1597,6 +1627,18 @@ fn build_openapi(root: &Map<String, Value>) -> (Vec<(String, String)>, Vec<Strin
     let mut used_names = BTreeSet::new();
     let root_value = Value::Object(root.clone());
     let base = openapi_base_url(root, &mut warnings);
+    let base = strip_userinfo(&base, &mut warnings, "OpenAPI server URL");
+    let base = match base.find(['?', '#']) {
+        Some(index) => {
+            push_warning(
+                &mut warnings,
+                "ignored query or fragment in OpenAPI server URL",
+            );
+            base[..index].to_string()
+        }
+        None => base,
+    };
+    let base = sanitize_url_line(&base);
     let vars = vec![("base".to_string(), base.clone())];
     let paths = root
         .get("paths")
@@ -1749,7 +1791,236 @@ struct PostmanVars {
     file_vars: Vec<(String, String)>,
 }
 
-fn postman_variables(root: &Map<String, Value>, warnings: &mut Vec<String>) -> PostmanVars {
+fn scan_text_template_vars(text: &str, out: &mut BTreeSet<String>) {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let inner = after[..end].trim();
+        let name = inner
+            .split_once("??")
+            .map_or(inner, |(name, _)| name)
+            .trim();
+        if !name.is_empty() && !name.starts_with("secret:") && !name.starts_with('$') {
+            out.insert(name.to_string());
+        }
+        rest = &after[end + 2..];
+    }
+}
+
+fn collect_value_template_vars(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => scan_text_template_vars(text, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_value_template_vars(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values() {
+                collect_value_template_vars(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_sensitive_json_template_vars(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if is_sensitive_key(key) {
+                    collect_value_template_vars(child, out);
+                } else {
+                    collect_sensitive_json_template_vars(child, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_sensitive_json_template_vars(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_sensitive_url_template_vars(url: &str, out: &mut BTreeSet<String>) {
+    let before_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+    let (without_query, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    if let Some(scheme_end) = without_query.find("://") {
+        let authority = &without_query[scheme_end + 3..];
+        let authority = authority.split('/').next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            scan_text_template_vars(userinfo, out);
+        }
+    }
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if is_sensitive_key(&percent_decode(key)) {
+                scan_text_template_vars(value, out);
+            }
+        }
+    }
+}
+
+fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<String>) {
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(folder_items) = obj.get("item").and_then(Value::as_array) {
+            if let Some(auth) = obj.get("auth").filter(|auth| !auth.is_null()) {
+                collect_value_template_vars(auth, out);
+            }
+            collect_postman_request_sensitive_vars(folder_items, out);
+            continue;
+        }
+        let Some(request) = obj.get("request").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(auth) = request.get("auth").filter(|auth| !auth.is_null()) {
+            collect_value_template_vars(auth, out);
+        }
+        let headers = request.get("header").or_else(|| request.get("headers"));
+        if let Some(items) = headers.and_then(Value::as_array) {
+            for header in items {
+                let Some(header) = header.as_object() else {
+                    continue;
+                };
+                let key = header
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if is_sensitive_key(key)
+                    && let Some(value) = header.get("value")
+                {
+                    collect_value_template_vars(value, out);
+                }
+            }
+        } else if let Some(text) = headers.and_then(Value::as_str) {
+            for line in text.lines() {
+                if let Some((key, value)) = line.split_once(':')
+                    && is_sensitive_key(key.trim())
+                {
+                    scan_text_template_vars(value, out);
+                }
+            }
+        }
+        match request.get("url") {
+            Some(Value::String(url)) => scan_sensitive_url_template_vars(url, out),
+            Some(Value::Object(url)) => {
+                if let Some(raw) = url.get("raw").and_then(Value::as_str) {
+                    scan_sensitive_url_template_vars(raw, out);
+                }
+                if let Some(query) = url.get("query").and_then(Value::as_array) {
+                    for entry in query.iter().filter_map(Value::as_object) {
+                        let key = entry
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if is_sensitive_key(key)
+                            && let Some(value) = entry.get("value")
+                        {
+                            collect_value_template_vars(value, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(body) = request.get("body").and_then(Value::as_object) {
+            let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
+            match mode {
+                "raw" => {
+                    if let Some(raw) = body.get("raw").and_then(Value::as_str)
+                        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                    {
+                        collect_sensitive_json_template_vars(&parsed, out);
+                    }
+                }
+                "urlencoded" => {
+                    if let Some(fields) = body.get("urlencoded").and_then(Value::as_array) {
+                        for field in fields.iter().filter_map(Value::as_object) {
+                            let key = field
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            if is_sensitive_key(key)
+                                && let Some(value) = field.get("value")
+                            {
+                                collect_value_template_vars(value, out);
+                            }
+                        }
+                    }
+                }
+                "graphql" => {
+                    if let Some(graphql) = body.get("graphql").and_then(Value::as_object) {
+                        match graphql.get("variables") {
+                            Some(Value::String(text)) => {
+                                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                                    collect_sensitive_json_template_vars(&parsed, out);
+                                } else {
+                                    scan_text_template_vars(text, out);
+                                }
+                            }
+                            Some(value @ Value::Object(_)) => {
+                                collect_sensitive_json_template_vars(value, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn postman_sensitive_variables(
+    root: &Map<String, Value>,
+    items: &[Value],
+    collection_auth: Option<&Value>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(auth) = collection_auth {
+        collect_value_template_vars(auth, &mut out);
+    }
+    if let Some(variables) = root.get("variable").and_then(Value::as_array) {
+        for variable in variables {
+            let Some(obj) = variable.as_object() else {
+                continue;
+            };
+            let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
+            let value = obj.get("value");
+            if is_sensitive_key(key) {
+                if let Some(value) = value {
+                    collect_value_template_vars(value, &mut out);
+                }
+            } else if let Some(text) = value.and_then(Value::as_str)
+                && text.contains("://")
+            {
+                scan_sensitive_url_template_vars(text, &mut out);
+            }
+        }
+    }
+    collect_postman_request_sensitive_vars(items, &mut out);
+    out
+}
+
+fn postman_variables(
+    root: &Map<String, Value>,
+    sensitive: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> PostmanVars {
     let mut raw = BTreeMap::new();
     if let Some(variables) = root.get("variable").and_then(Value::as_array) {
         for variable in variables {
@@ -1791,22 +2062,52 @@ fn postman_variables(root: &Map<String, Value>, warnings: &mut Vec<String>) -> P
         }
     }
     let keys: Vec<String> = raw.keys().cloned().collect();
+    let mut sensitive = sensitive.clone();
+    for key in &keys {
+        if is_sensitive_key(key) {
+            sensitive.insert(key.clone());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let keys: Vec<String> = sensitive.iter().cloned().collect();
+        for key in keys {
+            let Some(value) = raw.get(&key) else {
+                continue;
+            };
+            let mut referenced = BTreeSet::new();
+            scan_text_template_vars(value, &mut referenced);
+            for name in referenced {
+                if raw.contains_key(&name) && sensitive.insert(name) {
+                    changed = true;
+                }
+            }
+        }
+    }
     let mut resolved = BTreeMap::new();
     let mut visiting = BTreeSet::new();
     for key in &keys {
-        let _ = resolve_postman_variable(key, &raw, &mut resolved, &mut visiting, warnings);
+        let _ = resolve_postman_variable(
+            key,
+            &raw,
+            &sensitive,
+            &mut resolved,
+            &mut visiting,
+            warnings,
+        );
     }
     let mut out = PostmanVars::default();
     let mut used_idents = BTreeSet::new();
     for key in keys {
         let value = resolved.get(&key).cloned().unwrap_or_default();
-        if is_sensitive_key(&key) {
+        if sensitive.contains(&key) {
             let secret = secret_ref_for_key(&key);
-            if !value.contains("{{secret:") {
+            if !is_sensitive_key(&key) {
                 push_warning(
                     warnings,
                     format!(
-                        "Postman variable `{key}` looks sensitive; replaced with a secret placeholder"
+                        "Postman variable `{key}` is used in a sensitive position; replaced with a secret placeholder"
                     ),
                 );
             }
@@ -1821,7 +2122,19 @@ fn postman_variables(root: &Map<String, Value>, warnings: &mut Vec<String>) -> P
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
             .collect();
-        let clean = clean.trim().to_string();
+        let mut clean = clean.trim().to_string();
+        if clean.contains("://") {
+            let mut sanitized =
+                strip_userinfo(&clean, warnings, &format!("Postman variable `{key}`"));
+            if let Some(index) = sanitized.find(['?', '#']) {
+                push_warning(
+                    warnings,
+                    format!("ignored query or fragment in Postman variable `{key}`"),
+                );
+                sanitized.truncate(index);
+            }
+            clean = sanitize_url_line(&sanitized);
+        }
         if clean.contains("}}") || clean.contains('\n') || clean.contains('\r') {
             push_warning(
                 warnings,
@@ -1851,6 +2164,7 @@ fn unique_ident(base: &str, used: &mut BTreeSet<String>) -> String {
 fn resolve_postman_variable(
     key: &str,
     raw: &BTreeMap<String, String>,
+    sensitive: &BTreeSet<String>,
     resolved: &mut BTreeMap<String, String>,
     visiting: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
@@ -1858,7 +2172,7 @@ fn resolve_postman_variable(
     if let Some(value) = resolved.get(key) {
         return value.clone();
     }
-    if is_sensitive_key(key) {
+    if sensitive.contains(key) {
         let secret = secret_ref_for_key(key);
         resolved.insert(key.to_string(), secret.clone());
         return secret;
@@ -1890,7 +2204,7 @@ fn resolve_postman_variable(
                 out.push_str(&postman_builtin(inner, warnings));
             } else if raw.contains_key(inner) {
                 out.push_str(&resolve_postman_variable(
-                    inner, raw, resolved, visiting, warnings,
+                    inner, raw, sensitive, resolved, visiting, warnings,
                 ));
             } else {
                 missing = true;
@@ -1992,10 +2306,23 @@ fn postman_url_raw(
     warnings: &mut Vec<String>,
     label: &str,
 ) -> Option<String> {
-    let url = request.get("url")?;
+    let Some(url) = request.get("url") else {
+        push_warning(
+            warnings,
+            format!("Postman request has no URL for {label}; request skipped"),
+        );
+        return None;
+    };
     if let Some(text) = url.as_str() {
         let text = text.trim();
-        return (!text.is_empty()).then(|| text.to_string());
+        if text.is_empty() {
+            push_warning(
+                warnings,
+                format!("Postman request URL is empty for {label}; request skipped"),
+            );
+            return None;
+        }
+        return Some(text.to_string());
     }
     let Some(obj) = url.as_object() else {
         push_warning(
@@ -2042,6 +2369,22 @@ fn postman_url_raw(
         return None;
     }
     let mut built = format!("{protocol}://{host}");
+    let port = match obj.get("port") {
+        Some(Value::String(text)) => Some(text.trim().to_string()),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    };
+    if let Some(port) = port.filter(|port| !port.is_empty()) {
+        if port.bytes().all(|byte| byte.is_ascii_digit()) {
+            built.push(':');
+            built.push_str(&port);
+        } else {
+            push_warning(
+                warnings,
+                format!("unsupported Postman URL port for {label}; omitted"),
+            );
+        }
+    }
     let path = path.trim_start_matches('/');
     if !path.is_empty() {
         built.push('/');
@@ -2074,6 +2417,15 @@ fn postman_url_raw(
             built.push('?');
             built.push_str(&pairs.join("&"));
         }
+    }
+    if let Some(hash) = obj
+        .get("hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|hash| !hash.is_empty())
+    {
+        built.push('#');
+        built.push_str(hash);
     }
     Some(built)
 }
@@ -2494,7 +2846,14 @@ fn postman_body(
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
             {
-                directives.push(format!("graphql-operation {operation}"));
+                if is_graphql_name(operation) {
+                    directives.push(format!("graphql-operation {operation}"));
+                } else {
+                    push_warning(
+                        warnings,
+                        format!("unsupported Postman GraphQL operationName for {label}; omitted"),
+                    );
+                }
             }
             (directives, Some(query), None)
         }
@@ -2515,6 +2874,15 @@ fn postman_body(
     }
 }
 
+fn is_graphql_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 fn postman_items(
     items: &[Value],
     collection_auth: Option<&Value>,
@@ -2529,9 +2897,13 @@ fn postman_items(
             continue;
         };
         if let Some(folder_items) = obj.get("item").and_then(Value::as_array) {
+            let folder_auth = obj
+                .get("auth")
+                .filter(|auth| !auth.is_null())
+                .or(collection_auth);
             postman_items(
                 folder_items,
-                collection_auth,
+                folder_auth,
                 vars,
                 requests,
                 used_names,
@@ -2614,10 +2986,11 @@ fn build_postman(
     items: &[Value],
 ) -> (Vec<(String, String)>, Vec<String>, Vec<String>) {
     let mut warnings = Vec::new();
-    let vars = postman_variables(root, &mut warnings);
+    let collection_auth = root.get("auth");
+    let sensitive = postman_sensitive_variables(root, items, collection_auth);
+    let vars = postman_variables(root, &sensitive, &mut warnings);
     let mut requests = Vec::new();
     let mut used_names = BTreeSet::new();
-    let collection_auth = root.get("auth");
     postman_items(
         items,
         collection_auth,
@@ -3156,6 +3529,10 @@ paths:
         assert!(is_sensitive_key("x-api-key"));
         assert!(is_sensitive_key("refresh_token"));
         assert!(is_sensitive_key("clientSecret"));
+        assert!(is_sensitive_key("auth"));
+        assert!(is_sensitive_key("key"));
+        assert!(is_sensitive_key("jwt"));
+        assert!(is_sensitive_key("signature"));
         assert!(!is_sensitive_key("monkey"));
         assert!(!is_sensitive_key("sort_key"));
         assert_eq!(
@@ -3202,6 +3579,137 @@ paths:
         );
         let err = import_file(ImportFormat::Har, &input, Some(&out)).unwrap_err();
         assert!(err.message.contains("already exists"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let out2 = dir.join("out-symlink");
+            fs::create_dir_all(&out2).unwrap();
+            let link = out2.join("one.http");
+            let outside = dir.join("outside.txt");
+            symlink(&outside, &link).unwrap();
+            let err = import_file(ImportFormat::Har, &input, Some(&out2)).unwrap_err();
+            assert!(err.message.contains("already exists"));
+            assert!(!outside.exists());
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unicode_header_values_do_not_panic() {
+        assert_eq!(
+            redact_header_value("Authorization", "日本語"),
+            "{{secret:AUTHORIZATION}}"
+        );
+        assert_eq!(
+            redact_header_value("Authorization", "Bearer 日本語"),
+            "Bearer {{secret:AUTHORIZATION}}"
+        );
+        let param = OpenParam {
+            name: "Authorization".to_string(),
+            location: "header".to_string(),
+            sample: "日本語".to_string(),
+        };
+        assert_eq!(template_value(&param, true), "{{secret:AUTHORIZATION}}");
+    }
+
+    #[test]
+    fn openapi_base_url_strips_userinfo_and_query() {
+        let text = r#"{
+            "openapi": "3.0.3",
+            "servers": [{"url": "https://alice:s3cr3t@api.example.com?api_key=abc123"}],
+            "paths": {"/pets": {"get": {"responses": {"200": {}}}}}
+        }"#;
+        let (content, warnings) = generate(
+            ImportFormat::Openapi,
+            text,
+            Path::new("spec.json"),
+            "spec.json",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("abc123"));
+        assert!(content.contains("@base = https://api.example.com"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+        assert!(warnings.iter().any(|w| w.contains("query or fragment")));
+    }
+
+    #[test]
+    fn postman_variable_urls_and_sensitive_positions_do_not_leak() {
+        let text = r##"{
+            "variable": [
+                {"key": "baseUrl", "value": "https://alice:s3cr3t@localhost:9999?api_key=abc123"},
+                {"key": "secretValue", "value": "hardcoded-secret-123"}
+            ],
+            "item": [{
+                "name": "ping",
+                "request": {
+                    "method": "POST",
+                    "url": "{{baseUrl}}/ping?token={{secretValue}}",
+                    "header": [{"key": "Authorization", "value": "Bearer {{secretValue}}"}],
+                    "body": {"mode": "raw", "raw": "{\"auth\":\"{{secretValue}}\",\"name\":\"Rex\"}", "options": {"raw": {"language": "json"}}}
+                }
+            }]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        for secret in ["s3cr3t", "abc123", "hardcoded-secret-123"] {
+            assert!(!content.contains(secret), "leaked {secret}");
+        }
+        assert!(!content.contains("@secretValue"));
+        assert!(content.contains("@baseUrl = https://localhost:9999"));
+        assert!(content.contains("Authorization: Bearer {{secret:SECRETVALUE}}"));
+        assert!(content.contains("token={{secret:SECRETVALUE}}"));
+        assert!(content.contains("\"auth\": \"{{secret:SECRETVALUE}}\""));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ignored query or fragment"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("used in a sensitive position"))
+        );
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_folder_auth_url_port_hash_missing_url_and_graphql_name() {
+        let text = r##"{
+            "item": [
+                {"name": "Folder", "auth": {"type": "bearer"}, "item": [{
+                    "name": "child",
+                    "request": {"method": "GET", "url": "https://api.example.com/x"}
+                }]},
+                {"name": "port", "request": {"method": "GET", "url": {
+                    "protocol": "https", "host": ["localhost"], "port": "8080",
+                    "path": ["api", "v1"], "hash": "section"
+                }}},
+                {"name": "missing", "request": {"method": "GET"}},
+                {"name": "gql", "request": {"method": "POST", "url": "https://api.example.com/graphql", "body": {
+                    "mode": "graphql",
+                    "graphql": {"query": "query Q { me { id } }", "operationName": "Q\n# @assert status == 418"}
+                }}}
+            ]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(content.contains("Authorization: Bearer {{secret:POSTMAN_BEARER_TOKEN}}"));
+        assert!(content.contains("GET https://localhost:8080/api/v1#section"));
+        assert!(!content.contains("status == 418"));
+        assert!(warnings.iter().any(|w| w.contains("no URL")));
+        assert!(warnings.iter().any(|w| w.contains("operationName")));
+        assert_eq!(parse_imported(&content).requests.len(), 3);
     }
 }
