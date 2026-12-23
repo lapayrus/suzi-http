@@ -172,12 +172,20 @@ pub fn run_with_error_json(
     match select_and_install(harness_args, scope_flag, skill_flag, mcp_flag, root) {
         Ok(report) => {
             for item in &report.installed {
-                println!(
-                    "installed {} for {}: {}",
+                let line = format!(
+                    "installed {} for {}: {}\n",
                     item.component,
                     item.harness,
                     item.path.display()
                 );
+                match crate::output::write_stdout(&line) {
+                    Ok(()) => {}
+                    Err(crate::output::StdoutWriteError::BrokenPipe) => return 0,
+                    Err(err) => {
+                        emit_install_error(error_json, &format!("failed to write stdout: {err}"));
+                        return 2;
+                    }
+                }
             }
             for err in &report.errors {
                 emit_install_error(error_json, err);
@@ -339,10 +347,7 @@ fn parse_selection_numbers(input: &str, total: usize) -> Result<Vec<usize>, Stri
 }
 
 fn prompt_line(prompt: &str) -> Result<String, String> {
-    print!("{prompt}");
-    io::stdout()
-        .flush()
-        .map_err(|e| format!("failed to write prompt: {e}"))?;
+    crate::output::write_stdout(prompt).map_err(|e| format!("failed to write prompt: {e}"))?;
     let mut line = String::new();
     let read = io::stdin()
         .read_line(&mut line)
@@ -367,10 +372,16 @@ fn prompt_scope() -> Result<Scope, String> {
 }
 
 fn prompt_harnesses() -> Result<Vec<&'static Harness>, String> {
-    println!("\nAgent harnesses:");
+    let mut text = String::from("\nAgent harnesses:\n");
     for (i, harness) in HARNESSES.iter().enumerate() {
-        println!("  {:>2}. {} ({})", i + 1, harness.name, harness.id);
+        text.push_str(&format!(
+            "  {:>2}. {} ({})\n",
+            i + 1,
+            harness.name,
+            harness.id
+        ));
     }
+    crate::output::write_stdout(&text).map_err(|e| format!("failed to write prompt: {e}"))?;
     loop {
         let input = prompt_line("Select harnesses (comma-separated numbers, or 'all'): ")?;
         match parse_selection_numbers(&input, HARNESSES.len()) {
