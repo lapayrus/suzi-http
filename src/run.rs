@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::output::BodyLimit;
 use crate::parser::{
     AssertTarget, Assertion, AuthDirective, Capture, CaptureSource, Directives, DurationOp, EqOp,
-    FormPart, JsonOp, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
+    FormPart, JsonOp, JsonType, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
+    confined_file_metadata, read_confined_file,
 };
 use crate::redact::{Redactor, collect_response_credentials};
 use crate::secrets;
@@ -2014,34 +2015,6 @@ fn set_content_type(headers: &mut Vec<(String, String)>, value: String) {
     if !replaced {
         headers.push(("Content-Type".to_string(), value));
     }
-}
-
-fn confined_file_metadata(
-    base_dir: &Path,
-    relative: &str,
-    label: &str,
-) -> Result<(PathBuf, u64), String> {
-    let base = fs::canonicalize(base_dir)
-        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    let joined = base_dir.join(relative);
-    let target = fs::canonicalize(&joined)
-        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    if !target.starts_with(&base) {
-        return Err(format!(
-            "{label} `{relative}` escapes the request directory"
-        ));
-    }
-    let metadata = fs::metadata(&target)
-        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{label} `{relative}` is not a regular file"));
-    }
-    Ok((target, metadata.len()))
-}
-
-fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Vec<u8>, String> {
-    let (target, _) = confined_file_metadata(base_dir, relative, label)?;
-    fs::read(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
 }
 
 fn sanitize_form_filename(path: &str) -> String {
@@ -4124,6 +4097,52 @@ pub fn evaluate_assertions(
                     let passed = regex.is_match(&render_json_value(value));
                     (passed, match_actual(passed))
                 }
+                AssertTarget::JsonpathExists { expr } => {
+                    let Some(json) = json else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "not JSON".to_string(),
+                        };
+                    };
+                    match query_first(json, expr) {
+                        Some(_) => (true, "present".to_string()),
+                        None => (false, "<missing>".to_string()),
+                    }
+                }
+                AssertTarget::JsonpathType { expr, expected } => {
+                    let Some(json) = json else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "not JSON".to_string(),
+                        };
+                    };
+                    let Some(value) = query_first(json, expr) else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "<missing>".to_string(),
+                        };
+                    };
+                    let actual_type = JsonType::of(value);
+                    (actual_type == *expected, actual_type.as_str().to_string())
+                }
+                AssertTarget::Schema { schema } => {
+                    let Some(json) = json else {
+                        return AssertionResult {
+                            expr: assertion.expr.clone(),
+                            passed: false,
+                            actual: "not JSON".to_string(),
+                        };
+                    };
+                    let errors = crate::jsonschema::validate(schema, json);
+                    if errors.is_empty() {
+                        (true, "valid".to_string())
+                    } else {
+                        (false, errors.join("; "))
+                    }
+                }
                 AssertTarget::Header { name, op, literal } => {
                     let Some(actual) = header_value(headers, name) else {
                         return AssertionResult {
@@ -4391,6 +4410,58 @@ GET https://x/x
         assert_eq!(results[7].actual, "{\"k\":\"v\"}");
         assert_eq!(results[8].actual, "<missing>");
         assert_eq!(results[9].actual, "<missing>");
+    }
+
+    #[test]
+    fn exists_type_and_schema_assertions_evaluate() {
+        let src = r#"# @assert jsonpath $.nil exists
+# @assert jsonpath $.str type string
+# @assert jsonpath $.num type number
+# @assert jsonpath $.flag type boolean
+# @assert jsonpath $.arr type array
+# @assert jsonpath $.obj type object
+# @assert jsonpath $.nil type null
+# @assert jsonpath $.missing exists
+# @assert jsonpath $.str type number
+# @assert jsonpath $.missing type string
+# @assert schema {"type":"object","required":["missing"],"properties":{"str":{"type":"number"}}}
+GET https://x/x
+"#;
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let json: Value = serde_json::from_str(
+            r#"{"str":"top-secret","num":5,"flag":true,"arr":[1],"obj":{"id":"u1"},"nil":null}"#,
+        )
+        .unwrap();
+        let results = evaluate_assertions(200, "", Some(&json), &BTreeMap::new(), 0, &d.assertions);
+        let checks: Vec<bool> = results.iter().map(|r| r.passed).collect();
+        assert_eq!(
+            checks,
+            vec![
+                true, true, true, true, true, true, true, false, false, false, false
+            ]
+        );
+        assert_eq!(results[0].actual, "present");
+        assert_eq!(results[1].actual, "string");
+        assert_eq!(results[6].actual, "null");
+        assert_eq!(results[7].actual, "<missing>");
+        assert_eq!(results[8].actual, "string");
+        assert_eq!(results[9].actual, "<missing>");
+        assert!(
+            results[10]
+                .actual
+                .contains("$.str: expected number, got string")
+        );
+        assert!(
+            results[10]
+                .actual
+                .contains("$.missing: required property is missing")
+        );
+        assert!(!results[10].actual.contains("top-secret"));
+        let missing_json =
+            evaluate_assertions(200, "", None, &BTreeMap::new(), 0, &d.assertions[..1]);
+        assert!(!missing_json[0].passed);
+        assert_eq!(missing_json[0].actual, "not JSON");
     }
 
     #[test]

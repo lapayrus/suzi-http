@@ -74,6 +74,9 @@ Assertions run in order against each response. A failed assertion marks the requ
 | `# @assert status == <int>` / `!=` | Compares the HTTP status. Works on non-JSON responses. |
 | `# @assert jsonpath <expr> == <literal>` / `!=` / `contains` | Compares the first JSONPath match. Strings are compared raw; numbers/booleans use JSON text; arrays/objects compact JSON. Missing path fails with actual `"<missing>"`; non-JSON fails with `"not JSON"`. |
 | `# @assert jsonpath <expr> matches <regex>` | Regex match against the same scalar rendering. Actual is `"match"` or `"no match"`; regex compiles at parse time. |
+| `# @assert jsonpath <expr> exists` | Passes when the JSONPath matches a value (including `null`). Actual is `"present"`, `"<missing>"`, or `"not JSON"`. |
+| `# @assert jsonpath <expr> type <type>` | Checks the matched JSON value's type: `string`, `number`, `boolean`, `array`, `object`, or `null`. Actual is the matched type name, `"<missing>"`, or `"not JSON"`. |
+| `# @assert schema <file-or-inline-json>` | Validates the JSON response against a JSON Schema. Actual is `"valid"` or up to eight `; `-joined path errors (never instance values); non-JSON actual is `"not JSON"`. |
 | `# @assert header <name> == <literal>` / `!=` / `contains` | Case-insensitive header lookup; duplicates joined with `, `. Missing header fails with `"<missing>"`. Does not require JSON. |
 | `# @assert header <name> matches <regex>` | Matches the full header value case-insensitively. Actual is `"match"`/`"no match"`, never the header value. |
 | `# @assert body contains <literal>` | Substring match against the body. Actual is `"match"`/`"no match"`, never echoes the body. |
@@ -81,6 +84,12 @@ Assertions run in order against each response. A failed assertion marks the requ
 | `# @assert duration <op> <ms>` | Compares reported `duration_ms` with a non-negative integer threshold. `<op>` is `<`, `<=`, `>`, or `>=`. Actual is `<N>ms`. |
 
 An invalid regex in `body`, `jsonpath`, or `header` `matches` is a parse error (`file:line`, exit `2`).
+
+### JSON Schema assertions
+
+`# @assert schema <spec>` accepts inline JSON when `<spec>` starts with `{` or `[` or is exactly `true`/`false`; otherwise `<spec>` is a file path relative to the `.http` file's directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit `2` before any request is sent). Validation error paths use `$.key`, `$["special-key"]`, and `$.items[0]` notation and never include response values; the run's known-value redaction applies to the paths shown in assertion results.
+
+Supported JSON Schema keywords: boolean schemas; `type` (including `integer` and type arrays); `enum`; `const`; `properties`; `patternProperties`; `required`; `additionalProperties`; `items` (schema or tuple), `prefixItems`, `additionalItems`; `minItems`; `maxItems`; `uniqueItems`; `contains`; `minLength`; `maxLength`; `pattern`; `minimum`; `maximum`; `exclusiveMinimum`; `exclusiveMaximum`; `multipleOf`; `minProperties`; `maxProperties`; `allOf`; `anyOf`; `oneOf`; `not`; `if`/`then`/`else`; and local `$ref` pointers (`#` or `#/...` into `$defs`/`definitions`). Other vocabulary keywords are ignored; remote or unresolved `$ref` values are parse errors. Validation depth is capped at 64 and each assertion reports at most eight errors.
 
 ## Captures
 

@@ -4,6 +4,7 @@ pub mod errors;
 #[cfg(unix)]
 mod fs_secure;
 pub mod install;
+pub mod jsonschema;
 pub mod mcp;
 pub mod output;
 pub mod parser;
