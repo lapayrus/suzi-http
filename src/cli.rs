@@ -282,14 +282,19 @@ pub fn run() -> i32 {
         Ok(cli) => cli,
         Err(err) => {
             let code = err.exit_code();
-            if code != 0 && error_json_requested() {
-                let (_, context) = scan_cli_args();
-                let error = SuziError {
-                    code: ErrorCode::Usage,
-                    message: err.to_string().trim_end().to_string(),
-                    context: Box::new(context),
-                };
-                emit_error(true, &error);
+            if code != 0 {
+                let (error_json, mut context) = scan_cli_args();
+                if error_json {
+                    context.argument = clap_error_argument(&err);
+                    let error = SuziError {
+                        code: ErrorCode::Usage,
+                        message: err.to_string().trim_end().to_string(),
+                        context: Box::new(context),
+                    };
+                    emit_error(true, &error);
+                } else {
+                    let _ = err.print();
+                }
             } else {
                 let _ = err.print();
             }
@@ -434,8 +439,20 @@ fn report_error(error_json: bool, error: SuziError, exit_code: i32) -> i32 {
     exit_code
 }
 
-fn error_json_requested() -> bool {
-    scan_cli_args().0
+fn clap_error_argument(err: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue};
+    let Some(ContextValue::String(value)) = err.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    let token = value.split_whitespace().next()?;
+    let name = token.split('=').next().unwrap_or(token);
+    (name.len() > 1
+        && name.starts_with('-')
+        && name
+            .chars()
+            .skip(1)
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then(|| name.to_string())
 }
 
 fn scan_cli_args() -> (bool, ErrorContext) {
@@ -459,17 +476,6 @@ fn scan_cli_args() -> (bool, ErrorContext) {
         }
         if arg.starts_with('-') {
             before_subcommand = false;
-            if context.argument.is_none() {
-                let name = arg.split('=').next().unwrap_or(arg);
-                if name.len() > 1
-                    && name
-                        .chars()
-                        .skip(1)
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    context.argument = Some(name.to_string());
-                }
-            }
             i += 1;
             continue;
         }

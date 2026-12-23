@@ -17845,6 +17845,7 @@ fn structured_errors_cli_envelope_context_redaction_and_compatibility() {
     for args in [
         &["--error-json", "run", "--timeout", "0"][..],
         &["run", "--timeout", "0", "--error-json"][..],
+        &["run", "--json", "--timeout", "0", "--error-json"][..],
     ] {
         let out = suzi(dir.path(), args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
