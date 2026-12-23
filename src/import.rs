@@ -855,17 +855,18 @@ fn resolve_ref<'a>(
     let Some(reference) = obj.get("$ref").and_then(Value::as_str) else {
         return node;
     };
+    let safe_reference = sanitize_url(reference, &mut Vec::new(), "OpenAPI reference");
     let Some(pointer) = reference.strip_prefix('#') else {
         push_warning(
             warnings,
-            format!("unsupported external $ref `{reference}` for {label}; skipped"),
+            format!("unsupported external $ref `{safe_reference}` for {label}; skipped"),
         );
         return node;
     };
     let Some(resolved) = root.pointer(pointer) else {
         push_warning(
             warnings,
-            format!("unresolved $ref `{reference}` for {label}; skipped"),
+            format!("unresolved $ref `{safe_reference}` for {label}; skipped"),
         );
         return node;
     };
@@ -1962,34 +1963,59 @@ fn collect_sensitive_json_template_vars(
     value: &Value,
     raw: &BTreeMap<String, String>,
     out: &mut BTreeSet<String>,
-) {
+) -> bool {
+    let mut found = false;
     match value {
         Value::Object(map) => {
             for (key, child) in map {
                 if is_sensitive_key(&resolve_scan_text(key, raw)) {
+                    found = true;
                     collect_value_template_vars(child, out);
                 } else {
-                    collect_sensitive_json_template_vars(child, raw, out);
+                    found |= collect_sensitive_json_template_vars(child, raw, out);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_sensitive_json_template_vars(item, raw, out);
+                found |= collect_sensitive_json_template_vars(item, raw, out);
             }
         }
         _ => {}
     }
+    found
 }
 
-fn scan_sensitive_pairs(text: &str, raw: &BTreeMap<String, String>, out: &mut BTreeSet<String>) {
+fn scan_sensitive_pairs(
+    text: &str,
+    raw: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    let mut found = false;
     for pair in text.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = resolve_scan_text(key, raw);
-        if is_sensitive_key(&percent_decode(&key)) {
+        if is_sensitive_key(&percent_decode(&key)) && pair.contains('=') {
+            found = true;
             scan_text_template_vars(value, out);
         }
     }
+    found
+}
+
+fn scan_collection_variable_value(
+    text: &str,
+    raw: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    scan_sensitive_url_template_vars(text, raw, out);
+    if text.contains(['?', '#']) {
+        return false;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        return collect_sensitive_json_template_vars(&parsed, raw, out);
+    }
+    scan_sensitive_pairs(text, raw, out)
 }
 
 fn scan_sensitive_url_template_vars(
@@ -2031,7 +2057,7 @@ fn collect_postman_request_sensitive_vars(
         };
         if let Some(folder_items) = obj.get("item").and_then(Value::as_array) {
             if let Some(auth) = obj.get("auth").filter(|auth| !auth.is_null()) {
-                collect_value_template_vars(auth, out);
+                collect_postman_auth_sensitive_vars(auth, out);
             }
             collect_postman_request_sensitive_vars(folder_items, raw, out);
             continue;
@@ -2040,7 +2066,7 @@ fn collect_postman_request_sensitive_vars(
             continue;
         };
         if let Some(auth) = request.get("auth").filter(|auth| !auth.is_null()) {
-            collect_value_template_vars(auth, out);
+            collect_postman_auth_sensitive_vars(auth, out);
         }
         if let Some(cookie) = request.get("cookie") {
             collect_value_template_vars(cookie, out);
@@ -2188,7 +2214,7 @@ fn postman_sensitive_variables(
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(auth) = collection_auth {
-        collect_value_template_vars(auth, &mut out);
+        collect_postman_auth_sensitive_vars(auth, &mut out);
     }
     let raw = raw_postman_variables(root);
     if let Some(variables) = root.get("variable").and_then(Value::as_array) {
@@ -2202,8 +2228,10 @@ fn postman_sensitive_variables(
                 if let Some(value) = value {
                     collect_value_template_vars(value, &mut out);
                 }
-            } else if let Some(text) = value.and_then(Value::as_str) {
-                scan_sensitive_url_template_vars(text, &raw, &mut out);
+            } else if let Some(text) = value.and_then(Value::as_str)
+                && scan_collection_variable_value(text, &raw, &mut out)
+            {
+                out.insert(key.to_string());
             }
         }
     }
@@ -2780,6 +2808,7 @@ fn postman_auth_details(auth: &Map<String, Value>, kind: &str) -> Map<String, Va
 
 fn postman_auth_parts(
     auth: Option<&Value>,
+    vars: &PostmanVars,
     warnings: &mut Vec<String>,
     label: &str,
 ) -> (HeaderPairs, HeaderPairs) {
@@ -2793,6 +2822,7 @@ fn postman_auth_parts(
         return (headers, query);
     }
     let details = postman_auth_details(auth, kind);
+    let key_values = postman_file_values(vars);
     match kind {
         "bearer" => {
             let secret = "{{secret:POSTMAN_BEARER_TOKEN}}";
@@ -2807,16 +2837,23 @@ fn postman_auth_parts(
             headers.push(("Authorization".to_string(), format!("Bearer {secret}")));
         }
         "apikey" => {
-            let key = details
+            let raw_key = details
                 .get("key")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|key| !key.is_empty())
                 .unwrap_or("X-API-Key");
-            let location = details
+            let key = substitute_postman(raw_key, &vars.map, warnings, label);
+            let key = resolve_scan_text(key.trim(), &key_values);
+            let key = key.trim();
+            let key = if key.is_empty() { "X-API-Key" } else { key };
+            let raw_location = details
                 .get("in")
                 .and_then(Value::as_str)
                 .unwrap_or("header");
+            let location = substitute_postman(raw_location, &vars.map, warnings, label);
+            let location = resolve_scan_text(location.trim(), &key_values);
+            let location = location.trim();
             let secret = secret_ref_for_key(key);
             match location {
                 "header" => headers.push((key.to_string(), secret)),
@@ -2833,6 +2870,22 @@ fn postman_auth_parts(
         ),
     }
     (headers, query)
+}
+
+fn collect_postman_auth_sensitive_vars(auth: &Value, out: &mut BTreeSet<String>) {
+    let Some(obj) = auth.as_object() else {
+        collect_value_template_vars(auth, out);
+        return;
+    };
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind.eq_ignore_ascii_case("apikey") {
+        let details = postman_auth_details(obj, kind);
+        if let Some(value) = details.get("value") {
+            collect_value_template_vars(value, out);
+        }
+        return;
+    }
+    collect_value_template_vars(auth, out);
 }
 
 fn postman_file_values(vars: &PostmanVars) -> BTreeMap<String, String> {
@@ -3247,7 +3300,7 @@ fn postman_items(
             .get("auth")
             .filter(|auth| !auth.is_null())
             .or(collection_auth);
-        let (auth_headers, auth_query) = postman_auth_parts(auth, warnings, &label);
+        let (auth_headers, auth_query) = postman_auth_parts(auth, vars, warnings, &label);
         for (name, value) in auth_headers {
             if !has_header(&headers, &name) {
                 add_header_checked(&mut headers, &name, &value, warnings, &label);
@@ -4481,6 +4534,109 @@ paths:
         assert!(content.contains("field=hello"));
         assert!(!warnings.iter().any(|w| w.contains("invalid header name")));
         assert_eq!(parse_imported(&content).requests.len(), 2);
+    }
+
+    #[test]
+    fn postman_query_variable_pair_and_apikey_auth_key_are_resolved() {
+        let query = r##"{
+            "variable": [
+                {"key": "qk", "value": "api_key"},
+                {"key": "tok", "value": "hardcoded-secret"},
+                {"key": "query", "value": "{{qk}}={{tok}}"}
+            ],
+            "item": [{"name": "x", "request": {
+                "method": "GET",
+                "url": "https://api.example.com/x?{{query}}"
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            query,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-secret"));
+        assert!(!content.contains("@query ="));
+        assert!(!content.contains("@tok ="));
+        assert!(content.contains("{{secret:QUERY}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let auth_header = r##"{
+            "variable": [{"key": "ak", "value": "X-API-Key"}],
+            "auth": {
+                "type": "apikey",
+                "apikey": [
+                    {"key": "key", "value": "{{ak}}"},
+                    {"key": "value", "value": "hardcoded-auth-secret"},
+                    {"key": "in", "value": "header"}
+                ]
+            },
+            "item": [{"name": "x", "request": {
+                "method": "GET", "url": "https://api.example.com/x"
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            auth_header,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-auth-secret"));
+        assert!(content.contains("@ak = X-API-Key"));
+        assert!(content.contains("X-API-Key: {{secret:X_API_KEY}}"));
+        assert!(!warnings.iter().any(|w| w.contains("invalid header name")));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let auth_query = r##"{
+            "variable": [{"key": "ak", "value": "X-API-Key"}],
+            "auth": {
+                "type": "apikey",
+                "apikey": [
+                    {"key": "key", "value": "{{ak}}"},
+                    {"key": "value", "value": "hardcoded-auth-secret"},
+                    {"key": "in", "value": "query"}
+                ]
+            },
+            "item": [{"name": "x", "request": {
+                "method": "GET", "url": "https://api.example.com/x"
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            auth_query,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-auth-secret"));
+        assert!(content.contains("?X-API-Key={{secret:X_API_KEY}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn openapi_external_ref_warning_strips_credentials() {
+        let spec = r##"{
+            "openapi": "3.0.3",
+            "paths": {"/x": {"get": {
+                "operationId": "x",
+                "parameters": [{"$ref": "https://alice:s3cr3t@api.example.com/p.json#/p"}],
+                "responses": {"200": {}}
+            }}}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Openapi,
+            spec,
+            Path::new("spec.json"),
+            "spec.json",
+        )
+        .unwrap();
+        let all = warnings.join("\n");
+        assert!(!all.contains("s3cr3t"));
+        assert!(!all.contains("alice"));
+        assert!(all.contains("https://api.example.com/p.json#/p"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
     }
 
     #[test]
