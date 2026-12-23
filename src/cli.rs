@@ -440,8 +440,7 @@ pub fn execute(cli: Cli) -> i32 {
 
 fn write_stdout_or_exit(text: &str, error_json: bool, command: &str) -> Option<i32> {
     match crate::output::write_stdout(text) {
-        Ok(()) => None,
-        Err(crate::output::StdoutWriteError::BrokenPipe) => Some(0),
+        Ok(()) | Err(crate::output::StdoutWriteError::BrokenPipe) => None,
         Err(err) => {
             let error =
                 SuziError::io(format!("failed to write stdout: {err}")).with_command(command);

@@ -18964,3 +18964,36 @@ fn closed_stdout_pipe_exits_cleanly() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn closed_stdout_pipe_preserves_failed_run_exit_and_error_json() {
+    let dir = TestDir::new("brokenpipe-run");
+    let mut many = String::new();
+    for i in 0..600 {
+        many.push_str(&format!(
+            "# @name req-{i}\nGET http://127.0.0.1:1/{{{{missing_var_{i}}}}}\n###\n"
+        ));
+    }
+    fs::write(dir.path.join("many.http"), many).unwrap();
+    let mut child = suzi_command(
+        dir.path(),
+        &["--error-json", "run", "many.http", "--dry-run", "--json"],
+        &[],
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("\"command\":\"run\""), "stderr: {err}");
+}

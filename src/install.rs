@@ -180,7 +180,7 @@ pub fn run_with_error_json(
                 );
                 match crate::output::write_stdout(&line) {
                     Ok(()) => {}
-                    Err(crate::output::StdoutWriteError::BrokenPipe) => return 0,
+                    Err(crate::output::StdoutWriteError::BrokenPipe) => break,
                     Err(err) => {
                         emit_install_error(error_json, &format!("failed to write stdout: {err}"));
                         return 2;
