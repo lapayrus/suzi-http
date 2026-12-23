@@ -322,6 +322,8 @@ GET {{base}}/reports/latest
 
 `--dry-run` writes nothing. `--replay` never writes download files but still reports `download: {path, bytes}` from saved raw bytes. **Downloaded files are raw response bytes and are not redacted** — treat them as sensitive. See [Configuration](configuration.html#secrets-and-redaction).
 
+With `--jobs > 1`, preflight rejects duplicate, ancestor/descendant-overlapping, or symlink-aliased `@download` destinations, and destinations overlapping selected `@body-file`/`@form-file` input paths (exit `2`, no HTTP). `--fail-fast` runs sequentially and skips these checks.
+
 ## Cookies and sessions
 
 When a response sends `Set-Cookie`, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit `Cookie` header is needed. Without a session, the jar is in-memory only and is not persisted across runs.

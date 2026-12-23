@@ -42,6 +42,9 @@ pub enum Command {
         /// Stop after the first failed request
         #[arg(long)]
         fail_fast: bool,
+        /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
+        #[arg(long, value_name = "N", value_parser = parse_jobs)]
+        jobs: Option<u64>,
         /// Print indented response status, headers, and body (human output; ignored with --json)
         #[arg(long)]
         verbose: bool,
@@ -279,6 +282,16 @@ fn parse_body_limit(value: &str) -> Result<BodyLimit, String> {
     BodyLimit::parse(value)
 }
 
+fn parse_jobs(value: &str) -> Result<u64, String> {
+    let jobs: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid jobs: `{value}` (expected a positive integer)"))?;
+    if jobs == 0 {
+        return Err("jobs must be greater than 0".to_string());
+    }
+    Ok(jobs)
+}
+
 fn parse_timeout(value: &str) -> Result<u64, String> {
     let secs: u64 = value
         .parse()
@@ -324,6 +337,7 @@ pub fn execute(cli: Cli) -> i32 {
             dry_run,
             json,
             fail_fast,
+            jobs,
             verbose,
             stream,
             body_limit,
@@ -349,6 +363,7 @@ pub fn execute(cli: Cli) -> i32 {
             dry_run,
             json,
             fail_fast,
+            jobs,
             verbose,
             stream,
             body_limit,
@@ -582,6 +597,7 @@ fn run_command(
     dry_run: bool,
     json: bool,
     fail_fast: bool,
+    jobs: Option<u64>,
     verbose: bool,
     stream: bool,
     body_limit: Option<BodyLimit>,
@@ -611,6 +627,7 @@ fn run_command(
     let mut options = RunOptions::new(root);
     options.dry_run = dry_run;
     options.fail_fast = fail_fast;
+    options.jobs = jobs.unwrap_or(1);
     options.stream = stream;
     if !(json && error_json) {
         let incremental_to_stderr = json;
@@ -1114,6 +1131,10 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "0"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--jobs", "0"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let err = Cli::try_parse_from(["suzi", "run", "--jobs", "abc"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "run", "--oauth-login-timeout", "abc"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "bogus"]).unwrap_err();
@@ -1128,6 +1149,7 @@ mod tests {
                 dry_run,
                 json,
                 fail_fast,
+                jobs,
                 verbose,
                 stream,
                 body_limit,
@@ -1153,6 +1175,7 @@ mod tests {
                 assert!(!dry_run);
                 assert!(!json);
                 assert!(!fail_fast);
+                assert_eq!(jobs, None);
                 assert!(!verbose);
                 assert!(!stream);
                 assert_eq!(body_limit, None);
@@ -1183,6 +1206,8 @@ mod tests {
             "--dry-run",
             "--json",
             "--fail-fast",
+            "--jobs",
+            "4",
             "--verbose",
             "--stream",
             "--body-limit",
@@ -1228,6 +1253,7 @@ mod tests {
                 dry_run,
                 json,
                 fail_fast,
+                jobs,
                 verbose,
                 stream,
                 body_limit,
@@ -1253,6 +1279,7 @@ mod tests {
                 assert!(dry_run);
                 assert!(json);
                 assert!(fail_fast);
+                assert_eq!(jobs, Some(4));
                 assert!(verbose);
                 assert!(stream);
                 assert_eq!(body_limit, Some(BodyLimit::Full));
@@ -1304,6 +1331,7 @@ mod tests {
         assert!(help.to_string().contains("--config <PATH>"));
         assert!(help.to_string().contains("--env <NAME>"));
         assert!(help.to_string().contains("--session <NAME>"));
+        assert!(help.to_string().contains("--jobs <N>"));
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--junit <PATH>"));
         let err = Cli::try_parse_from(["suzi", "run", "--insecure"]).unwrap_err();

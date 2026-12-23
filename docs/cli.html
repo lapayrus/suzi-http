@@ -57,7 +57,7 @@
 <main id="main">
 <h1 id="cli">CLI</h1>
 <p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
-<pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout &lt;secs&gt;] [--verbose]
+<pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
          [--stream] [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
          [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
@@ -195,6 +195,10 @@ suzi run api.http --tag smoke --request get-users
 <td>Auto-detect SSE (<code>text/event-stream</code>) and NDJSON (<code>application/x-ndjson</code>) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. <code># @stream</code> requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with <code>--json</code>, so stdout stays one JSON document; with <code>--json --error-json</code>, incremental lines are omitted so stderr stays newline-delimited JSON; if any selected request in the run has <code>@capture</code>, incremental lines are suppressed for the whole run because captured values are only known after response bodies complete (final output still redacts them), and credentials first detected by a later response are redacted in final output but cannot retroactively redact already-emitted lines. <code>--dry-run</code> and <code>--replay</code> never stream. Cannot combine <code>@stream</code> with <code>@download</code>. See <a href="http-files.html#streaming">Streaming</a>.</td>
 </tr>
 <tr>
+<td><code>--jobs &lt;N&gt;</code></td>
+<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved <code>@download</code> destinations, or when a <code>@download</code> destination overlaps a selected <code>@body-file</code>/<code>@form-file</code> input. When <code>--fail-fast</code> makes the run sequential, these parallel-only checks are skipped.</td>
+</tr>
+<tr>
 <td><code>--timeout &lt;secs&gt;</code></td>
 <td>Request timeout in seconds. Default <code>30</code>; overrides <code>[defaults] timeout_secs</code>. A request&#39;s <code># @timeout</code> overrides both.</td>
 </tr>
@@ -323,7 +327,7 @@ suzi run api.http --oauth-login-timeout 120 --no-browser
 suzi run api.http --stream --json
 </code></pre>
 <h2 id="suzi-list">suzi list</h2>
-<p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse/config errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>
+<p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse or I/O errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>
 <p>Human output is one line per request:</p>
 <pre><code class="language-text">&lt;file&gt;  &lt;name&gt;  &lt;METHOD&gt;  &lt;url&gt;  tags=&lt;comma-joined&gt;
 </code></pre>

@@ -81,7 +81,7 @@
 <ul>
 <li><strong>Requests live in git.</strong> No workspace import/export, no account, no cloud sync. Your API workflows are plain <code>.http</code> files next to the code they test.</li>
 <li><strong>Secrets do not enter your terminal history or agent context.</strong> A request says <code>{{secret:api_token}}</code>, never the value. <code>suzi</code> resolves it locally and replaces it with <code>***</code> in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.</li>
-<li><strong>Built for agents.</strong> <code>suzi install</code> adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and <code>suzi mcp</code> exposes <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> over stdio. <code>suzi list --detailed --json</code>, <code>suzi env list --json</code>, and <code>suzi config show --json</code> (fully redacted) expose masked project metadata; <code>suzi schema --json</code> documents the supported file/config schema, and every command has a stable <code>--json</code> output.</li>
+<li><strong>Built for agents.</strong> <code>suzi install</code> adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and <code>suzi mcp</code> exposes <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> over stdio. <code>suzi run --json</code>, <code>suzi list --detailed --json</code>, <code>suzi schema --json</code>, <code>suzi env list --json</code>, and <code>suzi config show --json</code> share stable machine-readable output; commands without a <code>--json</code> flag remain human-oriented.</li>
 <li><strong>Fits CI and local development.</strong> One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.</li>
 <li><strong>A local UI when you want one.</strong> <code>suzi ui</code> serves a fast, light/dark, loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond <code>127.0.0.1</code>.</li>
 </ul>
@@ -215,7 +215,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Output and CI</td>
-<td>Human output, <code>--json</code>, <code>--verbose</code>, <code>--junit</code>, body limits, <code>--fail-fast</code>, stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td>
+<td>Human output, <code>--json</code>, <code>--verbose</code>, <code>--junit</code>, body limits, <code>--fail-fast</code>, opt-in parallel independent requests (<code>--jobs N</code>, ordered output, isolated cookies), stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td>
 </tr>
 <tr>
 <td>Fixtures and replay</td>
@@ -234,7 +234,7 @@ Authorization: Bearer {{token}}
 <ol>
 <li><strong>Parse first.</strong> All selected <code>.http</code> files are parsed before any request is sent. A parse error exits <code>2</code> with nothing on the wire.</li>
 <li><strong>Resolve deterministically.</strong> Plain variables prefer earlier captures, then file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.</li>
-<li><strong>Execute sequentially.</strong> Live requests use one shared <code>reqwest</code>/rustls client with cookies, redirects, retries, OAuth token handling, and optional persisted sessions. Captures from earlier requests become available to later ones.</li>
+<li><strong>Execute in order.</strong> Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. <code>--jobs N</code> runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order.</li>
 <li><strong>Evaluate and capture.</strong> Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.</li>
 <li><strong>Redact before rendering.</strong> Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.</li>
 <li><strong>Share one core.</strong> The CLI, <code>suzi mcp</code>, and <code>suzi ui</code> call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.</li>

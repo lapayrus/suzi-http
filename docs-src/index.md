@@ -30,7 +30,7 @@
 
 - **Requests live in git.** No workspace import/export, no account, no cloud sync. Your API workflows are plain `.http` files next to the code they test.
 - **Secrets do not enter your terminal history or agent context.** A request says `{{secret:api_token}}`, never the value. `suzi` resolves it locally and replaces it with `***` in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.
-- **Built for agents.** `suzi install` adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and `suzi mcp` exposes `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` over stdio. `suzi list --detailed --json`, `suzi env list --json`, and `suzi config show --json` (fully redacted) expose masked project metadata; `suzi schema --json` documents the supported file/config schema, and every command has a stable `--json` output.
+- **Built for agents.** `suzi install` adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and `suzi mcp` exposes `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` over stdio. `suzi run --json`, `suzi list --detailed --json`, `suzi schema --json`, `suzi env list --json`, and `suzi config show --json` share stable machine-readable output; commands without a `--json` flag remain human-oriented.
 - **Fits CI and local development.** One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.
 - **A local UI when you want one.** `suzi ui` serves a fast, light/dark, loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond `127.0.0.1`.
 
@@ -125,7 +125,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
-| Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
+| Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, opt-in parallel independent requests (`--jobs N`, ordered output, isolated cookies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, read-only `list_environments`, `list_secrets`, `list_sessions`), loopback-only `suzi ui` |
@@ -134,7 +134,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 1. **Parse first.** All selected `.http` files are parsed before any request is sent. A parse error exits `2` with nothing on the wire.
 2. **Resolve deterministically.** Plain variables prefer earlier captures, then file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.
-3. **Execute sequentially.** Live requests use one shared `reqwest`/rustls client with cookies, redirects, retries, OAuth token handling, and optional persisted sessions. Captures from earlier requests become available to later ones.
+3. **Execute in order.** Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. `--jobs N` runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order.
 4. **Evaluate and capture.** Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.
 5. **Redact before rendering.** Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.
 6. **Share one core.** The CLI, `suzi mcp`, and `suzi ui` call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.
