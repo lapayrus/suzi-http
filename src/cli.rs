@@ -124,6 +124,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Import an OpenAPI document, Postman collection, or HAR archive into .http
+    Import {
+        /// Input format (openapi, postman, or har)
+        #[arg(value_enum)]
+        format: crate::import::ImportFormat,
+        /// Input file path
+        input: String,
+        /// Write the generated .http file into DIR instead of printing to stdout
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
+    },
     /// List configured environments
     Env {
         #[command(subcommand)]
@@ -365,6 +376,9 @@ pub fn execute(cli: Cli) -> i32 {
             detailed,
         } => list_command(&path, &tag, &request, json, detailed, error_json),
         Command::Schema { json } => schema_command(json),
+        Command::Import { format, input, out } => {
+            import_command(format, &input, out.as_deref(), error_json)
+        }
         Command::Env { command } => match command {
             EnvCommand::List { json, location } => env_list_command(
                 json,
@@ -485,6 +499,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                 "run"
                     | "list"
                     | "schema"
+                    | "import"
                     | "env"
                     | "config"
                     | "secret"
@@ -511,6 +526,28 @@ fn scan_cli_args() -> (bool, ErrorContext) {
         i += 1;
     }
     (error_json, context)
+}
+
+fn import_command(
+    format: crate::import::ImportFormat,
+    input: &str,
+    out: Option<&std::path::Path>,
+    error_json: bool,
+) -> i32 {
+    match crate::import::import_file(format, std::path::Path::new(input), out) {
+        Ok(imported) => {
+            for warning in &imported.warnings {
+                eprintln!("warning: {warning}");
+            }
+            if let Some(path) = imported.written {
+                println!("{}", path.display());
+            } else {
+                print!("{}", imported.content);
+            }
+            0
+        }
+        Err(err) => report_error(error_json, err.with_command("import"), 2),
+    }
 }
 
 fn current_root(error_json: bool, command: &str) -> Result<std::path::PathBuf, i32> {
