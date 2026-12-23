@@ -4046,37 +4046,46 @@ X-Third: {{{{third}}}}
 #[test]
 fn parallel_jobs_run_independent_requests_in_order() {
     let dir = TestDir::new("parallel-order");
-    let server = ThreadedServer::start(|req| {
-        let delay = req
-            .target
-            .split_once("ms=")
-            .and_then(|(_, query)| query.split('&').next())
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        thread::sleep(Duration::from_millis(delay));
-        json_response(200, format!(r#"{{"target":"{}"}}"#, req.target))
+    let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+    let arrived_tx = Mutex::new(arrived_tx);
+    let arrived_rx = Mutex::new(arrived_rx);
+    let overlapped = Arc::new(AtomicBool::new(false));
+    let overlapped_handler = Arc::clone(&overlapped);
+    let server = ThreadedServer::start(move |req| {
+        if req.target.contains("tag=first") {
+            if arrived_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .is_ok()
+            {
+                overlapped_handler.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(100));
+            }
+        } else if req.target.contains("tag=second") {
+            let _ = arrived_tx.lock().unwrap().send(());
+        }
+        json_response(200, r#"{"ok":true}"#)
     });
     dir.write(
         "parallel.http",
         &format!(
             "\
 # @name first
-GET {}/delay?ms=400&tag=first
+GET {}/delay?tag=first
 
 ###
 # @name second
-GET {}/delay?ms=400&tag=second
+GET {}/delay?tag=second
 ",
             server.base(),
             server.base()
         ),
     );
-    let started = Instant::now();
     let out = suzi(
         dir.path(),
         &["run", "parallel.http", "--jobs", "2", "--json"],
     );
-    let elapsed = started.elapsed();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let doc = json(&out);
     assert_eq!(doc["results"][0]["name"], "first");
@@ -4086,10 +4095,79 @@ GET {}/delay?ms=400&tag=second
         serde_json::json!({"total": 2, "passed": 2, "failed": 0})
     );
     assert!(
-        elapsed < Duration::from_millis(720),
-        "requests did not run in parallel (elapsed {:?})",
-        elapsed
+        overlapped.load(Ordering::SeqCst),
+        "requests did not overlap in parallel"
     );
+}
+
+#[test]
+fn parallel_jobs_reject_duplicate_download_destinations() {
+    let dir = TestDir::new("parallel-download");
+    let server = TestServer::start();
+    dir.write(
+        "one.http",
+        &format!(
+            "# @name one\n# @download shared.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name two\n# @download shared.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("duplicate @download destination"), "{err}");
+    assert!(err.contains("shared.bin"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn parallel_jobs_continue_after_failure_without_fail_fast() {
+    let dir = TestDir::new("parallel-continue");
+    let server = ThreadedServer::start(|_req| json_response(200, r#"{"ok":true}"#));
+    dir.write(
+        "continue.http",
+        &format!(
+            "\
+# @name first
+GET {}/first
+
+###
+# @name second
+# @assert status == 500
+GET {}/second
+
+###
+# @name third
+GET {}/third
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "continue.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["name"], "first");
+    assert!(doc["results"][0]["error"].is_null());
+    assert_eq!(doc["results"][1]["name"], "second");
+    assert_eq!(doc["results"][1]["assertions"][0]["passed"], false);
+    assert_eq!(doc["results"][2]["name"], "third");
+    assert!(doc["results"][2]["error"].is_null());
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 3, "passed": 2, "failed": 1})
+    );
+    assert_eq!(server.requests().len(), 3);
 }
 
 #[test]

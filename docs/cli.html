@@ -188,7 +188,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--jobs &lt;N&gt;</code></td>
-<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), or when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives.</td>
+<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives, or when two selected requests use the same resolved <code>@download</code> destination.</td>
 </tr>
 <tr>
 <td><code>--verbose</code></td>

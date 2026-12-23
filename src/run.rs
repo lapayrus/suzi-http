@@ -1379,6 +1379,7 @@ pub fn run_file_groups_with_cancel(
                     .to_string(),
             ));
         }
+        let mut download_destinations: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
         for file in &parsed_files {
             for request in &file.requests {
                 if request.directives.oauth.is_some() {
@@ -1392,6 +1393,27 @@ pub fn run_file_groups_with_cancel(
                         "--jobs greater than 1 cannot run requests with `@capture` dependencies; run sequentially"
                             .to_string(),
                     ));
+                }
+                if let Some(raw_path) = request.directives.download.as_deref() {
+                    let destination = download_destination(
+                        &options.root,
+                        raw_path,
+                        options.confine_paths_to_root,
+                    )
+                    .map_err(|err| RunFailure::Config(format!("--jobs greater than 1: {err}")))?;
+                    if let Some((previous_file, previous_name)) = download_destinations.insert(
+                        destination.clone(),
+                        (file.path.clone(), request.name.clone()),
+                    ) {
+                        return Err(RunFailure::Config(format!(
+                            "--jobs greater than 1 cannot run requests with duplicate @download destination `{}` (`{}` in `{}` and `{}` in `{}`); run sequentially",
+                            normalize_display_path(&destination),
+                            previous_name,
+                            previous_file,
+                            request.name,
+                            file.path
+                        )));
+                    }
                 }
             }
         }
@@ -3986,9 +4008,9 @@ impl Drop for StagedDownload {
     }
 }
 
-fn prepare_download(root: &Path, raw_path: &str, confine: bool) -> Result<StagedDownload, String> {
+fn download_destination(root: &Path, raw_path: &str, confine: bool) -> Result<PathBuf, String> {
     let display = normalize_display_path(Path::new(raw_path));
-    let destination = if confine {
+    if confine {
         let confined = confine_path_to_root(root, Path::new(raw_path), "download destination")
             .map_err(|err| format!("failed to download `{display}`: {err}"))?;
         let canonical_root = fs::canonicalize(root).map_err(|err| {
@@ -4003,15 +4025,21 @@ fn prepare_download(root: &Path, raw_path: &str, confine: bool) -> Result<Staged
                 "failed to download `{display}`: download destination must be inside the server root"
             ));
         }
-        confined
+        Ok(confined)
     } else {
         let path = Path::new(raw_path);
-        if path.is_absolute() {
+        let destination = if path.is_absolute() {
             path.to_path_buf()
         } else {
             root.join(path)
-        }
-    };
+        };
+        Ok(lexical_normalize_path(&destination))
+    }
+}
+
+fn prepare_download(root: &Path, raw_path: &str, confine: bool) -> Result<StagedDownload, String> {
+    let display = normalize_display_path(Path::new(raw_path));
+    let destination = download_destination(root, raw_path, confine)?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
