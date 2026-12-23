@@ -11353,6 +11353,61 @@ fn streaming_early_event_redacts_secret_used_only_by_later_request() {
 }
 
 #[test]
+fn streaming_final_event_redacts_secret_when_sink_disabled_and_fail_fast_stops() {
+    let dir = TestDir::new("stream-final-later-secret");
+    let secret = "plainvalue-4321-xyz";
+    let server = StreamingServer::start(move |req, stream| {
+        if req.target == "/stream" {
+            write_stream_headers(stream, "application/x-ndjson");
+            stream
+                .write_all(format!("{{\"echo\":\"{secret}\"}}\n").as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+        } else {
+            let body = "{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    dir.write(
+        "final-later-secret.http",
+        &format!(
+            "# @name live\n# @stream\n# @assert status == 201\nGET {}/stream\n###\n# @name uses_secret\nGET {}/echo?t={{{{secret:later_token}}}}\n",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "run",
+            "final-later-secret.http",
+            "--json",
+            "--error-json",
+            "--fail-fast",
+        ],
+        &[("SUZI_SECRET_LATER_TOKEN", secret)],
+    );
+    let out_stdout = stdout(&out);
+    let out_stderr = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr: {out_stderr}");
+    assert!(!out_stdout.contains(secret), "{out_stdout}");
+    assert!(!out_stderr.contains(secret), "{out_stderr}");
+    assert!(!out_stderr.contains("STREAM"), "{out_stderr}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["stream"]["events"][0]["data"],
+        "{\"echo\":\"***\"}"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
 fn streaming_large_line_split_across_chunks_stays_whole() {
     let dir = TestDir::new("stream-large-line");
     let server = StreamingServer::start(|_req, stream| {

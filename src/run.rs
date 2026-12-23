@@ -1347,12 +1347,13 @@ pub fn run_file_groups_with_cancel(
     let stream_sink = (!suppress_incremental_stream)
         .then_some(options.stream_sink.as_ref())
         .flatten();
-    if stream_sink.is_some()
-        && (options.stream
-            || parsed_files
-                .iter()
-                .flat_map(|file| &file.requests)
-                .any(|request| request.directives.stream))
+    if (options.stream
+        || parsed_files
+            .iter()
+            .flat_map(|file| &file.requests)
+            .any(|request| request.directives.stream))
+        && !options.dry_run
+        && replay_dir.is_none()
     {
         // Preload secrets referenced anywhere in the selected requests so an early
         // stream event cannot print a value that a later request resolves.
