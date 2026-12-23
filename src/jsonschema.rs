@@ -1,7 +1,8 @@
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_ERRORS: usize = 8;
@@ -283,30 +284,39 @@ fn validate_at(
         );
     }
 
-    if let Some(number) = instance.as_f64() {
-        if let Some(bound) = map.get("minimum").and_then(Value::as_f64)
-            && number < bound
+    if let Value::Number(number) = instance {
+        if let Some(Value::Number(bound)) = map.get("minimum")
+            && compare_numbers(number, bound) == Ordering::Less
         {
             push(errors, limit, format!("{path}: expected >= {bound}"));
         }
-        if let Some(bound) = map.get("maximum").and_then(Value::as_f64)
-            && number > bound
+        if let Some(Value::Number(bound)) = map.get("maximum")
+            && compare_numbers(number, bound) == Ordering::Greater
         {
             push(errors, limit, format!("{path}: expected <= {bound}"));
         }
-        if let Some(bound) = map.get("exclusiveMinimum").and_then(Value::as_f64)
-            && number <= bound
+        if let Some(Value::Number(bound)) = map.get("exclusiveMinimum")
+            && compare_numbers(number, bound) != Ordering::Greater
         {
             push(errors, limit, format!("{path}: expected > {bound}"));
         }
-        if let Some(bound) = map.get("exclusiveMaximum").and_then(Value::as_f64)
-            && number >= bound
+        if let Some(Value::Number(bound)) = map.get("exclusiveMaximum")
+            && compare_numbers(number, bound) != Ordering::Less
         {
             push(errors, limit, format!("{path}: expected < {bound}"));
         }
-        if let Some(divisor) = map.get("multipleOf").and_then(Value::as_f64) {
-            let quotient = number / divisor;
-            if (quotient - quotient.round()).abs() > 1e-9 {
+        if let Some(Value::Number(divisor)) = map.get("multipleOf") {
+            let is_multiple = if let (Some(value), Some(divisor)) =
+                (integer_as_i128(number), integer_as_i128(divisor))
+            {
+                value.checked_rem(divisor) == Some(0)
+            } else {
+                let value = number.as_f64().unwrap_or(f64::NAN);
+                let divisor = divisor.as_f64().unwrap_or(f64::NAN);
+                let quotient = value / divisor;
+                divisor != 0.0 && (quotient - quotient.round()).abs() <= 1e-9
+            };
+            if !is_multiple {
                 push(
                     errors,
                     limit,
@@ -621,7 +631,7 @@ fn validate_at(
 
 fn json_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
+        (Value::Number(a), Value::Number(b)) => compare_numbers(a, b) == Ordering::Equal,
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| json_equal(a, b))
         }
@@ -634,21 +644,44 @@ fn json_equal(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool {
-    if left == right {
-        return true;
-    }
+fn compare_numbers(left: &Number, right: &Number) -> Ordering {
     match (integer_as_i128(left), integer_as_i128(right)) {
-        (Some(left), Some(right)) => left == right,
-        (Some(_), None) | (None, Some(_)) => false,
-        (None, None) => left
-            .as_f64()
-            .zip(right.as_f64())
-            .is_some_and(|(left, right)| left == right),
+        (Some(left), Some(right)) => left.cmp(&right),
+        (None, None) => {
+            let left = left.as_f64().unwrap_or(f64::NAN);
+            let right = right.as_f64().unwrap_or(f64::NAN);
+            if left < right {
+                Ordering::Less
+            } else if left > right {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        (Some(integer), None) => compare_integer_float(integer, right),
+        (None, Some(integer)) => compare_integer_float(integer, left).reverse(),
     }
 }
 
-fn integer_as_i128(number: &serde_json::Number) -> Option<i128> {
+fn compare_integer_float(integer: i128, float_number: &Number) -> Ordering {
+    let float = float_number.as_f64().unwrap_or(f64::NAN);
+    const LIMIT: f64 = 170141183460469231731687303715884105728.0; // 2^127
+    if float >= LIMIT {
+        return Ordering::Less;
+    }
+    if float < -LIMIT {
+        return Ordering::Greater;
+    }
+    let truncated = float.trunc() as i128;
+    match integer.cmp(&truncated) {
+        Ordering::Equal if float.fract() == 0.0 => Ordering::Equal,
+        Ordering::Equal if float > 0.0 => Ordering::Less,
+        Ordering::Equal => Ordering::Greater,
+        order => order,
+    }
+}
+
+fn integer_as_i128(number: &Number) -> Option<i128> {
     if number.is_i64() || number.is_u64() {
         return number
             .as_i64()
@@ -865,6 +898,45 @@ mod tests {
             .is_empty()
         );
         assert!(!validate(&unique, &json!([1, 1.0])).is_empty());
+    }
+
+    #[test]
+    fn numeric_bounds_and_multiple_of_keep_large_integers_exact() {
+        let minimum = json!({"minimum": 9_007_199_254_740_993_i64});
+        check_schema(&minimum).unwrap();
+        let errors = validate(&minimum, &json!(9_007_199_254_740_992_i64));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("expected >= 9007199254740993")),
+            "{errors:?}"
+        );
+        assert!(validate(&minimum, &json!(9_007_199_254_740_993_i64)).is_empty());
+        let maximum = json!({"maximum": 9_007_199_254_740_992_i64});
+        check_schema(&maximum).unwrap();
+        assert!(!validate(&maximum, &json!(9_007_199_254_740_993_i64)).is_empty());
+        let exclusive_minimum = json!({"exclusiveMinimum": 9_007_199_254_740_993_i64});
+        check_schema(&exclusive_minimum).unwrap();
+        assert!(!validate(&exclusive_minimum, &json!(9_007_199_254_740_993_i64)).is_empty());
+        assert!(validate(&exclusive_minimum, &json!(9_007_199_254_740_994_i64)).is_empty());
+        let exclusive_maximum = json!({"exclusiveMaximum": 9_007_199_254_740_993_i64});
+        check_schema(&exclusive_maximum).unwrap();
+        assert!(!validate(&exclusive_maximum, &json!(9_007_199_254_740_993_i64)).is_empty());
+        assert!(validate(&exclusive_maximum, &json!(9_007_199_254_740_992_i64)).is_empty());
+        let even = json!({"multipleOf": 2});
+        check_schema(&even).unwrap();
+        assert!(!validate(&even, &json!(9_007_199_254_740_993_i64)).is_empty());
+        assert!(validate(&even, &json!(9_007_199_254_740_992_i64)).is_empty());
+        assert!(validate(&even, &json!(-9_007_199_254_740_992_i64)).is_empty());
+        assert!(!validate(&even, &json!(-9_007_199_254_740_993_i64)).is_empty());
+        let half = json!({"multipleOf": 0.5});
+        check_schema(&half).unwrap();
+        assert!(validate(&half, &json!(1.5)).is_empty());
+        assert!(!validate(&half, &json!(1.2)).is_empty());
+        let fractional_minimum = json!({"minimum": 1.5});
+        check_schema(&fractional_minimum).unwrap();
+        assert!(!validate(&fractional_minimum, &json!(1)).is_empty());
+        assert!(validate(&fractional_minimum, &json!(2)).is_empty());
     }
 
     #[test]
