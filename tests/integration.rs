@@ -18819,7 +18819,8 @@ paths:
         &["import", "openapi", "spec.yaml", "--out", "out"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(stdout(&out).contains("out/spec.http"));
+    let written = Path::new("out").join("spec.http");
+    assert!(stdout(&out).contains(&written.display().to_string()));
     let generated = fs::read_to_string(dir.path.join("out/spec.http")).unwrap();
     assert_eq!(generated, imported);
 
