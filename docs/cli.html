@@ -57,7 +57,7 @@
 <main id="main">
 <h1 id="cli">CLI</h1>
 <p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
-<pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout &lt;secs&gt;] [--verbose]
+<pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
          [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
          [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
@@ -185,6 +185,10 @@ suzi run api.http --tag smoke --request get-users
 <tr>
 <td><code>--fail-fast</code></td>
 <td>Stop after the first failed request.</td>
+</tr>
+<tr>
+<td><code>--jobs &lt;N&gt;</code></td>
+<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved <code>@download</code> destinations, or when a <code>@download</code> destination overlaps a selected <code>@body-file</code>/<code>@form-file</code> input. When <code>--fail-fast</code> makes the run sequential, these parallel-only checks are skipped.</td>
 </tr>
 <tr>
 <td><code>--verbose</code></td>

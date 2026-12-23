@@ -4050,6 +4050,452 @@ X-Third: {{{{third}}}}
 }
 
 #[test]
+fn parallel_jobs_run_independent_requests_in_order() {
+    let dir = TestDir::new("parallel-order");
+    let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+    let arrived_tx = Mutex::new(arrived_tx);
+    let arrived_rx = Mutex::new(arrived_rx);
+    let overlapped = Arc::new(AtomicBool::new(false));
+    let overlapped_handler = Arc::clone(&overlapped);
+    let server = ThreadedServer::start(move |req| {
+        if req.target.contains("tag=first") {
+            if arrived_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .is_ok()
+            {
+                overlapped_handler.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(100));
+            }
+        } else if req.target.contains("tag=second") {
+            let _ = arrived_tx.lock().unwrap().send(());
+        }
+        json_response(200, r#"{"ok":true}"#)
+    });
+    dir.write(
+        "parallel.http",
+        &format!(
+            "\
+# @name first
+GET {}/delay?tag=first
+
+###
+# @name second
+GET {}/delay?tag=second
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "parallel.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["name"], "first");
+    assert_eq!(doc["results"][1]["name"], "second");
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert!(
+        overlapped.load(Ordering::SeqCst),
+        "requests did not overlap in parallel"
+    );
+}
+
+#[test]
+fn parallel_jobs_reject_duplicate_download_destinations() {
+    let dir = TestDir::new("parallel-download");
+    let server = TestServer::start();
+    dir.write(
+        "one.http",
+        &format!(
+            "# @name one\n# @download shared.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name two\n# @download shared.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("duplicate @download destination"), "{err}");
+    assert!(err.contains("shared.bin"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn parallel_jobs_reject_overlapping_download_destinations() {
+    let dir = TestDir::new("parallel-download-overlap");
+    let server = TestServer::start();
+    dir.write(
+        "one.http",
+        &format!(
+            "# @name directory\n# @download out\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name nested\n# @download out/file.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("overlapping @download destinations"), "{err}");
+    assert!(err.contains("out/file.bin"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_jobs_reject_symlink_aliased_download_destinations() {
+    let dir = TestDir::new("parallel-download-symlink");
+    let server = TestServer::start();
+    fs::create_dir_all(dir.path().join("real")).unwrap();
+    symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+    dir.write(
+        "one.http",
+        &format!(
+            "# @name real\n# @download real/out.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "two.http",
+        &format!(
+            "# @name alias\n# @download link/out.bin\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("duplicate @download destination"), "{err}");
+    assert!(err.contains("out.bin"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_jobs_reject_download_overlapping_lexical_body_file_with_symlink_dir() {
+    let dir = TestDir::new("parallel-download-read-symlink-dotdot");
+    let server = TestServer::start();
+    fs::create_dir_all(dir.path().join("api/sub/deep")).unwrap();
+    fs::write(dir.path().join("api/sub/x"), b"old").unwrap();
+    symlink("sub/deep", dir.path().join("api/link")).unwrap();
+    dir.write(
+        "write.http",
+        &format!(
+            "# @name writer\n# @download api/sub/x\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "api/send.http",
+        &format!(
+            "# @name sender\n# @body-file link/../x\nPOST {}/echo\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("cannot run @download destination"), "{err}");
+    assert!(err.contains("link/../x"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn parallel_jobs_reject_download_destination_overlapping_file_inputs() {
+    for (label, directive) in [
+        ("body", "# @body-file shared.bin"),
+        ("form", "# @form-file upload=shared.bin"),
+    ] {
+        let dir = TestDir::new(&format!("parallel-download-read-{label}"));
+        let server = TestServer::start();
+        dir.write(
+            "write.http",
+            &format!(
+                "# @name writer\n# @download shared.bin\nGET {}/status/200\n",
+                server.base()
+            ),
+        );
+        dir.write(
+            "send.http",
+            &format!("# @name sender\n{directive}\nPOST {}/echo\n", server.base()),
+        );
+        let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{label}: {}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("cannot run @download destination"),
+            "{label}: {err}"
+        );
+        assert!(err.contains("shared.bin"), "{label}: {err}");
+        assert_eq!(server.request_count(), 0, "{label}");
+    }
+}
+
+#[test]
+fn parallel_jobs_fail_fast_skips_parallel_only_rejections() {
+    let dir = TestDir::new("parallel-fail-fast-skip");
+    let server = TestServer::start();
+    dir.write(
+        "duplicate.http",
+        &format!(
+            "\
+# @name first
+# @download shared.bin
+GET {}/status/200
+
+###
+# @name second
+# @download shared.bin
+GET {}/status/200
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "duplicate.http",
+            "--jobs",
+            "2",
+            "--fail-fast",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert_eq!(server.request_count(), 2);
+    assert!(dir.path().join("shared.bin").is_file());
+}
+
+#[test]
+fn parallel_jobs_continue_after_failure_without_fail_fast() {
+    let dir = TestDir::new("parallel-continue");
+    let server = ThreadedServer::start(|_req| json_response(200, r#"{"ok":true}"#));
+    dir.write(
+        "continue.http",
+        &format!(
+            "\
+# @name first
+GET {}/first
+
+###
+# @name second
+# @assert status == 500
+GET {}/second
+
+###
+# @name third
+GET {}/third
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "continue.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["name"], "first");
+    assert!(doc["results"][0]["error"].is_null());
+    assert_eq!(doc["results"][1]["name"], "second");
+    assert_eq!(doc["results"][1]["assertions"][0]["passed"], false);
+    assert_eq!(doc["results"][2]["name"], "third");
+    assert!(doc["results"][2]["error"].is_null());
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 3, "passed": 2, "failed": 1})
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn parallel_jobs_fail_fast_keeps_ordered_prefix() {
+    let dir = TestDir::new("parallel-fail-fast");
+    let server = ThreadedServer::start(|req| {
+        if let Some(query) = req.target.split_once('?').map(|(_, query)| query) {
+            let delay = query
+                .split('&')
+                .find_map(|part| part.strip_prefix("ms="))
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            thread::sleep(Duration::from_millis(delay));
+        }
+        json_response(200, r#"{"ok":true}"#)
+    });
+    dir.write(
+        "ff.http",
+        &format!(
+            "\
+# @name first
+GET {}/delay?ms=150
+
+###
+# @name second
+# @assert status == 500
+GET {}/status/200
+
+###
+# @name third
+GET {}/third
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "ff.http", "--jobs", "2", "--fail-fast", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    assert_eq!(doc["results"][0]["name"], "first");
+    assert_eq!(doc["results"][1]["name"], "second");
+    assert_eq!(doc["results"][1]["assertions"][0]["passed"], false);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| !request.target.starts_with("/third"))
+    );
+}
+
+#[test]
+fn parallel_jobs_isolate_cookies_per_request() {
+    let dir = TestDir::new("parallel-cookies");
+    let server = TestServer::start();
+    dir.write(
+        "cookies.http",
+        &format!(
+            "\
+# @name login
+POST {}/session-login
+Content-Type: application/json
+
+{{}}
+###
+# @name me
+# @assert status == 401
+GET {}/session-me
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "cookies.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(doc["results"][1]["status"], 401);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert!(!stdout(&out).contains("cookie-secret-5a7c"));
+}
+
+#[test]
+fn parallel_jobs_reject_captures_oauth_and_sessions() {
+    let dir = TestDir::new("parallel-reject");
+    let server = TestServer::start();
+    dir.write(
+        "capture.http",
+        &format!(
+            "\
+# @name first
+# @capture ctype = header content-type
+GET {}/status/200
+
+###
+# @name second
+GET {}/status/200
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "capture.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("--jobs"), "stderr: {err}");
+    assert!(err.contains("@capture"), "stderr: {err}");
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "oauth.http",
+        &format!(
+            "\
+# @name oauth
+# @oauth client_credentials {}/oauth/token client_id=c client_secret=s
+GET {}/oauth/protected
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oauth.http", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("@oauth"), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "plain.http",
+        &format!("# @name plain\nGET {}/status/200\n", server.base()),
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--jobs",
+            "2",
+            "--session",
+            "ci",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("session"), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
 fn cookie_session_chain_redaction_and_run_scoped_jar() {
     let dir = TestDir::new("cookies");
     let server = TestServer::start();

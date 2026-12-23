@@ -3,7 +3,7 @@
 `suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
@@ -97,6 +97,7 @@ suzi run api.http --tag smoke --request get-users
 | `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
 | `--fail-fast` | Stop after the first failed request. |
+| `--jobs <N>` | Maximum concurrent independent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth` or has `@capture` directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |
 | `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. |
 | `--timeout <secs>` | Request timeout in seconds. Default `30`; overrides `[defaults] timeout_secs`. A request's `# @timeout` overrides both. |
 | `--body-limit <BYTES\|full>` | Cap response bodies for JSON `response.body` and human `--verbose`. Default `4096` bytes, or `[defaults] body_limit`. Non-negative integer limits bytes; `full` disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. `truncated` is `true` iff bytes were removed (`false` for `full`). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit `2` before any request. |

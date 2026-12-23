@@ -159,6 +159,9 @@ struct RunRequestsArgs {
     /// Stop after the first failed request (default false)
     #[serde(default)]
     fail_fast: Option<bool>,
+    /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
+    #[serde(default)]
+    jobs: Option<u64>,
     /// Dotenv-style env file providing plain variables and secrets
     #[serde(default)]
     env_file: Option<String>,
@@ -434,7 +437,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -668,9 +671,13 @@ fn run_requests_impl_with_cancel(
     if let Err(message) = run::validate_oauth_login_timeout(oauth_login_timeout) {
         return Err(SuziError::usage(message).with_argument("oauth_login_timeout"));
     }
+    if args.jobs == Some(0) {
+        return Err(SuziError::usage("jobs must be greater than 0").with_argument("jobs"));
+    }
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
     options.fail_fast = args.fail_fast.unwrap_or(false);
+    options.jobs = args.jobs.unwrap_or(1);
     options.tags = args.tags.clone().unwrap_or_default();
     options.request_names = args.request.clone().unwrap_or_default();
     options.with_deps = args.with_deps.unwrap_or(false);
@@ -880,6 +887,16 @@ mod tests {
             ..Default::default()
         };
         assert!(run_requests_impl(&bad, dir.clone()).is_err());
+        let zero = RunRequestsArgs {
+            pattern: Some(format!("{}/**/*.http", dir.display())),
+            jobs: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            run_requests_impl(&zero, dir.clone())
+                .unwrap_err()
+                .contains("jobs must be greater than 0")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
