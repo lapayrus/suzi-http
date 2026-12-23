@@ -685,9 +685,7 @@ fn strip_userinfo(url: &str, warnings: &mut Vec<String>, label: &str) -> String 
 fn strip_schemeless_userinfo(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
     let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
     let authority = &url[..authority_end];
-    if let Some(at) = authority.rfind('@')
-        && authority[..at].contains(':')
-    {
+    if let Some(at) = authority.rfind('@') {
         push_warning(
             warnings,
             format!("stripped credentials from URL userinfo for {label}"),
@@ -1864,36 +1862,111 @@ fn collect_value_template_vars(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_sensitive_json_template_vars(value: &Value, out: &mut BTreeSet<String>) {
+fn raw_postman_variables(root: &Map<String, Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(variables) = root.get("variable").and_then(Value::as_array) {
+        for variable in variables {
+            let Some(obj) = variable.as_object() else {
+                continue;
+            };
+            let Some(key) = obj
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+            else {
+                continue;
+            };
+            let value = match obj.get("value") {
+                Some(Value::String(text)) => text.clone(),
+                Some(value) if value.is_null() => String::new(),
+                Some(value @ (Value::Number(_) | Value::Bool(_))) => scalar_string(value),
+                _ => continue,
+            };
+            out.insert(key.to_string(), value);
+        }
+    }
+    out
+}
+
+fn resolve_scan_text(text: &str, raw: &BTreeMap<String, String>) -> String {
+    let mut current = text.trim().to_string();
+    for _ in 0..8 {
+        let mut out = String::new();
+        let mut rest = current.as_str();
+        let mut changed = false;
+        while let Some(start) = rest.find("{{") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find("}}") {
+                let inner = after[..end].trim();
+                let name = inner
+                    .split_once("??")
+                    .map_or(inner, |(name, _)| name)
+                    .trim();
+                if let Some(value) = raw.get(name) {
+                    out.push_str(value);
+                    changed = true;
+                } else {
+                    out.push_str("{{");
+                    out.push_str(inner);
+                    out.push_str("}}");
+                }
+                rest = &after[end + 2..];
+            } else {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        if !changed || out == current {
+            return out;
+        }
+        current = out;
+    }
+    current
+}
+
+fn collect_sensitive_json_template_vars(
+    value: &Value,
+    raw: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if is_sensitive_key(key) {
+                if is_sensitive_key(&resolve_scan_text(key, raw)) {
                     collect_value_template_vars(child, out);
                 } else {
-                    collect_sensitive_json_template_vars(child, out);
+                    collect_sensitive_json_template_vars(child, raw, out);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_sensitive_json_template_vars(item, out);
+                collect_sensitive_json_template_vars(item, raw, out);
             }
         }
         _ => {}
     }
 }
 
-fn scan_sensitive_pairs(text: &str, out: &mut BTreeSet<String>) {
+fn scan_sensitive_pairs(text: &str, raw: &BTreeMap<String, String>, out: &mut BTreeSet<String>) {
     for pair in text.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if is_sensitive_key(&percent_decode(key)) {
+        let key = resolve_scan_text(key, raw);
+        if is_sensitive_key(&percent_decode(&key)) {
             scan_text_template_vars(value, out);
         }
     }
 }
 
-fn scan_sensitive_url_template_vars(url: &str, out: &mut BTreeSet<String>) {
+fn scan_sensitive_url_template_vars(
+    url: &str,
+    raw: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
     let (before_fragment, fragment) = match url.split_once('#') {
         Some((before, fragment)) => (before, Some(fragment)),
         None => (url, None),
@@ -1910,14 +1983,18 @@ fn scan_sensitive_url_template_vars(url: &str, out: &mut BTreeSet<String>) {
         scan_text_template_vars(userinfo, out);
     }
     if !query.is_empty() {
-        scan_sensitive_pairs(query, out);
+        scan_sensitive_pairs(query, raw, out);
     }
     if let Some(fragment) = fragment {
-        scan_sensitive_pairs(fragment, out);
+        scan_sensitive_pairs(fragment, raw, out);
     }
 }
 
-fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<String>) {
+fn collect_postman_request_sensitive_vars(
+    items: &[Value],
+    raw: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
@@ -1926,7 +2003,7 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
             if let Some(auth) = obj.get("auth").filter(|auth| !auth.is_null()) {
                 collect_value_template_vars(auth, out);
             }
-            collect_postman_request_sensitive_vars(folder_items, out);
+            collect_postman_request_sensitive_vars(folder_items, raw, out);
             continue;
         }
         let Some(request) = obj.get("request").and_then(Value::as_object) else {
@@ -1934,6 +2011,9 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
         };
         if let Some(auth) = request.get("auth").filter(|auth| !auth.is_null()) {
             collect_value_template_vars(auth, out);
+        }
+        if let Some(cookie) = request.get("cookie") {
+            collect_value_template_vars(cookie, out);
         }
         let headers = request.get("header").or_else(|| request.get("headers"));
         if let Some(items) = headers.and_then(Value::as_array) {
@@ -1946,7 +2026,7 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                if is_sensitive_key(key)
+                if is_sensitive_key(&resolve_scan_text(key, raw))
                     && let Some(value) = header.get("value")
                 {
                     collect_value_template_vars(value, out);
@@ -1955,17 +2035,17 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
         } else if let Some(text) = headers.and_then(Value::as_str) {
             for line in text.lines() {
                 if let Some((key, value)) = line.split_once(':')
-                    && is_sensitive_key(key.trim())
+                    && is_sensitive_key(&resolve_scan_text(key.trim(), raw))
                 {
                     scan_text_template_vars(value, out);
                 }
             }
         }
         match request.get("url") {
-            Some(Value::String(url)) => scan_sensitive_url_template_vars(url, out),
+            Some(Value::String(url)) => scan_sensitive_url_template_vars(url, raw, out),
             Some(Value::Object(url)) => {
-                if let Some(raw) = url.get("raw").and_then(Value::as_str) {
-                    scan_sensitive_url_template_vars(raw, out);
+                if let Some(url_raw) = url.get("raw").and_then(Value::as_str) {
+                    scan_sensitive_url_template_vars(url_raw, raw, out);
                 }
                 if let Some(host) = url.get("host") {
                     let host = match host {
@@ -1977,7 +2057,7 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                             .join("."),
                         _ => String::new(),
                     };
-                    scan_sensitive_url_template_vars(&host, out);
+                    scan_sensitive_url_template_vars(&host, raw, out);
                 }
                 if let Some(query) = url.get("query").and_then(Value::as_array) {
                     for entry in query.iter().filter_map(Value::as_object) {
@@ -1986,7 +2066,7 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .trim();
-                        if is_sensitive_key(key)
+                        if is_sensitive_key(&resolve_scan_text(key, raw))
                             && let Some(value) = entry.get("value")
                         {
                             collect_value_template_vars(value, out);
@@ -1994,12 +2074,12 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                     }
                 }
                 if let Some(hash) = url.get("hash").and_then(Value::as_str) {
-                    scan_sensitive_pairs(hash.trim_start_matches('#'), out);
+                    scan_sensitive_pairs(hash.trim_start_matches('#'), raw, out);
                 }
                 if let Some(variables) = url.get("variable").and_then(Value::as_array) {
                     for entry in variables.iter().filter_map(Value::as_object) {
                         if let Some(value) = entry.get("value").and_then(Value::as_str) {
-                            scan_sensitive_url_template_vars(value, out);
+                            scan_sensitive_url_template_vars(value, raw, out);
                         }
                     }
                 }
@@ -2010,11 +2090,11 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
             let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
             match mode {
                 "raw" => {
-                    if let Some(raw) = body.get("raw").and_then(Value::as_str) {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                            collect_sensitive_json_template_vars(&parsed, out);
+                    if let Some(body_raw) = body.get("raw").and_then(Value::as_str) {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(body_raw) {
+                            collect_sensitive_json_template_vars(&parsed, raw, out);
                         } else {
-                            scan_sensitive_pairs(raw, out);
+                            scan_sensitive_pairs(body_raw, raw, out);
                         }
                     }
                 }
@@ -2026,7 +2106,7 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .trim();
-                            if is_sensitive_key(key)
+                            if is_sensitive_key(&resolve_scan_text(key, raw))
                                 && let Some(value) = field.get("value")
                             {
                                 collect_value_template_vars(value, out);
@@ -2039,16 +2119,26 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                         match graphql.get("variables") {
                             Some(Value::String(text)) => {
                                 if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                                    collect_sensitive_json_template_vars(&parsed, out);
+                                    collect_sensitive_json_template_vars(&parsed, raw, out);
                                 } else {
                                     scan_text_template_vars(text, out);
                                 }
                             }
                             Some(value @ Value::Object(_)) => {
-                                collect_sensitive_json_template_vars(value, out);
+                                collect_sensitive_json_template_vars(value, raw, out);
                             }
                             _ => {}
                         }
+                    }
+                }
+                "formdata" => {
+                    if let Some(fields) = body.get("formdata") {
+                        collect_value_template_vars(fields, out);
+                    }
+                }
+                "file" => {
+                    if let Some(file) = body.get("file") {
+                        collect_value_template_vars(file, out);
                     }
                 }
                 _ => {}
@@ -2066,6 +2156,7 @@ fn postman_sensitive_variables(
     if let Some(auth) = collection_auth {
         collect_value_template_vars(auth, &mut out);
     }
+    let raw = raw_postman_variables(root);
     if let Some(variables) = root.get("variable").and_then(Value::as_array) {
         for variable in variables {
             let Some(obj) = variable.as_object() else {
@@ -2078,11 +2169,11 @@ fn postman_sensitive_variables(
                     collect_value_template_vars(value, &mut out);
                 }
             } else if let Some(text) = value.and_then(Value::as_str) {
-                scan_sensitive_url_template_vars(text, &mut out);
+                scan_sensitive_url_template_vars(text, &raw, &mut out);
             }
         }
     }
-    collect_postman_request_sensitive_vars(items, &mut out);
+    collect_postman_request_sensitive_vars(items, &raw, &mut out);
     out
 }
 
@@ -2105,9 +2196,7 @@ fn sanitize_postman_variable_value(raw: &str, key: &str, warnings: &mut Vec<Stri
     let scheme_url = clean.contains("://");
     let schemeless_userinfo = {
         let authority_end = clean.find(['/', '?', '#']).unwrap_or(clean.len());
-        clean[..authority_end]
-            .rfind('@')
-            .is_some_and(|at| clean[..at].contains(':'))
+        clean[..authority_end].contains('@')
     };
     if scheme_url {
         clean = strip_userinfo(&clean, warnings, &label);
@@ -2790,47 +2879,6 @@ fn postman_headers(
     headers
 }
 
-fn postman_declared_content_type(
-    request: &Map<String, Value>,
-    vars: &PostmanVars,
-) -> Option<String> {
-    let raw = request.get("header").or_else(|| request.get("headers"))?;
-    let value = match raw {
-        Value::Array(items) => items.iter().filter_map(Value::as_object).find_map(|obj| {
-            if obj
-                .get("disabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            let key = obj.get("key").and_then(Value::as_str).unwrap_or("").trim();
-            if !key.eq_ignore_ascii_case("content-type") {
-                return None;
-            }
-            obj.get("value").and_then(Value::as_str).map(str::to_string)
-        }),
-        Value::String(text) => text.lines().find_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with("//") {
-                return None;
-            }
-            let (key, value) = line.split_once(':')?;
-            key.trim()
-                .eq_ignore_ascii_case("content-type")
-                .then(|| value.trim().to_string())
-        }),
-        _ => None,
-    }?;
-    let mut ignored = Vec::new();
-    Some(substitute_postman(
-        &value,
-        &vars.map,
-        &mut ignored,
-        "Postman body Content-Type",
-    ))
-}
-
 fn postman_body(
     request: &Map<String, Value>,
     vars: &PostmanVars,
@@ -2863,8 +2911,6 @@ fn postman_body(
                 .unwrap_or("");
             let is_json = language.eq_ignore_ascii_case("json")
                 || serde_json::from_str::<Value>(&substituted).is_ok();
-            let is_form = postman_declared_content_type(request, vars)
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("x-www-form-urlencoded"));
             if is_json {
                 match serde_json::from_str::<Value>(&substituted) {
                     Ok(mut parsed) => {
@@ -2885,14 +2931,12 @@ fn postman_body(
                         (directives, None, None)
                     }
                 }
-            } else if is_form {
+            } else {
                 (
                     directives,
                     Some(redact_form_body(&substituted, warnings, label)),
                     None,
                 )
-            } else {
-                (directives, Some(substituted), None)
             }
         }
         "urlencoded" => {
@@ -3035,6 +3079,45 @@ fn is_graphql_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn absolutize_postman_leading_var(
+    url: &str,
+    vars: &PostmanVars,
+    warnings: &mut Vec<String>,
+    label: &str,
+) -> String {
+    if url.contains("://") || !url.starts_with("{{") {
+        return url.to_string();
+    }
+    let Some(end) = url[2..].find("}}").map(|offset| offset + 2) else {
+        return url.to_string();
+    };
+    let inner = &url[2..end];
+    let name = inner
+        .split_once("??")
+        .map_or(inner, |(name, _)| name)
+        .trim();
+    let Some((_, value)) = vars.file_vars.iter().find(|(ident, _)| ident == name) else {
+        return url.to_string();
+    };
+    let value = value.trim();
+    if value.is_empty() || value.contains("://") || value.starts_with("{{") {
+        return url.to_string();
+    }
+    if value.starts_with('/') {
+        push_warning(
+            warnings,
+            format!("relative URL for {label}; prefixing http://localhost"),
+        );
+        format!("http://localhost{url}")
+    } else {
+        push_warning(
+            warnings,
+            format!("relative URL for {label}; prefixing http://"),
+        );
+        format!("http://{url}")
+    }
+}
+
 fn postman_items(
     items: &[Value],
     collection_auth: Option<&Value>,
@@ -3098,6 +3181,7 @@ fn postman_items(
         let mut url = substitute_postman(&raw_url, &vars.map, warnings, &label);
         let url_vars = postman_url_variables(&request, warnings, &label);
         url = expand_colon_params(&url, &url_vars, &vars.map, warnings, &label);
+        url = absolutize_postman_leading_var(&url, vars, warnings, &label);
         url = ensure_absolute_url(&url, warnings, &label);
         url = sanitize_url(&url, warnings, &label);
         let mut headers = postman_headers(&request, vars, warnings, &label);
@@ -4101,6 +4185,156 @@ paths:
         assert!(content.contains("GET https://api.example.com/x"));
         assert!(warnings.iter().any(|w| w.contains("userinfo")));
         assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn schemeless_userinfo_without_colon_and_form_without_header_are_redacted() {
+        let har = r##"{
+            "log": {"entries": [{
+                "request": {
+                    "method": "GET",
+                    "url": "alice-token@api.example.com/p",
+                    "headers": []
+                },
+                "response": {"status": 200}
+            }]}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Har,
+            har,
+            Path::new("archive.har"),
+            "archive.har",
+        )
+        .unwrap();
+        assert!(!content.contains("alice-token"));
+        assert!(content.contains("GET api.example.com/p"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+
+        let postman = r##"{
+            "variable": [{"key": "base", "value": "alice-token@api.example.com"}],
+            "item": [{"name": "p", "request": {
+                "method": "GET", "url": "https://{{base}}/p"
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            postman,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("alice-token"));
+        assert!(content.contains("@base = api.example.com"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+
+        let openapi = r##"{
+            "openapi": "3.0.3",
+            "servers": [{"url": "alice-token@api.example.com/v1"}],
+            "paths": {"/x": {"get": {"operationId": "x", "responses": {"200": {}}}}}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Openapi,
+            openapi,
+            Path::new("spec.json"),
+            "spec.json",
+        )
+        .unwrap();
+        assert!(!content.contains("alice-token"));
+        assert!(content.contains("@base = http://localhost/api.example.com/v1"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+
+        let raw_form = r##"{
+            "item": [{"name": "form", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/form",
+                "body": {
+                    "mode": "raw",
+                    "raw": "user=rex&password=hardcoded-form-raw-secret",
+                    "options": {"raw": {"language": "text"}}
+                }
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            raw_form,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-form-raw-secret"));
+        assert!(content.contains("user=rex&password={{secret:PASSWORD}}"));
+        assert!(warnings.iter().any(|w| w.contains("sensitive form fields")));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_variable_keys_formdata_cookies_and_schemeless_baseurl() {
+        let text = r##"{
+            "variable": [
+                {"key": "qk", "value": "api_key"},
+                {"key": "tok", "value": "hardcoded-token-value"},
+                {"key": "bk", "value": "password"},
+                {"key": "tok2", "value": "hardcoded-body-token"},
+                {"key": "fileVal", "value": "hardcoded-formdata-secret"},
+                {"key": "sid", "value": "hardcoded-sid-value"},
+                {"key": "baseUrl", "value": "localhost:9999"}
+            ],
+            "item": [
+                {"name": "q", "request": {
+                    "method": "GET",
+                    "url": "https://api.example.com/x?{{qk}}={{tok}}"
+                }},
+                {"name": "b", "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/b",
+                    "body": {
+                        "mode": "raw",
+                        "raw": "{\"{{bk}}\":\"{{tok2}}\"}",
+                        "options": {"raw": {"language": "json"}}
+                    }
+                }},
+                {"name": "f", "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/f",
+                    "body": {
+                        "mode": "formdata",
+                        "formdata": [{"key": "password", "value": "{{fileVal}}"}]
+                    },
+                    "cookie": [{"key": "sid", "value": "{{sid}}"}]
+                }},
+                {"name": "base", "request": {
+                    "method": "GET",
+                    "url": "{{baseUrl}}/x"
+                }}
+            ]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        for secret in [
+            "hardcoded-token-value",
+            "hardcoded-body-token",
+            "hardcoded-formdata-secret",
+            "hardcoded-sid-value",
+        ] {
+            assert!(!content.contains(secret), "leaked {secret}");
+        }
+        assert!(!content.contains("@tok ="));
+        assert!(!content.contains("@tok2 ="));
+        assert!(!content.contains("@fileVal ="));
+        assert!(!content.contains("@sid ="));
+        assert!(content.contains("{{secret:TOK}}"));
+        assert!(content.contains("{{secret:TOK2}}"));
+        assert!(content.contains("@baseUrl = localhost:9999"));
+        assert!(content.contains("GET http://{{baseUrl}}/x"));
+        assert!(warnings.iter().any(|w| w.contains("prefixing http://")));
+        assert!(warnings.iter().any(|w| w.contains("formdata")));
+        assert!(warnings.iter().any(|w| w.contains("cookies")));
+        assert_eq!(parse_imported(&content).requests.len(), 4);
     }
 
     #[test]
