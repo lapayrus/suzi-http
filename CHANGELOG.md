@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-24
+
 ### Added
 
 - `suzi import <openapi|postman|har> <FILE> [--out <DIR>]` bootstraps `.http` files from OpenAPI JSON/YAML, Postman v2.1 collections, and HAR archives with `@name`, tags, headers, example bodies, status assertions, and file variables; replaces hardcoded secrets with deterministic `{{secret:NAME}}` placeholders, warns on unsupported constructs, validates generated output before writing, refuses overwrites, and supports `--error-json` (`context.command = "import"`).
@@ -18,6 +20,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `suzi schema --json` emits a deterministic schema of `.http` directives and `suzi.toml` settings with a stable snapshot fixture.
 - Secret-safe basic auth (`# @auth basic user=<template> password=<template>`) and nested template transforms (`{{base64:...}}`, `{{urlencode:...}}`, `{{json:...}}`): explicit `Authorization` headers win case-insensitively, resolved auth inputs/tokens and transform outputs derived from secrets or captures are redacted across human/JSON/JUnit/dry-run/error output, `@auth` fixtures are sanitized on record, dry-run/replay skip `@auth` like `@oauth`, schema/docs/skill updated, and tests cover construction, precedence, missing secrets, transforms, redaction, and record/replay safety.
 - Comprehensive documentation site under `docs/` (GitHub Pages) covering installation, `.http` files, CLI, configuration, coding-agent integration, local UI, versions, contributing, and the full reference, built from Markdown sources in `docs-src/`.
+- Opt-in parallel execution for independent requests: `suzi run --jobs <N>` and MCP `run_requests` `jobs` run statically independent requests in bounded parallel waves with isolated cookie jars and deterministic file/request output order; preflight rejects sessions, `@oauth`, `@capture`, and conflicting `@download`/`@body-file`/`@form-file` inputs, and `--fail-fast` forces sequential execution.
+- Opt-in streaming responses: `--stream` auto-detects live SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) responses while `# @stream` requires streaming; incremental events are redacted and timestamped, aggregates appear in `response.stream` JSON, MCP exposes `stream=true`, completed events survive timeout/disconnect, and runs with any selected `@capture` suppress incremental output so captured values cannot leak before final rendering.
 
 ### Changed
 
@@ -53,6 +57,7 @@ Initial public release.
 - Embedded agent skill (`suzi skill`), stdio MCP server (`suzi mcp`), and loopback-only browser UI (`suzi ui`).
 - Cross-platform CI (Linux, macOS, Windows) and tag-driven release workflow producing prebuilt archives and `SHA256SUMS`.
 
-[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.1.0...master
+[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.2.0...master
+[2.2.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.2.0
 [2.1.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.1.0
 [2.0.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.0.0

@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="version-pill" href="versions.html">v2.2.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -68,7 +68,7 @@
 </ul>
 <p>Each archive is named <code>suzi-&lt;version&gt;-&lt;target&gt;.tar.gz</code> (<code>.zip</code> for Windows) and contains the <code>suzi</code> binary, <code>README.md</code>, and <code>LICENSE</code>. The release also carries <code>SHA256SUMS</code>. Verify the archive before installing.</p>
 <pre><code class="language-bash"># Linux x86_64 (replace version as needed)
-version=2.1.0
+version=2.2.0
 target=x86_64-unknown-linux-gnu
 curl -LO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
 curl -LO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
@@ -77,7 +77,7 @@ tar -xzf &quot;suzi-${version}-${target}.tar.gz&quot;
 install -m 755 &quot;suzi-${version}-${target}/suzi&quot; ~/.local/bin/suzi
 </code></pre>
 <pre><code class="language-powershell"># Windows x86_64
-$version = &quot;2.1.0&quot;
+$version = &quot;2.2.0&quot;
 $target = &quot;x86_64-pc-windows-msvc&quot;
 $zip = &quot;suzi-$version-$target.zip&quot;
 Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot; -OutFile $zip
@@ -92,12 +92,12 @@ Expand-Archive $zip -DestinationPath .
 # binary at target/release/suzi (target\release\suzi.exe on Windows)
 </code></pre>
 <h3 id="release-workflow">Release workflow</h3>
-<p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.1.0</code>), verifies that the tag and built <code>--version</code> match the package version, creates the archives, generates <code>SHA256SUMS</code>, and publishes a GitHub Release with generated notes. Running the workflow manually (<code>workflow_dispatch</code>) builds and uploads the archives as workflow artifacts without creating a release.</p>
+<p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.2.0</code>), verifies that the tag and built <code>--version</code> match the package version, creates the archives, generates <code>SHA256SUMS</code>, and publishes a GitHub Release with generated notes. Running the workflow manually (<code>workflow_dispatch</code>) builds and uploads the archives as workflow artifacts without creating a release.</p>
 <p>Manual tag workflow check:</p>
 <pre><code class="language-bash">gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
-git tag v2.1.0
-git push origin v2.1.0                     # build and publish the GitHub Release
-gh release view v2.1.0                     # confirm archives, LICENSE, README, SHA256SUMS
+git tag v2.2.0
+git push origin v2.2.0                     # build and publish the GitHub Release
+gh release view v2.2.0                     # confirm archives, LICENSE, README, SHA256SUMS
 </code></pre>
 <p>CI (<code>.github/workflows/ci.yml</code>) runs <code>cargo fmt --all -- --check</code>, <code>cargo clippy --all-targets --locked -- -D warnings</code>, and <code>cargo test --locked</code> on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.</p>
 <h2 id="quick-start">Quick start</h2>
@@ -506,7 +506,7 @@ GET {{base}}/oauth/protected
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

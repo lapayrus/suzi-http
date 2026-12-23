@@ -38,7 +38,7 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 Prebuilt archives for Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64 are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest), along with `SHA256SUMS`. Linux x86_64:
 
 ```bash
-version=2.1.0
+version=2.2.0
 target=x86_64-unknown-linux-gnu
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"

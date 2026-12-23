@@ -7,7 +7,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const outDir = path.join(root, 'docs');
 const repoUrl = 'https://github.com/lapayrus/suzi-http';
-const version = '2.1.0';
+const version = '2.2.0';
 
 const navGroups = [
   {

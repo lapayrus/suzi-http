@@ -4,19 +4,19 @@
 
 ## Prebuilt binaries
 
-| Platform | Rust target | Archive (v2.1.0) |
+| Platform | Rust target | Archive (v2.2.0) |
 | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `suzi-2.1.0-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.1.0-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.1.0-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `suzi-2.2.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.2.0-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.2.0-x86_64-pc-windows-msvc.zip` |
 
 Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. Download the archive and `SHA256SUMS` from the same release, verify the checksum, then put the binary on your `PATH`.
 
 ### Linux
 
 ```bash
-version=2.1.0
+version=2.2.0
 target=x86_64-unknown-linux-gnu
 curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
 curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
@@ -31,7 +31,7 @@ suzi --version
 ### macOS
 
 ```bash
-version=2.1.0
+version=2.2.0
 # Use x86_64-apple-darwin on Intel Macs.
 target=aarch64-apple-darwin
 curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
@@ -47,7 +47,7 @@ On macOS, verify with `shasum -a 256` against the matching line in `SHA256SUMS` 
 ### Windows (PowerShell)
 
 ```powershell
-$version = "2.1.0"
+$version = "2.2.0"
 $target = "x86_64-pc-windows-msvc"
 $zip = "suzi-$version-$target.zip"
 Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip

@@ -1,11 +1,12 @@
 # Versions
 
-The current release is **suzi v2.1.0**. This documentation site is built for v2.1.0.
+The current release is **suzi v2.2.0**. This documentation site is built for v2.2.0.
 
 ## Release history
 
 | Version | Date | Highlights | Release |
 | --- | --- | --- | --- |
+| **v2.2.0** | 2026-12-24 | Feature release: `suzi import` for OpenAPI/Postman/HAR, JSONPath exists/type assertions and JSON Schema validation, structured `--error-json` envelopes, env/config inspection, dependency-aware selection (`--with-deps`), detailed request metadata, secret-safe `@auth basic` and template transforms, opt-in parallel requests (`--jobs`), SSE/NDJSON streaming (`--stream`/`@stream`), hardened concurrent sessions/UI, and the GitHub Pages documentation site. | [v2.2.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.2.0) |
 | **v2.1.0** | 2026-12-22 | Agent-first `suzi install` for skill and/or MCP across 10 coding-agent harnesses with project/global scopes and atomic config merges; redesigned local UI with light/dark themes, badges, accessible controls, responsive mobile cards, filtering, and a redacted result panel; portable skill frontmatter and documentation updates. | [v2.1.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.1.0) |
 | **v2.0.0** | 2026-12-22 | Initial public release: single-binary `.http` client, assertions/captures, secrets and redaction, OAuth 2 flows, sessions, fixtures, JSON/JUnit output, embedded skill, stdio MCP server, loopback UI, prebuilt archives, and `SHA256SUMS`. | [v2.0.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.0.0) |
 
@@ -23,12 +24,12 @@ Compatibility surfaces include the CLI (`run`, `list`, `schema`, `secret`, `sess
 
 ## Supported platforms and release assets
 
-| Platform | Rust target | Archive (v2.1.0) |
+| Platform | Rust target | Archive (v2.2.0) |
 | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `suzi-2.1.0-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.1.0-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.1.0-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `suzi-2.2.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.2.0-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.2.0-x86_64-pc-windows-msvc.zip` |
 
 Each release attaches all four archives plus `SHA256SUMS`. Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. The binary is built with `rustls`, so OpenSSL is not required. Installation and checksum verification commands are on the [Install](install.html#prebuilt-binaries) page.
 
@@ -47,6 +48,10 @@ Each release attaches all four archives plus `SHA256SUMS`. Every archive contain
    suzi install --harness <NAME>
    ```
    `suzi install` overwrites a stale installed skill and merges the MCP entry while preserving your other harness settings. MCP entries point at the `suzi` command, so replacing the binary updates MCP tool behavior automatically; refreshing the skill keeps its agent instructions in sync with the new binary.
+
+### v2.1.0 → v2.2.0
+
+No breaking changes. Existing `.http` files, `suzi.toml` files, `.suzi/secrets.local.toml` secret stores, sessions, fixtures, and CLI/JSON/MCP behavior continue to work; new flags, directives, and tools are opt-in. Refresh installed agent assets with `suzi skill --check` after upgrading to pick up guidance for imports, schema assertions, parallel runs, and streaming.
 
 ### v2.0.0 → v2.1.0
 

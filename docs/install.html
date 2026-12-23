@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="version-pill" href="versions.html">v2.2.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -63,33 +63,33 @@
 <tr>
 <th>Platform</th>
 <th>Rust target</th>
-<th>Archive (v2.1.0)</th>
+<th>Archive (v2.2.0)</th>
 </tr>
 </thead>
 <tbody><tr>
 <td>Linux x86_64</td>
 <td><code>x86_64-unknown-linux-gnu</code></td>
-<td><code>suzi-2.1.0-x86_64-unknown-linux-gnu.tar.gz</code></td>
+<td><code>suzi-2.2.0-x86_64-unknown-linux-gnu.tar.gz</code></td>
 </tr>
 <tr>
 <td>macOS Intel</td>
 <td><code>x86_64-apple-darwin</code></td>
-<td><code>suzi-2.1.0-x86_64-apple-darwin.tar.gz</code></td>
+<td><code>suzi-2.2.0-x86_64-apple-darwin.tar.gz</code></td>
 </tr>
 <tr>
 <td>macOS Apple Silicon</td>
 <td><code>aarch64-apple-darwin</code></td>
-<td><code>suzi-2.1.0-aarch64-apple-darwin.tar.gz</code></td>
+<td><code>suzi-2.2.0-aarch64-apple-darwin.tar.gz</code></td>
 </tr>
 <tr>
 <td>Windows x86_64</td>
 <td><code>x86_64-pc-windows-msvc</code></td>
-<td><code>suzi-2.1.0-x86_64-pc-windows-msvc.zip</code></td>
+<td><code>suzi-2.2.0-x86_64-pc-windows-msvc.zip</code></td>
 </tr>
 </tbody></table>
 <p>Every archive contains the <code>suzi</code> binary (or <code>suzi.exe</code>), <code>README.md</code>, and <code>LICENSE</code>. Download the archive and <code>SHA256SUMS</code> from the same release, verify the checksum, then put the binary on your <code>PATH</code>.</p>
 <h3 id="linux">Linux</h3>
-<pre><code class="language-bash">version=2.1.0
+<pre><code class="language-bash">version=2.2.0
 target=x86_64-unknown-linux-gnu
 curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
 curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
@@ -100,7 +100,7 @@ suzi --version
 </code></pre>
 <p><code>sha256sum -c --ignore-missing</code> reports <code>OK</code> for the archive you downloaded and ignores the other platform entries in <code>SHA256SUMS</code>. Make sure <code>~/.local/bin</code> is on your <code>PATH</code>.</p>
 <h3 id="macos">macOS</h3>
-<pre><code class="language-bash">version=2.1.0
+<pre><code class="language-bash">version=2.2.0
 # Use x86_64-apple-darwin on Intel Macs.
 target=aarch64-apple-darwin
 curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
@@ -112,7 +112,7 @@ suzi --version
 </code></pre>
 <p>On macOS, verify with <code>shasum -a 256</code> against the matching line in <code>SHA256SUMS</code> rather than <code>sha256sum</code>.</p>
 <h3 id="windows-powershell">Windows (PowerShell)</h3>
-<pre><code class="language-powershell">$version = &quot;2.1.0&quot;
+<pre><code class="language-powershell">$version = &quot;2.2.0&quot;
 $target = &quot;x86_64-pc-windows-msvc&quot;
 $zip = &quot;suzi-$version-$target.zip&quot;
 Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot; -OutFile $zip
@@ -166,7 +166,7 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

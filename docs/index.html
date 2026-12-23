@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.1.0</a>
+<a class="version-pill" href="versions.html">v2.2.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -56,7 +56,7 @@
 </aside>
 <main id="main">
 <div class="hero">
-<p class="eyebrow">suzi v2.1.0 · single binary · Linux · macOS · Windows</p>
+<p class="eyebrow">suzi v2.2.0 · single binary · Linux · macOS · Windows</p>
 <h1>HTTP requests as code. Secrets stay secrets.</h1>
 <p><code>suzi</code> is a single-binary HTTP client for <code>.http</code> files committed to your repository. Humans and coding agents edit requests like code, review them in git diffs, and run them locally with one command. Secrets are referenced by name only, resolved at run time, and redacted from everything <code>suzi</code> prints.</p>
 <p class="pill-row"><span class="pill">CLI</span><span class="pill">stdio MCP server</span><span class="pill">Embedded agent skill</span><span class="pill">Local UI</span><span class="pill">CI reports</span><span class="pill">Offline replay</span></p>
@@ -75,7 +75,7 @@
 <li><strong>Agent:</strong> a coding agent calls <code>list_requests</code>, <code>describe_requests</code>, and <code>run_requests</code> over MCP and reports only redacted values.</li>
 <li><strong>Secrets:</strong> <code>{{secret:api_token}}</code> resolves locally from a project secret store; known values are redacted in raw, URL-encoded, JSON-escaped, and Base64 forms.</li>
 <li><strong>Every surface:</strong> the local browser UI and CI output — JUnit, JSON, record, and replay — share the same pipeline.</li>
-<li><strong>Outro:</strong> download v2.1.0 and start with <code>suzi install</code>.</li>
+<li><strong>Outro:</strong> download v2.2.0 and start with <code>suzi install</code>.</li>
 </ul>
 </details><h2 id="why-suzi">Why suzi</h2>
 <ul>
@@ -191,7 +191,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Files and selection</td>
-<td>Plain <code>.http</code> files, file variables, <code>###</code> separators, <code># @name</code>, <code># @tag</code>, <code>--tag</code>/<code>--request</code> filters, <code>suzi list</code> (including masked <code>--detailed --json</code> metadata), <code>suzi schema --json</code>, shell completions</td>
+<td>Plain <code>.http</code> files, file variables, <code>###</code> separators, <code># @name</code>, <code># @tag</code>, <code>--tag</code>/<code>--request</code> filters, <code>--with-deps</code> dependency-aware selection, <code>suzi list</code> (including masked <code>--detailed --json</code> metadata), <code>suzi schema --json</code>, shell completions</td>
 </tr>
 <tr>
 <td>Variables</td>
@@ -203,7 +203,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Auth</td>
-<td>OAuth 2 <code>client_credentials</code>, <code>refresh_token</code>, <code>authorization_code</code>, and browser PKCE login; token caching, refresh on expiry or <code>401</code>; opt-in persisted sessions</td>
+<td>OAuth 2 <code>client_credentials</code>, <code>refresh_token</code>, <code>authorization_code</code>, and browser PKCE login; token caching, refresh on expiry or <code>401</code>; secret-safe <code>@auth basic</code>; nested template transforms (<code>base64</code>, <code>urlencode</code>, <code>json</code>); opt-in persisted sessions</td>
 </tr>
 <tr>
 <td>Transport</td>
@@ -215,7 +215,7 @@ Authorization: Bearer {{token}}
 </tr>
 <tr>
 <td>Output and CI</td>
-<td>Human output, <code>--json</code>, <code>--verbose</code>, <code>--junit</code>, body limits, <code>--fail-fast</code>, opt-in parallel independent requests (<code>--jobs N</code>, ordered output, isolated cookies), stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td>
+<td>Human output, <code>--json</code>, <code>--verbose</code>, <code>--junit</code>, body limits, <code>--fail-fast</code>, structured <code>--error-json</code> envelopes, opt-in parallel independent requests (<code>--jobs N</code>, ordered output, isolated cookies), opt-in SSE/NDJSON streaming (<code>--stream</code>, <code>@stream</code>), stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td>
 </tr>
 <tr>
 <td>Fixtures and replay</td>
@@ -234,7 +234,7 @@ Authorization: Bearer {{token}}
 <ol>
 <li><strong>Parse first.</strong> All selected <code>.http</code> files are parsed before any request is sent. A parse error exits <code>2</code> with nothing on the wire.</li>
 <li><strong>Resolve deterministically.</strong> Plain variables prefer earlier captures, then file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.</li>
-<li><strong>Execute in order.</strong> Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. <code>--jobs N</code> runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order.</li>
+<li><strong>Execute in order.</strong> Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. <code>--jobs N</code> runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order. <code>--stream</code> or <code># @stream</code> emits redacted SSE/NDJSON events incrementally as they arrive.</li>
 <li><strong>Evaluate and capture.</strong> Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.</li>
 <li><strong>Redact before rendering.</strong> Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.</li>
 <li><strong>Share one core.</strong> The CLI, <code>suzi mcp</code>, and <code>suzi ui</code> call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.</li>
@@ -254,7 +254,7 @@ Authorization: Bearer {{token}}
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.1.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

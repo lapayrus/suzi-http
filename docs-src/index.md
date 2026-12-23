@@ -1,5 +1,5 @@
 <div class="hero">
-<p class="eyebrow">suzi v2.1.0 · single binary · Linux · macOS · Windows</p>
+<p class="eyebrow">suzi v2.2.0 · single binary · Linux · macOS · Windows</p>
 <h1>HTTP requests as code. Secrets stay secrets.</h1>
 <p><code>suzi</code> is a single-binary HTTP client for <code>.http</code> files committed to your repository. Humans and coding agents edit requests like code, review them in git diffs, and run them locally with one command. Secrets are referenced by name only, resolved at run time, and redacted from everything <code>suzi</code> prints.</p>
 <p class="pill-row"><span class="pill">CLI</span><span class="pill">stdio MCP server</span><span class="pill">Embedded agent skill</span><span class="pill">Local UI</span><span class="pill">CI reports</span><span class="pill">Offline replay</span></p>
@@ -22,7 +22,7 @@
 <li><strong>Agent:</strong> a coding agent calls <code>list_requests</code>, <code>describe_requests</code>, and <code>run_requests</code> over MCP and reports only redacted values.</li>
 <li><strong>Secrets:</strong> <code>{{secret:api_token}}</code> resolves locally from a project secret store; known values are redacted in raw, URL-encoded, JSON-escaped, and Base64 forms.</li>
 <li><strong>Every surface:</strong> the local browser UI and CI output — JUnit, JSON, record, and replay — share the same pipeline.</li>
-<li><strong>Outro:</strong> download v2.1.0 and start with <code>suzi install</code>.</li>
+<li><strong>Outro:</strong> download v2.2.0 and start with <code>suzi install</code>.</li>
 </ul>
 </details>
 
@@ -119,13 +119,13 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Area | Capabilities |
 | --- | --- |
 | Import | `suzi import <format> <FILE> [--out DIR]` (OpenAPI, Postman, HAR) bootstraps `.http` files with names, variables, example bodies, and status assertions; secrets are emitted only as `{{secret:NAME}}` placeholders and unsupported constructs warn |
-| Files and selection | Plain `.http` files, file variables, `###` separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `suzi list` (including masked `--detailed --json` metadata), `suzi schema --json`, shell completions |
+| Files and selection | Plain `.http` files, file variables, `###` separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `--with-deps` dependency-aware selection, `suzi list` (including masked `--detailed --json` metadata), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
 | Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
-| Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, refresh on expiry or `401`; opt-in persisted sessions |
+| Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, refresh on expiry or `401`; secret-safe `@auth basic`; nested template transforms (`base64`, `urlencode`, `json`); opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
-| Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, opt-in parallel independent requests (`--jobs N`, ordered output, isolated cookies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
+| Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, structured `--error-json` envelopes, opt-in parallel independent requests (`--jobs N`, ordered output, isolated cookies), opt-in SSE/NDJSON streaming (`--stream`, `@stream`), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, read-only `list_environments`, `list_secrets`, `list_sessions`), loopback-only `suzi ui` |
@@ -134,7 +134,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 1. **Parse first.** All selected `.http` files are parsed before any request is sent. A parse error exits `2` with nothing on the wire.
 2. **Resolve deterministically.** Plain variables prefer earlier captures, then file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.
-3. **Execute in order.** Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. `--jobs N` runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order.
+3. **Execute in order.** Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. `--jobs N` runs statically independent requests in bounded parallel waves with isolated cookies while preserving file/request output order. `--stream` or `# @stream` emits redacted SSE/NDJSON events incrementally as they arrive.
 4. **Evaluate and capture.** Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.
 5. **Redact before rendering.** Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.
 6. **Share one core.** The CLI, `suzi mcp`, and `suzi ui` call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.
