@@ -762,7 +762,8 @@ fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) 
 }
 
 fn sanitize_url(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
-    let stripped = strip_userinfo(url, warnings, label);
+    let stripped = strip_schemeless_userinfo(url, warnings, label);
+    let stripped = strip_userinfo(&stripped, warnings, label);
     let queried = sanitize_sensitive_query(&stripped, warnings, label);
     sanitize_url_line(&queried)
 }
@@ -1883,25 +1884,36 @@ fn collect_sensitive_json_template_vars(value: &Value, out: &mut BTreeSet<String
     }
 }
 
+fn scan_sensitive_pairs(text: &str, out: &mut BTreeSet<String>) {
+    for pair in text.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if is_sensitive_key(&percent_decode(key)) {
+            scan_text_template_vars(value, out);
+        }
+    }
+}
+
 fn scan_sensitive_url_template_vars(url: &str, out: &mut BTreeSet<String>) {
-    let before_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+    let (before_fragment, fragment) = match url.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (url, None),
+    };
     let (without_query, query) = before_fragment
         .split_once('?')
         .unwrap_or((before_fragment, ""));
-    if let Some(scheme_end) = without_query.find("://") {
-        let authority = &without_query[scheme_end + 3..];
-        let authority = authority.split('/').next().unwrap_or("");
-        if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            scan_text_template_vars(userinfo, out);
-        }
+    let authority_source = match without_query.find("://") {
+        Some(scheme_end) => &without_query[scheme_end + 3..],
+        None => without_query,
+    };
+    let authority = authority_source.split('/').next().unwrap_or("");
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        scan_text_template_vars(userinfo, out);
     }
     if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if is_sensitive_key(&percent_decode(key)) {
-                scan_text_template_vars(value, out);
-            }
-        }
+        scan_sensitive_pairs(query, out);
+    }
+    if let Some(fragment) = fragment {
+        scan_sensitive_pairs(fragment, out);
     }
 }
 
@@ -1955,6 +1967,18 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                 if let Some(raw) = url.get("raw").and_then(Value::as_str) {
                     scan_sensitive_url_template_vars(raw, out);
                 }
+                if let Some(host) = url.get("host") {
+                    let host = match host {
+                        Value::String(text) => text.clone(),
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("."),
+                        _ => String::new(),
+                    };
+                    scan_sensitive_url_template_vars(&host, out);
+                }
                 if let Some(query) = url.get("query").and_then(Value::as_array) {
                     for entry in query.iter().filter_map(Value::as_object) {
                         let key = entry
@@ -1969,6 +1993,16 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
                         }
                     }
                 }
+                if let Some(hash) = url.get("hash").and_then(Value::as_str) {
+                    scan_sensitive_pairs(hash.trim_start_matches('#'), out);
+                }
+                if let Some(variables) = url.get("variable").and_then(Value::as_array) {
+                    for entry in variables.iter().filter_map(Value::as_object) {
+                        if let Some(value) = entry.get("value").and_then(Value::as_str) {
+                            scan_sensitive_url_template_vars(value, out);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1976,10 +2010,12 @@ fn collect_postman_request_sensitive_vars(items: &[Value], out: &mut BTreeSet<St
             let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
             match mode {
                 "raw" => {
-                    if let Some(raw) = body.get("raw").and_then(Value::as_str)
-                        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
-                    {
-                        collect_sensitive_json_template_vars(&parsed, out);
+                    if let Some(raw) = body.get("raw").and_then(Value::as_str) {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                            collect_sensitive_json_template_vars(&parsed, out);
+                        } else {
+                            scan_sensitive_pairs(raw, out);
+                        }
                     }
                 }
                 "urlencoded" => {
@@ -2041,9 +2077,7 @@ fn postman_sensitive_variables(
                 if let Some(value) = value {
                     collect_value_template_vars(value, &mut out);
                 }
-            } else if let Some(text) = value.and_then(Value::as_str)
-                && text.contains("://")
-            {
+            } else if let Some(text) = value.and_then(Value::as_str) {
                 scan_sensitive_url_template_vars(text, &mut out);
             }
         }
@@ -3957,6 +3991,115 @@ paths:
         assert!(!content.contains("hardcoded-form-secret"));
         assert!(content.contains("user=rex&password={{secret:PASSWORD}}"));
         assert!(warnings.iter().any(|w| w.contains("sensitive form fields")));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn har_schemeless_userinfo_and_postman_fragment_vars_do_not_leak() {
+        let har = r##"{
+            "log": {"entries": [{
+                "request": {
+                    "method": "GET",
+                    "url": "alice:s3cr3t@api.example.com/p",
+                    "headers": []
+                },
+                "response": {"status": 200}
+            }]}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Har,
+            har,
+            Path::new("archive.har"),
+            "archive.har",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t"));
+        assert!(content.contains("GET api.example.com/p"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+
+        let postman = r##"{
+            "variable": [{"key": "tok", "value": "hardcoded-frag-token"}],
+            "item": [
+                {"name": "cb", "request": {
+                    "method": "GET",
+                    "url": "https://app.example.com/cb#access_token={{tok}}"
+                }},
+                {"name": "hashobj", "request": {
+                    "method": "GET",
+                    "url": {
+                        "protocol": "https",
+                        "host": ["app", "example", "com"],
+                        "path": ["cb"],
+                        "hash": "access_token={{tok}}"
+                    }
+                }}
+            ]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            postman,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-frag-token"));
+        assert!(!content.contains("@tok"));
+        assert!(content.contains("#access_token={{secret:"));
+        assert_eq!(parse_imported(&content).requests.len(), 2);
+    }
+
+    #[test]
+    fn postman_form_vars_and_schemeless_userinfo_component_vars_do_not_leak() {
+        let form = r##"{
+            "variable": [{"key": "pw", "value": "hardcoded-pw-value"}],
+            "item": [{"name": "form", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/form",
+                "header": [{"key": "Content-Type", "value": "application/x-www-form-urlencoded"}],
+                "body": {
+                    "mode": "raw",
+                    "raw": "user=rex&password={{pw}}",
+                    "options": {"raw": {"language": "text"}}
+                }
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            form,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-pw-value"));
+        assert!(!content.contains("@pw"));
+        assert!(content.contains("user=rex&password={{secret:PW}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let composed = r##"{
+            "variable": [
+                {"key": "user", "value": "alice"},
+                {"key": "pass", "value": "s3cr3t-pass"},
+                {"key": "base", "value": "{{user}}:{{pass}}@api.example.com"}
+            ],
+            "item": [{"name": "p", "request": {
+                "method": "GET",
+                "url": "https://{{base}}/x"
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            composed,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t-pass"));
+        assert!(!content.contains("alice"));
+        assert!(!content.contains("@pass"));
+        assert!(!content.contains("@user"));
+        assert!(!content.contains("@base"));
+        assert!(content.contains("GET https://api.example.com/x"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
         assert_eq!(parse_imported(&content).requests.len(), 1);
     }
 
