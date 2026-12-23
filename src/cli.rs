@@ -45,6 +45,9 @@ pub enum Command {
         /// Print indented response status, headers, and body (human output; ignored with --json)
         #[arg(long)]
         verbose: bool,
+        /// Stream SSE and NDJSON responses as redacted events as they arrive
+        #[arg(long)]
+        stream: bool,
         /// Maximum response body bytes: non-negative integer or `full` (default: 4096)
         #[arg(long, value_name = "BYTES|full", value_parser = parse_body_limit)]
         body_limit: Option<BodyLimit>,
@@ -324,6 +327,7 @@ pub fn execute(cli: Cli) -> i32 {
             json,
             fail_fast,
             verbose,
+            stream,
             body_limit,
             timeout,
             cacert,
@@ -348,6 +352,7 @@ pub fn execute(cli: Cli) -> i32 {
             json,
             fail_fast,
             verbose,
+            stream,
             body_limit,
             timeout,
             cacert,
@@ -565,6 +570,7 @@ fn run_command(
     json: bool,
     fail_fast: bool,
     verbose: bool,
+    stream: bool,
     body_limit: Option<BodyLimit>,
     timeout: Option<u64>,
     cacert: Option<std::path::PathBuf>,
@@ -592,6 +598,20 @@ fn run_command(
     let mut options = RunOptions::new(root);
     options.dry_run = dry_run;
     options.fail_fast = fail_fast;
+    options.stream = stream;
+    let incremental_to_stderr = json;
+    options.stream_sink = Some(run::StreamSink::new(move |event| {
+        let rendered = crate::output::render_stream_event(event);
+        if incremental_to_stderr {
+            let mut stderr = std::io::stderr().lock();
+            let _ = stderr.write_all(rendered.as_bytes());
+            let _ = stderr.flush();
+        } else {
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(rendered.as_bytes());
+            let _ = stdout.flush();
+        }
+    }));
     options.timeout_override = timeout;
     options.body_limit_override = body_limit;
     options.cacert_override = cacert;
@@ -1066,6 +1086,7 @@ mod tests {
                 json,
                 fail_fast,
                 verbose,
+                stream,
                 body_limit,
                 timeout,
                 cacert,
@@ -1090,6 +1111,7 @@ mod tests {
                 assert!(!json);
                 assert!(!fail_fast);
                 assert!(!verbose);
+                assert!(!stream);
                 assert_eq!(body_limit, None);
                 assert_eq!(timeout, None);
                 assert_eq!(cacert, None);
@@ -1119,6 +1141,7 @@ mod tests {
             "--json",
             "--fail-fast",
             "--verbose",
+            "--stream",
             "--body-limit",
             "full",
             "--timeout",
@@ -1163,6 +1186,7 @@ mod tests {
                 json,
                 fail_fast,
                 verbose,
+                stream,
                 body_limit,
                 timeout,
                 cacert,
@@ -1187,6 +1211,7 @@ mod tests {
                 assert!(json);
                 assert!(fail_fast);
                 assert!(verbose);
+                assert!(stream);
                 assert_eq!(body_limit, Some(BodyLimit::Full));
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
@@ -1230,6 +1255,7 @@ mod tests {
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--record <DIR>"));
         assert!(help.to_string().contains("--verbose"));
+        assert!(help.to_string().contains("--stream"));
         assert!(help.to_string().contains("--body-limit <BYTES|full>"));
         assert!(help.to_string().contains("--replay <DIR>"));
         assert!(help.to_string().contains("--config <PATH>"));

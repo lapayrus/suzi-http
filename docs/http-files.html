@@ -125,6 +125,10 @@ X-CSRF-Token: {{csrf}}
 <td><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code></td>
 <td>Adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> unless an explicit <code>Authorization</code> header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors.</td>
 </tr>
+<tr>
+<td><code># @stream</code></td>
+<td>Require a live streaming response (<code>text/event-stream</code> or <code>application/x-ndjson</code>) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with <code>@download</code>.</td>
+</tr>
 </tbody></table>
 <h3 id="retries">Retries</h3>
 <p>For a retryable response with a valid <code>Retry-After</code> header (delta-seconds or HTTP-date), the delay before the next attempt is the header value capped at 60 seconds (no jitter). Otherwise the delay before attempt N is <code>delay * backoff^(N-2)</code> plus bounded jitter up to 20%, capped at 60 seconds. Invalid <code>Retry-After</code> values fall back to the backoff delay:</p>
@@ -395,6 +399,39 @@ POST {{base}}/upload
 <li>Suzi builds standards-compliant <code>multipart/form-data</code> with CRLF endings, per-part <code>Content-Disposition</code>, random boundary regenerated on collision, and sets/overrides <code>Content-Type</code> to <code>multipart/form-data; boundary=&lt;boundary&gt;</code>.</li>
 <li>Missing/unreadable/non-file/escaping files fail before HTTP (exit <code>1</code>) naming the path; contents never print. <code>--dry-run</code> validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (JSON output never includes request bodies). <code>--replay</code> skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.</li>
 </ul>
+<h2 id="streaming">Streaming</h2>
+<p><code># @stream</code> opts a request into live streaming with a required streaming content type. <code>--stream</code> (CLI/MCP) auto-detects streaming content types and runs other responses buffered as usual. Both only affect live HTTP calls: <code>--dry-run</code> and <code>--replay</code> are buffered.</p>
+<pre><code class="language-http"># @name events
+# @stream
+GET {{base}}/events
+Accept: text/event-stream
+</code></pre>
+<h3 id="format-contract">Format contract</h3>
+<ul>
+<li>Recognized content types are <code>text/event-stream</code> (SSE) and <code>application/x-ndjson</code> (NDJSON), matched case-insensitively with parameters ignored. With <code># @stream</code>, any other content type fails that request (exit <code>1</code>) with <code>streaming requires Content-Type text/event-stream or application/x-ndjson</code> and no response body is recorded. With <code>--stream</code>, unrecognized content types run buffered normally.</li>
+<li>SSE: complete lines are framed with LF or CRLF. <code>data:</code> field values (one optional leading space stripped) are joined with <code>\n</code> for each event; <code>event:</code>/<code>id:</code>/<code>retry:</code> lines are framing; comment lines (<code>:</code> prefix) are ignored. A blank line dispatches the event. Blocks with no <code>data:</code> line are skipped, and an incomplete trailing block at EOF or disconnect is discarded.</li>
+<li>NDJSON: each complete newline-terminated non-blank line is one event; trailing whitespace/CR is stripped. Blank lines are skipped, and a trailing unterminated line at EOF or disconnect is discarded.</li>
+<li>Every complete event gets a 1-based <code>index</code> and <code>elapsed_ms</code> measured from the start of body reading, is scanned for credential patterns (<code>collect_response_credentials</code>) and redacted with the run&#39;s known values before storage/emission. Redaction is chunk-boundary aware because events are assembled before scanning; a secret split across separate events or encoded across an event boundary is not matched.</li>
+<li>Response bodies are still buffered up to the 4 MiB in-memory cap; exceeding it is a read error. Once streaming starts, transport errors are not retried (status retries and OAuth <code>401</code> refresh still happen before body reading). A timeout or disconnect marks the request failed with <code>failed to read response body: ...</code>, keeps already completed events and the partial body in <code>response.stream</code>, and skips assertions/captures. Cancellation stops the run with <code>run cancelled</code>.</li>
+<li>SSE or NDJSON selected by <code>--stream</code> on a non-streaming content type is simply buffered, with no <code>response.stream</code> field.</li>
+</ul>
+<h3 id="incremental-and-final-output">Incremental and final output</h3>
+<p>Each event is flushed immediately. Human output (stdout) and <code>--json</code> incremental output (stderr, keeping stdout one JSON document) render:</p>
+<pre><code class="language-text">STREAM  &lt;redacted request name&gt;  event=&lt;1-based index&gt;  +&lt;elapsed_ms&gt;ms
+  &lt;redacted data line 1&gt;
+  &lt;redacted data line 2&gt;
+</code></pre>
+<p>MCP never emits incremental lines; it returns the aggregated JSON document. In final JSON/verbose output, a streamed response includes:</p>
+<pre><code class="language-json">&quot;stream&quot;: {
+  &quot;content_type&quot;: &quot;text/event-stream&quot;,
+  &quot;event_count&quot;: 2,
+  &quot;events&quot;: [
+    {&quot;index&quot;: 1, &quot;elapsed_ms&quot;: 12, &quot;data&quot;: &quot;...&quot;},
+    {&quot;index&quot;: 2, &quot;elapsed_ms&quot;: 40, &quot;data&quot;: &quot;...&quot;}
+  ]
+}
+</code></pre>
+<p><code>response.body</code> is the aggregated raw body redacted and truncated by the usual body limit. <code># @stream</code> cannot combine with <code>@download</code> (config error exit <code>2</code> before any request). WebSocket and gRPC streaming are intentionally out of scope.</p>
 <h2 id="downloads">Downloads</h2>
 <pre><code class="language-http"># @download artifacts/report.pdf
 GET {{base}}/reports/latest

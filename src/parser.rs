@@ -51,6 +51,8 @@ pub struct Directives {
     pub form: Vec<FormPart>,
     /// Response download path (`# @download`), literal relative to the working directory or absolute.
     pub download: Option<String>,
+    /// Stream SSE/NDJSON responses live (`# @stream`).
+    pub stream: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -855,6 +857,18 @@ fn parse_directive(
                 return Err((line_no, format!("invalid @download path `{rest}`")));
             }
             directives.download = Some(rest.to_string());
+        }
+        "stream" => {
+            if directives.stream {
+                return Err((line_no, "duplicate @stream directive".to_string()));
+            }
+            if !rest.is_empty() {
+                return Err((
+                    line_no,
+                    "malformed @stream directive: expected no arguments".to_string(),
+                ));
+            }
+            directives.stream = true;
         }
         "form-field" => {
             if directives.body_file.is_some() {

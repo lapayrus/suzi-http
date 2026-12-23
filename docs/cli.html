@@ -58,7 +58,7 @@
 <h1 id="cli">CLI</h1>
 <p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
 <pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout &lt;secs&gt;] [--verbose]
-         [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
+         [--stream] [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
          [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
          [--config &lt;path&gt;] [--discover-config] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
@@ -188,7 +188,11 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--verbose</code></td>
-<td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering.</td>
+<td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead.</td>
+</tr>
+<tr>
+<td><code>--stream</code></td>
+<td>Auto-detect SSE (<code>text/event-stream</code>) and NDJSON (<code>application/x-ndjson</code>) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. <code># @stream</code> requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with <code>--json</code>, so stdout stays one JSON document. <code>--dry-run</code> and <code>--replay</code> never stream. Cannot combine <code>@stream</code> with <code>@download</code>. See <a href="http-files.html#streaming">Streaming</a>.</td>
 </tr>
 <tr>
 <td><code>--timeout &lt;secs&gt;</code></td>
@@ -296,6 +300,7 @@ suzi run api.http --tag smoke --request get-users
 <li>Response header names are lowercased; duplicate values are joined with <code>, </code>.</li>
 <li>Bodies are redacted then truncated to the effective body limit; <code>truncated</code> is <code>true</code> iff bytes were removed.</li>
 <li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded). Downloads stream to a private random temp file (<code>0600</code> on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).</li>
+<li>With a streamed response (<code>--stream</code> auto-detected or <code># @stream</code>), the response adds <code>&quot;stream&quot;: {&quot;content_type&quot;: &quot;text/event-stream&quot;, &quot;event_count&quot;: N, &quot;events&quot;: [{&quot;index&quot;: 1, &quot;elapsed_ms&quot;: 12, &quot;data&quot;: &quot;...&quot;}]}</code>. Event <code>data</code> is redacted with the run&#39;s known values and response credentials; <code>content_type</code> and event data are redacted again at final render. <code>response.body</code> remains the aggregated raw body (redacted and truncated to the body limit). Incremental event lines are written to stderr in <code>--json</code> mode; MCP returns only the aggregated document.</li>
 <li>URLs, errors, and warnings use the same redaction as human output.</li>
 <li>Top-level <code>warnings</code> is present only when dependency expansion added a potentially mutating request; it is an array of redacted warning strings. Human output prints matching <code>WARN  ...</code> lines before the summary.</li>
 </ul>
@@ -315,6 +320,7 @@ suzi run api.http --env dev --env-file .env.local --session dev
 suzi run api.http --record fixtures
 suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
+suzi run api.http --stream --json
 </code></pre>
 <h2 id="suzi-list">suzi list</h2>
 <p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse/config errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>

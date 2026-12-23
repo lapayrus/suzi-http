@@ -176,6 +176,12 @@
         "name": "download",
         "repeatable": false,
         "syntax": "# @download <path>"
+      },
+      {
+        "description": "Stream text/event-stream or application/x-ndjson responses live as redacted events with timestamps; cannot combine with @download.",
+        "name": "stream",
+        "repeatable": false,
+        "syntax": "# @stream"
       }
     ],
     "file": "*.http",

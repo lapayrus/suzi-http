@@ -4,7 +4,7 @@
 
 ```text
 suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose]
-         [--body-limit <BYTES|full>] [--cacert <path>]
+         [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
          [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
@@ -97,7 +97,8 @@ suzi run api.http --tag smoke --request get-users
 | `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
 | `--fail-fast` | Stop after the first failed request. |
-| `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. |
+| `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead. |
+| `--stream` | Auto-detect SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. `# @stream` requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with `--json`, so stdout stays one JSON document. `--dry-run` and `--replay` never stream. Cannot combine `@stream` with `@download`. See [Streaming](http-files.html#streaming). |
 | `--timeout <secs>` | Request timeout in seconds. Default `30`; overrides `[defaults] timeout_secs`. A request's `# @timeout` overrides both. |
 | `--body-limit <BYTES\|full>` | Cap response bodies for JSON `response.body` and human `--verbose`. Default `4096` bytes, or `[defaults] body_limit`. Non-negative integer limits bytes; `full` disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. `truncated` is `true` iff bytes were removed (`false` for `full`). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit `2` before any request. |
 | `--junit <path>` | Write a JUnit XML report to `<path>` after the run (never stdout). Existing stdout and exit codes are unchanged. One `<testcase>` per request, testsuite `tests`/`failures` counts, durations in seconds, failed cases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped. Works with or without `--json`. Unwritable path exits `2` with no normal output; parse/config errors write no report. |
@@ -154,6 +155,7 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
 - Response header names are lowercased; duplicate values are joined with `, `.
 - Bodies are redacted then truncated to the effective body limit; `truncated` is `true` iff bytes were removed.
 - With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded). Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).
+- With a streamed response (`--stream` auto-detected or `# @stream`), the response adds `"stream": {"content_type": "text/event-stream", "event_count": N, "events": [{"index": 1, "elapsed_ms": 12, "data": "..."}]}`. Event `data` is redacted with the run's known values and response credentials; `content_type` and event data are redacted again at final render. `response.body` remains the aggregated raw body (redacted and truncated to the body limit). Incremental event lines are written to stderr in `--json` mode; MCP returns only the aggregated document.
 - URLs, errors, and warnings use the same redaction as human output.
 - Top-level `warnings` is present only when dependency expansion added a potentially mutating request; it is an array of redacted warning strings. Human output prints matching `WARN  ...` lines before the summary.
 
@@ -178,6 +180,7 @@ suzi run api.http --env dev --env-file .env.local --session dev
 suzi run api.http --record fixtures
 suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
+suzi run api.http --stream --json
 ```
 
 ## suzi list
