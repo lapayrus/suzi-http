@@ -439,6 +439,9 @@ fn is_sensitive_key(key: &str) -> bool {
         || key.ends_with("signature")
         || key.ends_with("sessionid")
         || key.ends_with("apikey")
+        || key.ends_with("secretaccesskey")
+        || key.ends_with("accesskeyid")
+        || key.ends_with("secretkey")
         || key.ends_with("credential")
         || key.ends_with("credentials")
         || (key.ends_with("key")
@@ -2009,11 +2012,11 @@ fn scan_collection_variable_value(
     out: &mut BTreeSet<String>,
 ) -> bool {
     scan_sensitive_url_template_vars(text, raw, out);
-    if text.contains(['?', '#']) {
-        return false;
-    }
     if let Ok(parsed) = serde_json::from_str::<Value>(text) {
         return collect_sensitive_json_template_vars(&parsed, raw, out);
+    }
+    if text.contains(['?', '#']) {
+        return false;
     }
     scan_sensitive_pairs(text, raw, out)
 }
@@ -2134,7 +2137,16 @@ fn collect_postman_request_sensitive_vars(
                 }
                 if let Some(variables) = url.get("variable").and_then(Value::as_array) {
                     for entry in variables.iter().filter_map(Value::as_object) {
-                        if let Some(value) = entry.get("value").and_then(Value::as_str) {
+                        let key = entry
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if is_sensitive_key(&resolve_scan_text(key, raw)) {
+                            if let Some(value) = entry.get("value") {
+                                collect_value_template_vars(value, out);
+                            }
+                        } else if let Some(value) = entry.get("value").and_then(Value::as_str) {
                             scan_sensitive_url_template_vars(value, raw, out);
                         }
                     }
@@ -2279,6 +2291,33 @@ fn sanitize_postman_variable_value(raw: &str, key: &str, warnings: &mut Vec<Stri
     clean
 }
 
+fn sanitize_inline_postman_value(raw: &str, key: &str, warnings: &mut Vec<String>) -> String {
+    let mut clean = raw.trim().to_string();
+    if clean.is_empty() || serde_json::from_str::<Value>(&clean).is_ok() {
+        return clean;
+    }
+    let label = format!("Postman variable `{key}`");
+    let mut url_like = false;
+    if clean.contains("://") {
+        clean = strip_userinfo(&clean, warnings, &label);
+        url_like = true;
+    } else {
+        let authority_end = clean.find(['/', '?', '#']).unwrap_or(clean.len());
+        if let Some(at) = clean[..authority_end].rfind('@')
+            && clean[..at].contains(':')
+        {
+            clean = strip_schemeless_userinfo(&clean, warnings, &label);
+            url_like = true;
+        }
+    }
+    clean = sanitize_sensitive_query(&clean, None, warnings, &label);
+    if url_like {
+        sanitize_url_line(&clean)
+    } else {
+        clean
+    }
+}
+
 fn postman_variables(
     root: &Map<String, Value>,
     sensitive: &BTreeSet<String>,
@@ -2378,7 +2417,8 @@ fn postman_variables(
             continue;
         }
         if value.contains("{{") {
-            out.map.insert(key.clone(), value);
+            let clean = sanitize_inline_postman_value(&value, &key, warnings);
+            out.map.insert(key.clone(), clean);
             continue;
         }
         let clean: String = value
@@ -4636,6 +4676,114 @@ paths:
         assert!(!all.contains("s3cr3t"));
         assert!(!all.contains("alice"));
         assert!(all.contains("https://api.example.com/p.json#/p"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_url_variable_components_and_inline_payloads_are_redacted() {
+        let url_var = r##"{
+            "variable": [{"key": "tok", "value": "hardcoded-secret"}],
+            "item": [{"name": "x", "request": {
+                "method": "GET",
+                "url": {
+                    "raw": "https://api.example.com/:token",
+                    "variable": [{"key": "token", "value": "{{tok}}"}]
+                }
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            url_var,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-secret"));
+        assert!(!content.contains("@tok ="));
+        assert!(content.contains("GET https://api.example.com/{{secret:TOKEN}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let callback = r##"{
+            "variable": [{
+                "key": "callback",
+                "value": "https://alice:s3cr3t@api.example.com/{{$guid}}"
+            }],
+            "item": [{"name": "x", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/x",
+                "body": {
+                    "mode": "raw",
+                    "raw": "{\"callback\":\"{{callback}}\"}",
+                    "options": {"raw": {"language": "json"}}
+                }
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            callback,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("alice"));
+        assert!(content.contains("https://api.example.com/"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let payload = r##"{
+            "variable": [{
+                "key": "payload",
+                "value": "{\"password\":\"hardcoded-json-secret\",\"q\":\"?\"}"
+            }],
+            "item": [{"name": "x", "request": {
+                "method": "GET",
+                "url": "https://api.example.com/x?data={{payload}}"
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            payload,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-json-secret"));
+        assert!(!content.contains("@payload ="));
+        assert!(content.contains("{{secret:PAYLOAD}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let aws = r##"{
+            "item": [{"name": "x", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/x",
+                "header": [
+                    {"key": "AWS_SECRET_ACCESS_KEY", "value": "hardcoded-aws-secret"},
+                    {"key": "AWS_ACCESS_KEY_ID", "value": "hardcoded-aws-key"}
+                ],
+                "body": {
+                    "mode": "raw",
+                    "raw": "{\"aws_secret_access_key\":\"hardcoded-json-secret\",\"aws_access_key_id\":\"hardcoded-json-key\"}",
+                    "options": {"raw": {"language": "json"}}
+                }
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            aws,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-aws-secret"));
+        assert!(!content.contains("hardcoded-aws-key"));
+        assert!(!content.contains("hardcoded-json-secret"));
+        assert!(!content.contains("hardcoded-json-key"));
+        assert!(content.contains("AWS_SECRET_ACCESS_KEY: {{secret:AWS_SECRET_ACCESS_KEY}}"));
+        assert!(content.contains("AWS_ACCESS_KEY_ID: {{secret:AWS_ACCESS_KEY_ID}}"));
+        assert!(
+            content.contains("\"aws_secret_access_key\": \"{{secret:AWS_SECRET_ACCESS_KEY}}\"")
+        );
+        assert!(content.contains("\"aws_access_key_id\": \"{{secret:AWS_ACCESS_KEY_ID}}\""));
         assert_eq!(parse_imported(&content).requests.len(), 1);
     }
 
