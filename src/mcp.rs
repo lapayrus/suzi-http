@@ -159,6 +159,9 @@ struct RunRequestsArgs {
     /// Stop after the first failed request (default false)
     #[serde(default)]
     fail_fast: Option<bool>,
+    /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
+    #[serde(default)]
+    jobs: Option<u64>,
     /// Dotenv-style env file providing plain variables and secrets
     #[serde(default)]
     env_file: Option<String>,
@@ -671,9 +674,13 @@ fn run_requests_impl_with_cancel(
                 .with_argument("oauth_login_timeout"),
         );
     }
+    if args.jobs == Some(0) {
+        return Err(SuziError::usage("jobs must be greater than 0").with_argument("jobs"));
+    }
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
     options.fail_fast = args.fail_fast.unwrap_or(false);
+    options.jobs = args.jobs.unwrap_or(1);
     options.tags = args.tags.clone().unwrap_or_default();
     options.request_names = args.request.clone().unwrap_or_default();
     options.with_deps = args.with_deps.unwrap_or(false);
@@ -883,6 +890,16 @@ mod tests {
             ..Default::default()
         };
         assert!(run_requests_impl(&bad, dir.clone()).is_err());
+        let zero = RunRequestsArgs {
+            pattern: Some(format!("{}/**/*.http", dir.display())),
+            jobs: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            run_requests_impl(&zero, dir.clone())
+                .unwrap_err()
+                .contains("jobs must be greater than 0")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

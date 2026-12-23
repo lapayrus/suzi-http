@@ -144,6 +144,8 @@ impl From<ParseError> for RunFailure {
 pub struct RunOptions {
     pub dry_run: bool,
     pub fail_fast: bool,
+    /// Maximum concurrent independent requests (default 1).
+    pub jobs: u64,
     pub timeout_secs: u64,
     /// Working directory; secret store root is `<root>/.suzi/secrets.local.toml`.
     pub root: PathBuf,
@@ -200,6 +202,7 @@ impl RunOptions {
         Self {
             dry_run: false,
             fail_fast: false,
+            jobs: 1,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             root,
             cacert: None,
@@ -875,6 +878,275 @@ pub fn run_path(path: &Path, options: &RunOptions) -> Result<RunOutput, RunFailu
     run_file_groups(files, options)
 }
 
+struct ExecutionContext<'a> {
+    options: &'a RunOptions,
+    store: &'a BTreeMap<String, String>,
+    config_vars: &'a BTreeMap<String, String>,
+    env_file: &'a BTreeMap<String, String>,
+    keyring_root: Option<&'a Path>,
+    timeout_secs: u64,
+    cacerts: &'a [reqwest::Certificate],
+    client_identity: Option<&'a ClientIdentity>,
+    record_fixtures: bool,
+    replay_dir: Option<&'a Path>,
+    confine: bool,
+}
+
+struct RequestState {
+    captures: BTreeMap<String, String>,
+    known_values: BTreeSet<String>,
+    token_cache: BTreeMap<String, CachedOAuthToken>,
+    cookie_jar: Arc<crate::session::SessionCookieJar>,
+    clients: BTreeMap<u8, reqwest::blocking::Client>,
+}
+
+impl RequestState {
+    fn isolated() -> Self {
+        Self {
+            captures: BTreeMap::new(),
+            known_values: BTreeSet::new(),
+            token_cache: BTreeMap::new(),
+            cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
+            clients: BTreeMap::new(),
+        }
+    }
+}
+
+fn ensure_client(
+    clients: &mut BTreeMap<u8, reqwest::blocking::Client>,
+    redirect_limit: u8,
+    timeout_secs: u64,
+    cacerts: &[reqwest::Certificate],
+    client_identity: Option<&ClientIdentity>,
+    cookie_jar: &Arc<crate::session::SessionCookieJar>,
+) -> Result<(), RunFailure> {
+    if let std::collections::btree_map::Entry::Vacant(entry) = clients.entry(redirect_limit) {
+        let client = build_client(
+            timeout_secs,
+            cacerts,
+            client_identity,
+            redirect_limit,
+            cookie_jar,
+        )?;
+        entry.insert(client);
+    }
+    Ok(())
+}
+type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn fixture_from_result(
+    request: &Request,
+    result: &RequestResult,
+    raw_body: Option<&[u8]>,
+    recorded_auth_values: &[String],
+    record_fixtures: bool,
+) -> Option<Fixture> {
+    if !record_fixtures {
+        return None;
+    }
+    let response = result.response.as_ref()?;
+    let raw = raw_body.unwrap_or(response.body.as_bytes());
+    let sanitized_raw;
+    let raw = if recorded_auth_values.is_empty() {
+        raw
+    } else {
+        sanitized_raw = sanitize_fixture_bytes(raw, recorded_auth_values);
+        &sanitized_raw
+    };
+    let needs_base64 = request.directives.download.is_some() || std::str::from_utf8(raw).is_err();
+    let (body, body_base64) = if needs_base64 {
+        (String::new(), Some(STANDARD.encode(raw)))
+    } else {
+        (String::from_utf8_lossy(raw).into_owned(), None)
+    };
+    let mut fixture = Fixture {
+        file: result.file.clone(),
+        name: result.name.clone(),
+        method: result.method.clone(),
+        url: result.url.clone(),
+        status: response.status,
+        headers: response.headers.clone(),
+        body,
+        body_base64,
+    };
+    if !recorded_auth_values.is_empty() {
+        let redactor = Redactor::new(recorded_auth_values.iter().cloned());
+        fixture.url = redactor.redact(&fixture.url);
+        for value in fixture.headers.values_mut() {
+            *value = redactor.redact(value);
+        }
+    }
+    Some(fixture)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_request(
+    ctx: &ExecutionContext<'_>,
+    file: &RequestFile,
+    request: &Request,
+    state: &mut RequestState,
+) -> Result<ExecutedRequest, RunFailure> {
+    let options = ctx.options;
+    let mut recorded_auth_values: Vec<String> = Vec::new();
+    let (result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
+        let (resolved, fatal) = {
+            let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
+                .with_config_vars(ctx.config_vars)
+                .with_env_file(ctx.env_file);
+            let vars = match ctx.keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            let resolved = resolve_request(
+                request,
+                &file.base_dir,
+                &vars,
+                &mut state.known_values,
+                BodyMode::Replay,
+            );
+            (resolved, vars.fatal_error())
+        };
+        if let Some(message) = fatal {
+            return Err(RunFailure::Config(message));
+        }
+        match resolved {
+            Ok(resolved) => (
+                replay_response(
+                    file,
+                    request,
+                    resolved,
+                    replay_dir,
+                    &mut state.captures,
+                    &mut state.known_values,
+                ),
+                None,
+            ),
+            Err((err, url)) => (failure_result(&file.path, request, url, err), None),
+        }
+    } else if options.dry_run {
+        let (result, fatal) = {
+            let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
+                .with_config_vars(ctx.config_vars)
+                .with_env_file(ctx.env_file);
+            let vars = match ctx.keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            let result = run_dry(file, request, &vars, &mut state.known_values);
+            (result, vars.fatal_error())
+        };
+        if let Some(message) = fatal {
+            return Err(RunFailure::Config(message));
+        }
+        (result, None)
+    } else {
+        let (prepared, fatal) = {
+            let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
+                .with_config_vars(ctx.config_vars)
+                .with_env_file(ctx.env_file);
+            let vars = match ctx.keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            let prepared = match resolve_request(
+                request,
+                &file.base_dir,
+                &vars,
+                &mut state.known_values,
+                BodyMode::Live,
+            ) {
+                Ok(mut resolved) => {
+                    let oauth_result = match request.directives.oauth.as_ref() {
+                        Some(oauth) => {
+                            ensure_client(
+                                &mut state.clients,
+                                DEFAULT_REDIRECTS,
+                                ctx.timeout_secs,
+                                ctx.cacerts,
+                                ctx.client_identity,
+                                &state.cookie_jar,
+                            )?;
+                            let oauth_client = state
+                                .clients
+                                .get(&DEFAULT_REDIRECTS)
+                                .expect("default redirect client built");
+                            apply_oauth(
+                                oauth,
+                                &mut resolved,
+                                &vars,
+                                oauth_client,
+                                request.directives.timeout.map(Duration::from_secs),
+                                &mut state.token_cache,
+                                &mut state.known_values,
+                                options.no_browser,
+                                options.oauth_login_timeout_secs,
+                            )
+                        }
+                        None => Ok(None),
+                    };
+                    match oauth_result {
+                        Ok(oauth) => Ok((resolved, oauth)),
+                        Err(err) => Err((err, resolved.url)),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            (prepared, vars.fatal_error())
+        };
+        if let Some(message) = fatal {
+            return Err(RunFailure::Config(message));
+        }
+        match prepared {
+            Ok((resolved, oauth)) => {
+                recorded_auth_values = resolved.auth_values.clone();
+                let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
+                ensure_client(
+                    &mut state.clients,
+                    DEFAULT_REDIRECTS,
+                    ctx.timeout_secs,
+                    ctx.cacerts,
+                    ctx.client_identity,
+                    &state.cookie_jar,
+                )?;
+                ensure_client(
+                    &mut state.clients,
+                    redirect_limit,
+                    ctx.timeout_secs,
+                    ctx.cacerts,
+                    ctx.client_identity,
+                    &state.cookie_jar,
+                )?;
+                let target_client = state
+                    .clients
+                    .get(&redirect_limit)
+                    .expect("redirect client built");
+                let oauth_client = state
+                    .clients
+                    .get(&DEFAULT_REDIRECTS)
+                    .expect("default redirect client built");
+                run_live_resolved(
+                    file,
+                    request,
+                    resolved,
+                    target_client,
+                    oauth_client,
+                    oauth,
+                    &state.cookie_jar,
+                    &mut state.token_cache,
+                    &mut state.captures,
+                    &mut state.known_values,
+                    &options.root,
+                    ctx.record_fixtures,
+                    ctx.confine,
+                )
+            }
+            Err((err, url)) => (failure_result(&file.path, request, url, err), None),
+        }
+    };
+    Ok((result, raw_body, recorded_auth_values))
+}
+
 /// Run explicit `(display_path, filesystem_path)` groups. Parses every file before any send.
 pub fn run_file_groups(
     files: Vec<(String, PathBuf)>,
@@ -1095,6 +1367,36 @@ pub fn run_file_groups_with_cancel(
 
     let warnings = select_requests(&mut parsed_files, options)?;
 
+    if options.jobs == 0 {
+        return Err(RunFailure::Config(
+            "jobs must be greater than 0".to_string(),
+        ));
+    }
+    if options.jobs > 1 {
+        if session_name.is_some() {
+            return Err(RunFailure::Config(
+                "--jobs greater than 1 cannot be combined with sessions (`--session` or `[defaults] session`); run sequentially"
+                    .to_string(),
+            ));
+        }
+        for file in &parsed_files {
+            for request in &file.requests {
+                if request.directives.oauth.is_some() {
+                    return Err(RunFailure::Config(
+                        "--jobs greater than 1 cannot run requests with `@oauth`; run sequentially"
+                            .to_string(),
+                    ));
+                }
+                if !request.directives.captures.is_empty() {
+                    return Err(RunFailure::Config(
+                        "--jobs greater than 1 cannot run requests with `@capture` dependencies; run sequentially"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
     if !options.dry_run && replay.is_none() {
         for file in &parsed_files {
             for request in &file.requests {
@@ -1186,34 +1488,31 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let mut clients: Option<BTreeMap<u8, reqwest::blocking::Client>> =
-        if options.dry_run || replay_dir.is_some() {
-            if options.dry_run && client_identity.is_some() {
-                build_client(
-                    timeout_secs,
-                    &cacerts,
-                    client_identity.as_ref(),
-                    DEFAULT_REDIRECTS,
-                    &cookie_jar,
-                )?;
-            }
-            None
-        } else {
-            let mut map = BTreeMap::new();
-            map.insert(
+    let mut clients: BTreeMap<u8, reqwest::blocking::Client> = BTreeMap::new();
+    if options.dry_run || replay_dir.is_some() {
+        if options.dry_run && client_identity.is_some() {
+            build_client(
+                timeout_secs,
+                &cacerts,
+                client_identity.as_ref(),
                 DEFAULT_REDIRECTS,
-                build_client(
-                    timeout_secs,
-                    &cacerts,
-                    client_identity.as_ref(),
-                    DEFAULT_REDIRECTS,
-                    &cookie_jar,
-                )?,
-            );
-            Some(map)
-        };
+                &cookie_jar,
+            )?;
+        }
+    } else {
+        clients.insert(
+            DEFAULT_REDIRECTS,
+            build_client(
+                timeout_secs,
+                &cacerts,
+                client_identity.as_ref(),
+                DEFAULT_REDIRECTS,
+                &cookie_jar,
+            )?,
+        );
+    }
 
-    let mut captures: BTreeMap<String, String> = BTreeMap::new();
+    let captures: BTreeMap<String, String> = BTreeMap::new();
     let mut known_values: BTreeSet<String> = BTreeSet::new();
     let mut token_cache: BTreeMap<String, CachedOAuthToken> = BTreeMap::new();
     if let Some(state) = &loaded_session {
@@ -1259,211 +1558,121 @@ pub fn run_file_groups_with_cancel(
             );
         }
     }
+    let mut state = RequestState {
+        captures,
+        known_values,
+        token_cache,
+        cookie_jar,
+        clients,
+    };
+    let ctx = ExecutionContext {
+        options,
+        store,
+        config_vars: &config_vars,
+        env_file: &env_file,
+        keyring_root,
+        timeout_secs,
+        cacerts: &cacerts,
+        client_identity: client_identity.as_ref(),
+        record_fixtures: record.is_some() && !options.dry_run && replay_dir.is_none(),
+        replay_dir,
+        confine,
+    };
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
 
-    for file in &parsed_files {
-        for request in &file.requests {
+    if options.jobs > 1 && !options.fail_fast {
+        let jobs = usize::try_from(options.jobs).unwrap_or(usize::MAX);
+        let tasks: Vec<(&RequestFile, &Request)> = parsed_files
+            .iter()
+            .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
+            .collect();
+        let ctx = &ctx;
+        'waves: for chunk in tasks.chunks(jobs) {
             if is_cancelled() {
                 return Err(RunFailure::Config("run cancelled".to_string()));
             }
-            let mut recorded_auth_values: Vec<String> = Vec::new();
-            let (result, raw_body) = if let Some(replay_dir) = replay_dir {
-                let (resolved, fatal) = {
-                    let vars = Vars::new(&captures, &file.file_vars, store)
-                        .with_config_vars(&config_vars)
-                        .with_env_file(&env_file);
-                    let vars = match keyring_root {
-                        Some(root) => vars.with_keyring_root(root),
-                        None => vars,
-                    };
-                    let resolved = resolve_request(
-                        request,
-                        &file.base_dir,
-                        &vars,
-                        &mut known_values,
-                        BodyMode::Replay,
-                    );
-                    (resolved, vars.fatal_error())
-                };
-                if let Some(message) = fatal {
-                    return Err(RunFailure::Config(message));
-                }
-                match resolved {
-                    Ok(resolved) => (
-                        replay_response(
-                            file,
-                            request,
-                            resolved,
-                            replay_dir,
-                            &mut captures,
-                            &mut known_values,
-                        ),
-                        None,
-                    ),
-                    Err((err, url)) => (failure_result(&file.path, request, url, err), None),
-                }
-            } else if options.dry_run {
-                let (result, fatal) = {
-                    let vars = Vars::new(&captures, &file.file_vars, store)
-                        .with_config_vars(&config_vars)
-                        .with_env_file(&env_file);
-                    let vars = match keyring_root {
-                        Some(root) => vars.with_keyring_root(root),
-                        None => vars,
-                    };
-                    let result = run_dry(file, request, &vars, &mut known_values);
-                    (result, vars.fatal_error())
-                };
-                if let Some(message) = fatal {
-                    return Err(RunFailure::Config(message));
-                }
-                (result, None)
-            } else {
-                let (prepared, fatal) = {
-                    let vars = Vars::new(&captures, &file.file_vars, store)
-                        .with_config_vars(&config_vars)
-                        .with_env_file(&env_file);
-                    let vars = match keyring_root {
-                        Some(root) => vars.with_keyring_root(root),
-                        None => vars,
-                    };
-                    let prepared = match resolve_request(
-                        request,
-                        &file.base_dir,
-                        &vars,
-                        &mut known_values,
-                        BodyMode::Live,
-                    ) {
-                        Ok(mut resolved) => {
-                            let oauth_client = clients
-                                .as_ref()
-                                .expect("clients built for non-dry run")
-                                .get(&DEFAULT_REDIRECTS)
-                                .expect("default redirect client built");
-                            let oauth_result = match request.directives.oauth.as_ref() {
-                                Some(oauth) => apply_oauth(
-                                    oauth,
-                                    &mut resolved,
-                                    &vars,
-                                    oauth_client,
-                                    request.directives.timeout.map(Duration::from_secs),
-                                    &mut token_cache,
-                                    &mut known_values,
-                                    options.no_browser,
-                                    options.oauth_login_timeout_secs,
-                                ),
-                                None => Ok(None),
-                            };
-                            match oauth_result {
-                                Ok(oauth) => Ok((resolved, oauth)),
-                                Err(err) => Err((err, resolved.url)),
-                            }
+            let outcomes = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|task| {
+                        let (file, request) = *task;
+                        scope.spawn(move || {
+                            let mut state = RequestState::isolated();
+                            let (result, raw_body, auth_values) =
+                                execute_request(ctx, file, request, &mut state)?;
+                            let fixture = fixture_from_result(
+                                request,
+                                &result,
+                                raw_body.as_deref(),
+                                &auth_values,
+                                ctx.record_fixtures,
+                            );
+                            Ok::<_, RunFailure>((result, fixture, state.known_values))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| match handle.join() {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(RunFailure::Config(
+                            "parallel request worker panicked".to_string(),
+                        )),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for outcome in outcomes {
+                match outcome {
+                    Ok((result, fixture, known)) => {
+                        state.known_values.extend(known);
+                        if let Some(fixture) = fixture {
+                            fixtures.push(fixture);
                         }
-                        Err(err) => Err(err),
-                    };
-                    (prepared, vars.fatal_error())
-                };
-                if let Some(message) = fatal {
-                    return Err(RunFailure::Config(message));
-                }
-                match prepared {
-                    Ok((resolved, oauth)) => {
-                        recorded_auth_values = resolved.auth_values.clone();
-                        let redirect_limit =
-                            request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
-                        let all_clients = clients.as_mut().expect("clients built for non-dry run");
-                        if let std::collections::btree_map::Entry::Vacant(e) =
-                            all_clients.entry(redirect_limit)
-                        {
-                            let client = build_client(
-                                timeout_secs,
-                                &cacerts,
-                                client_identity.as_ref(),
-                                redirect_limit,
-                                &cookie_jar,
-                            )?;
-                            e.insert(client);
+                        let failed = !result.passed();
+                        results.push(result);
+                        if options.fail_fast && failed {
+                            break 'waves;
                         }
-                        let target_client = all_clients
-                            .get(&redirect_limit)
-                            .expect("redirect client built");
-                        let oauth_client = all_clients
-                            .get(&DEFAULT_REDIRECTS)
-                            .expect("default redirect client built");
-                        run_live_resolved(
-                            file,
-                            request,
-                            resolved,
-                            target_client,
-                            oauth_client,
-                            oauth,
-                            &cookie_jar,
-                            &mut token_cache,
-                            &mut captures,
-                            &mut known_values,
-                            &options.root,
-                            record.is_some(),
-                            confine,
-                        )
                     }
-                    Err((err, url)) => (failure_result(&file.path, request, url, err), None),
+                    Err(err) => return Err(err),
                 }
-            };
-            if record.is_some()
-                && !options.dry_run
-                && replay_dir.is_none()
-                && let Some(response) = &result.response
-            {
-                let raw = raw_body.as_deref().unwrap_or(response.body.as_bytes());
-                let sanitized_raw;
-                let raw = if recorded_auth_values.is_empty() {
-                    raw
-                } else {
-                    sanitized_raw = sanitize_fixture_bytes(raw, &recorded_auth_values);
-                    &sanitized_raw
-                };
-                let needs_base64 =
-                    request.directives.download.is_some() || std::str::from_utf8(raw).is_err();
-                let (body, body_base64) = if needs_base64 {
-                    (String::new(), Some(STANDARD.encode(raw)))
-                } else {
-                    (String::from_utf8_lossy(raw).into_owned(), None)
-                };
-                let mut fixture = Fixture {
-                    file: result.file.clone(),
-                    name: result.name.clone(),
-                    method: result.method.clone(),
-                    url: result.url.clone(),
-                    status: response.status,
-                    headers: response.headers.clone(),
-                    body,
-                    body_base64,
-                };
-                if !recorded_auth_values.is_empty() {
-                    let redactor = Redactor::new(recorded_auth_values.iter().cloned());
-                    fixture.url = redactor.redact(&fixture.url);
-                    for value in fixture.headers.values_mut() {
-                        *value = redactor.redact(value);
-                    }
-                }
-                fixtures.push(fixture);
-            }
-            let failed = !result.passed();
-            results.push(result);
-            if options.fail_fast && failed {
-                stopped = true;
-                break;
             }
         }
-        if stopped {
-            break;
+    } else {
+        for file in &parsed_files {
+            for request in &file.requests {
+                if is_cancelled() {
+                    return Err(RunFailure::Config("run cancelled".to_string()));
+                }
+                let (result, raw_body, recorded_auth_values) =
+                    execute_request(&ctx, file, request, &mut state)?;
+                if let Some(fixture) = fixture_from_result(
+                    request,
+                    &result,
+                    raw_body.as_deref(),
+                    &recorded_auth_values,
+                    ctx.record_fixtures,
+                ) {
+                    fixtures.push(fixture);
+                }
+                let failed = !result.passed();
+                results.push(result);
+                if options.fail_fast && failed {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
         }
     }
 
     if let (Some(name), true) = (&session_name, live_session) {
-        let oauth = token_cache
+        let oauth = state
+            .token_cache
             .iter()
             .map(|(key, entry)| {
                 (
@@ -1478,11 +1687,11 @@ pub fn run_file_groups_with_cancel(
                 )
             })
             .collect();
-        let state = crate::session::SessionState {
+        let session_state = crate::session::SessionState {
             oauth,
-            cookies: cookie_jar.snapshot(),
+            cookies: state.cookie_jar.snapshot(),
         };
-        crate::session::save(&options.root, name, &state).map_err(RunFailure::Config)?;
+        crate::session::save(&options.root, name, &session_state).map_err(RunFailure::Config)?;
     }
     drop(session_lock);
     if let (Some(dir), false) = (&record, options.dry_run) {
@@ -1500,7 +1709,7 @@ pub fn run_file_groups_with_cancel(
     Ok(RunOutput {
         results,
         summary,
-        known_values,
+        known_values: state.known_values,
         dry_run: options.dry_run,
         body_limit,
         warnings,

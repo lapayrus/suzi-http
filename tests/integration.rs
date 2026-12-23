@@ -4044,6 +4044,216 @@ X-Third: {{{{third}}}}
 }
 
 #[test]
+fn parallel_jobs_run_independent_requests_in_order() {
+    let dir = TestDir::new("parallel-order");
+    let server = ThreadedServer::start(|req| {
+        let delay = req
+            .target
+            .split_once("ms=")
+            .and_then(|(_, query)| query.split('&').next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        thread::sleep(Duration::from_millis(delay));
+        json_response(200, format!(r#"{{"target":"{}"}}"#, req.target))
+    });
+    dir.write(
+        "parallel.http",
+        &format!(
+            "\
+# @name first
+GET {}/delay?ms=400&tag=first
+
+###
+# @name second
+GET {}/delay?ms=400&tag=second
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let started = Instant::now();
+    let out = suzi(
+        dir.path(),
+        &["run", "parallel.http", "--jobs", "2", "--json"],
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["name"], "first");
+    assert_eq!(doc["results"][1]["name"], "second");
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert!(
+        elapsed < Duration::from_millis(720),
+        "requests did not run in parallel (elapsed {:?})",
+        elapsed
+    );
+}
+
+#[test]
+fn parallel_jobs_fail_fast_keeps_ordered_prefix() {
+    let dir = TestDir::new("parallel-fail-fast");
+    let server = ThreadedServer::start(|req| {
+        if let Some(query) = req.target.split_once('?').map(|(_, query)| query) {
+            let delay = query
+                .split('&')
+                .find_map(|part| part.strip_prefix("ms="))
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            thread::sleep(Duration::from_millis(delay));
+        }
+        json_response(200, r#"{"ok":true}"#)
+    });
+    dir.write(
+        "ff.http",
+        &format!(
+            "\
+# @name first
+GET {}/delay?ms=150
+
+###
+# @name second
+# @assert status == 500
+GET {}/status/200
+
+###
+# @name third
+GET {}/third
+",
+            server.base(),
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "ff.http", "--jobs", "2", "--fail-fast", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 1, "failed": 1})
+    );
+    assert_eq!(doc["results"][0]["name"], "first");
+    assert_eq!(doc["results"][1]["name"], "second");
+    assert_eq!(doc["results"][1]["assertions"][0]["passed"], false);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| !request.target.starts_with("/third"))
+    );
+}
+
+#[test]
+fn parallel_jobs_isolate_cookies_per_request() {
+    let dir = TestDir::new("parallel-cookies");
+    let server = TestServer::start();
+    dir.write(
+        "cookies.http",
+        &format!(
+            "\
+# @name login
+POST {}/session-login
+Content-Type: application/json
+
+{{}}
+###
+# @name me
+# @assert status == 401
+GET {}/session-me
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "cookies.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200);
+    assert_eq!(doc["results"][1]["status"], 401);
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 2, "passed": 2, "failed": 0})
+    );
+    assert!(!stdout(&out).contains("cookie-secret-5a7c"));
+}
+
+#[test]
+fn parallel_jobs_reject_captures_oauth_and_sessions() {
+    let dir = TestDir::new("parallel-reject");
+    let server = TestServer::start();
+    dir.write(
+        "capture.http",
+        &format!(
+            "\
+# @name first
+# @capture ctype = header content-type
+GET {}/status/200
+
+###
+# @name second
+GET {}/status/200
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "capture.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("--jobs"), "stderr: {err}");
+    assert!(err.contains("@capture"), "stderr: {err}");
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "oauth.http",
+        &format!(
+            "\
+# @name oauth
+# @oauth client_credentials {}/oauth/token client_id=c client_secret=s
+GET {}/oauth/protected
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oauth.http", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("@oauth"), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "plain.http",
+        &format!("# @name plain\nGET {}/status/200\n", server.base()),
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--jobs",
+            "2",
+            "--session",
+            "ci",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("session"), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
 fn cookie_session_chain_redaction_and_run_scoped_jar() {
     let dir = TestDir::new("cookies");
     let server = TestServer::start();

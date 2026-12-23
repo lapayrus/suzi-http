@@ -142,7 +142,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ## CLI
 
 ```
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--timeout <secs>] [--verbose] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--discover-config] [--env <name>] [--session <NAME>] [--tag <tag>]... [--request <name>]... [--with-deps]
+suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--jobs <N>] [--timeout <secs>] [--verbose] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--discover-config] [--env <name>] [--session <NAME>] [--tag <tag>]... [--request <name>]... [--with-deps]
 suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
 suzi schema [--json]
 suzi import <openapi|postman|har> <FILE> [--out <DIR>]
@@ -169,7 +169,8 @@ suzi ui [PATH] [--port <PORT>]
 - Exit codes: `0` all passed, `1` any request/assert failed or variable missing, `2` usage/parse/config error.
 - `--dry-run`: resolve variables and print requests without HTTP calls; missing variables fail the request.
 - `--no-browser`: for the browser OAuth grant, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. `--oauth-login-timeout <secs>`: seconds to wait for that callback (positive integer, default `300`; `0` or non-integers are usage errors, exit `2`). Explicit `Authorization` headers skip browser OAuth entirely, and `--dry-run`/`--replay` skip the flow without binding a listener or printing a URL.
-- `--fail-fast`: stop after the first failed request.
+- `--fail-fast`: stop after the first failed request. Combined with `--jobs > 1`, runs sequentially so no request is sent after the first failure.
+- `--jobs <N>`: maximum concurrent independent requests (default `1`, sequential; positive integer, `0` or non-integers are usage errors exit `2` before any request). Parallel execution runs statically independent requests in waves, preserves deterministic file/request output order, and gives each request its own cookie jar. `--jobs > 1` is rejected as a config error (exit `2`) with sessions (`--session` or `[defaults] session`), any selected `@oauth` request, or any selected `@capture` directive; run those sequentially.
 - `--body-limit <BYTES|full>`: response body cap, default 4096 bytes (or `[defaults] body_limit` in `suzi.toml`; the CLI flag overrides config). A non-negative integer limits bytes; `full` disables truncation. Applies to JSON `response.body` and human `--verbose` output. Bodies are redacted, then truncated on a UTF-8 character boundary; `truncated` is `true` iff bytes were removed (`false` for `full`). Bounded rendering stops redacting once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values are usage/config errors (exit `2`) before any request.
 - `--verbose`: increase human output detail; accepted but ignored with `--json`, and `--dry-run` keeps its current rendering. After each completed request line (and any failed assertion details), prints indented redacted response status, lowercased headers, and body subject to `--body-limit`. Error results without a response print no response block.
 - `--timeout <secs>`: request timeout, default 30 seconds (or `[defaults] timeout_secs` from `suzi.toml`); the CLI flag overrides config. A per-request `# @timeout <secs>` directive overrides this for that request, its `@oauth` token acquisition, and OAuth refreshes.
