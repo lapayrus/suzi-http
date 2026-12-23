@@ -252,6 +252,11 @@ impl SuziError {
             || message.starts_with("failed to serialize fixture `")
             || message.starts_with("failed to replace fixture `")
             || message.starts_with("fixture `")
+            || message.starts_with("failed to download `")
+            || message.starts_with("failed to create directory for download `")
+            || message.starts_with("failed to name temporary file for download `")
+            || message.starts_with("failed to write download `")
+            || message.starts_with("failed to replace download `")
         {
             derived.file.or_else(|| Some(result.file.clone()))
         } else {
@@ -297,6 +302,9 @@ fn classify_message(message: &str) -> ErrorCode {
     let message = message.trim();
     if message == "run cancelled" || message.starts_with("run cancelled ") {
         return ErrorCode::Cancelled;
+    }
+    if is_path_guard_message(message) {
+        return ErrorCode::Usage;
     }
     if is_config_file_message(message) || parse_env_location(message).is_some() {
         return ErrorCode::Config;
@@ -359,6 +367,9 @@ fn classify_result_error(message: &str) -> ErrorCode {
     if message.starts_with("capture ") {
         return ErrorCode::Capture;
     }
+    if is_path_guard_message(message) {
+        return ErrorCode::Usage;
+    }
     if message.starts_with("failed to parse fixture") || message.starts_with("fixture `") {
         return ErrorCode::Config;
     }
@@ -374,6 +385,8 @@ fn classify_result_error(message: &str) -> ErrorCode {
         || message.starts_with("failed to write fixture")
         || message.starts_with("failed to replace fixture")
         || message.starts_with("failed to download")
+        || message.starts_with("failed to create directory for download")
+        || message.starts_with("failed to name temporary file for download")
         || message.starts_with("failed to write download")
         || message.starts_with("failed to replace download")
         || message.starts_with("fixture directory")
@@ -423,12 +436,58 @@ fn context_from_message(message: &str) -> ErrorContext {
         if let Some(end) = rest.find('`') {
             context.file = Some(rest[..end].to_string());
         }
+        if is_path_guard_message(message) {
+            context.argument = Some("config".to_string());
+        }
         if let Some(rest) = message.split("unknown environment `").nth(1)
             && let Some(end) = rest.find('`')
         {
             context.environment = Some(rest[..end].to_string());
         }
         return context;
+    }
+
+    if is_path_guard_message(message) {
+        for (prefix, argument) in [
+            ("--config `", "config"),
+            ("--env-file `", "env_file"),
+            ("--cacert `", "cacert"),
+            ("--record `", "record"),
+            ("--replay `", "replay"),
+            ("--client-cert `", "client_cert"),
+            ("--client-key `", "client_key"),
+        ] {
+            if let Some(rest) = message.strip_prefix(prefix) {
+                if let Some(end) = rest.find('`') {
+                    context.file = Some(rest[..end].to_string());
+                }
+                context.argument = Some(argument.to_string());
+                return context;
+            }
+        }
+    }
+
+    if let Some(file) = extract_tls_context_file(message) {
+        context.file = Some(file);
+        return context;
+    }
+
+    for (prefix, argument) in [
+        ("failed to resolve --config `", "config"),
+        ("failed to resolve --env-file `", "env_file"),
+        ("failed to resolve --cacert `", "cacert"),
+        ("failed to resolve --record `", "record"),
+        ("failed to resolve --replay `", "replay"),
+        ("failed to resolve --client-cert `", "client_cert"),
+        ("failed to resolve --client-key `", "client_key"),
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            if let Some(end) = rest.find('`') {
+                context.file = Some(rest[..end].to_string());
+            }
+            context.argument = Some(argument.to_string());
+            return context;
+        }
     }
 
     for prefix in [
@@ -448,8 +507,13 @@ fn context_from_message(message: &str) -> ErrorContext {
         "failed to replace fixture `",
         "failed to serialize fixture `",
         "fixture `",
+        "failed to download `",
+        "failed to create directory for download `",
+        "failed to name temporary file for download `",
         "failed to write download `",
         "failed to replace download `",
+        "failed to resolve server root `",
+        "failed to resolve working directory `",
         "duplicate fixture key: file `",
         "failed to read `",
         "failed to read directory `",
@@ -533,4 +597,139 @@ fn extract_variable(message: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_path_guard_message(message: &str) -> bool {
+    message.contains("is outside the server root")
+        || message.contains("must be inside the server root")
+}
+
+fn extract_tls_context_file(message: &str) -> Option<String> {
+    for marker in [
+        "missing --client-key for `",
+        "missing --client-cert for `",
+        "missing client_key for `",
+        "missing client_cert for `",
+    ] {
+        if let Some(rest) = message.split_once(marker).map(|(_, rest)| rest)
+            && let Some(end) = rest.find('`')
+        {
+            return Some(rest[..end].to_string());
+        }
+    }
+    if let Some(rest) = message
+        .split_once("invalid client certificate/key identity (`")
+        .map(|(_, rest)| rest)
+        && let Some(end) = rest.find("` / ")
+    {
+        return Some(rest[..end].to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_guards_and_local_paths_are_contextualized() {
+        for (message, code, file, argument) in [
+            (
+                "--config `../x.toml` is outside the server root",
+                ErrorCode::Usage,
+                "../x.toml",
+                Some("config"),
+            ),
+            (
+                "config `../x.toml` is outside the server root",
+                ErrorCode::Usage,
+                "../x.toml",
+                Some("config"),
+            ),
+            (
+                "--env-file `../x.env` is outside the server root",
+                ErrorCode::Usage,
+                "../x.env",
+                Some("env_file"),
+            ),
+            (
+                "--client-cert and --client-key must be provided together: missing --client-key for `cert.pem`",
+                ErrorCode::Usage,
+                "cert.pem",
+                None,
+            ),
+            (
+                "config client_cert and client_key must be set together: missing client_cert for `key.pem`",
+                ErrorCode::Config,
+                "key.pem",
+                None,
+            ),
+            (
+                "invalid client certificate/key identity (`cert.pem` / `key.pem`): bad",
+                ErrorCode::Config,
+                "cert.pem",
+                None,
+            ),
+            (
+                "failed to resolve server root `/x`: E",
+                ErrorCode::Config,
+                "/x",
+                None,
+            ),
+            (
+                "failed to resolve config `cfg.toml`: E",
+                ErrorCode::Config,
+                "cfg.toml",
+                None,
+            ),
+            (
+                "failed to resolve working directory `/x` for config discovery: E",
+                ErrorCode::Config,
+                "/x",
+                None,
+            ),
+            (
+                "failed to resolve --config `cfg.toml`: E",
+                ErrorCode::Config,
+                "cfg.toml",
+                Some("config"),
+            ),
+            (
+                "failed to download `out/x.bin`: download destination must be inside the server root",
+                ErrorCode::Usage,
+                "out/x.bin",
+                None,
+            ),
+        ] {
+            let err = SuziError::classify(message);
+            assert_eq!(err.code, code, "{message}");
+            assert_eq!(err.context.file.as_deref(), Some(file), "{message}");
+            assert_eq!(err.context.argument.as_deref(), argument, "{message}");
+        }
+    }
+
+    #[test]
+    fn download_local_errors_are_io_and_keep_destination_context() {
+        for (message, code, file) in [
+            (
+                "failed to create directory for download `out/x.bin`: E",
+                ErrorCode::Io,
+                "out/x.bin",
+            ),
+            (
+                "failed to name temporary file for download `out/x.bin`: E",
+                ErrorCode::Io,
+                "out/x.bin",
+            ),
+            (
+                "failed to download `out/x.bin`: E",
+                ErrorCode::Io,
+                "out/x.bin",
+            ),
+        ] {
+            let err = SuziError::from_message(classify_result_error(message), message);
+            assert_eq!(err.code, code, "{message}");
+            assert_eq!(err.context.file.as_deref(), Some(file), "{message}");
+        }
+    }
 }

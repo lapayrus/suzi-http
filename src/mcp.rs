@@ -21,30 +21,46 @@ fn tool_error(tool: &str, error: SuziError) -> CallToolResult {
     CallToolResult::structured_error(error.with_tool(tool).envelope())
 }
 
-fn argument_error(tool: &str, message: String) -> SuziError {
-    let sanitized = replace_quoted_values(&message);
-    SuziError::usage(format!("invalid arguments for tool `{tool}`: {sanitized}")).with_tool(tool)
+#[derive(Debug)]
+struct ArgumentProblem {
+    message: String,
+    argument: Option<String>,
+}
+
+fn argument_error(tool: &str, problem: ArgumentProblem) -> SuziError {
+    let sanitized = replace_quoted_values(&problem.message);
+    let error = SuziError::usage(format!("invalid arguments for tool `{tool}`: {sanitized}"))
+        .with_tool(tool);
+    match problem.argument {
+        Some(argument) => error.with_argument(argument),
+        None => error,
+    }
 }
 
 fn replace_quoted_values(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut chars = message.chars();
     while let Some(ch) = chars.next() {
-        if ch == '"' {
-            out.push('"');
+        if ch == '"' || ch == '`' {
+            let quote = ch;
+            out.push(quote);
             let mut closed = false;
-            while let Some(next) = chars.next() {
-                if next == '"' {
+            let mut escaped = false;
+            for next in chars.by_ref() {
+                if quote == '"' && !escaped && next == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if !escaped && next == quote {
                     closed = true;
                     break;
                 }
-                if next == '\\' {
-                    let _ = chars.next();
-                }
+                escaped = false;
             }
             out.push_str("***");
-            out.push('"');
-            if !closed {
+            if closed {
+                out.push(quote);
+            } else {
                 break;
             }
         } else {
@@ -54,9 +70,28 @@ fn replace_quoted_values(message: &str) -> String {
     out
 }
 
+fn infer_argument(value: &serde_json::Value, message: &str) -> Option<String> {
+    for marker in ["missing field `", "duplicate field `"] {
+        if let Some(rest) = message.strip_prefix(marker)
+            && let Some(end) = rest.find('`')
+        {
+            return Some(rest[..end].to_string());
+        }
+    }
+    if (message.starts_with("invalid type")
+        || message.starts_with("invalid value")
+        || message.starts_with("invalid length"))
+        && let Some(object) = value.as_object()
+        && object.len() == 1
+    {
+        return object.keys().next().cloned();
+    }
+    None
+}
+
 /// Wraps tool arguments so schema/type errors become MCP tool errors instead of JSON-RPC protocol errors.
 #[derive(Debug)]
-struct Lenient<T>(Result<T, String>);
+struct Lenient<T>(Result<T, ArgumentProblem>);
 
 impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -64,9 +99,11 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
         D: serde::Deserializer<'de>,
     {
         let value = serde_json::Value::deserialize(deserializer)?;
-        Ok(Self(
-            serde_json::from_value(value).map_err(|e| e.to_string()),
-        ))
+        Ok(Self(T::deserialize(&value).map_err(|e| {
+            let message = e.to_string();
+            let argument = infer_argument(&value, &message);
+            ArgumentProblem { message, argument }
+        })))
     }
 }
 
@@ -207,10 +244,10 @@ impl SuziServer {
     ) -> Result<CallToolResult, String> {
         let args = match args.0 {
             Ok(args) => args,
-            Err(message) => {
+            Err(problem) => {
                 return Ok(tool_error(
                     "list_requests",
-                    argument_error("list_requests", message),
+                    argument_error("list_requests", problem),
                 ));
             }
         };
@@ -248,10 +285,10 @@ impl SuziServer {
     ) -> Result<CallToolResult, String> {
         let args = match args.0 {
             Ok(args) => args,
-            Err(message) => {
+            Err(problem) => {
                 return Ok(tool_error(
                     "describe_requests",
-                    argument_error("describe_requests", message),
+                    argument_error("describe_requests", problem),
                 ));
             }
         };
@@ -289,10 +326,10 @@ impl SuziServer {
     ) -> Result<CallToolResult, String> {
         let _args = match args.0 {
             Ok(args) => args,
-            Err(message) => {
+            Err(problem) => {
                 return Ok(tool_error(
                     "list_environments",
-                    argument_error("list_environments", message),
+                    argument_error("list_environments", problem),
                 ));
             }
         };
@@ -330,10 +367,10 @@ impl SuziServer {
     ) -> Result<CallToolResult, String> {
         let _args = match args.0 {
             Ok(args) => args,
-            Err(message) => {
+            Err(problem) => {
                 return Ok(tool_error(
                     "list_secrets",
-                    argument_error("list_secrets", message),
+                    argument_error("list_secrets", problem),
                 ));
             }
         };
@@ -371,10 +408,10 @@ impl SuziServer {
     ) -> Result<CallToolResult, String> {
         let _args = match args.0 {
             Ok(args) => args,
-            Err(message) => {
+            Err(problem) => {
                 return Ok(tool_error(
                     "list_sessions",
-                    argument_error("list_sessions", message),
+                    argument_error("list_sessions", problem),
                 ));
             }
         };
@@ -412,10 +449,10 @@ impl SuziServer {
     ) -> Result<CallToolResult, String> {
         let args = match args.0 {
             Ok(args) => args,
-            Err(message) => {
+            Err(problem) => {
                 return Ok(tool_error(
                     "run_requests",
-                    argument_error("run_requests", message),
+                    argument_error("run_requests", problem),
                 ));
             }
         };
@@ -614,6 +651,16 @@ fn run_requests_impl_with_cancel(
     if files.is_empty() {
         return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
     }
+    if args
+        .session
+        .as_deref()
+        .is_some_and(|name| !crate::session::is_valid_name(name))
+    {
+        return Err(
+            SuziError::usage("invalid session name `***`: must match [A-Za-z0-9_.-]+")
+                .with_argument("session"),
+        );
+    }
     let no_browser = args.no_browser.unwrap_or(true);
     let oauth_login_timeout = args
         .oauth_login_timeout
@@ -657,7 +704,29 @@ fn run_requests_impl_with_cancel(
     options.confine_paths_to_root = true;
     match run::run_file_groups_with_cancel(files, &options, is_cancelled) {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
-        Err(err) => Err(SuziError::from_run_failure(err)),
+        Err(err) => {
+            let err = SuziError::from_run_failure(err);
+            if err.message.starts_with("no requests match selection") {
+                let argument = if args.tags.as_deref().is_some_and(|tags| !tags.is_empty()) {
+                    Some("tags")
+                } else if args
+                    .request
+                    .as_deref()
+                    .is_some_and(|names| !names.is_empty())
+                {
+                    Some("request")
+                } else {
+                    None
+                };
+                return Err(match argument {
+                    Some(argument) => {
+                        SuziError::no_match("no requests match selection").with_argument(argument)
+                    }
+                    None => SuziError::no_match("no requests match selection"),
+                });
+            }
+            Err(err)
+        }
     }
 }
 

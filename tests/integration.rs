@@ -18114,6 +18114,88 @@ fn structured_errors_cli_envelope_context_redaction_and_compatibility() {
 }
 
 #[test]
+fn structured_errors_path_context_for_download_and_client_identity() {
+    let dir = TestDir::new("structured-path-context");
+    let server = TestServer::start();
+    dir.write("good.http", &format!("GET {}/status/200\n", server.base()));
+
+    for (args, expected_file) in [
+        (
+            vec![
+                "run",
+                "good.http",
+                "--dry-run",
+                "--client-cert",
+                "only-cert.pem",
+                "--error-json",
+            ],
+            "only-cert.pem",
+        ),
+        (
+            vec![
+                "run",
+                "good.http",
+                "--dry-run",
+                "--client-key",
+                "only-key.pem",
+                "--error-json",
+            ],
+            "only-key.pem",
+        ),
+    ] {
+        let out = suzi(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "");
+        let envelopes = error_envelopes(&out);
+        assert_eq!(envelopes.len(), 1, "args {args:?}: {}", stderr(&out));
+        assert_eq!(envelopes[0]["error"]["code"], "usage");
+        assert_eq!(envelopes[0]["error"]["context"]["file"], expected_file);
+    }
+    assert_eq!(server.request_count(), 0);
+
+    dir.write("not-a-dir", "file, not directory");
+    dir.write(
+        "download.http",
+        &format!(
+            "# @name dl\n# @download not-a-dir/out.bin\nGET {}/download-binary\n",
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "download.http", "--json", "--error-json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert!(
+        doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to create directory for download `not-a-dir/out.bin`"),
+        "{doc}"
+    );
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
+    assert_eq!(envelopes[0]["error"]["code"], "io");
+    assert_eq!(envelopes[0]["error"]["context"]["request"], "dl");
+    assert_eq!(
+        envelopes[0]["error"]["context"]["file"],
+        "not-a-dir/out.bin"
+    );
+}
+
+#[test]
 fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
     let dir = TestDir::new("structured-errors-mcp");
     dir.write("broken.http", "GET\n");
@@ -18122,6 +18204,14 @@ fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
     let glob_marker = "mcp-invalid-glob-marker-555-[";
     let no_match_marker = "mcp-no-match-marker-777-*";
     let body_limit_marker = "mcp-invalid-body-limit-marker-666";
+    let schema_type_marker = "mcp-schema-type-marker-888";
+    let schema_backtick_marker = "867530912345";
+    let outside_config = "../outside-config-marker-999.toml";
+    let outside_env = "../outside-env-marker-998.toml";
+    let outside_ca = "../outside-ca-marker-997.pem";
+    let session_marker = "mcp invalid session marker 111";
+    let tag_selection_marker = "mcp-selection-tag-marker-222";
+    let request_selection_marker = "mcp-selection-request-marker-333";
     dir.write(
         "missing.http",
         "# @name miss\nGET http://127.0.0.1:9/x?t={{secret:mcp_present}}&u={{mcp_missing}}\n",
@@ -18135,7 +18225,7 @@ fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
         &format!("# @name boom\nGET http://{closed_addr}/x?t={{{{secret:mcp_tok}}}}\n"),
     );
     let input = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -18154,6 +18244,14 @@ fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
         serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "list_requests", "arguments": {"pattern": glob_marker}}}),
         serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": no_match_marker, "dry_run": true}}}),
         serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "missing.http", "body_limit": body_limit_marker, "dry_run": true}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"timeout": schema_type_marker}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"session": 867530912345_u64}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "missing.http", "dry_run": true, "config": outside_config}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "missing.http", "dry_run": true, "env_file": outside_env}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "missing.http", "dry_run": true, "cacert": outside_ca}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "missing.http", "dry_run": true, "session": session_marker}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "transport.http", "dry_run": true, "tags": [tag_selection_marker]}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "transport.http", "dry_run": true, "request": [request_selection_marker]}}}),
     );
     let (status, stdout_text, stderr_text) = run_mcp_session(
         &dir,
@@ -18233,6 +18331,62 @@ fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
             "body_limit",
             "invalid body limit",
         ),
+        (
+            9,
+            "run_requests",
+            "usage",
+            "timeout",
+            "invalid arguments for tool",
+        ),
+        (
+            10,
+            "run_requests",
+            "usage",
+            "session",
+            "invalid arguments for tool",
+        ),
+        (
+            11,
+            "run_requests",
+            "usage",
+            "config",
+            "is outside the server root",
+        ),
+        (
+            12,
+            "run_requests",
+            "usage",
+            "env_file",
+            "is outside the server root",
+        ),
+        (
+            13,
+            "run_requests",
+            "usage",
+            "cacert",
+            "is outside the server root",
+        ),
+        (
+            14,
+            "run_requests",
+            "usage",
+            "session",
+            "invalid session name",
+        ),
+        (
+            15,
+            "run_requests",
+            "no_match",
+            "tags",
+            "no requests match selection",
+        ),
+        (
+            16,
+            "run_requests",
+            "no_match",
+            "request",
+            "no requests match selection",
+        ),
     ] {
         let call = &responses[&id]["result"];
         assert_eq!(call["isError"], true, "{call}");
@@ -18245,12 +18399,41 @@ fn mcp_structured_errors_parse_context_and_per_request_no_leak() {
         assert_eq!(content_text(call), call["structuredContent"]);
     }
 
+    for (id, expected_file) in [(11, outside_config), (12, outside_env), (13, outside_ca)] {
+        let call = &responses[&id]["result"];
+        assert_eq!(
+            call["structuredContent"]["error"]["context"]["file"], expected_file,
+            "{call}"
+        );
+    }
+    let schema_type_call = &responses[&9]["result"];
+    let schema_type_message = schema_type_call["structuredContent"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        schema_type_message.contains("\"***\""),
+        "{schema_type_call}"
+    );
+    let schema_backtick_call = &responses[&10]["result"];
+    let schema_backtick_message = schema_backtick_call["structuredContent"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        schema_backtick_message.contains("`***`"),
+        "{schema_backtick_call}"
+    );
+
     for marker in [
         missing_marker,
         transport_marker,
         glob_marker,
         no_match_marker,
         body_limit_marker,
+        schema_type_marker,
+        schema_backtick_marker,
+        session_marker,
+        tag_selection_marker,
+        request_selection_marker,
     ] {
         assert!(
             !stdout_text.contains(marker),
