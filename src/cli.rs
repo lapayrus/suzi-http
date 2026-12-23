@@ -1,4 +1,4 @@
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
@@ -271,9 +271,7 @@ fn parse_oauth_login_timeout(value: &str) -> Result<u64, String> {
     let secs: u64 = value.parse().map_err(|_| {
         format!("invalid oauth login timeout: `{value}` (expected a positive integer)")
     })?;
-    if secs == 0 {
-        return Err("oauth login timeout must be greater than 0 seconds".to_string());
-    }
+    run::validate_oauth_login_timeout(secs)?;
     Ok(secs)
 }
 
@@ -390,7 +388,7 @@ pub fn execute(cli: Cli) -> i32 {
             json,
             detailed,
         } => list_command(&path, &tag, &request, json, detailed, error_json),
-        Command::Schema { json } => schema_command(json),
+        Command::Schema { json } => schema_command(json, error_json),
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
         }
@@ -429,7 +427,7 @@ pub fn execute(cli: Cli) -> i32 {
             check,
             harness,
         } => skill_command(stdout, check, &harness, error_json),
-        Command::Completions { shell } => completions_command(shell),
+        Command::Completions { shell } => completions_command(shell, error_json),
         Command::Mcp => crate::mcp::serve_with_error_json(error_json),
         Command::Install {
             harness,
@@ -452,6 +450,17 @@ pub fn execute(cli: Cli) -> i32 {
             install::run_with_error_json(&harness, scope, skill, mcp, &root, error_json)
         }
         Command::Ui { path, port } => crate::ui::serve_with_error_json(&path, port, error_json),
+    }
+}
+
+fn write_stdout_or_exit(text: &str, error_json: bool, command: &str) -> Option<i32> {
+    match crate::output::write_stdout(text) {
+        Ok(()) | Err(crate::output::StdoutWriteError::BrokenPipe) => None,
+        Err(err) => {
+            let error =
+                SuziError::io(format!("failed to write stdout: {err}")).with_command(command);
+            Some(report_error(error_json, error, 2))
+        }
     }
 }
 
@@ -555,9 +564,13 @@ fn import_command(
                 eprintln!("warning: {warning}");
             }
             if let Some(path) = imported.written {
-                println!("{}", path.display());
-            } else {
-                print!("{}", imported.content);
+                let line = format!("{}\n", path.display());
+                if let Some(code) = write_stdout_or_exit(&line, error_json, "import") {
+                    return code;
+                }
+            } else if let Some(code) = write_stdout_or_exit(&imported.content, error_json, "import")
+            {
+                return code;
             }
             0
         }
@@ -639,10 +652,13 @@ fn run_command(
                     return report_error(error_json, error, 2);
                 }
             }
-            if json {
-                println!("{}", crate::output::render_json(&output));
+            let text = if json {
+                format!("{}\n", crate::output::render_json(&output))
             } else {
-                print!("{}", crate::output::render_human_verbose(&output, verbose));
+                crate::output::render_human_verbose(&output, verbose)
+            };
+            if let Some(code) = write_stdout_or_exit(&text, error_json, "run") {
+                return code;
             }
             if output.summary.failed > 0 && error_json {
                 let redactor = crate::redact::Redactor::new(output.known_values.iter().cloned());
@@ -672,10 +688,13 @@ fn list_command(
     if detailed {
         return match run::list_detailed_path(std::path::Path::new(path), tags, requests) {
             Ok(value) => {
-                println!(
-                    "{}",
+                let text = format!(
+                    "{}\n",
                     serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string())
                 );
+                if let Some(code) = write_stdout_or_exit(&text, error_json, "list") {
+                    return code;
+                }
                 0
             }
             Err(err) => {
@@ -686,10 +705,13 @@ fn list_command(
     }
     match run::list_path(std::path::Path::new(path), tags, requests) {
         Ok(entries) => {
-            if json {
-                println!("{}", crate::output::render_list_json(&entries));
+            let text = if json {
+                format!("{}\n", crate::output::render_list_json(&entries))
             } else {
-                print!("{}", crate::output::render_list_human(&entries));
+                crate::output::render_list_human(&entries)
+            };
+            if let Some(code) = write_stdout_or_exit(&text, error_json, "list") {
+                return code;
             }
             0
         }
@@ -700,11 +722,14 @@ fn list_command(
     }
 }
 
-fn schema_command(json: bool) -> i32 {
-    if json {
-        println!("{}", crate::schema::schema_json());
+fn schema_command(json: bool, error_json: bool) -> i32 {
+    let text = if json {
+        format!("{}\n", crate::schema::schema_json())
     } else {
-        print!("{}", crate::schema::render_schema_human());
+        crate::schema::render_schema_human()
+    };
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "schema") {
+        return code;
     }
     0
 }
@@ -721,15 +746,16 @@ fn env_list_command(
     };
     match crate::config::environment_names_with_options(config, &root, discover_config, false) {
         Ok(environments) => {
-            if json {
-                println!("{}", serde_json::json!({ "environments": environments }));
+            let text = if json {
+                format!("{}\n", serde_json::json!({ "environments": environments }))
             } else {
-                let mut stdout = std::io::stdout();
-                for name in environments {
-                    if writeln!(stdout, "{name}").is_err() {
-                        return 2;
-                    }
-                }
+                environments
+                    .iter()
+                    .map(|name| format!("{name}\n"))
+                    .collect()
+            };
+            if let Some(code) = write_stdout_or_exit(&text, error_json, "env list") {
+                return code;
             }
             0
         }
@@ -753,10 +779,13 @@ fn config_show_command(
     };
     match crate::config::show_value(config, &root, env, discover_config, false) {
         Ok(value) => {
-            if json {
-                println!("{value}");
+            let text = if json {
+                format!("{value}\n")
             } else {
-                print!("{}", render_config_show_human(&value));
+                render_config_show_human(&value)
+            };
+            if let Some(code) = write_stdout_or_exit(&text, error_json, "config show") {
+                return code;
             }
             0
         }
@@ -858,7 +887,10 @@ fn secret_set_command(name: &str, error_json: bool) -> i32 {
     };
     match secrets::set_secret_for_backend(&root, backend, name, &value) {
         Ok(()) => {
-            println!("{name}");
+            let line = format!("{name}\n");
+            if let Some(code) = write_stdout_or_exit(&line, error_json, "secret set") {
+                return code;
+            }
             0
         }
         Err(err) => {
@@ -900,7 +932,10 @@ fn secret_rm_command(name: &str, error_json: bool) -> i32 {
     };
     match secrets::remove_secret_for_backend(&root, backend, name) {
         Ok(()) => {
-            println!("{name}");
+            let line = format!("{name}\n");
+            if let Some(code) = write_stdout_or_exit(&line, error_json, "secret rm") {
+                return code;
+            }
             0
         }
         Err(err) => {
@@ -921,11 +956,9 @@ fn secret_list_command(error_json: bool) -> i32 {
     };
     match secrets::list_secret_names_for_backend(&root, backend) {
         Ok(names) => {
-            let mut stdout = std::io::stdout();
-            for name in names {
-                if writeln!(stdout, "{name}").is_err() {
-                    return 2;
-                }
+            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
+            if let Some(code) = write_stdout_or_exit(&text, error_json, "secret list") {
+                return code;
             }
             0
         }
@@ -943,11 +976,9 @@ fn session_list_command(error_json: bool) -> i32 {
     };
     match session::list(&root) {
         Ok(names) => {
-            let mut stdout = std::io::stdout();
-            for name in names {
-                if writeln!(stdout, "{name}").is_err() {
-                    return 2;
-                }
+            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
+            if let Some(code) = write_stdout_or_exit(&text, error_json, "session list") {
+                return code;
             }
             0
         }
@@ -965,7 +996,10 @@ fn session_rm_command(name: &str, error_json: bool) -> i32 {
     };
     match session::remove(&root, name) {
         Ok(()) => {
-            println!("{name}");
+            let line = format!("{name}\n");
+            if let Some(code) = write_stdout_or_exit(&line, error_json, "session rm") {
+                return code;
+            }
             0
         }
         Err(err) => {
@@ -975,16 +1009,20 @@ fn session_rm_command(name: &str, error_json: bool) -> i32 {
     }
 }
 
-fn completions_command(shell: Shell) -> i32 {
+fn completions_command(shell: Shell, error_json: bool) -> i32 {
     let mut cmd = Cli::command();
-    generate(shell, &mut cmd, "suzi", &mut std::io::stdout());
+    let mut output = Vec::new();
+    generate(shell, &mut cmd, "suzi", &mut output);
+    let text = String::from_utf8_lossy(&output);
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "completions") {
+        return code;
+    }
     0
 }
 
 fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bool) -> i32 {
     if stdout {
-        print!("{}", skill::content());
-        return 0;
+        return write_stdout_or_exit(skill::content(), error_json, "skill").unwrap_or_default();
     }
     let root = match current_root(error_json, "skill") {
         Ok(root) => root,
@@ -1037,7 +1075,10 @@ fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bo
     }
     match skill::write_skill(&root) {
         Ok(_) => {
-            println!("{}", skill::SKILL_REL_PATH);
+            let line = format!("{}\n", skill::SKILL_REL_PATH);
+            if let Some(code) = write_stdout_or_exit(&line, error_json, "skill") {
+                return code;
+            }
             0
         }
         Err(err) => {

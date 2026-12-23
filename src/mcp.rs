@@ -668,11 +668,8 @@ fn run_requests_impl_with_cancel(
     let oauth_login_timeout = args
         .oauth_login_timeout
         .unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
-    if oauth_login_timeout == 0 {
-        return Err(
-            SuziError::usage("oauth login timeout must be greater than 0 seconds")
-                .with_argument("oauth_login_timeout"),
-        );
+    if let Err(message) = run::validate_oauth_login_timeout(oauth_login_timeout) {
+        return Err(SuziError::usage(message).with_argument("oauth_login_timeout"));
     }
     if args.jobs == Some(0) {
         return Err(SuziError::usage("jobs must be greater than 0").with_argument("jobs"));
@@ -1307,6 +1304,12 @@ mod tests {
                 .unwrap_err()
                 .contains("oauth login timeout must be greater than 0")
         );
+        let huge_oauth = RunRequestsArgs {
+            oauth_login_timeout: Some(u64::MAX),
+            ..base.clone()
+        };
+        let err = run_requests_impl(&huge_oauth, dir.clone()).unwrap_err();
+        assert!(err.contains("oauth login timeout"), "{err}");
         let missing_key = RunRequestsArgs {
             client_cert: Some("cert.pem".into()),
             ..base.clone()
