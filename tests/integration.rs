@@ -11293,6 +11293,86 @@ fn streaming_capture_suppresses_incremental_events_and_redacts_aggregate() {
 }
 
 #[test]
+fn streaming_later_capture_suppresses_incremental_events_for_whole_run() {
+    let dir = TestDir::new("stream-capture-later");
+    let server = StreamingServer::start(|req, stream| {
+        if req.target == "/stream" {
+            write_stream_headers(stream, "application/x-ndjson");
+            stream.write_all(b"{\"ticket\":\"abc123\"}\n").unwrap();
+            stream.flush().unwrap();
+        } else {
+            let body = r#"{"ticket":"abc123"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    dir.write(
+        "later.http",
+        &format!(
+            "# @name live\n# @stream\nGET {}/stream\n###\n# @name capture\n# @capture ticket = jsonpath $.ticket\nGET {}/cap\n",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "later.http", "--json"]);
+    let out_stdout = stdout(&out);
+    let out_stderr = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {out_stderr}");
+    assert!(!out_stdout.contains("abc123"), "{out_stdout}");
+    assert!(!out_stderr.contains("abc123"), "{out_stderr}");
+    assert!(!out_stderr.contains("STREAM"), "{out_stderr}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["stream"]["events"][0]["data"],
+        "{\"ticket\":\"***\"}"
+    );
+}
+
+#[test]
+fn streaming_read_error_records_no_fixture() {
+    let dir = TestDir::new("stream-record-error");
+    let server = StreamingServer::start(|_req, stream| {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        stream.write_all(head).unwrap();
+        let body = b"data: first\n\n";
+        stream
+            .write_all(format!("{:x}\r\n", body.len()).as_bytes())
+            .unwrap();
+        stream.write_all(body).unwrap();
+        stream.write_all(b"\r\n").unwrap();
+        stream.flush().unwrap();
+    });
+    dir.write(
+        "cut.http",
+        &format!("# @name cut\n# @stream\nGET {}/sse\n", server.base()),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "cut.http", "--record", "fixtures", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert!(
+        doc["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to read response body"),
+        "{}",
+        doc["results"][0]["error"]
+    );
+    let fixture_dir = dir.path().join("fixtures");
+    assert!(
+        !fixture_dir.exists() || fs::read_dir(&fixture_dir).unwrap().next().is_none(),
+        "failed read must not record a fixture"
+    );
+}
+
+#[test]
 fn streaming_required_rejects_other_content_types_but_flag_auto_buffers() {
     let dir = TestDir::new("stream-content-type");
     let server = ThreadedServer::start(|_req| json_response(200, r#"{"ok":true}"#));
@@ -11456,6 +11536,23 @@ fn streaming_directive_rejects_download_and_malformed_or_duplicate_forms() {
         "{}",
         stderr(&out)
     );
+
+    dir.write(
+        "mixed.http",
+        &format!(
+            "# @name conflict\n# @stream\n# @download out.bin\nGET {}/conflict\n###\n# @name normal\nGET {}/normal\n",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "mixed.http", "--request", "normal"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("cannot combine @stream with @download"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(server.requests().is_empty());
 }
 #[test]
 fn retry_statuses_are_retried_and_other_statuses_are_final() {

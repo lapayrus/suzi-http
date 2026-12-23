@@ -1163,8 +1163,6 @@ pub fn run_file_groups_with_cancel(
         parsed_files.push(file);
     }
 
-    let warnings = select_requests(&mut parsed_files, options)?;
-
     for file in &parsed_files {
         for request in &file.requests {
             if request.directives.stream && request.directives.download.is_some() {
@@ -1175,6 +1173,8 @@ pub fn run_file_groups_with_cancel(
             }
         }
     }
+
+    let warnings = select_requests(&mut parsed_files, options)?;
 
     if !options.dry_run && replay.is_none() {
         for file in &parsed_files {
@@ -1340,6 +1340,13 @@ pub fn run_file_groups_with_cancel(
             );
         }
     }
+    let suppress_incremental_stream = parsed_files
+        .iter()
+        .flat_map(|file| &file.requests)
+        .any(|request| !request.directives.captures.is_empty());
+    let stream_sink = (!suppress_incremental_stream)
+        .then_some(options.stream_sink.as_ref())
+        .flatten();
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
@@ -1497,7 +1504,7 @@ pub fn run_file_groups_with_cancel(
                             record.is_some(),
                             confine,
                             stream_mode,
-                            options.stream_sink.as_ref(),
+                            stream_sink,
                             &is_cancelled,
                         )?
                     }
@@ -1508,8 +1515,8 @@ pub fn run_file_groups_with_cancel(
                 && !options.dry_run
                 && replay_dir.is_none()
                 && let Some(response) = &result.response
+                && let Some(raw) = raw_body.as_deref()
             {
-                let raw = raw_body.as_deref().unwrap_or(response.body.as_bytes());
                 let sanitized_raw;
                 let raw = if recorded_auth_values.is_empty() {
                     raw
@@ -3991,15 +3998,9 @@ fn run_live_resolved(
                 confine: confine_download,
             });
         let sent = {
-            let sink = request
-                .directives
-                .captures
-                .is_empty()
-                .then_some(stream_sink)
-                .flatten();
             let mut stream_ctx = (stream_mode != StreamMode::Off).then_some(StreamRead {
                 mode: stream_mode,
-                sink,
+                sink: stream_sink,
                 known_values: &mut *known_values,
                 is_cancelled,
             });
@@ -4068,7 +4069,6 @@ fn run_live_resolved(
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
             collect_response_credentials(&body, &response.headers, known_values);
-            let record_body = record.then_some(response.bytes);
             let mut result = base(resolved.url);
             result.status = Some(response.status);
             result.duration_ms = duration_ms;
@@ -4080,7 +4080,7 @@ fn run_live_resolved(
                 download: None,
                 stream: response.stream,
             });
-            return Ok((result, record_body));
+            return Ok((result, None));
         }
         let body = String::from_utf8_lossy(&response.bytes).into_owned();
 
