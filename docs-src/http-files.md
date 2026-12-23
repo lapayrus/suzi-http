@@ -283,7 +283,7 @@ Accept: text/event-stream
 
 ### Incremental and final output
 
-Each event is flushed immediately, except when any selected request in the run has `@capture` directives: incremental lines are suppressed for the whole run (their aggregated events remain in the final output with captured values redacted). Human output (stdout) and `--json` incremental output (stderr, keeping stdout one JSON document) render:
+Each event is flushed immediately, except when any selected request in the run has `@capture` directives: incremental lines are suppressed for the whole run (their aggregated events remain in the final output with captured values redacted). With `--json --error-json`, incremental lines are omitted so stderr stays newline-delimited JSON errors. Human output (stdout) and `--json` incremental output (stderr, keeping stdout one JSON document) render:
 
 ```text
 STREAM  <redacted request name>  event=<1-based index>  +<elapsed_ms>ms

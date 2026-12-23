@@ -3521,6 +3521,7 @@ struct StreamRead<'a> {
     mode: StreamMode,
     sink: Option<&'a StreamSink>,
     known_values: &'a mut BTreeSet<String>,
+    cookie_jar: &'a crate::session::SessionCookieJar,
     is_cancelled: &'a dyn Fn() -> bool,
 }
 
@@ -3670,17 +3671,21 @@ fn read_stream_body(
                 if accepted > 0 {
                     bytes.extend_from_slice(&chunk[..accepted]);
                     pending.extend_from_slice(&chunk[..accepted]);
-                    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                        let tail = pending.split_off(pos + 1);
-                        let mut line_bytes = std::mem::replace(&mut pending, tail);
-                        line_bytes.pop();
+                    let mut line_start = 0;
+                    while let Some(rel) = pending[line_start..].iter().position(|&b| b == b'\n') {
+                        let newline = line_start + rel;
+                        let mut line_bytes = &pending[line_start..newline];
                         if line_bytes.last() == Some(&b'\r') {
-                            line_bytes.pop();
+                            line_bytes = &line_bytes[..line_bytes.len() - 1];
                         }
-                        let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
                         if let Some(data) = decoder.decode_line(&line) {
                             push_stream_event(stream, &mut events, request_name, start, data)?;
                         }
+                        line_start = newline + 1;
+                    }
+                    if line_start > 0 {
+                        pending.drain(..line_start);
                     }
                 }
                 if accepted < n {
@@ -3819,6 +3824,14 @@ fn send_target_request(
                 .or_insert(value);
         }
 
+        if let Some(stream_ctx) = stream.as_deref_mut() {
+            stream_ctx
+                .cookie_jar
+                .add_known_values(stream_ctx.known_values);
+            for value in &set_cookies {
+                add_set_cookie_value(value, stream_ctx.known_values);
+            }
+        }
         let streamed = if download.is_none() {
             if let Some(stream_ctx) = stream.as_deref_mut() {
                 match stream_ctx.mode {
@@ -4002,6 +4015,7 @@ fn run_live_resolved(
                 mode: stream_mode,
                 sink: stream_sink,
                 known_values: &mut *known_values,
+                cookie_jar,
                 is_cancelled,
             });
             send_target_request(

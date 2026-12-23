@@ -612,19 +612,21 @@ fn run_command(
     options.dry_run = dry_run;
     options.fail_fast = fail_fast;
     options.stream = stream;
-    let incremental_to_stderr = json;
-    options.stream_sink = Some(run::StreamSink::new(move |event| {
-        let rendered = crate::output::render_stream_event(event);
-        if incremental_to_stderr {
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(rendered.as_bytes());
-            let _ = stderr.flush();
-        } else {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(rendered.as_bytes());
-            let _ = stdout.flush();
-        }
-    }));
+    if !(json && error_json) {
+        let incremental_to_stderr = json;
+        options.stream_sink = Some(run::StreamSink::new(move |event| {
+            let rendered = crate::output::render_stream_event(event);
+            if incremental_to_stderr {
+                let mut stderr = std::io::stderr().lock();
+                let _ = stderr.write_all(rendered.as_bytes());
+                let _ = stderr.flush();
+            } else {
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(rendered.as_bytes());
+                let _ = stdout.flush();
+            }
+        }));
+    }
     options.timeout_override = timeout;
     options.body_limit_override = body_limit;
     options.cacert_override = cacert;

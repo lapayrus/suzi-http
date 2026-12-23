@@ -11237,6 +11237,12 @@ fn streaming_ndjson_directive_emits_incremental_human_output() {
     assert!(text.contains("  {\"n\":2}\n"));
     assert!(text.contains("Summary: 1 passed, 0 failed, 1 total"));
     assert!(stderr(&out).is_empty());
+
+    let listed = json(&suzi(
+        dir.path(),
+        &["list", "events.http", "--detailed", "--json"],
+    ));
+    assert_eq!(listed[0]["stream"], true);
 }
 
 #[test]
@@ -11554,6 +11560,94 @@ fn streaming_directive_rejects_download_and_malformed_or_duplicate_forms() {
     );
     assert!(server.requests().is_empty());
 }
+#[test]
+fn streaming_cookie_values_are_redacted_before_incremental_events() {
+    let dir = TestDir::new("stream-cookie");
+    let cookie_value = "q7z";
+    let server = StreamingServer::start(|_req, stream| {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nSet-Cookie: sid=q7z; Path=/\r\nConnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream.write_all(b"data: sid=q7z\n\n").unwrap();
+        stream.flush().unwrap();
+    });
+    dir.write(
+        "cookie.http",
+        &format!("# @name cookie\nGET {}/sse\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "cookie.http", "--stream", "--json"]);
+    let out_stdout = stdout(&out);
+    let out_stderr = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {out_stderr}");
+    assert!(!out_stdout.contains(cookie_value), "{out_stdout}");
+    assert!(!out_stderr.contains(cookie_value), "{out_stderr}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["stream"]["events"][0]["data"],
+        "sid=***"
+    );
+    assert!(out_stderr.contains("STREAM  cookie  event=1  +"));
+    assert!(out_stderr.contains("  sid=***"));
+}
+
+#[test]
+fn streaming_json_error_json_keeps_stderr_json_only() {
+    let dir = TestDir::new("stream-error-json");
+    let server = StreamingServer::start(|_req, stream| {
+        write_stream_headers(stream, "application/x-ndjson");
+        stream.write_all(b"{\"n\":1}\n").unwrap();
+        stream.flush().unwrap();
+    });
+    dir.write(
+        "fail.http",
+        &format!(
+            "# @name fail\n# @stream\n# @assert status == 201\nGET {}/ndjson\n",
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "fail.http", "--stream", "--json", "--error-json"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let out_stderr = stderr(&out);
+    assert!(!out_stderr.contains("STREAM"), "{out_stderr}");
+    let envelopes = error_envelopes(&out);
+    assert_eq!(envelopes[0]["error"]["code"], "assertion");
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["stream"]["events"][0]["data"],
+        "{\"n\":1}"
+    );
+}
+
+#[test]
+fn streaming_many_small_lines_preserve_all_events() {
+    let dir = TestDir::new("stream-many-lines");
+    let server = StreamingServer::start(|_req, stream| {
+        write_stream_headers(stream, "application/x-ndjson");
+        let mut body = String::new();
+        for i in 0..1000 {
+            body.push_str(&format!("{{\"n\":{i}}}\n"));
+        }
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    dir.write(
+        "many.http",
+        &format!("# @name many\n# @stream\nGET {}/ndjson\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "many.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let stream = &doc["results"][0]["response"]["stream"];
+    assert_eq!(stream["event_count"], 1000);
+    let events = stream["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1000);
+    assert_eq!(events[0]["data"], "{\"n\":0}");
+    assert_eq!(events[999]["data"], "{\"n\":999}");
+}
+
 #[test]
 fn retry_statuses_are_retried_and_other_statuses_are_final() {
     let dir = TestDir::new("retry-statuses");

@@ -416,7 +416,7 @@ Accept: text/event-stream
 <li>SSE or NDJSON selected by <code>--stream</code> on a non-streaming content type is simply buffered, with no <code>response.stream</code> field.</li>
 </ul>
 <h3 id="incremental-and-final-output">Incremental and final output</h3>
-<p>Each event is flushed immediately, except when any selected request in the run has <code>@capture</code> directives: incremental lines are suppressed for the whole run (their aggregated events remain in the final output with captured values redacted). Human output (stdout) and <code>--json</code> incremental output (stderr, keeping stdout one JSON document) render:</p>
+<p>Each event is flushed immediately, except when any selected request in the run has <code>@capture</code> directives: incremental lines are suppressed for the whole run (their aggregated events remain in the final output with captured values redacted). With <code>--json --error-json</code>, incremental lines are omitted so stderr stays newline-delimited JSON errors. Human output (stdout) and <code>--json</code> incremental output (stderr, keeping stdout one JSON document) render:</p>
 <pre><code class="language-text">STREAM  &lt;redacted request name&gt;  event=&lt;1-based index&gt;  +&lt;elapsed_ms&gt;ms
   &lt;redacted data line 1&gt;
   &lt;redacted data line 2&gt;
