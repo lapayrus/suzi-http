@@ -11299,6 +11299,86 @@ fn streaming_capture_suppresses_incremental_events_and_redacts_aggregate() {
 }
 
 #[test]
+fn streaming_early_event_redacts_secret_used_only_by_later_request() {
+    let dir = TestDir::new("stream-later-secret");
+    let secret = "plainvalue-9876-abc";
+    let server = StreamingServer::start(move |req, stream| {
+        if req.target == "/stream" {
+            write_stream_headers(stream, "application/x-ndjson");
+            stream
+                .write_all(format!("{{\"echo\":\"{secret}\"}}\n").as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+        } else {
+            let body = "{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    dir.write(
+        "later-secret.http",
+        &format!(
+            "# @name live\n# @stream\nGET {}/stream\n###\n# @name uses_secret\nGET {}/echo?t={{{{secret:later_token}}}}\n",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "later-secret.http", "--json"],
+        &[("SUZI_SECRET_LATER_TOKEN", secret)],
+    );
+    let out_stdout = stdout(&out);
+    let out_stderr = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {out_stderr}");
+    assert!(!out_stdout.contains(secret), "{out_stdout}");
+    assert!(!out_stderr.contains(secret), "{out_stderr}");
+    assert!(
+        out_stderr.contains("STREAM  live  event=1  +"),
+        "{out_stderr}"
+    );
+    let doc = json(&out);
+    assert_eq!(
+        doc["results"][0]["response"]["stream"]["events"][0]["data"],
+        "{\"echo\":\"***\"}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].target.contains(&format!("t={secret}")));
+}
+
+#[test]
+fn streaming_large_line_split_across_chunks_stays_whole() {
+    let dir = TestDir::new("stream-large-line");
+    let server = StreamingServer::start(|_req, stream| {
+        write_stream_headers(stream, "text/event-stream");
+        let body = format!("data: {}\n\n", "x".repeat(100_000));
+        for piece in body.as_bytes().chunks(4096) {
+            stream.write_all(piece).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    dir.write(
+        "large.http",
+        &format!("# @name large\n# @stream\nGET {}/sse\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "large.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let data = doc["results"][0]["response"]["stream"]["events"][0]["data"]
+        .as_str()
+        .unwrap();
+    assert_eq!(data.len(), 100_000);
+    assert!(data.bytes().all(|byte| byte == b'x'));
+}
+
+#[test]
 fn streaming_later_capture_suppresses_incremental_events_for_whole_run() {
     let dir = TestDir::new("stream-capture-later");
     let server = StreamingServer::start(|req, stream| {

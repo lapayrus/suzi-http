@@ -1347,6 +1347,49 @@ pub fn run_file_groups_with_cancel(
     let stream_sink = (!suppress_incremental_stream)
         .then_some(options.stream_sink.as_ref())
         .flatten();
+    if stream_sink.is_some()
+        && (options.stream
+            || parsed_files
+                .iter()
+                .flat_map(|file| &file.requests)
+                .any(|request| request.directives.stream))
+    {
+        // Preload secrets referenced anywhere in the selected requests so an early
+        // stream event cannot print a value that a later request resolves.
+        let empty_captures: BTreeMap<String, String> = BTreeMap::new();
+        for file in &parsed_files {
+            let vars = Vars::new(&empty_captures, &file.file_vars, store)
+                .with_config_vars(&config_vars)
+                .with_env_file(&env_file);
+            let vars = match keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            for request in &file.requests {
+                for_each_request_template(request, |input| {
+                    for (start, end) in crate::parser::template_ranges(input) {
+                        let expr = &input[start..end];
+                        let refs = crate::vars::template_refs(expr);
+                        if !refs.iter().any(|(_, secret)| *secret) {
+                            continue;
+                        }
+                        let _ = vars.resolve(expr, &mut known_values);
+                        for (name, secret) in refs {
+                            if secret {
+                                let _ = secrets::resolve_secret_with_backend(
+                                    &name,
+                                    store,
+                                    Some(&env_file),
+                                    keyring_root,
+                                    &mut known_values,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
     let mut stopped = false;
@@ -3658,6 +3701,7 @@ fn read_stream_body(
     let mut decoder = StreamDecoder::new(format);
     let mut events = Vec::new();
     let mut read_error = None;
+    let mut scanned = 0usize;
     let mut chunk = [0u8; 8192];
     loop {
         if (stream.is_cancelled)() {
@@ -3672,8 +3716,8 @@ fn read_stream_body(
                     bytes.extend_from_slice(&chunk[..accepted]);
                     pending.extend_from_slice(&chunk[..accepted]);
                     let mut line_start = 0;
-                    while let Some(rel) = pending[line_start..].iter().position(|&b| b == b'\n') {
-                        let newline = line_start + rel;
+                    while let Some(rel) = pending[scanned..].iter().position(|&b| b == b'\n') {
+                        let newline = scanned + rel;
                         let mut line_bytes = &pending[line_start..newline];
                         if line_bytes.last() == Some(&b'\r') {
                             line_bytes = &line_bytes[..line_bytes.len() - 1];
@@ -3683,9 +3727,12 @@ fn read_stream_body(
                             push_stream_event(stream, &mut events, request_name, start, data)?;
                         }
                         line_start = newline + 1;
+                        scanned = line_start;
                     }
+                    scanned = pending.len();
                     if line_start > 0 {
                         pending.drain(..line_start);
+                        scanned -= line_start;
                     }
                 }
                 if accepted < n {
