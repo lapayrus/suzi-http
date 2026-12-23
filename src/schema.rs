@@ -117,6 +117,12 @@ pub fn schema_value() -> Value {
                     "repeatable": false,
                     "description": "Stream raw response bytes to a literal destination path; relative to the working directory or absolute.",
                 },
+                {
+                    "name": "stream",
+                    "syntax": "# @stream",
+                    "repeatable": false,
+                    "description": "Stream text/event-stream or application/x-ndjson responses live as redacted events with timestamps; cannot combine with @download.",
+                },
             ],
         },
         "config": {

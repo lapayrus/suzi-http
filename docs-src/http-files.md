@@ -52,6 +52,7 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @redirects <N>` | Integer `0..=100`, overriding the default limit of `10`. `0` disables redirect following and returns the redirect response; `N > 0` follows up to `N` redirects. OAuth token acquisition always uses `10`. |
 | `# @retry <attempts> [delay=<duration>] [backoff=<factor>]` | Retries transient failures. Attempts `2..=10` total including the first; duration is positive integer plus `ms` or `s` (default `250ms`); backoff factor is integer `1..=10` (default `1`). |
 | `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
+| `# @stream` | Require a live streaming response (`text/event-stream` or `application/x-ndjson`) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with `@download`. |
 
 ### Retries
 
@@ -259,6 +260,51 @@ POST {{base}}/upload
 - Directive order is preserved across fields and files. Form directives cannot combine with a literal body or `@body-file`; at least one form directive is required.
 - Suzi builds standards-compliant `multipart/form-data` with CRLF endings, per-part `Content-Disposition`, random boundary regenerated on collision, and sets/overrides `Content-Type` to `multipart/form-data; boundary=<boundary>`.
 - Missing/unreadable/non-file/escaping files fail before HTTP (exit `1`) naming the path; contents never print. `--dry-run` validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (JSON output never includes request bodies). `--replay` skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.
+
+## Streaming
+
+`# @stream` opts a request into live streaming with a required streaming content type. `--stream` (CLI/MCP) auto-detects streaming content types and runs other responses buffered as usual. Both only affect live HTTP calls: `--dry-run` and `--replay` are buffered.
+
+```http
+# @name events
+# @stream
+GET {{base}}/events
+Accept: text/event-stream
+```
+
+### Format contract
+
+- Recognized content types are `text/event-stream` (SSE) and `application/x-ndjson` (NDJSON), matched case-insensitively with parameters ignored. With `# @stream`, any other content type fails that request (exit `1`) with `streaming requires Content-Type text/event-stream or application/x-ndjson` and no response body is recorded. With `--stream`, unrecognized content types run buffered normally.
+- SSE: complete lines are framed with LF or CRLF. `data:` field values (one optional leading space stripped) are joined with `\n` for each event; `event:`/`id:`/`retry:` lines are framing; comment lines (`:` prefix) are ignored. A blank line dispatches the event. Blocks with no `data:` line are skipped, and an incomplete trailing block at EOF or disconnect is discarded.
+- NDJSON: each complete newline-terminated non-blank line is one event; trailing whitespace/CR is stripped. Blank lines are skipped, and a trailing unterminated line at EOF or disconnect is discarded.
+- Every complete event gets a 1-based `index` and `elapsed_ms` measured from the start of body reading, is scanned for credential patterns (`collect_response_credentials`) and redacted with the run's known values before storage/emission. Redaction is chunk-boundary aware because events are assembled before scanning; a secret split across separate events or encoded across an event boundary is not matched. Incremental emission is suppressed for the whole run when any selected request declares `@capture`, because captured values are only known after response bodies complete; aggregated events still redact captured values in final output. Credentials first detected by a later response are redacted in final output and cannot retroactively redact already-emitted incremental lines.
+- Response bodies are still buffered up to the 4 MiB in-memory cap; exceeding it is a read error. Once streaming starts, transport errors are not retried (status retries and OAuth `401` refresh still happen before body reading). A timeout or disconnect marks the request failed with `failed to read response body: ...`, keeps already completed events in `response.stream` and the partial body in `response.body`, and skips assertions/captures. Cancellation stops the run with `run cancelled`.
+- SSE or NDJSON selected by `--stream` on a non-streaming content type is simply buffered, with no `response.stream` field.
+
+### Incremental and final output
+
+Each event is flushed immediately, except when any selected request in the run has `@capture` directives: incremental lines are suppressed for the whole run (their aggregated events remain in the final output with captured values redacted). With `--json --error-json`, incremental lines are omitted so stderr stays newline-delimited JSON errors. Human output (stdout) and `--json` incremental output (stderr, keeping stdout one JSON document) render:
+
+```text
+STREAM  <redacted request name>  event=<1-based index>  +<elapsed_ms>ms
+  <redacted data line 1>
+  <redacted data line 2>
+```
+
+MCP never emits incremental lines; it returns the aggregated JSON document. In final JSON/verbose output, a streamed response includes:
+
+```json
+"stream": {
+  "content_type": "text/event-stream",
+  "event_count": 2,
+  "events": [
+    {"index": 1, "elapsed_ms": 12, "data": "..."},
+    {"index": 2, "elapsed_ms": 40, "data": "..."}
+  ]
+}
+```
+
+`response.body` is the aggregated raw body redacted and truncated by the usual body limit. `# @stream` cannot combine with `@download` (config error exit `2` before any request). WebSocket and gRPC streaming are intentionally out of scope.
 
 ## Downloads
 

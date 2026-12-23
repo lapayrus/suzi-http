@@ -71,11 +71,59 @@ pub struct DownloadResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEvent {
+    pub index: usize,
+    pub elapsed_ms: u64,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamResult {
+    pub content_type: String,
+    pub events: Vec<StreamEvent>,
+}
+
+impl StreamResult {
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+}
+
+/// Redacted stream event delivered incrementally to a `StreamSink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedStreamEvent {
+    pub request: String,
+    pub index: usize,
+    pub elapsed_ms: u64,
+    pub data: String,
+}
+
+#[derive(Clone)]
+pub struct StreamSink(Arc<dyn Fn(&EmittedStreamEvent) + Send + Sync>);
+
+impl std::fmt::Debug for StreamSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamSink")
+    }
+}
+
+impl StreamSink {
+    pub fn new(handler: impl Fn(&EmittedStreamEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    fn emit(&self, event: &EmittedStreamEvent) {
+        (self.0)(event);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseResult {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
     pub download: Option<DownloadResult>,
+    pub stream: Option<StreamResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +258,10 @@ pub struct RunOptions {
     pub confine_paths_to_root: bool,
     /// Include earlier same-file capture producers required by selected requests, transitively.
     pub with_deps: bool,
+    /// Auto-stream recognized `text/event-stream` and `application/x-ndjson` live responses.
+    pub stream: bool,
+    /// Optional callback receiving redacted stream events incrementally.
+    pub stream_sink: Option<StreamSink>,
 }
 
 impl RunOptions {
@@ -243,6 +295,8 @@ impl RunOptions {
             mutation_guard: false,
             confine_paths_to_root: false,
             with_deps: false,
+            stream: false,
+            stream_sink: None,
         }
     }
 }
@@ -814,6 +868,7 @@ pub fn request_detail(
         },
         "form": form,
         "download": directives.download.as_deref().map(masked),
+        "stream": directives.stream,
         "body_file": directives.body_file.as_deref().map(masked),
         "timeout": directives.timeout,
         "redirects": directives.redirects,
@@ -905,6 +960,8 @@ struct ExecutionContext<'a> {
     record_fixtures: bool,
     replay_dir: Option<&'a Path>,
     confine: bool,
+    stream_sink: Option<&'a StreamSink>,
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
 struct RequestState {
@@ -916,10 +973,10 @@ struct RequestState {
 }
 
 impl RequestState {
-    fn isolated() -> Self {
+    fn isolated(known_values: BTreeSet<String>) -> Self {
         Self {
             captures: BTreeMap::new(),
-            known_values: BTreeSet::new(),
+            known_values,
             token_cache: BTreeMap::new(),
             cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
             clients: BTreeMap::new(),
@@ -961,7 +1018,7 @@ fn fixture_from_result(
         return None;
     }
     let response = result.response.as_ref()?;
-    let raw = raw_body.unwrap_or(response.body.as_bytes());
+    let raw = raw_body?;
     let sanitized_raw;
     let raw = if recorded_auth_values.is_empty() {
         raw
@@ -1140,6 +1197,15 @@ fn execute_request(
                     .clients
                     .get(&DEFAULT_REDIRECTS)
                     .expect("default redirect client built");
+                let stream_mode = if request.directives.download.is_some() {
+                    StreamMode::Off
+                } else if request.directives.stream {
+                    StreamMode::Required
+                } else if options.stream {
+                    StreamMode::Auto
+                } else {
+                    StreamMode::Off
+                };
                 run_live_resolved(
                     file,
                     request,
@@ -1154,7 +1220,10 @@ fn execute_request(
                     &options.root,
                     ctx.record_fixtures,
                     ctx.confine,
-                )
+                    stream_mode,
+                    ctx.stream_sink,
+                    ctx.is_cancelled,
+                )?
             }
             Err((err, url)) => (failure_result(&file.path, request, url, err), None),
         }
@@ -1249,7 +1318,7 @@ pub(crate) fn confine_path_to_root(
 pub fn run_file_groups_with_cancel(
     files: Vec<(String, PathBuf)>,
     options: &RunOptions,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RunOutput, RunFailure> {
     let confine = options.confine_paths_to_root;
     let confine_option = |path: &Path, label: &str| -> Result<PathBuf, RunFailure> {
@@ -1378,6 +1447,17 @@ pub fn run_file_groups_with_cancel(
             .unwrap_or_else(|| PathBuf::from("."));
         let file = crate::parser::parse_str_at(&display, &base_dir, &content)?;
         parsed_files.push(file);
+    }
+
+    for file in &parsed_files {
+        for request in &file.requests {
+            if request.directives.stream && request.directives.download.is_some() {
+                return Err(RunFailure::Config(format!(
+                    "request `{}` cannot combine @stream with @download",
+                    request.name
+                )));
+            }
+        }
     }
 
     let warnings = select_requests(&mut parsed_files, options)?;
@@ -1642,6 +1722,57 @@ pub fn run_file_groups_with_cancel(
             );
         }
     }
+    let suppress_incremental_stream = parsed_files
+        .iter()
+        .flat_map(|file| &file.requests)
+        .any(|request| !request.directives.captures.is_empty());
+    let stream_sink = (!suppress_incremental_stream)
+        .then_some(options.stream_sink.as_ref())
+        .flatten();
+    if (options.stream
+        || parsed_files
+            .iter()
+            .flat_map(|file| &file.requests)
+            .any(|request| request.directives.stream))
+        && !options.dry_run
+        && replay_dir.is_none()
+    {
+        // Preload secrets referenced anywhere in the selected requests so an early
+        // stream event cannot print a value that a later request resolves.
+        let empty_captures: BTreeMap<String, String> = BTreeMap::new();
+        for file in &parsed_files {
+            let vars = Vars::new(&empty_captures, &file.file_vars, store)
+                .with_config_vars(&config_vars)
+                .with_env_file(&env_file);
+            let vars = match keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            for request in &file.requests {
+                for_each_request_template(request, |input| {
+                    for (start, end) in crate::parser::template_ranges(input) {
+                        let expr = &input[start..end];
+                        let refs = crate::vars::template_refs(expr);
+                        if !refs.iter().any(|(_, secret)| *secret) {
+                            continue;
+                        }
+                        let _ = vars.resolve(expr, &mut known_values);
+                        for (name, secret) in refs {
+                            if secret {
+                                let _ = secrets::resolve_secret_with_backend(
+                                    &name,
+                                    store,
+                                    Some(&env_file),
+                                    keyring_root,
+                                    &mut known_values,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
     let mut state = RequestState {
         captures,
         known_values,
@@ -1661,6 +1792,8 @@ pub fn run_file_groups_with_cancel(
         record_fixtures: record.is_some() && !options.dry_run && replay_dir.is_none(),
         replay_dir,
         confine,
+        stream_sink,
+        is_cancelled: &is_cancelled,
     };
     let mut results: Vec<RequestResult> = Vec::new();
     let mut fixtures: Vec<Fixture> = Vec::new();
@@ -1672,6 +1805,7 @@ pub fn run_file_groups_with_cancel(
             .iter()
             .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
             .collect();
+        let known_seed = state.known_values.clone();
         let ctx = &ctx;
         for chunk in tasks.chunks(jobs) {
             if is_cancelled() {
@@ -1682,8 +1816,9 @@ pub fn run_file_groups_with_cancel(
                     .iter()
                     .map(|task| {
                         let (file, request) = *task;
+                        let known_seed = &known_seed;
                         scope.spawn(move || {
-                            let mut state = RequestState::isolated();
+                            let mut state = RequestState::isolated(known_seed.clone());
                             let (result, raw_body, auth_values) =
                                 execute_request(ctx, file, request, &mut state)?;
                             let fixture = fixture_from_result(
@@ -2036,6 +2171,7 @@ fn replay_response(
             headers: fixture.headers,
             body,
             download,
+            stream: None,
         }),
         dry_run_request: None,
     }
@@ -3607,6 +3743,8 @@ struct TargetResponse {
     bytes: Vec<u8>,
     body_len: usize,
     download: Option<DownloadOutcome>,
+    stream: Option<StreamResult>,
+    read_error: Option<String>,
 }
 
 enum DownloadOutcome {
@@ -3693,6 +3831,213 @@ enum TargetSendError {
         status: Option<u16>,
         message: String,
     },
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamMode {
+    Off,
+    Auto,
+    Required,
+}
+
+struct StreamRead<'a> {
+    mode: StreamMode,
+    sink: Option<&'a StreamSink>,
+    known_values: &'a mut BTreeSet<String>,
+    cookie_jar: &'a crate::session::SessionCookieJar,
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamFormat {
+    Sse,
+    Ndjson,
+}
+
+fn stream_format(headers: &BTreeMap<String, String>) -> Option<(StreamFormat, &'static str)> {
+    let raw = headers.get("content-type")?;
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "text/event-stream" => Some((StreamFormat::Sse, "text/event-stream")),
+        "application/x-ndjson" => Some((StreamFormat::Ndjson, "application/x-ndjson")),
+        _ => None,
+    }
+}
+
+fn unsupported_stream_content_type(headers: &BTreeMap<String, String>) -> String {
+    match headers.get("content-type") {
+        Some(value) => format!(
+            "streaming requires Content-Type `text/event-stream` or `application/x-ndjson` (got `{value}`)"
+        ),
+        None => "streaming requires Content-Type `text/event-stream` or `application/x-ndjson`"
+            .to_string(),
+    }
+}
+
+struct StreamDecoder {
+    format: StreamFormat,
+    data_lines: Vec<String>,
+    has_data: bool,
+}
+
+impl StreamDecoder {
+    fn new(format: StreamFormat) -> Self {
+        Self {
+            format,
+            data_lines: Vec::new(),
+            has_data: false,
+        }
+    }
+
+    fn decode_line(&mut self, line: &str) -> Option<String> {
+        match self.format {
+            StreamFormat::Ndjson => (!line.trim().is_empty()).then(|| line.trim_end().to_string()),
+            StreamFormat::Sse => {
+                if line.is_empty() {
+                    let event = if self.has_data {
+                        Some(self.data_lines.join("\n"))
+                    } else {
+                        None
+                    };
+                    self.data_lines.clear();
+                    self.has_data = false;
+                    return event;
+                }
+                if line.starts_with(':') {
+                    return None;
+                }
+                let (field, value) = match line.split_once(':') {
+                    Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+                    None => (line, ""),
+                };
+                if field == "data" {
+                    self.data_lines.push(value.to_string());
+                    self.has_data = true;
+                }
+                None
+            }
+        }
+    }
+}
+
+fn push_stream_event(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+    start: Instant,
+    data: String,
+) -> Result<(), TargetSendError> {
+    if (stream.is_cancelled)() {
+        return Err(TargetSendError::Cancelled);
+    }
+    let empty_headers = BTreeMap::new();
+    collect_response_credentials(&data, &empty_headers, stream.known_values);
+    let redactor = Redactor::new(stream.known_values.iter().cloned());
+    let index = events.len() + 1;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let redacted = redactor.redact(&data);
+    let emitted = stream.sink.map(|sink| {
+        (
+            sink,
+            EmittedStreamEvent {
+                request: redactor.redact(request_name),
+                index,
+                elapsed_ms,
+                data: redacted,
+            },
+        )
+    });
+    events.push(StreamEvent {
+        index,
+        elapsed_ms,
+        data,
+    });
+    if let Some((sink, event)) = emitted {
+        sink.emit(&event);
+    }
+    if (stream.is_cancelled)() {
+        return Err(TargetSendError::Cancelled);
+    }
+    Ok(())
+}
+
+fn read_stream_body(
+    response: &mut reqwest::blocking::Response,
+    format: StreamFormat,
+    content_type: &'static str,
+    request_name: &str,
+    headers: &BTreeMap<String, String>,
+    stream: &mut StreamRead<'_>,
+) -> Result<(Vec<u8>, StreamResult, Option<String>), TargetSendError> {
+    collect_response_credentials("", headers, stream.known_values);
+    let start = Instant::now();
+    let mut bytes = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut decoder = StreamDecoder::new(format);
+    let mut events = Vec::new();
+    let mut read_error = None;
+    let mut scanned = 0usize;
+    let mut chunk = [0u8; 8192];
+    loop {
+        if (stream.is_cancelled)() {
+            return Err(TargetSendError::Cancelled);
+        }
+        match response.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_IN_MEMORY_BODY_BYTES.saturating_sub(bytes.len());
+                let accepted = n.min(remaining);
+                if accepted > 0 {
+                    bytes.extend_from_slice(&chunk[..accepted]);
+                    pending.extend_from_slice(&chunk[..accepted]);
+                    let mut line_start = 0;
+                    while let Some(rel) = pending[scanned..].iter().position(|&b| b == b'\n') {
+                        let newline = scanned + rel;
+                        let mut line_bytes = &pending[line_start..newline];
+                        if line_bytes.last() == Some(&b'\r') {
+                            line_bytes = &line_bytes[..line_bytes.len() - 1];
+                        }
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        if let Some(data) = decoder.decode_line(&line) {
+                            push_stream_event(stream, &mut events, request_name, start, data)?;
+                        }
+                        line_start = newline + 1;
+                        scanned = line_start;
+                    }
+                    scanned = pending.len();
+                    if line_start > 0 {
+                        pending.drain(..line_start);
+                        scanned -= line_start;
+                    }
+                }
+                if accepted < n {
+                    read_error = Some(body_too_large_message());
+                    break;
+                }
+                if (stream.is_cancelled)() {
+                    return Err(TargetSendError::Cancelled);
+                }
+            }
+            Err(err) => {
+                read_error = Some(format!("failed to read response body: {err}"));
+                break;
+            }
+        }
+    }
+    Ok((
+        bytes,
+        StreamResult {
+            content_type: content_type.to_string(),
+            events,
+        },
+        read_error,
+    ))
 }
 
 fn request_error_message(err: &reqwest::Error) -> String {
@@ -3709,6 +4054,7 @@ fn request_error_message(err: &reqwest::Error) -> String {
     message
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_target_request(
     request: &Request,
     resolved: &ResolvedRequest,
@@ -3717,6 +4063,7 @@ fn send_target_request(
     download: Option<DownloadSpec<'_>>,
     record: bool,
     skip_unauthorized_body: bool,
+    mut stream: Option<&mut StreamRead<'_>>,
 ) -> Result<TargetResponse, TargetSendError> {
     let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
@@ -3780,6 +4127,8 @@ fn send_target_request(
                 bytes: Vec::new(),
                 body_len: 0,
                 download: None,
+                stream: None,
+                read_error: None,
             });
         }
 
@@ -3801,6 +4150,69 @@ fn send_target_request(
                     existing.push_str(&value);
                 })
                 .or_insert(value);
+        }
+
+        if let Some(stream_ctx) = stream.as_deref_mut() {
+            stream_ctx
+                .cookie_jar
+                .add_known_values(stream_ctx.known_values);
+            for value in &set_cookies {
+                add_set_cookie_value(value, stream_ctx.known_values);
+            }
+        }
+        let streamed = if download.is_none() {
+            if let Some(stream_ctx) = stream.as_deref_mut() {
+                match stream_ctx.mode {
+                    StreamMode::Off => None,
+                    StreamMode::Auto => {
+                        if let Some((format, content_type)) = stream_format(&headers) {
+                            Some(read_stream_body(
+                                &mut response,
+                                format,
+                                content_type,
+                                &request.name,
+                                &headers,
+                                stream_ctx,
+                            )?)
+                        } else {
+                            None
+                        }
+                    }
+                    StreamMode::Required => {
+                        let Some((format, content_type)) = stream_format(&headers) else {
+                            return Err(TargetSendError::Final {
+                                status: Some(status),
+                                message: unsupported_stream_content_type(&headers),
+                            });
+                        };
+                        Some(read_stream_body(
+                            &mut response,
+                            format,
+                            content_type,
+                            &request.name,
+                            &headers,
+                            stream_ctx,
+                        )?)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((bytes, stream_result, read_error)) = streamed {
+            let body_len = bytes.len();
+            return Ok(TargetResponse {
+                status,
+                headers,
+                set_cookies,
+                bytes,
+                body_len,
+                download: None,
+                stream: Some(stream_result),
+                read_error,
+            });
         }
 
         let (bytes, body_len, download_outcome) = if let Some(download) = download {
@@ -3844,6 +4256,8 @@ fn send_target_request(
             bytes,
             body_len,
             download: download_outcome,
+            stream: None,
+            read_error: None,
         });
     }
 
@@ -3886,7 +4300,10 @@ fn run_live_resolved(
     root: &Path,
     record: bool,
     confine_download: bool,
-) -> (RequestResult, Option<Vec<u8>>) {
+    stream_mode: StreamMode,
+    stream_sink: Option<&StreamSink>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(RequestResult, Option<Vec<u8>>), RunFailure> {
     let base = |url: String| RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
@@ -3921,29 +4338,42 @@ fn run_live_resolved(
                 raw_path,
                 confine: confine_download,
             });
-        let sent = send_target_request(
-            request,
-            &resolved,
-            client,
-            request_timeout,
-            download_spec,
-            record,
-            can_refresh_401,
-        );
+        let sent = {
+            let mut stream_ctx = (stream_mode != StreamMode::Off).then_some(StreamRead {
+                mode: stream_mode,
+                sink: stream_sink,
+                known_values: &mut *known_values,
+                cookie_jar,
+                is_cancelled,
+            });
+            send_target_request(
+                request,
+                &resolved,
+                client,
+                request_timeout,
+                download_spec,
+                record,
+                can_refresh_401,
+                stream_ctx.as_mut(),
+            )
+        };
         elapsed += pass_start.elapsed();
         cookie_jar.add_known_values(known_values);
 
         let mut response = match sent {
             Ok(response) => response,
             Err(TargetSendError::Build(err)) => {
-                return (failure_result(&file.path, request, resolved.url, err), None);
+                return Ok((failure_result(&file.path, request, resolved.url, err), None));
             }
             Err(TargetSendError::Final { status, message }) => {
                 let mut result = base(resolved.url);
                 result.status = status;
                 result.duration_ms = elapsed.as_millis() as u64;
                 result.error = Some(message);
-                return (result, None);
+                return Ok((result, None));
+            }
+            Err(TargetSendError::Cancelled) => {
+                return Err(RunFailure::Config("run cancelled".to_string()));
             }
         };
 
@@ -3968,7 +4398,7 @@ fn run_live_resolved(
                         continue;
                     }
                     Err(err) => {
-                        return (failure_result(&file.path, request, resolved.url, err), None);
+                        return Ok((failure_result(&file.path, request, resolved.url, err), None));
                     }
                 }
             }
@@ -3978,6 +4408,22 @@ fn run_live_resolved(
             add_set_cookie_value(value, known_values);
         }
         let duration_ms = elapsed.as_millis() as u64;
+        if let Some(read_error) = response.read_error {
+            let body = String::from_utf8_lossy(&response.bytes).into_owned();
+            collect_response_credentials(&body, &response.headers, known_values);
+            let mut result = base(resolved.url);
+            result.status = Some(response.status);
+            result.duration_ms = duration_ms;
+            result.error = Some(read_error);
+            result.response = Some(ResponseResult {
+                status: response.status,
+                headers: response.headers,
+                body,
+                download: None,
+                stream: response.stream,
+            });
+            return Ok((result, None));
+        }
         let body = String::from_utf8_lossy(&response.bytes).into_owned();
 
         let (assertions, capture_error) = evaluate_response(
@@ -4017,6 +4463,7 @@ fn run_live_resolved(
             body
         };
 
+        let stream_result = response.stream;
         let record_body = record.then_some(response.bytes);
         let mut result = base(resolved.url);
         result.status = Some(response.status);
@@ -4028,8 +4475,9 @@ fn run_live_resolved(
             headers: response.headers,
             body: response_body,
             download,
+            stream: stream_result,
         });
-        return (result, record_body);
+        return Ok((result, record_body));
     }
 }
 

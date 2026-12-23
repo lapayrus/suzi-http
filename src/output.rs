@@ -3,7 +3,7 @@ use std::io::Write;
 use serde_json::{Value, json};
 
 use crate::redact::Redactor;
-use crate::run::{ListedRequest, RequestResult, ResponseResult, RunOutput};
+use crate::run::{EmittedStreamEvent, ListedRequest, RequestResult, ResponseResult, RunOutput};
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
 
@@ -77,6 +77,20 @@ impl BodyLimit {
             "invalid body limit: `{value}` (expected a non-negative integer or `full`)"
         ))
     }
+}
+
+/// Render one redacted stream event line for incremental delivery.
+pub fn render_stream_event(event: &EmittedStreamEvent) -> String {
+    let mut rendered = format!(
+        "STREAM  {}  event={}  +{}ms\n",
+        event.request, event.index, event.elapsed_ms
+    );
+    for line in event.data.split('\n') {
+        rendered.push_str("  ");
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
+    rendered
 }
 
 /// Render human-readable output. Ends with a newline.
@@ -196,15 +210,26 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
         status_or_error,
         result.duration_ms
     ));
-    let download = result
+    if let Some(download) = result
         .response
         .as_ref()
-        .and_then(|response| response.download.as_ref());
-    if let Some(download) = download {
+        .and_then(|response| response.download.as_ref())
+    {
         lines.push(format!(
             "  download: {} ({} bytes)",
             redactor.redact(&download.path),
             download.bytes
+        ));
+    }
+    if let Some(stream) = result
+        .response
+        .as_ref()
+        .and_then(|response| response.stream.as_ref())
+    {
+        lines.push(format!(
+            "  stream: {} ({} events)",
+            redactor.redact(&stream.content_type),
+            stream.event_count()
         ));
     }
     if result.status.is_some()
@@ -256,6 +281,9 @@ fn push_verbose_response_lines(
             header_redactor.redact(&name.to_ascii_lowercase()),
             redactor.redact(value)
         ));
+    }
+    if response.stream.is_some() {
+        return;
     }
     let (body, _) = render_redacted_body(redactor, &response.body, limit);
     if !body.is_empty() {
@@ -338,6 +366,27 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                 response_obj.insert("truncated".into(), json!(truncated));
                 if let Some(download) = download {
                     response_obj.insert("download".into(), download);
+                }
+                if let Some(stream) = &response.stream {
+                    let events: Vec<Value> = stream
+                        .events
+                        .iter()
+                        .map(|event| {
+                            json!({
+                                "index": event.index,
+                                "elapsed_ms": event.elapsed_ms,
+                                "data": redactor.redact(&event.data),
+                            })
+                        })
+                        .collect();
+                    response_obj.insert(
+                        "stream".into(),
+                        json!({
+                            "content_type": redactor.redact(&stream.content_type),
+                            "event_count": stream.event_count(),
+                            "events": events,
+                        }),
+                    );
                 }
                 obj.insert("response".into(), Value::Object(response_obj));
             }
@@ -491,6 +540,7 @@ mod tests {
             headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
             body: body.into(),
             download: None,
+            stream: None,
         }
     }
 
@@ -518,6 +568,7 @@ mod tests {
             headers: BTreeMap::new(),
             body: "boom".into(),
             download: None,
+            stream: None,
         });
         let output = RunOutput {
             results: vec![ok, bad],
@@ -668,6 +719,7 @@ Summary: 1 passed, 1 failed, 2 total
             ]),
             body: "{\"x\":\"z\"}".into(),
             download: None,
+            stream: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -718,6 +770,7 @@ Summary: 1 passed, 1 failed, 2 total
             headers: BTreeMap::from([("x-auth".into(), "s3cr3t cap123".into())]),
             body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
             download: None,
+            stream: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -761,6 +814,7 @@ Summary: 1 passed, 1 failed, 2 total
             headers: BTreeMap::new(),
             body: raw_body,
             download: None,
+            stream: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1047,6 +1101,7 @@ Summary: 1 passed, 1 failed, 2 total
             ]),
             body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
             download: None,
+            stream: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1136,6 +1191,7 @@ Summary: 1 passed, 1 failed, 2 total
             ]),
             body: "{\"password\":\"pass+word\"}".into(),
             download: None,
+            stream: None,
         });
         let known = BTreeSet::from([
             "s3cr3t".to_string(),
