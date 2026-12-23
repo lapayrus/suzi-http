@@ -265,7 +265,7 @@ fn validate_at(
         );
     }
     if let Some(values) = map.get("enum").and_then(Value::as_array)
-        && !values.iter().any(|value| value == instance)
+        && !values.iter().any(|value| json_equal(value, instance))
     {
         push(
             errors,
@@ -274,7 +274,7 @@ fn validate_at(
         );
     }
     if let Some(expected) = map.get("const")
-        && instance != expected
+        && !json_equal(instance, expected)
     {
         push(
             errors,
@@ -476,7 +476,7 @@ fn validate_at(
             let unique = array
                 .iter()
                 .enumerate()
-                .all(|(index, item)| array[..index].iter().all(|other| other != item));
+                .all(|(index, item)| array[..index].iter().all(|other| !json_equal(other, item)));
             if !unique {
                 push(
                     errors,
@@ -619,6 +619,23 @@ fn validate_at(
     }
 }
 
+fn json_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => {
+            a == b || a.as_f64().zip(b.as_f64()).is_some_and(|(a, b)| a == b)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| json_equal(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, value)| b.get(key).is_some_and(|other| json_equal(value, other)))
+        }
+        _ => left == right,
+    }
+}
+
 fn push(errors: &mut Vec<String>, limit: usize, message: String) {
     if errors.len() < limit {
         errors.push(message);
@@ -701,7 +718,7 @@ fn child_index(path: &str, index: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{check_schema, validate};
 
@@ -789,6 +806,151 @@ mod tests {
             validate(&false_schema, &json!(1)),
             vec!["$: rejected by schema"]
         );
+    }
+
+    #[test]
+    fn covers_documented_keywords_and_numeric_equality() {
+        let cases: Vec<(&str, Value, Vec<Value>, Vec<Value>)> = vec![
+            (
+                "enum",
+                json!({"enum": ["a", 1]}),
+                vec![json!("a"), json!(1.0)],
+                vec![json!("b")],
+            ),
+            (
+                "const",
+                json!({"const": 1}),
+                vec![json!(1.0)],
+                vec![json!(2)],
+            ),
+            (
+                "minItems",
+                json!({"minItems": 2}),
+                vec![json!([1, 2])],
+                vec![json!([1])],
+            ),
+            (
+                "maxItems",
+                json!({"maxItems": 1}),
+                vec![json!([1])],
+                vec![json!([1, 2])],
+            ),
+            (
+                "minProperties",
+                json!({"minProperties": 1}),
+                vec![json!({"a": 1})],
+                vec![json!({})],
+            ),
+            (
+                "maxProperties",
+                json!({"maxProperties": 1}),
+                vec![json!({"a": 1})],
+                vec![json!({"a": 1, "b": 2})],
+            ),
+            (
+                "maxLength",
+                json!({"maxLength": 3}),
+                vec![json!("abc")],
+                vec![json!("abcd")],
+            ),
+            (
+                "maximum",
+                json!({"maximum": 5}),
+                vec![json!(5)],
+                vec![json!(6)],
+            ),
+            (
+                "exclusiveMinimum",
+                json!({"exclusiveMinimum": 5}),
+                vec![json!(6)],
+                vec![json!(5)],
+            ),
+            (
+                "exclusiveMaximum",
+                json!({"exclusiveMaximum": 5}),
+                vec![json!(4)],
+                vec![json!(5)],
+            ),
+            (
+                "multipleOf",
+                json!({"multipleOf": 0.5}),
+                vec![json!(1.5)],
+                vec![json!(1.2)],
+            ),
+            (
+                "uniqueItems",
+                json!({"uniqueItems": true}),
+                vec![json!([1, 2]), json!([1, "1"])],
+                vec![json!([1, 1.0])],
+            ),
+            (
+                "prefixItems",
+                json!({"prefixItems": [{"type": "string"}]}),
+                vec![json!(["ok", 5])],
+                vec![json!([5])],
+            ),
+            (
+                "tuple items + additionalItems false",
+                json!({"items": [{"type": "string"}], "additionalItems": false}),
+                vec![json!(["ok"])],
+                vec![json!(["ok", 2])],
+            ),
+            (
+                "tuple items + additionalItems schema",
+                json!({
+                    "items": [{"type": "string"}],
+                    "additionalItems": {"type": "integer"}
+                }),
+                vec![json!(["ok", 2])],
+                vec![json!(["ok", "no"])],
+            ),
+            (
+                "patternProperties",
+                json!({"patternProperties": {"^x-": {"type": "integer"}}}),
+                vec![json!({"x-a": 1})],
+                vec![json!({"x-a": "no"})],
+            ),
+            (
+                "allOf",
+                json!({"allOf": [{"type": "integer"}, {"minimum": 3}]}),
+                vec![json!(4)],
+                vec![json!(2)],
+            ),
+            (
+                "anyOf",
+                json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+                vec![json!("a"), json!(1)],
+                vec![json!(true)],
+            ),
+            (
+                "not",
+                json!({"not": {"type": "string"}}),
+                vec![json!(1)],
+                vec![json!("x")],
+            ),
+            (
+                "if/then/else",
+                json!({
+                    "if": {"type": "integer"},
+                    "then": {"minimum": 0},
+                    "else": {"type": "string"}
+                }),
+                vec![json!(1), json!("x")],
+                vec![json!(-1), json!(true)],
+            ),
+        ];
+
+        for (name, schema, passing, failing) in cases {
+            check_schema(&schema).unwrap_or_else(|err| panic!("{name}: {err}"));
+            for value in passing {
+                let errors = validate(&schema, &value);
+                assert!(errors.is_empty(), "{name}: {value}: {errors:?}");
+            }
+            for value in failing {
+                let errors = validate(&schema, &value);
+                assert!(!errors.is_empty(), "{name}: {value}: expected errors");
+            }
+        }
     }
 
     #[test]
