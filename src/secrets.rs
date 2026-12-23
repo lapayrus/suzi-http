@@ -352,7 +352,7 @@ fn parse_store(content: &str, path: &Path) -> Result<BTreeMap<String, String>, S
             .unwrap_or_default();
         format!(
             "failed to parse {}{location}: invalid secret store (check TOML syntax and quote secret values)",
-            path.display()
+            crate::run::normalize_display_path(path)
         )
     })?;
     Ok(doc.secrets)
