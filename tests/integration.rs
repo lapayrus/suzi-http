@@ -10874,6 +10874,25 @@ fn script_response(status: u16, body: impl Into<String>) -> ScriptReply {
     }
 }
 
+fn script_response_with_headers(
+    status: u16,
+    body: impl Into<String>,
+    extra_headers: &[(&str, &str)],
+) -> ScriptReply {
+    let mut headers = vec![("Content-Type".into(), "application/json".into())];
+    headers.extend(
+        extra_headers
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into())),
+    );
+    ScriptReply::Response {
+        status,
+        headers,
+        body: body.into(),
+        delay: None,
+    }
+}
+
 fn delayed_response(status: u16, body: impl Into<String>, delay_ms: u64) -> ScriptReply {
     ScriptReply::Response {
         status,
@@ -11601,6 +11620,80 @@ GET {base}/backoff\n"
     );
     assert!(elapsed >= Duration::from_millis(75), "elapsed={elapsed:?}");
     assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn retry_after_seconds_overrides_backoff() {
+    let dir = TestDir::new("retry-after-seconds");
+    let server = ScriptServer::start(vec![
+        script_response_with_headers(503, r#"{"attempt":1}"#, &[("Retry-After", "1")]),
+        script_response(200, r#"{"attempt":2}"#),
+    ]);
+    let base = server.base();
+    dir.write(
+        "retry-after.http",
+        &format!(
+            "# @name retry-after\n\
+# @retry 2 delay=1ms\n\
+# @assert status == 200\n\
+GET {base}/retry-after\n"
+        ),
+    );
+    let started = Instant::now();
+    let out = suzi(dir.path(), &["run", "retry-after.http", "--json"]);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200, "{doc}");
+    let duration = result["duration_ms"].as_u64().unwrap();
+    assert!(
+        duration >= 900 && elapsed >= Duration::from_millis(900),
+        "expected Retry-After delay, duration_ms={duration}, elapsed={elapsed:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn retry_after_invalid_value_falls_back_to_backoff() {
+    let dir = TestDir::new("retry-after-invalid");
+    let server = ScriptServer::start(vec![
+        script_response_with_headers(429, r#"{"attempt":1}"#, &[("Retry-After", "not-a-date")]),
+        script_response(200, r#"{"attempt":2}"#),
+    ]);
+    let base = server.base();
+    dir.write(
+        "retry-after.http",
+        &format!(
+            "# @name retry-after\n\
+# @retry 2 delay=50ms\n\
+# @assert status == 200\n\
+GET {base}/retry-after\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "retry-after.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {} stderr {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let result = &doc["results"][0];
+    assert_eq!(result["status"], 200, "{doc}");
+    let duration = result["duration_ms"].as_u64().unwrap();
+    assert!(
+        duration >= 40,
+        "expected backoff fallback, duration_ms={duration}"
+    );
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[test]

@@ -55,7 +55,7 @@ Directives go before a request line. The directive list and allowed syntax are a
 
 ### Retries
 
-Delay before attempt N is `delay * backoff^(N-2)`, capped at 60 seconds, with no jitter:
+For a retryable response with a valid `Retry-After` header (delta-seconds or HTTP-date), the delay before the next attempt is the header value capped at 60 seconds (no jitter). Otherwise the delay before attempt N is `delay * backoff^(N-2)` plus bounded jitter up to 20%, capped at 60 seconds. Invalid `Retry-After` values fall back to the backoff delay:
 
 ```http
 # @retry 3 delay=250ms backoff=2
@@ -63,7 +63,7 @@ Delay before attempt N is `delay * backoff^(N-2)`, capped at 60 seconds, with no
 GET {{base}}/flaky
 ```
 
-`suzi` retries only transport errors and HTTP statuses `429`, `500`, `502`, `503`, and `504`. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. `--dry-run` and `--replay` perform no retries; `--record` stores only the final target response.
+`suzi` retries only transport errors and HTTP statuses `429`, `500`, `502`, `503`, and `504`. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. `--dry-run` and `--replay` perform no retries; `--record` stores only the final target response. Transport errors use the backoff-plus-jitter delay; `Retry-After` applies only to retryable HTTP responses.
 
 ## Assertions
 
