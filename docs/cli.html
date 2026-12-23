@@ -317,7 +317,7 @@ suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
 </code></pre>
 <h2 id="suzi-list">suzi list</h2>
-<p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse/config errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>
+<p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse or I/O errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>
 <p>Human output is one line per request:</p>
 <pre><code class="language-text">&lt;file&gt;  &lt;name&gt;  &lt;METHOD&gt;  &lt;url&gt;  tags=&lt;comma-joined&gt;
 </code></pre>

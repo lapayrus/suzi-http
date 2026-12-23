@@ -182,7 +182,7 @@ suzi run api.http --oauth-login-timeout 120 --no-browser
 
 ## suzi list
 
-`suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]` parses `.http` files and prints matching requests **without resolving variables or sending HTTP**. Selection semantics match `suzi run`. Missing paths, parse/config errors, and empty directories exit `2`; no matching requests exit `0`.
+`suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json]` parses `.http` files and prints matching requests **without resolving variables or sending HTTP**. Selection semantics match `suzi run`. Missing paths, parse or I/O errors, and empty directories exit `2`; no matching requests exit `0`.
 
 Human output is one line per request:
 
