@@ -256,6 +256,22 @@ fn route(req: &Recorded) -> Response {
             headers: vec![("Content-Type".into(), "text/plain".into())],
             body: b"not json".to_vec(),
         },
+        "/assert-shapes" => json_response(
+            200,
+            r#"{"str":"ok","num":5,"flag":true,"arr":[1],"obj":{"id":"u1"},"nil":null,"data":[{"id":"u1"}]}"#,
+        ),
+        _ if path == "/schema-secret" => {
+            let token = req
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query.split('&').find_map(|part| part.strip_prefix("token="))
+                })
+                .unwrap_or_default();
+            let mut object = serde_json::Map::new();
+            object.insert(token.to_string(), Value::from(123));
+            json_response(200, Value::Object(object).to_string())
+        }
         "/capturefail" => json_response(200, r#"{"a":"one"}"#),
         "/capture-complex" => json_response(200, r#"{"captured":"cap?a>bc?z"}"#),
         "/text-capture" => Response {
@@ -2036,7 +2052,30 @@ fn invalid_regex_and_duration_directives_are_parse_errors_with_line() {
             "# @capture tok = status extra",
             "malformed @capture directive",
         ),
+        ("# @assert schema", "malformed @assert"),
+        ("# @assert schema {", "invalid inline JSON schema"),
+        (
+            "# @assert schema [1]",
+            "schema root must be a JSON object or boolean",
+        ),
+        ("# @assert schema {\"type\":\"bogus\"}", "unknown type"),
+        (
+            "# @assert schema missing-schema.json",
+            "failed to read schema file",
+        ),
+        (
+            "# @assert schema bad-schema.json",
+            "invalid JSON schema file",
+        ),
+        ("# @assert jsonpath $.x type", "malformed @assert"),
+        ("# @assert jsonpath $.x type bogus", "malformed @assert"),
+        (
+            "# @assert jsonpath $.x type string extra",
+            "malformed @assert",
+        ),
+        ("# @assert jsonpath $.x exists extra", "malformed @assert"),
     ];
+    dir.write("bad-schema.json", "{");
     for (i, (directive, expected)) in cases.iter().enumerate() {
         let file = format!("bad{i}.http");
         dir.write(
@@ -2056,6 +2095,184 @@ fn invalid_regex_and_duration_directives_are_parse_errors_with_line() {
         assert!(err.contains(expected), "{directive}: {err}");
         assert_eq!(server.request_count(), 0, "no sends for {directive}");
     }
+
+    let outside_name = format!(
+        "{}-outside-schema.json",
+        dir.path().file_name().unwrap().to_str().unwrap()
+    );
+    let outside = dir.path().parent().unwrap().join(&outside_name);
+    fs::write(&outside, "{}").unwrap();
+    dir.write(
+        "escape-schema.http",
+        &format!(
+            "# @assert schema ../{outside_name}\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "escape-schema.http"]);
+    let _ = fs::remove_file(&outside);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("escapes the request directory"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn exists_type_and_schema_assertions_pass_and_fail() {
+    let dir = TestDir::new("newassertpass");
+    let server = TestServer::start();
+    dir.write(
+        "schemas/shapes.json",
+        r#"{"type":"object","required":["str","arr"],"properties":{"str":{"type":"string"},"num":{"type":"number"},"flag":{"type":"boolean"},"arr":{"type":"array","items":{"type":"integer"}},"obj":{"type":"object","properties":{"id":{"const":"u1"}},"required":["id"]},"nil":{"type":["string","null"]}}}"#,
+    );
+    dir.write(
+        "pass.http",
+        &format!(
+            "\
+# @name shapes-pass
+# @assert jsonpath $.nil exists
+# @assert jsonpath $.str type string
+# @assert jsonpath $.num type number
+# @assert jsonpath $.flag type boolean
+# @assert jsonpath $.arr type array
+# @assert jsonpath $.obj type object
+# @assert jsonpath $.nil type null
+# @assert schema schemas/shapes.json
+GET {}/assert-shapes
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "pass.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 8);
+    for assertion in assertions {
+        assert_eq!(assertion["passed"], true, "{assertion}");
+    }
+    assert_eq!(assertions[0]["actual"], "present");
+    assert_eq!(assertions[1]["actual"], "string");
+    assert_eq!(assertions[6]["actual"], "null");
+    assert_eq!(assertions[7]["actual"], "valid");
+
+    dir.write(
+        "fail.http",
+        &format!(
+            "\
+# @name shapes-fail
+# @assert jsonpath $.missing exists
+# @assert jsonpath $.missing type string
+# @assert jsonpath $.str type number
+# @assert jsonpath $.nil type string
+# @assert schema {{\"type\":\"object\",\"required\":[\"missing\"],\"properties\":{{\"str\":{{\"type\":\"number\"}}}}}}
+GET {}/assert-shapes
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "fail.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 5);
+    assert_eq!(assertions[0]["passed"], false);
+    assert_eq!(assertions[0]["actual"], "<missing>");
+    assert_eq!(assertions[1]["actual"], "<missing>");
+    assert_eq!(assertions[2]["actual"], "string");
+    assert_eq!(assertions[3]["actual"], "null");
+    assert_eq!(assertions[4]["passed"], false);
+    let schema_actual = assertions[4]["actual"].as_str().unwrap();
+    assert!(
+        schema_actual.contains("$.str: expected number, got string"),
+        "{schema_actual}"
+    );
+    assert!(
+        schema_actual.contains("$.missing: required property is missing"),
+        "{schema_actual}"
+    );
+
+    dir.write(
+        "notjson.http",
+        &format!(
+            "\
+# @name shapes-notjson
+# @assert jsonpath $.x exists
+# @assert jsonpath $.x type string
+# @assert schema {{\"type\":\"object\"}}
+GET {}/notjson
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "notjson.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let value = json(&out);
+    let assertions = value["results"][0]["assertions"].as_array().unwrap();
+    for assertion in assertions {
+        assert_eq!(assertion["passed"], false, "{assertion}");
+        assert_eq!(assertion["actual"], "not JSON", "{assertion}");
+    }
+}
+
+#[test]
+fn schema_assertion_error_paths_are_redacted() {
+    let dir = TestDir::new("newassertredactpath");
+    let server = TestServer::start();
+    let secret = "schema-path-secret-9a3b";
+    dir.write(
+        "schema-redact.http",
+        &format!(
+            "\
+# @name schema-redact
+# @assert schema {{\"type\":\"object\",\"additionalProperties\":{{\"type\":\"string\"}}}}
+GET {}/schema-secret?token={{{{secret:it_schema_path}}}}
+",
+            server.base()
+        ),
+    );
+    let env = [("SUZI_SECRET_IT_SCHEMA_PATH", secret)];
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "run",
+            "schema-redact.http",
+            "--json",
+            "--junit",
+            "report.xml",
+        ],
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let stdout_text = stdout(&out);
+    let stderr_text = stderr(&out);
+    assert!(
+        !stdout_text.contains(secret),
+        "secret leaked: {stdout_text}"
+    );
+    assert!(!stderr_text.contains(secret));
+    let value = json(&out);
+    let assertion = &value["results"][0]["assertions"][0];
+    assert_eq!(assertion["passed"], false);
+    assert_eq!(
+        assertion["actual"],
+        "$[\"***\"]: expected string, got number"
+    );
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(!xml.contains(secret), "junit leaked secret: {xml}");
+    assert!(
+        xml.contains("***") && xml.contains("expected string, got number"),
+        "{xml}"
+    );
+
+    let human = suzi_with_env(dir.path(), &["run", "schema-redact.http"], &env);
+    assert_eq!(human.status.code(), Some(1), "stderr: {}", stderr(&human));
+    assert!(!stdout(&human).contains(secret), "human leaked secret");
+    assert!(!stderr(&human).contains(secret));
+    assert!(stdout(&human).contains("***"), "{}", stdout(&human));
 }
 
 #[test]

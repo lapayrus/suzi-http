@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
+use serde_json::Value;
+
+use crate::jsonschema;
+
+const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestFile {
@@ -126,6 +132,16 @@ pub enum AssertTarget {
         expr: String,
         regex: AssertRegex,
     },
+    JsonpathExists {
+        expr: String,
+    },
+    JsonpathType {
+        expr: String,
+        expected: JsonType,
+    },
+    Schema {
+        schema: Value,
+    },
     Header {
         name: String,
         op: JsonOp,
@@ -166,6 +182,52 @@ pub enum DurationOp {
     Le,
     Gt,
     Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonType {
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    Null,
+}
+
+impl JsonType {
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token {
+            "string" => Self::String,
+            "number" => Self::Number,
+            "boolean" => Self::Boolean,
+            "array" => Self::Array,
+            "object" => Self::Object,
+            "null" => Self::Null,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Array => "array",
+            Self::Object => "object",
+            Self::Null => "null",
+        }
+    }
+
+    pub fn of(value: &Value) -> Self {
+        match value {
+            Value::String(_) => Self::String,
+            Value::Number(_) => Self::Number,
+            Value::Bool(_) => Self::Boolean,
+            Value::Array(_) => Self::Array,
+            Value::Object(_) => Self::Object,
+            Value::Null => Self::Null,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +373,7 @@ pub fn parse_str_at(path: &str, base_dir: &Path, content: &str) -> Result<Reques
         let vars = if idx == 0 { Some(&mut file_vars) } else { None };
         parse_segment(
             &stem,
+            base_dir,
             &segment.lines,
             segment.separator_name.as_deref(),
             vars,
@@ -333,6 +396,7 @@ pub fn parse_str_at(path: &str, base_dir: &Path, content: &str) -> Result<Reques
 
 fn parse_segment(
     stem: &str,
+    base_dir: &Path,
     lines: &[(usize, &str)],
     separator_name: Option<&str>,
     mut file_vars: Option<&mut BTreeMap<String, String>>,
@@ -358,6 +422,7 @@ fn parse_segment(
             last_directive_line = Some(line_no);
             parse_directive(
                 rest.trim(),
+                base_dir,
                 line_no,
                 &mut name_directive,
                 &mut tags,
@@ -631,6 +696,7 @@ struct DirectiveLines {
 
 fn parse_directive(
     body: &str,
+    base_dir: &Path,
     line_no: usize,
     name_directive: &mut Option<String>,
     tags: &mut Vec<String>,
@@ -666,7 +732,7 @@ fn parse_directive(
             }
         }
         "assert" => {
-            let assertion = parse_assert(rest).map_err(|message| (line_no, message))?;
+            let assertion = parse_assert(rest, base_dir).map_err(|message| (line_no, message))?;
             directives.assertions.push(assertion);
         }
         "capture" => {
@@ -1115,7 +1181,7 @@ fn template_safe_url(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn parse_assert(rest: &str) -> Result<Assertion, String> {
+fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
     let expr = rest.trim();
     let malformed = || format!("malformed @assert directive: `{}`", expr);
     if expr.is_empty() {
@@ -1125,7 +1191,20 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
         AssertRegex::compile(pattern)
             .map_err(|err| format!("invalid regex in @assert directive: `{pattern}`: {err}"))
     };
-    let target = if let Some(status_rest) = expr.strip_prefix("status") {
+    let target = if let Some(schema_rest) = expr.strip_prefix("schema") {
+        if !schema_rest.starts_with(char::is_whitespace) {
+            return Err(malformed());
+        }
+        let spec = schema_rest.trim();
+        if spec.is_empty() {
+            return Err(malformed());
+        }
+        let schema = load_schema_spec(spec, base_dir)
+            .map_err(|err| format!("invalid @assert schema directive: {err}"))?;
+        jsonschema::check_schema(&schema)
+            .map_err(|err| format!("invalid @assert schema directive: {err}"))?;
+        AssertTarget::Schema { schema }
+    } else if let Some(status_rest) = expr.strip_prefix("status") {
         if !status_rest.starts_with(char::is_whitespace) {
             return Err(malformed());
         }
@@ -1188,24 +1267,46 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
         if path_expr.is_empty() {
             return Err(malformed());
         }
-        let after_expr = after_expr.trim_start();
-        let (op_token, literal_rest) = split_first_token(after_expr).ok_or_else(malformed)?;
-        let literal_raw = literal_rest.trim();
-        if literal_raw.is_empty() {
+        let after_expr = after_expr.trim();
+        if after_expr.is_empty() {
             return Err(malformed());
         }
-        if op_token == "matches" {
-            AssertTarget::JsonpathMatches {
+        if after_expr == "exists" {
+            AssertTarget::JsonpathExists {
                 expr: path_expr.to_string(),
-                regex: compile(literal_raw)?,
+            }
+        } else if let Some(type_rest) = after_expr.strip_prefix("type") {
+            if !type_rest.starts_with(char::is_whitespace) {
+                return Err(malformed());
+            }
+            let tokens: Vec<&str> = type_rest.split_whitespace().collect();
+            if tokens.len() != 1 {
+                return Err(malformed());
+            }
+            let expected = JsonType::parse(tokens[0]).ok_or_else(malformed)?;
+            AssertTarget::JsonpathType {
+                expr: path_expr.to_string(),
+                expected,
             }
         } else {
-            let op = parse_op(op_token).ok_or_else(malformed)?;
-            let literal = strip_one_pair_of_quotes(literal_raw).to_string();
-            AssertTarget::Jsonpath {
-                expr: path_expr.to_string(),
-                op,
-                literal,
+            let (op_token, literal_rest) = split_first_token(after_expr).ok_or_else(malformed)?;
+            let literal_raw = literal_rest.trim();
+            if literal_raw.is_empty() {
+                return Err(malformed());
+            }
+            if op_token == "matches" {
+                AssertTarget::JsonpathMatches {
+                    expr: path_expr.to_string(),
+                    regex: compile(literal_raw)?,
+                }
+            } else {
+                let op = parse_op(op_token).ok_or_else(malformed)?;
+                let literal = strip_one_pair_of_quotes(literal_raw).to_string();
+                AssertTarget::Jsonpath {
+                    expr: path_expr.to_string(),
+                    op,
+                    literal,
+                }
             }
         }
     } else if let Some(header_rest) = expr.strip_prefix("header") {
@@ -1244,6 +1345,42 @@ fn parse_assert(rest: &str) -> Result<Assertion, String> {
         expr: expr.to_string(),
         target,
     })
+}
+
+fn load_schema_spec(spec: &str, base_dir: &Path) -> Result<Value, String> {
+    let inline =
+        spec.starts_with('{') || spec.starts_with('[') || spec == "true" || spec == "false";
+    if inline {
+        serde_json::from_str(spec).map_err(|err| format!("invalid inline JSON schema: {err}"))
+    } else {
+        let content = read_schema_file(base_dir, spec)?;
+        serde_json::from_str(&content)
+            .map_err(|err| format!("invalid JSON schema file `{spec}`: {err}"))
+    }
+}
+
+fn read_schema_file(base_dir: &Path, relative: &str) -> Result<String, String> {
+    let label = "schema file";
+    let base = fs::canonicalize(base_dir)
+        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
+    let target = fs::canonicalize(base_dir.join(relative))
+        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
+    if !target.starts_with(&base) {
+        return Err(format!(
+            "{label} `{relative}` escapes the request directory"
+        ));
+    }
+    let metadata = fs::metadata(&target)
+        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{label} `{relative}` is not a regular file"));
+    }
+    if metadata.len() > MAX_SCHEMA_FILE_BYTES {
+        return Err(format!(
+            "{label} `{relative}` exceeds {MAX_SCHEMA_FILE_BYTES} bytes"
+        ));
+    }
+    fs::read_to_string(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
 }
 
 fn parse_capture(rest: &str) -> Result<Capture, String> {
@@ -1542,6 +1679,72 @@ GET https://a.example/x
             &d.assertions[3].target,
             AssertTarget::Jsonpath { op: JsonOp::Eq, literal, .. } if literal.is_empty()
         ));
+    }
+
+    #[test]
+    fn jsonpath_exists_type_and_schema_assertions_parse() {
+        let src = r#"# @assert jsonpath $.data exists
+# @assert jsonpath $.nil exists
+# @assert jsonpath $.str type string
+# @assert jsonpath $.num type number
+# @assert jsonpath $.bool type boolean
+# @assert jsonpath $.arr type array
+# @assert jsonpath $.obj type object
+# @assert jsonpath $.nil type null
+# @assert schema {"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}
+GET https://x
+"#;
+        let file = parse_str("asserts.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        assert_eq!(d.assertions.len(), 9);
+        assert_eq!(d.assertions[0].expr, "jsonpath $.data exists");
+        assert!(matches!(
+            &d.assertions[0].target,
+            AssertTarget::JsonpathExists { expr } if expr == "$.data"
+        ));
+        assert!(matches!(
+            &d.assertions[2].target,
+            AssertTarget::JsonpathType { expr, expected: JsonType::String } if expr == "$.str"
+        ));
+        assert!(matches!(
+            &d.assertions[7].target,
+            AssertTarget::JsonpathType { expr, expected: JsonType::Null } if expr == "$.nil"
+        ));
+        assert!(matches!(
+            &d.assertions[8].target,
+            AssertTarget::Schema { schema }
+                if schema["required"] == serde_json::json!(["id"])
+                    && schema["properties"]["id"]["type"] == "integer"
+        ));
+    }
+
+    #[test]
+    fn malformed_new_assertions_report_line() {
+        for (directive, expected) in [
+            ("# @assert schema", "malformed @assert"),
+            ("# @assert schema {", "invalid inline JSON schema"),
+            (
+                "# @assert schema [1]",
+                "schema root must be a JSON object or boolean",
+            ),
+            ("# @assert schema {\"type\":\"bogus\"}", "unknown type"),
+            (
+                "# @assert schema {\"type\":123}",
+                "`type` must be a type string",
+            ),
+            ("# @assert jsonpath $.x type", "malformed @assert"),
+            ("# @assert jsonpath $.x type bogus", "malformed @assert"),
+            (
+                "# @assert jsonpath $.x type string extra",
+                "malformed @assert",
+            ),
+            ("# @assert jsonpath $.x exists extra", "malformed @assert"),
+        ] {
+            let src = format!("# comment\n{directive}\nGET https://x\n");
+            let err = parse_str("bad.http", &src).unwrap_err();
+            assert_eq!(err.line, 2, "{directive}: {err}");
+            assert!(err.message.contains(expected), "{directive}: {err}");
+        }
     }
 
     #[test]

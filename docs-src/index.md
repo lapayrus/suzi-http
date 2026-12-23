@@ -119,7 +119,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | --- | --- |
 | Files and selection | Plain `.http` files, file variables, `###` separators, `# @name`, `# @tag`, `--tag`/`--request` filters, `suzi list` (including masked `--detailed --json` metadata), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
-| Assertions and captures | Status, JSONPath, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
+| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |

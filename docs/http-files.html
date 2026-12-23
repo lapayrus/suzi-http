@@ -155,6 +155,18 @@ GET {{base}}/flaky
 <td>Regex match against the same scalar rendering. Actual is <code>&quot;match&quot;</code> or <code>&quot;no match&quot;</code>; regex compiles at parse time.</td>
 </tr>
 <tr>
+<td><code># @assert jsonpath &lt;expr&gt; exists</code></td>
+<td>Passes when the JSONPath matches a value (including <code>null</code>). Actual is <code>&quot;present&quot;</code>, <code>&quot;&lt;missing&gt;&quot;</code>, or <code>&quot;not JSON&quot;</code>.</td>
+</tr>
+<tr>
+<td><code># @assert jsonpath &lt;expr&gt; type &lt;type&gt;</code></td>
+<td>Checks the matched JSON value&#39;s type: <code>string</code>, <code>number</code>, <code>boolean</code>, <code>array</code>, <code>object</code>, or <code>null</code>. Actual is the matched type name, <code>&quot;&lt;missing&gt;&quot;</code>, or <code>&quot;not JSON&quot;</code>.</td>
+</tr>
+<tr>
+<td><code># @assert schema &lt;file-or-inline-json&gt;</code></td>
+<td>Validates the JSON response against a JSON Schema. Actual is <code>&quot;valid&quot;</code> or up to eight <code>; </code>-joined path errors (never instance values); non-JSON actual is <code>&quot;not JSON&quot;</code>.</td>
+</tr>
+<tr>
 <td><code># @assert header &lt;name&gt; == &lt;literal&gt;</code> / <code>!=</code> / <code>contains</code></td>
 <td>Case-insensitive header lookup; duplicates joined with <code>, </code>. Missing header fails with <code>&quot;&lt;missing&gt;&quot;</code>. Does not require JSON.</td>
 </tr>
@@ -176,6 +188,9 @@ GET {{base}}/flaky
 </tr>
 </tbody></table>
 <p>An invalid regex in <code>body</code>, <code>jsonpath</code>, or <code>header</code> <code>matches</code> is a parse error (<code>file:line</code>, exit <code>2</code>).</p>
+<h3 id="json-schema-assertions">JSON Schema assertions</h3>
+<p><code># @assert schema &lt;spec&gt;</code> accepts inline JSON when <code>&lt;spec&gt;</code> starts with <code>{</code> or <code>[</code> or is exactly <code>true</code>/<code>false</code>; otherwise <code>&lt;spec&gt;</code> is a file path relative to the <code>.http</code> file&#39;s directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit <code>2</code> before any request is sent). Validation error paths use <code>$.key</code>, <code>$[&quot;special-key&quot;]</code>, and <code>$.items[0]</code> notation and never include response values; the run&#39;s known-value redaction applies to the paths shown in assertion results.</p>
+<p>Supported JSON Schema keywords: boolean schemas; <code>type</code> (including <code>integer</code> and type arrays); <code>enum</code>; <code>const</code>; <code>properties</code>; <code>patternProperties</code>; <code>required</code>; <code>additionalProperties</code>; <code>items</code> (schema or tuple), <code>prefixItems</code>, <code>additionalItems</code>; <code>minItems</code>; <code>maxItems</code>; <code>uniqueItems</code>; <code>contains</code>; <code>minLength</code>; <code>maxLength</code>; <code>pattern</code>; <code>minimum</code>; <code>maximum</code>; <code>exclusiveMinimum</code>; <code>exclusiveMaximum</code>; <code>multipleOf</code>; <code>minProperties</code>; <code>maxProperties</code>; <code>allOf</code>; <code>anyOf</code>; <code>oneOf</code>; <code>not</code>; <code>if</code>/<code>then</code>/<code>else</code>; and local <code>$ref</code> pointers (<code>#</code> or <code>#/...</code> into <code>$defs</code>/<code>definitions</code>). Other vocabulary keywords are ignored; remote or unresolved <code>$ref</code> values are parse errors. Validation depth is capped at 64 and each assertion reports at most eight errors.</p>
 <h2 id="captures">Captures</h2>
 <p>Captures store values in a run-scoped map for use as <code>{{name}}</code> in later requests. A capture failure marks the request failed with an <code>error</code>, stops later captures while keeping earlier captures, and never echoes the response body.</p>
 <table>
