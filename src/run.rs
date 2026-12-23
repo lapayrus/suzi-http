@@ -1413,7 +1413,7 @@ pub fn run_file_groups_with_cancel(
                             }),
                     )
                 {
-                    let candidate = lexical_normalize_path(&file.base_dir.join(raw_path));
+                    let candidate = file.base_dir.join(raw_path);
                     let key = resolved_path_key(&candidate)
                         .map_err(|err| {
                             RunFailure::Config(format!(

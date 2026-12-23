@@ -4181,6 +4181,36 @@ fn parallel_jobs_reject_symlink_aliased_download_destinations() {
     assert_eq!(server.request_count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn parallel_jobs_reject_download_overlapping_lexical_body_file_with_symlink_dir() {
+    let dir = TestDir::new("parallel-download-read-symlink-dotdot");
+    let server = TestServer::start();
+    fs::create_dir_all(dir.path().join("api/sub/deep")).unwrap();
+    fs::write(dir.path().join("api/sub/x"), b"old").unwrap();
+    symlink("sub/deep", dir.path().join("api/link")).unwrap();
+    dir.write(
+        "write.http",
+        &format!(
+            "# @name writer\n# @download api/sub/x\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "api/send.http",
+        &format!(
+            "# @name sender\n# @body-file link/../x\nPOST {}/echo\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", ".", "--jobs", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("cannot run @download destination"), "{err}");
+    assert!(err.contains("link/../x"), "{err}");
+    assert_eq!(server.request_count(), 0);
+}
+
 #[test]
 fn parallel_jobs_reject_download_destination_overlapping_file_inputs() {
     for (label, directive) in [
