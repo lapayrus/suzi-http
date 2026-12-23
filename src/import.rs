@@ -476,15 +476,19 @@ fn redact_json_secrets(value: &mut Value) {
 }
 
 fn redact_header_value(header: &str, value: &str) -> String {
-    if is_secret_ref_value(&Value::String(value.to_string())) || value.contains("{{secret:") {
-        return value.to_string();
-    }
     let trimmed = value.trim();
+    if is_secret_ref_value(&Value::String(trimmed.to_string())) {
+        return trimmed.to_string();
+    }
     for (prefix, canonical) in [("Bearer ", "Bearer "), ("Basic ", "Basic ")] {
         if trimmed
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         {
+            let rest = trimmed[prefix.len()..].trim();
+            if is_secret_ref_value(&Value::String(rest.to_string())) {
+                return format!("{canonical}{rest}");
+            }
             let secret = secret_ref_for_key(header);
             return format!("{canonical}{secret}");
         }
@@ -678,6 +682,45 @@ fn strip_userinfo(url: &str, warnings: &mut Vec<String>, label: &str) -> String 
     url.to_string()
 }
 
+fn strip_schemeless_userinfo(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
+    let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    let authority = &url[..authority_end];
+    if let Some(at) = authority.rfind('@')
+        && authority[..at].contains(':')
+    {
+        push_warning(
+            warnings,
+            format!("stripped credentials from URL userinfo for {label}"),
+        );
+        return format!("{}{}", &authority[at + 1..], &url[authority_end..]);
+    }
+    url.to_string()
+}
+
+fn redact_sensitive_pairs(text: &str) -> (String, bool) {
+    let mut changed = false;
+    let pairs: Vec<String> = text
+        .split('&')
+        .map(|pair| {
+            let (key, value) = match pair.split_once('=') {
+                Some((key, value)) => (key, Some(value)),
+                None => (pair, None),
+            };
+            let decoded = percent_decode(key);
+            if is_sensitive_key(&decoded) && value.is_some_and(|value| !value.is_empty()) {
+                let value = value.unwrap_or("");
+                if is_secret_ref_value(&Value::String(value.trim().to_string())) {
+                    return pair.to_string();
+                }
+                changed = true;
+                return format!("{}={}", key.trim(), secret_ref_for_key(&decoded));
+            }
+            pair.to_string()
+        })
+        .collect();
+    (pairs.join("&"), changed)
+}
+
 fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
     let (before_fragment, fragment) = match url.split_once('#') {
         Some((before, fragment)) => (before, Some(fragment)),
@@ -687,44 +730,33 @@ fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) 
         Some((base, query)) => (base, Some(query)),
         None => (before_fragment, None),
     };
-    let Some(query) = query else {
+    if query.is_none() && fragment.is_none() {
         return url.to_string();
-    };
-    let mut changed = false;
-    let pairs: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            let (key, value) = match pair.split_once('=') {
-                Some((key, value)) => (key, Some(value)),
-                None => (pair, None),
-            };
-            let decoded = percent_decode(key);
-            if is_sensitive_key(&decoded) && value.is_some_and(|value| !value.is_empty()) {
-                let secret = secret_ref_for_key(&decoded);
-                if !pair.contains("{{secret:") {
-                    changed = true;
-                    let key = key.trim();
-                    return format!("{key}={secret}");
-                }
-                let _ = secret;
-            }
-            pair.to_string()
-        })
-        .collect();
-    if changed {
-        push_warning(
-            warnings,
-            format!("replaced sensitive URL query values with secret placeholders for {label}"),
-        );
     }
     let mut out = base.to_string();
-    if !pairs.is_empty() {
+    if let Some(query) = query {
+        let (redacted, changed) = redact_sensitive_pairs(query);
+        if changed {
+            push_warning(
+                warnings,
+                format!("replaced sensitive URL query values with secret placeholders for {label}"),
+            );
+        }
         out.push('?');
-        out.push_str(&pairs.join("&"));
+        out.push_str(&redacted);
     }
     if let Some(fragment) = fragment {
+        let (redacted, changed) = redact_sensitive_pairs(fragment);
+        if changed {
+            push_warning(
+                warnings,
+                format!(
+                    "replaced sensitive URL fragment values with secret placeholders for {label}"
+                ),
+            );
+        }
         out.push('#');
-        out.push_str(fragment);
+        out.push_str(&redacted);
     }
     out
 }
@@ -736,8 +768,9 @@ fn sanitize_url(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
 }
 
 fn ensure_absolute_url(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
+    let url = strip_schemeless_userinfo(url, warnings, label);
     if url.contains("://") || url.starts_with("{{") {
-        return url.to_string();
+        return url;
     }
     push_warning(
         warnings,
@@ -900,6 +933,7 @@ fn openapi_base_url(root: &Map<String, Value>, warnings: &mut Vec<String>) -> St
         }
         let variables = server.get("variables").and_then(Value::as_object);
         let resolved = substitute_server_vars(raw, variables, warnings);
+        let resolved = strip_schemeless_userinfo(&resolved, warnings, "OpenAPI server URL");
         let resolved = resolved.trim_end_matches('/').to_string();
         if resolved.starts_with('/') {
             push_warning(
@@ -2018,41 +2052,44 @@ fn postman_sensitive_variables(
     out
 }
 
+fn has_sensitive_query_or_fragment(value: &str) -> bool {
+    let Some(index) = value.find(['?', '#']) else {
+        return false;
+    };
+    value[index + 1..].split(['&', '?', '#']).any(|part| {
+        let (key, value) = match part.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (part, None),
+        };
+        is_sensitive_key(&percent_decode(key)) && value.is_some_and(|value| !value.is_empty())
+    })
+}
+
 fn sanitize_postman_variable_value(raw: &str, key: &str, warnings: &mut Vec<String>) -> String {
     let mut clean = raw.trim().to_string();
     let label = format!("Postman variable `{key}`");
-    if clean.contains("://") {
-        let mut sanitized = strip_userinfo(&clean, warnings, &label);
-        if let Some(index) = sanitized.find(['?', '#']) {
-            push_warning(
-                warnings,
-                format!("ignored query or fragment in Postman variable `{key}`"),
-            );
-            sanitized.truncate(index);
-        }
-        return sanitize_url_line(&sanitized);
+    let scheme_url = clean.contains("://");
+    let schemeless_userinfo = {
+        let authority_end = clean.find(['/', '?', '#']).unwrap_or(clean.len());
+        clean[..authority_end]
+            .rfind('@')
+            .is_some_and(|at| clean[..at].contains(':'))
+    };
+    if scheme_url {
+        clean = strip_userinfo(&clean, warnings, &label);
+    } else if schemeless_userinfo {
+        clean = strip_schemeless_userinfo(&clean, warnings, &label);
     }
-    let authority_end = clean.find(['/', '?', '#']).unwrap_or(clean.len());
-    if let Some(at) = clean[..authority_end].rfind('@')
-        && clean[..at].contains(':')
-    {
-        let mut sanitized = format!(
-            "{}{}",
-            &clean[at + 1..authority_end],
-            &clean[authority_end..]
-        );
+    let drop_query = scheme_url || schemeless_userinfo || has_sensitive_query_or_fragment(&clean);
+    if drop_query && let Some(index) = clean.find(['?', '#']) {
         push_warning(
             warnings,
-            format!("stripped credentials from URL userinfo for {label}"),
+            format!("ignored query or fragment in Postman variable `{key}`"),
         );
-        if let Some(index) = sanitized.find(['?', '#']) {
-            push_warning(
-                warnings,
-                format!("ignored query or fragment in Postman variable `{key}`"),
-            );
-            sanitized.truncate(index);
-        }
-        clean = sanitize_url_line(&sanitized);
+        clean.truncate(index);
+    }
+    if scheme_url || schemeless_userinfo {
+        clean = sanitize_url_line(&clean);
     }
     clean
 }
@@ -2719,6 +2756,47 @@ fn postman_headers(
     headers
 }
 
+fn postman_declared_content_type(
+    request: &Map<String, Value>,
+    vars: &PostmanVars,
+) -> Option<String> {
+    let raw = request.get("header").or_else(|| request.get("headers"))?;
+    let value = match raw {
+        Value::Array(items) => items.iter().filter_map(Value::as_object).find_map(|obj| {
+            if obj
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let key = obj.get("key").and_then(Value::as_str).unwrap_or("").trim();
+            if !key.eq_ignore_ascii_case("content-type") {
+                return None;
+            }
+            obj.get("value").and_then(Value::as_str).map(str::to_string)
+        }),
+        Value::String(text) => text.lines().find_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                return None;
+            }
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        }),
+        _ => None,
+    }?;
+    let mut ignored = Vec::new();
+    Some(substitute_postman(
+        &value,
+        &vars.map,
+        &mut ignored,
+        "Postman body Content-Type",
+    ))
+}
+
 fn postman_body(
     request: &Map<String, Value>,
     vars: &PostmanVars,
@@ -2751,6 +2829,8 @@ fn postman_body(
                 .unwrap_or("");
             let is_json = language.eq_ignore_ascii_case("json")
                 || serde_json::from_str::<Value>(&substituted).is_ok();
+            let is_form = postman_declared_content_type(request, vars)
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("x-www-form-urlencoded"));
             if is_json {
                 match serde_json::from_str::<Value>(&substituted) {
                     Ok(mut parsed) => {
@@ -2771,6 +2851,12 @@ fn postman_body(
                         (directives, None, None)
                     }
                 }
+            } else if is_form {
+                (
+                    directives,
+                    Some(redact_form_body(&substituted, warnings, label)),
+                    None,
+                )
             } else {
                 (directives, Some(substituted), None)
             }
@@ -2810,7 +2896,9 @@ fn postman_body(
                     label,
                 );
                 let key_encoded = percent_encode(key);
-                if is_sensitive_key(key) && !value.contains("{{secret:") {
+                if is_sensitive_key(key)
+                    && !is_secret_ref_value(&Value::String(value.trim().to_string()))
+                {
                     pairs.push(format!("{key_encoded}={}", secret_ref_for_key(key)));
                 } else {
                     pairs.push(format!("{key_encoded}={}", encode_template_literal(&value)));
@@ -3033,33 +3121,14 @@ fn build_postman(
 }
 
 fn redact_form_body(text: &str, warnings: &mut Vec<String>, label: &str) -> String {
-    let mut changed = false;
-    let pairs: Vec<String> = text
-        .split('&')
-        .map(|pair| {
-            let (key, value) = match pair.split_once('=') {
-                Some((key, value)) => (key, Some(value)),
-                None => (pair, None),
-            };
-            let decoded = percent_decode(key);
-            if is_sensitive_key(&decoded) && value.is_some_and(|value| !value.is_empty()) {
-                let secret = secret_ref_for_key(&decoded);
-                if !pair.contains("{{secret:") {
-                    changed = true;
-                    let key = key.trim();
-                    return format!("{key}={secret}");
-                }
-            }
-            pair.to_string()
-        })
-        .collect();
+    let (redacted, changed) = redact_sensitive_pairs(text);
     if changed {
         push_warning(
             warnings,
             format!("replaced sensitive form fields with secret placeholders for {label}"),
         );
     }
-    pairs.join("&")
+    redacted
 }
 
 fn redact_body_text(mime: &str, text: &str, warnings: &mut Vec<String>, label: &str) -> String {
@@ -3766,6 +3835,128 @@ paths:
         assert!(content.contains("X-Amz-Signature={{secret:X_AMZ_SIGNATURE}}"));
         assert!(content.contains("X-Amz-SessionId={{secret:X_AMZ_SESSIONID}}"));
         assert!(content.contains("X-Amz-Signature: {{secret:X_AMZ_SIGNATURE}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_mixed_sensitive_header_and_scheme_less_query_do_not_leak() {
+        let text = r##"{
+            "variable": [
+                {"key": "tok", "value": "hardcoded-token-value"},
+                {"key": "base", "value": "api.example.com?api_key=hardcoded-query-secret"}
+            ],
+            "item": [{"name": "mixed", "request": {
+                "method": "GET",
+                "url": "https://{{base}}/p",
+                "header": [{"key": "Authorization", "value": "Bearer hardcoded-secret-abc {{tok}}"}]
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        for secret in [
+            "hardcoded-token-value",
+            "hardcoded-query-secret",
+            "hardcoded-secret-abc",
+        ] {
+            assert!(!content.contains(secret), "leaked {secret}");
+        }
+        assert!(content.contains("@base = api.example.com"));
+        assert!(content.contains("Authorization: Bearer {{secret:AUTHORIZATION}}"));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ignored query or fragment"))
+        );
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_and_openapi_schemeless_userinfo_and_har_fragment_do_not_leak() {
+        let postman = r##"{
+            "item": [{"name": "p", "request": {
+                "method": "GET", "url": "alice:s3cr3t@api.example.com/p"
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            postman,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t"));
+        assert!(content.contains("GET http://localhost/api.example.com/p"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+
+        let openapi = r##"{
+            "openapi": "3.0.3",
+            "servers": [{"url": "alice:s3cr3t@api.example.com/v1"}],
+            "paths": {"/x": {"get": {"operationId": "x", "responses": {"200": {}}}}}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Openapi,
+            openapi,
+            Path::new("spec.json"),
+            "spec.json",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t"));
+        assert!(content.contains("@base = http://localhost/api.example.com/v1"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+
+        let har = r##"{
+            "log": {"entries": [{
+                "request": {
+                    "method": "GET",
+                    "url": "https://app.example.com/cb#access_token=hardcoded-frag-secret&token_type=bearer",
+                    "headers": []
+                },
+                "response": {"status": 200}
+            }]}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Har,
+            har,
+            Path::new("archive.har"),
+            "archive.har",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-frag-secret"));
+        assert!(content.contains(
+            "https://app.example.com/cb#access_token={{secret:ACCESS_TOKEN}}&token_type=bearer"
+        ));
+        assert!(warnings.iter().any(|w| w.contains("fragment")));
+    }
+
+    #[test]
+    fn postman_raw_form_body_redacts_sensitive_fields() {
+        let text = r##"{
+            "item": [{"name": "form", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/form",
+                "header": [{"key": "Content-Type", "value": "application/x-www-form-urlencoded"}],
+                "body": {
+                    "mode": "raw",
+                    "raw": "user=rex&password=hardcoded-form-secret",
+                    "options": {"raw": {"language": "text"}}
+                }
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-form-secret"));
+        assert!(content.contains("user=rex&password={{secret:PASSWORD}}"));
+        assert!(warnings.iter().any(|w| w.contains("sensitive form fields")));
         assert_eq!(parse_imported(&content).requests.len(), 1);
     }
 
