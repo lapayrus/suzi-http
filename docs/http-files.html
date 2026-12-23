@@ -127,12 +127,12 @@ X-CSRF-Token: {{csrf}}
 </tr>
 </tbody></table>
 <h3 id="retries">Retries</h3>
-<p>Delay before attempt N is <code>delay * backoff^(N-2)</code>, capped at 60 seconds, with no jitter:</p>
+<p>For a retryable response with a valid <code>Retry-After</code> header (delta-seconds or HTTP-date), the delay before the next attempt is the header value capped at 60 seconds (no jitter). Otherwise the delay before attempt N is <code>delay * backoff^(N-2)</code> plus bounded jitter up to 20%, capped at 60 seconds. Invalid <code>Retry-After</code> values fall back to the backoff delay:</p>
 <pre><code class="language-http"># @retry 3 delay=250ms backoff=2
 # @timeout 5
 GET {{base}}/flaky
 </code></pre>
-<p><code>suzi</code> retries only transport errors and HTTP statuses <code>429</code>, <code>500</code>, <code>502</code>, <code>503</code>, and <code>504</code>. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. <code>--dry-run</code> and <code>--replay</code> perform no retries; <code>--record</code> stores only the final target response.</p>
+<p><code>suzi</code> retries only transport errors and HTTP statuses <code>429</code>, <code>500</code>, <code>502</code>, <code>503</code>, and <code>504</code>. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. <code>--dry-run</code> and <code>--replay</code> perform no retries; <code>--record</code> stores only the final target response. Transport errors use the backoff-plus-jitter delay; <code>Retry-After</code> applies only to retryable HTTP responses.</p>
 <h2 id="assertions">Assertions</h2>
 <p>Assertions run in order against each response. A failed assertion marks the request failed (exit <code>1</code>) and appears in human, JSON, and JUnit output. Literals are the trimmed rest of the line, with one surrounding pair of double quotes stripped if present.</p>
 <table>
