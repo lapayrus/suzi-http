@@ -5164,6 +5164,7 @@ fn mcp_stdio_protocol_and_tools() {
     let error_envelope = &error_call["structuredContent"]["error"];
     assert_eq!(error_envelope["code"], "usage", "{error_call}");
     assert_eq!(error_envelope["context"]["tool"], "list_requests");
+    assert_eq!(error_envelope["context"]["argument"], "pattern");
     assert_eq!(
         content_text(error_call),
         error_call["structuredContent"],
@@ -5171,9 +5172,10 @@ fn mcp_stdio_protocol_and_tools() {
     );
     let error_text = error_call["content"][0]["text"].as_str().unwrap();
     assert!(
-        error_text.contains("invalid glob pattern `[`"),
+        error_text.contains("invalid glob pattern `***`"),
         "{error_text}"
     );
+    assert!(!error_text.contains("`[`"), "{error_text}");
     assert!(!stdout_text.contains("legacy-mcp-secret-123"));
     assert!(!stderr_text.contains("legacy-mcp-secret-123"));
 }
