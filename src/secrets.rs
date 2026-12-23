@@ -218,14 +218,37 @@ fn cleanup_stale_store_temps(dir: &crate::fs_secure::Dir) {
 
     // Active writes finish in milliseconds; an hour cannot race a concurrent save.
     const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-    let prefix = format!(".{STORE_FILE}-tmp-");
+    let store_prefix = format!(".{STORE_FILE}-tmp-");
+    let gitignore_prefix = format!(".{GITIGNORE_FILE}-tmp-");
     let Ok(names) = dir.entries() else { return };
     let now = SystemTime::now();
     for name in names {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) {
+        if name_str.starts_with(&gitignore_prefix) {
+            let Ok(file) = dir.open_file(&name, libc::O_RDONLY | libc::O_NONBLOCK, 0) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age < STALE_AFTER {
+                continue;
+            }
+            let _ = dir.unlink_file(&name);
+            continue;
+        }
+        if !name_str.starts_with(&store_prefix) {
             continue;
         }
         let Ok(tmp_dir) = dir.open_child(&name) else {
@@ -533,12 +556,13 @@ fn save_store_unix(root: &Path, secrets: &BTreeMap<String, String>) -> Result<()
     write_result
 }
 
-#[cfg(not(unix))]
+#[cfg(any(test, not(unix)))]
 fn cleanup_stale_store_temps_portable(dir: &Path) {
     use std::time::{Duration, SystemTime};
 
     const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-    let prefix = format!(".{STORE_FILE}-tmp-");
+    let store_prefix = format!(".{STORE_FILE}-tmp-");
+    let gitignore_prefix = format!(".{GITIGNORE_FILE}-tmp-");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -548,13 +572,29 @@ fn cleanup_stale_store_temps_portable(dir: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) {
-            continue;
-        }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        if name_str.starts_with(&gitignore_prefix) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age < STALE_AFTER {
+                continue;
+            }
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if !name_str.starts_with(&store_prefix) {
+            continue;
+        }
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
@@ -1237,12 +1277,123 @@ mod tests {
         let fresh = store_dir.join(".secrets.local.toml-tmp-123-fresh");
         fs::create_dir(&fresh).unwrap();
         fs::write(fresh.join(STORE_FILE), "fresh").unwrap();
+        let stale_gitignore = store_dir.join("..gitignore-tmp-123-stale");
+        fs::write(&stale_gitignore, "stale").unwrap();
+        fs::File::open(&stale_gitignore)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh_gitignore = store_dir.join("..gitignore-tmp-123-fresh");
+        fs::write(&fresh_gitignore, "fresh").unwrap();
+        let unrelated = store_dir.join("notes.tmp");
+        fs::write(&unrelated, "keep").unwrap();
+        let stale_dir = store_dir.join("..gitignore-tmp-123-dir");
+        fs::create_dir(&stale_dir).unwrap();
+        fs::File::open(&stale_dir)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let target = root.join("outside-target");
+        fs::write(&target, "keep").unwrap();
+        let link = store_dir.join("..gitignore-tmp-123-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let fifo = store_dir.join("..gitignore-tmp-123-fifo");
+        let fifo_c =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str()))
+                .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
 
         save_store(&root, &BTreeMap::new()).unwrap();
         assert!(!stale.exists());
         assert!(fresh.exists());
+        assert!(!stale_gitignore.exists());
+        assert!(fresh_gitignore.exists());
+        assert!(unrelated.exists());
+        assert!(stale_dir.exists());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(fs::symlink_metadata(&fifo).is_ok());
         fs::remove_file(fresh.join(STORE_FILE)).unwrap();
         fs::remove_dir(&fresh).unwrap();
+        fs::remove_file(&fresh_gitignore).unwrap();
+        fs::remove_file(&unrelated).unwrap();
+        fs::remove_dir(&stale_dir).unwrap();
+        fs::remove_file(&link).unwrap();
+        fs::remove_file(&target).unwrap();
+        fs::remove_file(&fifo).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn portable_cleanup_sweeps_stale_gitignore_temps_and_preserves_others() {
+        use std::time::{Duration, SystemTime};
+
+        let root = temp_root("portablecleanup");
+        let store_dir = root.join(STORE_DIR);
+        fs::create_dir_all(&store_dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let stale_gitignore = store_dir.join("..gitignore-tmp-123-stale");
+        fs::write(&stale_gitignore, "stale").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_gitignore)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh_gitignore = store_dir.join("..gitignore-tmp-123-fresh");
+        fs::write(&fresh_gitignore, "fresh").unwrap();
+        let unrelated = store_dir.join("notes.tmp");
+        fs::write(&unrelated, "keep").unwrap();
+        let named_dir = store_dir.join("..gitignore-tmp-123-dir");
+        fs::create_dir(&named_dir).unwrap();
+        #[cfg(unix)]
+        let (stale_store, fresh_store, target, link) = {
+            let stale_store = store_dir.join(".secrets.local.toml-tmp-123-stale");
+            fs::create_dir(&stale_store).unwrap();
+            fs::write(stale_store.join(STORE_FILE), "stale").unwrap();
+            fs::File::open(&stale_store)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            let fresh_store = store_dir.join(".secrets.local.toml-tmp-123-fresh");
+            fs::create_dir(&fresh_store).unwrap();
+            fs::write(fresh_store.join(STORE_FILE), "fresh").unwrap();
+            let target = root.join("outside-target");
+            fs::write(&target, "keep").unwrap();
+            let link = store_dir.join("..gitignore-tmp-123-link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (stale_store, fresh_store, target, link)
+        };
+
+        cleanup_stale_store_temps_portable(&store_dir);
+        assert!(!stale_gitignore.exists());
+        assert!(fresh_gitignore.exists());
+        assert!(unrelated.exists());
+        assert!(named_dir.exists());
+        #[cfg(unix)]
+        {
+            assert!(!stale_store.exists());
+            assert!(fresh_store.exists());
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+            fs::remove_file(link).unwrap();
+            fs::remove_file(target).unwrap();
+            fs::remove_file(fresh_store.join(STORE_FILE)).unwrap();
+            fs::remove_dir(&fresh_store).unwrap();
+        }
+        fs::remove_file(&fresh_gitignore).unwrap();
+        fs::remove_file(&unrelated).unwrap();
+        fs::remove_dir(&named_dir).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 
