@@ -464,7 +464,8 @@ fn redact_json_secrets(value: &mut Value) {
 
 fn sanitize_json_string_value(text: &str, key_values: Option<&BTreeMap<String, String>>) -> String {
     let trimmed = text.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || trimmed.starts_with("//") {
         let mut ignored = Vec::new();
         let sanitized = sanitize_url_with_keys(trimmed, key_values, &mut ignored, "JSON string");
         if sanitized != trimmed {
@@ -472,6 +473,79 @@ fn sanitize_json_string_value(text: &str, key_values: Option<&BTreeMap<String, S
         }
     }
     text.to_string()
+}
+
+fn normalize_json_template_text(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut out = String::new();
+    let mut replacements = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < text.len() {
+        let ch = text[index..].chars().next()?;
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        if ch == '{'
+            && text[index..].starts_with("{{")
+            && let Some(relative) = text[index + 2..].find("}}")
+        {
+            let end = index + 2 + relative + 2;
+            let token = &text[index..end];
+            let marker = format!("__SUZI_UNQUOTED_TEMPLATE_{}__", replacements.len());
+            out.push('"');
+            out.push_str(&marker);
+            out.push('"');
+            replacements.push((marker, token.to_string()));
+            index = end;
+            continue;
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    if replacements.is_empty() {
+        None
+    } else {
+        Some((out, replacements))
+    }
+}
+
+fn quote_json_template_placeholders(normalized: &str, replacements: &[(String, String)]) -> String {
+    let mut out = normalized.to_string();
+    for (marker, token) in replacements {
+        let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+        out = out.replace(&format!("\"{marker}\""), &format!("\"{escaped}\""));
+    }
+    out
+}
+
+fn restore_json_template_placeholders(text: &str, replacements: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (marker, token) in replacements {
+        out = out.replace(&format!("\"{marker}\""), token);
+    }
+    out
+}
+
+fn sanitize_json_variable_value(text: &str) -> Option<String> {
+    let mut parsed = serde_json::from_str::<Value>(text).ok()?;
+    redact_json_secrets(&mut parsed);
+    serde_json::to_string(&parsed).ok()
 }
 
 fn redact_json_secrets_with_keys(value: &mut Value, key_values: Option<&BTreeMap<String, String>>) {
@@ -735,14 +809,18 @@ fn strip_userinfo(url: &str, warnings: &mut Vec<String>, label: &str) -> String 
 }
 
 fn strip_schemeless_userinfo(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
-    let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-    let authority = &url[..authority_end];
+    let (prefix, rest) = match url.strip_prefix("//") {
+        Some(rest) => ("//", rest),
+        None => ("", url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
     if let Some(at) = authority.rfind('@') {
         push_warning(
             warnings,
             format!("stripped credentials from URL userinfo for {label}"),
         );
-        return format!("{}{}", &authority[at + 1..], &url[authority_end..]);
+        return format!("{prefix}{}{}", &authority[at + 1..], &rest[authority_end..]);
     }
     url.to_string()
 }
@@ -840,7 +918,7 @@ fn sanitize_url_with_keys(
 
 fn ensure_absolute_url(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
     let url = strip_schemeless_userinfo(url, warnings, label);
-    if url.contains("://") || url.starts_with("{{") {
+    if url.contains("://") || url.starts_with("{{") || url.starts_with("//") {
         return url;
     }
     push_warning(
@@ -1246,14 +1324,14 @@ fn template_value(param: &OpenParam, header: bool) -> String {
         return secret;
     }
     let raw = if param.sample.trim().is_empty() {
-        "value"
+        "value".to_string()
     } else {
-        param.sample.as_str()
+        sanitize_json_string_value(&param.sample, None)
     };
     let fallback = if header {
-        header_fallback(raw)
+        header_fallback(&raw)
     } else {
-        percent_encode(raw)
+        percent_encode(&raw)
     };
     placeholder_with_fallback(&param.name, &fallback)
 }
@@ -2063,6 +2141,14 @@ fn scan_collection_variable_value(
     if let Ok(parsed) = serde_json::from_str::<Value>(text) {
         return collect_sensitive_json_template_vars(&parsed, raw, out);
     }
+    if let Some((normalized, replacements)) = normalize_json_template_text(text)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&quote_json_template_placeholders(
+            &normalized,
+            &replacements,
+        ))
+    {
+        return collect_sensitive_json_template_vars(&parsed, raw, out);
+    }
     if text.contains(['?', '#']) {
         return false;
     }
@@ -2215,6 +2301,13 @@ fn collect_postman_request_sensitive_vars(
                     if let Some(body_raw) = body.get("raw").and_then(Value::as_str) {
                         if let Ok(parsed) = serde_json::from_str::<Value>(body_raw) {
                             collect_sensitive_json_template_vars(&parsed, raw, out);
+                        } else if let Some((normalized, replacements)) =
+                            normalize_json_template_text(body_raw)
+                            && let Ok(parsed) = serde_json::from_str::<Value>(
+                                &quote_json_template_placeholders(&normalized, &replacements),
+                            )
+                        {
+                            collect_sensitive_json_template_vars(&parsed, raw, out);
                         } else {
                             scan_sensitive_pairs(body_raw, raw, out);
                         }
@@ -2320,6 +2413,9 @@ fn has_sensitive_query_or_fragment(value: &str) -> bool {
 
 fn sanitize_postman_variable_value(raw: &str, key: &str, warnings: &mut Vec<String>) -> String {
     let mut clean = raw.trim().to_string();
+    if let Some(json) = sanitize_json_variable_value(&clean) {
+        return json;
+    }
     let label = format!("Postman variable `{key}`");
     let scheme_url = clean.contains("://");
     let schemeless_userinfo = {
@@ -2347,8 +2443,11 @@ fn sanitize_postman_variable_value(raw: &str, key: &str, warnings: &mut Vec<Stri
 
 fn sanitize_inline_postman_value(raw: &str, key: &str, warnings: &mut Vec<String>) -> String {
     let mut clean = raw.trim().to_string();
-    if clean.is_empty() || serde_json::from_str::<Value>(&clean).is_ok() {
+    if clean.is_empty() {
         return clean;
+    }
+    if let Some(json) = sanitize_json_variable_value(&clean) {
+        return json;
     }
     let label = format!("Postman variable `{key}`");
     let mut url_like = false;
@@ -2481,6 +2580,10 @@ fn postman_variables(
             .collect();
         let clean = sanitize_postman_variable_value(&clean, &key, warnings);
         if clean.contains("}}") || clean.contains('\n') || clean.contains('\r') {
+            if clean.contains("{{") && !clean.contains('\n') && !clean.contains('\r') {
+                out.map.insert(key.clone(), clean);
+                continue;
+            }
             push_warning(
                 warnings,
                 format!("unsupported Postman variable value for `{key}`; using inline placeholder"),
@@ -3063,7 +3166,7 @@ fn postman_headers(
         let value = if is_sensitive_key(key) {
             redact_header_value(key, &value)
         } else {
-            value
+            sanitize_json_string_value(&value, Some(&key_values))
         };
         add_header_checked(&mut headers, key, &value, warnings, label);
     }
@@ -3101,21 +3204,30 @@ fn postman_body(
                 .and_then(|raw| raw.get("language"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let is_json = language.eq_ignore_ascii_case("json")
-                || serde_json::from_str::<Value>(&substituted).is_ok();
+            let normalized = normalize_json_template_text(&substituted);
+            let parsed = serde_json::from_str::<Value>(&substituted)
+                .ok()
+                .map(|value| (value, Vec::new()))
+                .or_else(|| {
+                    let (normalized, replacements) = normalized?;
+                    let parsed = serde_json::from_str::<Value>(&normalized).ok()?;
+                    Some((parsed, replacements))
+                });
+            let is_json = language.eq_ignore_ascii_case("json") || parsed.is_some();
             if is_json {
-                match serde_json::from_str::<Value>(&substituted) {
-                    Ok(mut parsed) => {
+                match parsed {
+                    Some((mut parsed, replacements)) => {
                         redact_json_secrets_with_keys(&mut parsed, Some(&key_values));
                         let pretty = serde_json::to_string_pretty(&parsed)
                             .unwrap_or_else(|_| substituted.clone());
+                        let pretty = restore_json_template_placeholders(&pretty, &replacements);
                         (
                             directives,
                             Some(pretty),
                             Some("application/json".to_string()),
                         )
                     }
-                    Err(_) => {
+                    None => {
                         push_warning(
                             warnings,
                             format!("skipped malformed JSON Postman body for {label}"),
@@ -3539,7 +3651,7 @@ fn har_headers(
         let value = if is_sensitive_key(name) {
             redact_header_value(name, value)
         } else {
-            value.to_string()
+            sanitize_json_string_value(value, None)
         };
         add_header_checked(&mut headers, name, &value, warnings, label);
     }
@@ -3672,7 +3784,7 @@ fn build_har(entries: &[Value]) -> (Vec<String>, Vec<String>) {
                 );
                 200
             });
-        let name = unique_name(&har_request_name(&method, raw_url), &mut used_names);
+        let name = unique_name(&har_request_name(&method, &url), &mut used_names);
         let directives = vec![format!("assert status == {status}")];
         let body = safe_body(body, &mut warnings, &label);
         let block = render_request(&name, &directives, &headers, &method, &url, body.as_deref());
@@ -4979,6 +5091,174 @@ paths:
         assert!(
             content.contains("https://api.example.com/cb?access_token={{secret:ACCESS_TOKEN}}")
         );
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn url_like_headers_json_bodies_protocol_relative_urls_and_openapi_samples_are_redacted() {
+        let json_body = r##"{
+            "item": [{"name": "x", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/x",
+                "header": [{"key": "Referer", "value": "https://alice:s3cr3t@api.example.com/cb?access_token=hardcoded-token"}],
+                "body": {
+                    "mode": "raw",
+                    "raw": "{\"callback\":\"HTTPS://alice:s3cr3t@api.example.com/cb?access_token=hardcoded-token\"}",
+                    "options": {"raw": {"language": "json"}}
+                }
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            json_body,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("alice"));
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("hardcoded-token"));
+        assert!(
+            content.contains(
+                "Referer: https://api.example.com/cb?access_token={{secret:ACCESS_TOKEN}}"
+            )
+        );
+        assert!(
+            content.contains("HTTPS://api.example.com/cb?access_token={{secret:ACCESS_TOKEN}}")
+        );
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let protocol_relative = r##"{
+            "log": {"entries": [{
+                "request": {
+                    "method": "GET",
+                    "url": "//alice:s3cr3t@api.example.com/p",
+                    "headers": [{"name": "Referer", "value": "HTTPS://alice:s3cr3t@api.example.com/cb?access_token=hardcoded-token"}]
+                },
+                "response": {"status": 200}
+            }]}
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Har,
+            protocol_relative,
+            Path::new("archive.har"),
+            "archive.har",
+        )
+        .unwrap();
+        assert!(!content.contains("alice"));
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("hardcoded-token"));
+        assert!(content.contains("GET //api.example.com/p"));
+        assert!(
+            content.contains(
+                "Referer: HTTPS://api.example.com/cb?access_token={{secret:ACCESS_TOKEN}}"
+            )
+        );
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let openapi = r##"{
+            "openapi": "3.0.3",
+            "paths": {"/x": {"get": {
+                "operationId": "x",
+                "parameters": [{
+                    "name": "callback",
+                    "in": "query",
+                    "example": "https://alice:s3cr3t@api.example.com/cb?access_token=hardcoded-token"
+                }],
+                "responses": {"200": {}}
+            }}}
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Openapi,
+            openapi,
+            Path::new("spec.json"),
+            "spec.json",
+        )
+        .unwrap();
+        assert!(!content.contains("alice"));
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("hardcoded-token"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_unquoted_json_placeholders_and_json_variables_are_preserved() {
+        let unquoted = r##"{
+            "variable": [{"key": "age", "value": "42"}],
+            "item": [{"name": "x", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/x",
+                "body": {
+                    "mode": "raw",
+                    "raw": "{\"age\": {{age}}}",
+                    "options": {"raw": {"language": "json"}}
+                }
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            unquoted,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(content.contains("@age = 42"));
+        assert!(content.contains("\"age\": {{age}}"));
+        assert!(!warnings.iter().any(|w| w.contains("malformed JSON")));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let unquoted_secret = r##"{
+            "variable": [{"key": "pw", "value": "hardcoded-pw"}],
+            "item": [{"name": "x", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/x",
+                "body": {
+                    "mode": "raw",
+                    "raw": "{\"password\": {{pw}}}",
+                    "options": {"raw": {"language": "json"}}
+                }
+            }}]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            unquoted_secret,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("hardcoded-pw"));
+        assert!(!content.contains("@pw ="));
+        assert!(content.contains("{{secret:PASSWORD}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+
+        let json_var = r##"{
+            "variable": [{
+                "key": "cfg",
+                "value": "{\"callback\":\"https://alice:s3cr3t@api.example.com/cb?access_token=hardcoded-token\"}"
+            }],
+            "item": [{"name": "x", "request": {
+                "method": "POST",
+                "url": "https://api.example.com/x",
+                "body": {
+                    "mode": "raw",
+                    "raw": "{\"body\": {{cfg}}}",
+                    "options": {"raw": {"language": "json"}}
+                }
+            }}]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            json_var,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("alice"));
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("hardcoded-token"));
+        assert!(content.contains("{{secret:ACCESS_TOKEN}}"));
+        assert!(!warnings.iter().any(|w| w.contains("malformed JSON")));
         assert_eq!(parse_imported(&content).requests.len(), 1);
     }
 
