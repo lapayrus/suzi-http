@@ -9,6 +9,7 @@ use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, 
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::errors::SuziError;
 use crate::parser;
 use crate::run::{self, RunOptions};
 use crate::vars;
@@ -16,9 +17,81 @@ use crate::vars;
 const DEFAULT_PATTERN: &str = "**/*.http";
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn tool_error(tool: &str, error: SuziError) -> CallToolResult {
+    CallToolResult::structured_error(error.with_tool(tool).envelope())
+}
+
+#[derive(Debug)]
+struct ArgumentProblem {
+    message: String,
+    argument: Option<String>,
+}
+
+fn argument_error(tool: &str, problem: ArgumentProblem) -> SuziError {
+    let sanitized = replace_quoted_values(&problem.message);
+    let error = SuziError::usage(format!("invalid arguments for tool `{tool}`: {sanitized}"))
+        .with_tool(tool);
+    match problem.argument {
+        Some(argument) => error.with_argument(argument),
+        None => error,
+    }
+}
+
+fn replace_quoted_values(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '`' {
+            let quote = ch;
+            out.push(quote);
+            let mut closed = false;
+            let mut escaped = false;
+            for next in chars.by_ref() {
+                if quote == '"' && !escaped && next == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if !escaped && next == quote {
+                    closed = true;
+                    break;
+                }
+                escaped = false;
+            }
+            out.push_str("***");
+            if closed {
+                out.push(quote);
+            } else {
+                break;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn infer_argument(value: &serde_json::Value, message: &str) -> Option<String> {
+    for marker in ["missing field `", "duplicate field `"] {
+        if let Some(rest) = message.strip_prefix(marker)
+            && let Some(end) = rest.find('`')
+        {
+            return Some(rest[..end].to_string());
+        }
+    }
+    if (message.starts_with("invalid type")
+        || message.starts_with("invalid value")
+        || message.starts_with("invalid length"))
+        && let Some(object) = value.as_object()
+        && object.len() == 1
+    {
+        return object.keys().next().cloned();
+    }
+    None
+}
+
 /// Wraps tool arguments so schema/type errors become MCP tool errors instead of JSON-RPC protocol errors.
 #[derive(Debug)]
-struct Lenient<T>(Result<T, String>);
+struct Lenient<T>(Result<T, ArgumentProblem>);
 
 impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -26,9 +99,11 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
         D: serde::Deserializer<'de>,
     {
         let value = serde_json::Value::deserialize(deserializer)?;
-        Ok(Self(
-            serde_json::from_value(value).map_err(|e| e.to_string()),
-        ))
+        Ok(Self(T::deserialize(&value).map_err(|e| {
+            let message = e.to_string();
+            let argument = infer_argument(&value, &message);
+            ArgumentProblem { message, argument }
+        })))
     }
 }
 
@@ -167,19 +242,30 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<ListRequestsArgs>>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
-        let args = args.0?;
-        let cancelled = context.ct.clone();
-        let value = tokio::task::spawn_blocking(move || {
-            if cancelled.is_cancelled() {
-                return Err("request cancelled".to_string());
+        let args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error(
+                    "list_requests",
+                    argument_error("list_requests", problem),
+                ));
             }
-            let root = std::env::current_dir()
-                .map_err(|e| format!("failed to determine current directory: {e}"))?;
+        };
+        let cancelled = context.ct.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err(SuziError::cancelled("request cancelled"));
+            }
+            let root = current_root()?;
             list_requests_impl(&args, &root)
         })
         .await
-        .map_err(|e| format!("list_requests task failed: {e}"))??;
-        Ok(CallToolResult::structured(value))
+        .map_err(|e| SuziError::internal(format!("list_requests task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("list_requests", error)),
+        }
     }
 
     #[tool(
@@ -197,19 +283,30 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<ListRequestsArgs>>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
-        let args = args.0?;
-        let cancelled = context.ct.clone();
-        let value = tokio::task::spawn_blocking(move || {
-            if cancelled.is_cancelled() {
-                return Err("request cancelled".to_string());
+        let args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error(
+                    "describe_requests",
+                    argument_error("describe_requests", problem),
+                ));
             }
-            let root = std::env::current_dir()
-                .map_err(|e| format!("failed to determine current directory: {e}"))?;
+        };
+        let cancelled = context.ct.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err(SuziError::cancelled("request cancelled"));
+            }
+            let root = current_root()?;
             describe_requests_impl(&args, &root)
         })
         .await
-        .map_err(|e| format!("describe_requests task failed: {e}"))??;
-        Ok(CallToolResult::structured(value))
+        .map_err(|e| SuziError::internal(format!("describe_requests task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("describe_requests", error)),
+        }
     }
 
     #[tool(
@@ -227,18 +324,30 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<ListEnvironmentsArgs>>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
-        let _args = args.0?;
+        let _args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error(
+                    "list_environments",
+                    argument_error("list_environments", problem),
+                ));
+            }
+        };
         let cancelled = context.ct.clone();
-        let value = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             if cancelled.is_cancelled() {
-                return Err("request cancelled".to_string());
+                return Err(SuziError::cancelled("request cancelled"));
             }
             let root = current_root()?;
             list_environments_impl(&root)
         })
         .await
-        .map_err(|e| format!("list_environments task failed: {e}"))??;
-        Ok(CallToolResult::structured(value))
+        .map_err(|e| SuziError::internal(format!("list_environments task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("list_environments", error)),
+        }
     }
 
     #[tool(
@@ -256,18 +365,30 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<ListSecretsArgs>>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
-        let _args = args.0?;
+        let _args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error(
+                    "list_secrets",
+                    argument_error("list_secrets", problem),
+                ));
+            }
+        };
         let cancelled = context.ct.clone();
-        let value = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             if cancelled.is_cancelled() {
-                return Err("request cancelled".to_string());
+                return Err(SuziError::cancelled("request cancelled"));
             }
             let root = current_root()?;
             list_secrets_impl(&root)
         })
         .await
-        .map_err(|e| format!("list_secrets task failed: {e}"))??;
-        Ok(CallToolResult::structured(value))
+        .map_err(|e| SuziError::internal(format!("list_secrets task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("list_secrets", error)),
+        }
     }
 
     #[tool(
@@ -285,18 +406,30 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<ListSessionsArgs>>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
-        let _args = args.0?;
+        let _args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error(
+                    "list_sessions",
+                    argument_error("list_sessions", problem),
+                ));
+            }
+        };
         let cancelled = context.ct.clone();
-        let value = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             if cancelled.is_cancelled() {
-                return Err("request cancelled".to_string());
+                return Err(SuziError::cancelled("request cancelled"));
             }
             let root = current_root()?;
             list_sessions_impl(&root)
         })
         .await
-        .map_err(|e| format!("list_sessions task failed: {e}"))??;
-        Ok(CallToolResult::structured(value))
+        .map_err(|e| SuziError::internal(format!("list_sessions task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("list_sessions", error)),
+        }
     }
 
     #[tool(
@@ -314,17 +447,28 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<RunRequestsArgs>>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, String> {
-        let args = args.0?;
+        let args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error(
+                    "run_requests",
+                    argument_error("run_requests", problem),
+                ));
+            }
+        };
         let cancelled = context.ct.clone();
         // reqwest::blocking builds its own Tokio runtime; keep it off the MCP runtime threads.
-        let value = tokio::task::spawn_blocking(move || {
-            let root = std::env::current_dir()
-                .map_err(|e| format!("failed to determine current directory: {e}"))?;
+        let result = tokio::task::spawn_blocking(move || {
+            let root = current_root()?;
             run_requests_impl_with_cancel(&args, root, || cancelled.is_cancelled())
         })
         .await
-        .map_err(|e| format!("run_requests task failed: {e}"))??;
-        Ok(CallToolResult::structured(value))
+        .map_err(|e| SuziError::internal(format!("run_requests task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("run_requests", error)),
+        }
     }
 }
 
@@ -337,15 +481,19 @@ impl ServerHandler for SuziServer {
     }
 }
 
-fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    let canonical_root =
-        fs::canonicalize(root).map_err(|e| format!("failed to resolve server root: {e}"))?;
-    let entries =
-        glob::glob(pattern).map_err(|e| format!("invalid glob pattern `{pattern}`: {e}"))?;
+fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, SuziError> {
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| SuziError::config(format!("failed to resolve server root: {e}")))?;
+    let entries = glob::glob(pattern).map_err(|e| {
+        SuziError::usage(format!("invalid glob pattern `***`: {e}")).with_argument("pattern")
+    })?;
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for entry in entries {
-        let path = entry.map_err(|e| format!("failed to scan paths matching `{pattern}`: {e}"))?;
+        let path = entry.map_err(|e| {
+            SuziError::io(format!("failed to scan paths matching `***`: {e}"))
+                .with_argument("pattern")
+        })?;
         if path.extension().and_then(|e| e.to_str()) != Some("http") {
             continue;
         }
@@ -373,12 +521,13 @@ type ParsedRequest = (
     parser::Request,
 );
 
-fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<ParsedRequest>, String> {
+fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<ParsedRequest>, SuziError> {
     let mut out = Vec::new();
     for (display, path) in files {
-        let content =
-            fs::read_to_string(&path).map_err(|e| format!("failed to read `{display}`: {e}"))?;
-        let parsed = parser::parse_str(&display, &content).map_err(|e| e.to_string())?;
+        let content = fs::read_to_string(&path).map_err(|e| {
+            SuziError::io(format!("failed to read `{display}`: {e}")).with_file(display.clone())
+        })?;
+        let parsed = parser::parse_str(&display, &content).map_err(SuziError::parse)?;
         for (index, request) in parsed.requests.into_iter().enumerate() {
             out.push((
                 display.clone(),
@@ -391,28 +540,35 @@ fn parsed_requests(files: Vec<(String, PathBuf)>) -> Result<Vec<ParsedRequest>, 
     Ok(out)
 }
 
-fn current_root() -> Result<PathBuf, String> {
-    std::env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))
+fn current_root() -> Result<PathBuf, SuziError> {
+    std::env::current_dir()
+        .map_err(|e| SuziError::config(format!("failed to determine current directory: {e}")))
 }
 
-fn list_environments_impl(root: &Path) -> Result<serde_json::Value, String> {
-    let environments = crate::config::environment_names_with_options(None, root, false, true)?;
+fn list_environments_impl(root: &Path) -> Result<serde_json::Value, SuziError> {
+    let environments = crate::config::environment_names_with_options(None, root, false, true)
+        .map_err(SuziError::classify)?;
     Ok(json!({ "environments": environments }))
 }
 
-fn list_secrets_impl(root: &Path) -> Result<serde_json::Value, String> {
-    let settings = crate::config::load_with_discovery(None, root, None, false, true)?;
+fn list_secrets_impl(root: &Path) -> Result<serde_json::Value, SuziError> {
+    let settings = crate::config::load_with_discovery(None, root, None, false, true)
+        .map_err(SuziError::classify)?;
     let secrets =
-        crate::secrets::list_secret_names_readonly_for_backend(root, settings.secret_backend)?;
+        crate::secrets::list_secret_names_readonly_for_backend(root, settings.secret_backend)
+            .map_err(SuziError::classify)?;
     Ok(json!({ "secrets": secrets }))
 }
 
-fn list_sessions_impl(root: &Path) -> Result<serde_json::Value, String> {
-    let sessions = crate::session::list(root)?;
+fn list_sessions_impl(root: &Path) -> Result<serde_json::Value, SuziError> {
+    let sessions = crate::session::list(root).map_err(SuziError::classify)?;
     Ok(json!({ "sessions": sessions }))
 }
 
-fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json::Value, String> {
+fn list_requests_impl(
+    args: &ListRequestsArgs,
+    root: &Path,
+) -> Result<serde_json::Value, SuziError> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern, root)?;
     let tags = args.tags.as_deref().unwrap_or(&[]);
@@ -436,7 +592,7 @@ fn list_requests_impl(args: &ListRequestsArgs, root: &Path) -> Result<serde_json
 fn describe_requests_impl(
     args: &ListRequestsArgs,
     root: &Path,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, SuziError> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern, root)?;
     let tags = args.tags.as_deref().unwrap_or(&[]);
@@ -451,7 +607,8 @@ fn describe_requests_impl(
 }
 
 pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, String> {
-    let paths = run::collect_http_files(path).map_err(|e| e.to_string())?;
+    let paths =
+        run::collect_http_files(path).map_err(|e| SuziError::from_run_failure(e).message)?;
     let files = paths
         .into_iter()
         .map(|p| {
@@ -459,7 +616,8 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
             (display, p)
         })
         .collect();
-    let out = parsed_requests(files)?
+    let out = parsed_requests(files)
+        .map_err(|e| e.message)?
         .into_iter()
         .map(|(display, index, _, request)| {
             json!({
@@ -476,7 +634,10 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
 }
 
 #[cfg(test)]
-fn run_requests_impl(args: &RunRequestsArgs, root: PathBuf) -> Result<serde_json::Value, String> {
+fn run_requests_impl(
+    args: &RunRequestsArgs,
+    root: PathBuf,
+) -> Result<serde_json::Value, SuziError> {
     run_requests_impl_with_cancel(args, root, || false)
 }
 
@@ -484,18 +645,31 @@ fn run_requests_impl_with_cancel(
     args: &RunRequestsArgs,
     root: PathBuf,
     is_cancelled: impl Fn() -> bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, SuziError> {
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern, &root)?;
     if files.is_empty() {
-        return Err(format!("no .http files match `{pattern}`"));
+        return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
+    }
+    if args
+        .session
+        .as_deref()
+        .is_some_and(|name| !crate::session::is_valid_name(name))
+    {
+        return Err(
+            SuziError::usage("invalid session name `***`: must match [A-Za-z0-9_.-]+")
+                .with_argument("session"),
+        );
     }
     let no_browser = args.no_browser.unwrap_or(true);
     let oauth_login_timeout = args
         .oauth_login_timeout
         .unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
     if oauth_login_timeout == 0 {
-        return Err("oauth login timeout must be greater than 0 seconds".to_string());
+        return Err(
+            SuziError::usage("oauth login timeout must be greater than 0 seconds")
+                .with_argument("oauth_login_timeout"),
+        );
     }
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
@@ -510,7 +684,13 @@ fn run_requests_impl_with_cancel(
     options.session_override = args.session.clone();
     options.timeout_override = args.timeout;
     if let Some(value) = &args.body_limit {
-        options.body_limit_override = Some(crate::output::BodyLimit::parse(value)?);
+        options.body_limit_override =
+            Some(crate::output::BodyLimit::parse(value).map_err(|_| {
+                SuziError::usage(
+                    "invalid body limit: `***` (expected a non-negative integer or `full`)",
+                )
+                .with_argument("body_limit")
+            })?);
     }
     options.cacert_override = args.cacert.as_ref().map(PathBuf::from);
     options.client_cert_override = args.client_cert.as_ref().map(PathBuf::from);
@@ -524,18 +704,46 @@ fn run_requests_impl_with_cancel(
     options.confine_paths_to_root = true;
     match run::run_file_groups_with_cancel(files, &options, is_cancelled) {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
-        Err(err) => Err(err.to_string()),
+        Err(err) => {
+            let err = SuziError::from_run_failure(err);
+            if err.message.starts_with("no requests match selection") {
+                let argument = if args.tags.as_deref().is_some_and(|tags| !tags.is_empty()) {
+                    Some("tags")
+                } else if args
+                    .request
+                    .as_deref()
+                    .is_some_and(|names| !names.is_empty())
+                {
+                    Some("request")
+                } else {
+                    None
+                };
+                return Err(match argument {
+                    Some(argument) => {
+                        SuziError::no_match("no requests match selection").with_argument(argument)
+                    }
+                    None => SuziError::no_match("no requests match selection"),
+                });
+            }
+            Err(err)
+        }
     }
 }
 
 pub fn serve() -> i32 {
+    serve_with_error_json(false)
+}
+
+pub fn serve_with_error_json(error_json: bool) -> i32 {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("error: failed to start MCP runtime: {err}");
+            let error =
+                SuziError::internal(format!("failed to start MCP runtime: {err}")).with_tool("mcp");
+            emit_server_error(error_json, &error);
             return 2;
         }
     };
@@ -545,18 +753,31 @@ pub fn serve() -> i32 {
             Ok(running) => match running.waiting().await {
                 Ok(_) => 0,
                 Err(err) => {
-                    eprintln!("error: MCP server stopped unexpectedly: {err}");
+                    let error =
+                        SuziError::internal(format!("MCP server stopped unexpectedly: {err}"))
+                            .with_tool("mcp");
+                    emit_server_error(error_json, &error);
                     2
                 }
             },
             Err(err) => {
-                eprintln!("error: failed to start MCP server: {err}");
+                let error = SuziError::internal(format!("failed to start MCP server: {err}"))
+                    .with_tool("mcp");
+                emit_server_error(error_json, &error);
                 2
             }
         }
     });
     runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
     code
+}
+
+fn emit_server_error(error_json: bool, error: &SuziError) {
+    if error_json {
+        eprintln!("{}", error.envelope_string());
+    } else {
+        eprintln!("error: {}", error.message);
+    }
 }
 
 #[cfg(test)]
@@ -1169,9 +1390,14 @@ mod tests {
         assert!(err.contains("outside the server root"), "{err}");
 
         let config = dir.join("suzi.toml");
+        let outside_env_toml = outside_env
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         fs::write(
             &config,
-            format!("[defaults]\nenv_file = \"{}\"\n", outside_env.display()),
+            format!("[defaults]\nenv_file = \"{outside_env_toml}\"\n"),
         )
         .unwrap();
         let via_config = RunRequestsArgs {

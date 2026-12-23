@@ -41,6 +41,31 @@ suzi ui [PATH] [--port <PORT>]
 
 `run` parses every selected `.http` file and validates configuration before sending any request. Parse errors report `file:line`; config errors name the affected path; nothing goes on the wire.
 
+## Structured errors
+
+Pass the global `--error-json` flag (alias `--json-errors`) before or after any subcommand to emit machine-readable error envelopes on stderr. Default stderr messages (`error: ...`) and exit codes are unchanged; successful stdout, including `suzi run --json`, is byte-compatible with or without the flag. Help and version output stay human and exit `0`.
+
+Each error is one JSON object on one line:
+
+```json
+{"error":{"code":"missing_var","message":"missing variable `token` ...","context":{"command":"run","file":"api.http","request":"get-users","variable":"token"}}}
+```
+
+Stable codes:
+
+| Code | Meaning |
+| --- | --- |
+| `parse` | Malformed `.http` file or directive; context includes `file` and `line`. |
+| `config` | Malformed/invalid `suzi.toml`, env file, fixture, secret/keyring/session/TLS/config-file problem; context includes `file`/`line`/`column` when known. |
+| `usage` | Invalid CLI arguments/options, invalid glob or tool arguments, invalid secret name, or a mutation/path safety guard. Context may include `command` and `argument`. |
+| `no_match` | No requests matched a selection, or an empty directory/pattern selected no `.http` files. |
+| `missing_var` | Missing plain variable or secret during a request; context includes `request`, `file`, and `variable`. |
+| `transport` | HTTP send/response-read failure or invalid request method/headers; context includes `request` and `file`. |
+
+Additional coherent codes are `assertion` (failed assertions), `capture` (capture failure), `io` (local file download/fixture I/O), `cancelled` (run cancelled), and `internal`. Context fields are omitted when not applicable: `command`, `tool`, `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`. Messages and context are redacted with the run's known secret and captured values; resolved secrets and captures never appear in envelopes.
+
+Fatal usage/parse/config/no-match errors keep exit `2`, print no stdout, and emit one envelope line on stderr. For `run`, failed requests keep exit `1` and unchanged stdout (`PASS`/`FAIL` lines or the `--json` document); each failed result also emits one envelope line on stderr when `--error-json` is active.
+
 ## suzi run
 
 `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
@@ -241,6 +266,12 @@ suzi install --harness cursor --skill
 ## suzi mcp
 
 `suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+
+### MCP structured errors
+
+MCP tool errors return `isError: true` with the same `{"error":{"code","message","context"}}` envelope as both the text content and `structuredContent` (the envelope is an object, so it is available to legacy and modern peers). Error `context` includes `tool` plus safe fields such as `file`, `line`, `column`, `request`, `variable`, `environment`, or `argument`; resolved secret values are never included, and invalid argument values are replaced with `***`. Invalid tool arguments, invalid globs, and rejected run options map to `usage`; malformed `.http` files map to `parse` with `file`/`line`; malformed/unknown config maps to `config` with `file`/`line`/`column`/`environment`; missing files or empty selections map to `no_match`.
+
+Successful MCP `structuredContent` payloads are unchanged. Per-request failures in `run_requests` (`missing_var`, `assertion`, `capture`, `transport`, fixture/download errors) remain in the successful JSON run document with `isError: false` (the same document as `suzi run --json`); use CLI `--error-json` to receive per-request envelopes.
 
 ## suzi ui
 

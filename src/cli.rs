@@ -3,6 +3,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 
+use crate::errors::{ErrorCode, ErrorContext, SuziError};
 use crate::install::{self, Scope};
 use crate::output::BodyLimit;
 use crate::run::{self, RunOptions};
@@ -17,6 +18,9 @@ use crate::skill;
     about = "Single-binary HTTP client for .http files with secret redaction"
 )]
 pub struct Cli {
+    /// Print structured error envelopes as JSON on stderr
+    #[arg(long = "error-json", global = true, alias = "json-errors")]
+    pub error_json: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -277,14 +281,31 @@ pub fn run() -> i32 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
-            let _ = err.print();
-            return err.exit_code();
+            let code = err.exit_code();
+            if code != 0 {
+                let (error_json, mut context) = scan_cli_args();
+                if error_json {
+                    context.argument = clap_error_argument(&err);
+                    let error = SuziError {
+                        code: ErrorCode::Usage,
+                        message: err.to_string().trim_end().to_string(),
+                        context: Box::new(context),
+                    };
+                    emit_error(true, &error);
+                } else {
+                    let _ = err.print();
+                }
+            } else {
+                let _ = err.print();
+            }
+            return code;
         }
     };
     execute(cli)
 }
 
 pub fn execute(cli: Cli) -> i32 {
+    let error_json = cli.error_json;
     match cli.command {
         Command::Run {
             path,
@@ -334,6 +355,7 @@ pub fn execute(cli: Cli) -> i32 {
             no_browser,
             oauth_login_timeout,
             session,
+            error_json,
         ),
         Command::List {
             path,
@@ -341,12 +363,15 @@ pub fn execute(cli: Cli) -> i32 {
             request,
             json,
             detailed,
-        } => list_command(&path, &tag, &request, json, detailed),
+        } => list_command(&path, &tag, &request, json, detailed, error_json),
         Command::Schema { json } => schema_command(json),
         Command::Env { command } => match command {
-            EnvCommand::List { json, location } => {
-                env_list_command(json, location.config.as_deref(), location.discover_config)
-            }
+            EnvCommand::List { json, location } => env_list_command(
+                json,
+                location.config.as_deref(),
+                location.discover_config,
+                error_json,
+            ),
         },
         Command::Config { command } => match command {
             ConfigCommand::Show {
@@ -358,24 +383,25 @@ pub fn execute(cli: Cli) -> i32 {
                 env.as_deref(),
                 location.config.as_deref(),
                 location.discover_config,
+                error_json,
             ),
         },
         Command::Secret { command } => match command {
-            SecretCommand::Set { name } => secret_set_command(&name),
-            SecretCommand::List => secret_list_command(),
-            SecretCommand::Rm { name } => secret_rm_command(&name),
+            SecretCommand::Set { name } => secret_set_command(&name, error_json),
+            SecretCommand::List => secret_list_command(error_json),
+            SecretCommand::Rm { name } => secret_rm_command(&name, error_json),
         },
         Command::Session { command } => match command {
-            SessionCommand::List => session_list_command(),
-            SessionCommand::Rm { name } => session_rm_command(&name),
+            SessionCommand::List => session_list_command(error_json),
+            SessionCommand::Rm { name } => session_rm_command(&name, error_json),
         },
         Command::Skill {
             stdout,
             check,
             harness,
-        } => skill_command(stdout, check, &harness),
+        } => skill_command(stdout, check, &harness, error_json),
         Command::Completions { shell } => completions_command(shell),
-        Command::Mcp => crate::mcp::serve(),
+        Command::Mcp => crate::mcp::serve_with_error_json(error_json),
         Command::Install {
             harness,
             project,
@@ -383,7 +409,7 @@ pub fn execute(cli: Cli) -> i32 {
             skill,
             mcp,
         } => {
-            let root = match current_root() {
+            let root = match current_root(error_json, "install") {
                 Ok(root) => root,
                 Err(code) => return code,
             };
@@ -394,16 +420,104 @@ pub fn execute(cli: Cli) -> i32 {
             } else {
                 None
             };
-            install::run(&harness, scope, skill, mcp, &root)
+            install::run_with_error_json(&harness, scope, skill, mcp, &root, error_json)
         }
-        Command::Ui { path, port } => crate::ui::serve(&path, port),
+        Command::Ui { path, port } => crate::ui::serve_with_error_json(&path, port, error_json),
     }
 }
 
-fn current_root() -> Result<std::path::PathBuf, i32> {
+fn emit_error(error_json: bool, error: &SuziError) {
+    if error_json {
+        eprintln!("{}", error.envelope_string());
+    } else {
+        eprintln!("error: {}", error.message);
+    }
+}
+
+fn report_error(error_json: bool, error: SuziError, exit_code: i32) -> i32 {
+    emit_error(error_json, &error);
+    exit_code
+}
+
+fn clap_error_argument(err: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue};
+    let Some(ContextValue::String(value)) = err.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    let token = value.split_whitespace().next()?;
+    let name = token.split('=').next().unwrap_or(token);
+    (name.len() > 1
+        && name.starts_with('-')
+        && name
+            .chars()
+            .skip(1)
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then(|| name.to_string())
+}
+
+fn scan_cli_args() -> (bool, ErrorContext) {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut error_json = false;
+    let mut context = ErrorContext::default();
+    let mut before_subcommand = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--error-json" || arg == "--json-errors" {
+            error_json = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            before_subcommand = false;
+            i += 1;
+            continue;
+        }
+        if before_subcommand && context.command.is_none() {
+            let known = matches!(
+                arg.as_str(),
+                "run"
+                    | "list"
+                    | "schema"
+                    | "env"
+                    | "config"
+                    | "secret"
+                    | "session"
+                    | "completions"
+                    | "skill"
+                    | "install"
+                    | "mcp"
+                    | "ui"
+            );
+            if known {
+                let mut command = arg.clone();
+                if matches!(arg.as_str(), "env" | "config" | "secret" | "session")
+                    && let Some(next) = args.get(i + 1)
+                    && matches!(next.as_str(), "list" | "show" | "set" | "rm")
+                {
+                    command = format!("{command} {next}");
+                    i += 1;
+                }
+                context.command = Some(command);
+                before_subcommand = false;
+            }
+        }
+        i += 1;
+    }
+    (error_json, context)
+}
+
+fn current_root(error_json: bool, command: &str) -> Result<std::path::PathBuf, i32> {
     std::env::current_dir().map_err(|e| {
-        eprintln!("error: failed to determine current directory: {e}");
-        2
+        let error = SuziError::config(format!("failed to determine current directory: {e}"))
+            .with_command(command);
+        report_error(error_json, error, 2)
     })
 }
 
@@ -432,8 +546,9 @@ fn run_command(
     no_browser: bool,
     oauth_login_timeout: Option<u64>,
     session: Option<String>,
+    error_json: bool,
 ) -> i32 {
-    let root = match current_root() {
+    let root = match current_root(error_json, "run") {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -463,8 +578,11 @@ fn run_command(
             if let Some(junit_path) = junit {
                 let xml = crate::output::render_junit(&output);
                 if let Err(err) = std::fs::write(&junit_path, xml) {
-                    eprintln!("error: failed to write {}: {err}", junit_path.display());
-                    return 2;
+                    let error =
+                        SuziError::io(format!("failed to write {}: {err}", junit_path.display()))
+                            .with_command("run")
+                            .with_file(junit_path.display().to_string());
+                    return report_error(error_json, error, 2);
                 }
             }
             if json {
@@ -472,11 +590,19 @@ fn run_command(
             } else {
                 print!("{}", crate::output::render_human_verbose(&output, verbose));
             }
+            if output.summary.failed > 0 && error_json {
+                let redactor = crate::redact::Redactor::new(output.known_values.iter().cloned());
+                for result in &output.results {
+                    if let Some(error) = SuziError::from_request_result(result, &redactor) {
+                        emit_error(true, &error.with_command("run"));
+                    }
+                }
+            }
             if output.summary.failed > 0 { 1 } else { 0 }
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::from_run_failure(err).with_command("run");
+            report_error(error_json, error, 2)
         }
     }
 }
@@ -487,6 +613,7 @@ fn list_command(
     requests: &[String],
     json: bool,
     detailed: bool,
+    error_json: bool,
 ) -> i32 {
     if detailed {
         return match run::list_detailed_path(std::path::Path::new(path), tags, requests) {
@@ -498,8 +625,8 @@ fn list_command(
                 0
             }
             Err(err) => {
-                eprintln!("error: {err}");
-                2
+                let error = SuziError::from_run_failure(err).with_command("list");
+                report_error(error_json, error, 2)
             }
         };
     }
@@ -513,8 +640,8 @@ fn list_command(
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::from_run_failure(err).with_command("list");
+            report_error(error_json, error, 2)
         }
     }
 }
@@ -528,8 +655,13 @@ fn schema_command(json: bool) -> i32 {
     0
 }
 
-fn env_list_command(json: bool, config: Option<&std::path::Path>, discover_config: bool) -> i32 {
-    let root = match current_root() {
+fn env_list_command(
+    json: bool,
+    config: Option<&std::path::Path>,
+    discover_config: bool,
+    error_json: bool,
+) -> i32 {
+    let root = match current_root(error_json, "env list") {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -548,8 +680,8 @@ fn env_list_command(json: bool, config: Option<&std::path::Path>, discover_confi
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("env list");
+            report_error(error_json, error, 2)
         }
     }
 }
@@ -559,8 +691,9 @@ fn config_show_command(
     env: Option<&str>,
     config: Option<&std::path::Path>,
     discover_config: bool,
+    error_json: bool,
 ) -> i32 {
-    let root = match current_root() {
+    let root = match current_root(error_json, "config show") {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -574,8 +707,8 @@ fn config_show_command(
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("config show");
+            report_error(error_json, error, 2)
         }
     }
 }
@@ -616,25 +749,36 @@ fn render_config_show_human(value: &serde_json::Value) -> String {
     lines.join("\n") + "\n"
 }
 
-fn secret_backend(root: &std::path::Path) -> Result<crate::config::SecretBackend, i32> {
+fn secret_backend(
+    root: &std::path::Path,
+    error_json: bool,
+    command: &str,
+) -> Result<crate::config::SecretBackend, i32> {
     crate::config::load(None, root, None)
         .map(|settings| settings.secret_backend)
         .map_err(|err| {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command(command);
+            report_error(error_json, error, 2)
         })
 }
 
-fn secret_set_command(name: &str) -> i32 {
+fn invalid_secret_name(name: &str, error_json: bool, command: &str) -> i32 {
+    let error = SuziError::usage(format!(
+        "invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)"
+    ))
+    .with_command(command);
+    report_error(error_json, error, 2)
+}
+
+fn secret_set_command(name: &str, error_json: bool) -> i32 {
     if !secrets::is_valid_name(name) {
-        eprintln!("error: invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)");
-        return 2;
+        return invalid_secret_name(name, error_json, "secret set");
     }
-    let root = match current_root() {
+    let root = match current_root(error_json, "secret set") {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let backend = match secret_backend(&root) {
+    let backend = match secret_backend(&root, error_json, "secret set") {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -642,8 +786,9 @@ fn secret_set_command(name: &str) -> i32 {
         match rpassword::prompt_password(format!("Value for {name}: ")) {
             Ok(value) => value,
             Err(err) => {
-                eprintln!("error: failed to read secret value: {err}");
-                return 2;
+                let error = SuziError::io(format!("failed to read secret value: {err}"))
+                    .with_command("secret set");
+                return report_error(error_json, error, 2);
             }
         }
     } else {
@@ -652,8 +797,8 @@ fn secret_set_command(name: &str) -> i32 {
         match read_piped_secret(&mut locked) {
             Ok(value) => value,
             Err(err) => {
-                eprintln!("error: {err}");
-                return 2;
+                let error = SuziError::from_message(ErrorCode::Io, err).with_command("secret set");
+                return report_error(error_json, error, 2);
             }
         }
     };
@@ -663,8 +808,8 @@ fn secret_set_command(name: &str) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("secret set");
+            report_error(error_json, error, 2)
         }
     }
 }
@@ -687,16 +832,15 @@ pub fn read_piped_secret<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Ok(line)
 }
 
-fn secret_rm_command(name: &str) -> i32 {
+fn secret_rm_command(name: &str, error_json: bool) -> i32 {
     if !secrets::is_valid_name(name) {
-        eprintln!("error: invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)");
-        return 2;
+        return invalid_secret_name(name, error_json, "secret rm");
     }
-    let root = match current_root() {
+    let root = match current_root(error_json, "secret rm") {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let backend = match secret_backend(&root) {
+    let backend = match secret_backend(&root, error_json, "secret rm") {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -706,18 +850,18 @@ fn secret_rm_command(name: &str) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("secret rm");
+            report_error(error_json, error, 2)
         }
     }
 }
 
-fn secret_list_command() -> i32 {
-    let root = match current_root() {
+fn secret_list_command(error_json: bool) -> i32 {
+    let root = match current_root(error_json, "secret list") {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let backend = match secret_backend(&root) {
+    let backend = match secret_backend(&root, error_json, "secret list") {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -732,14 +876,14 @@ fn secret_list_command() -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("secret list");
+            report_error(error_json, error, 2)
         }
     }
 }
 
-fn session_list_command() -> i32 {
-    let root = match current_root() {
+fn session_list_command(error_json: bool) -> i32 {
+    let root = match current_root(error_json, "session list") {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -754,14 +898,14 @@ fn session_list_command() -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("session list");
+            report_error(error_json, error, 2)
         }
     }
 }
 
-fn session_rm_command(name: &str) -> i32 {
-    let root = match current_root() {
+fn session_rm_command(name: &str, error_json: bool) -> i32 {
+    let root = match current_root(error_json, "session rm") {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -771,8 +915,8 @@ fn session_rm_command(name: &str) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("session rm");
+            report_error(error_json, error, 2)
         }
     }
 }
@@ -783,12 +927,12 @@ fn completions_command(shell: Shell) -> i32 {
     0
 }
 
-fn skill_command(stdout: bool, check: bool, harnesses: &[String]) -> i32 {
+fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bool) -> i32 {
     if stdout {
         print!("{}", skill::content());
         return 0;
     }
-    let root = match current_root() {
+    let root = match current_root(error_json, "skill") {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -796,8 +940,8 @@ fn skill_command(stdout: bool, check: bool, harnesses: &[String]) -> i32 {
         let targets = match install::skill_check_paths(harnesses) {
             Ok(targets) => targets,
             Err(err) => {
-                eprintln!("error: {err}");
-                return 2;
+                let error = SuziError::classify(err).with_command("skill");
+                return report_error(error_json, error, 2);
             }
         };
         let mut failed = false;
@@ -810,20 +954,28 @@ fn skill_command(stdout: bool, check: bool, harnesses: &[String]) -> i32 {
             match skill::check_skill_at(&root.join(relative)) {
                 Ok(skill::SkillStatus::UpToDate) => {}
                 Ok(skill::SkillStatus::Missing) => {
-                    eprintln!(
-                        "error: skill is missing at {relative} ({harness}); run `{hint}` to install it"
-                    );
+                    let error = SuziError::config(format!(
+                        "skill is missing at {relative} ({harness}); run `{hint}` to install it"
+                    ))
+                    .with_command("skill")
+                    .with_file(relative);
+                    emit_error(error_json, &error);
                     failed = true;
                 }
                 Ok(skill::SkillStatus::Stale) => {
-                    eprintln!(
-                        "error: skill is stale at {relative} ({harness}); run `{hint}` to update it"
-                    );
+                    let error = SuziError::config(format!(
+                        "skill is stale at {relative} ({harness}); run `{hint}` to update it"
+                    ))
+                    .with_command("skill")
+                    .with_file(relative);
+                    emit_error(error_json, &error);
                     failed = true;
                 }
                 Err(err) => {
-                    eprintln!("error: {err}");
-                    return 2;
+                    let error = SuziError::classify(err)
+                        .with_command("skill")
+                        .with_file(relative);
+                    return report_error(error_json, error, 2);
                 }
             }
         }
@@ -835,8 +987,8 @@ fn skill_command(stdout: bool, check: bool, harnesses: &[String]) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("error: {err}");
-            2
+            let error = SuziError::classify(err).with_command("skill");
+            report_error(error_json, error, 2)
         }
     }
 }

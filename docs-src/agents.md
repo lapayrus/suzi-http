@@ -120,6 +120,18 @@ suzi skill --check --harness codex  # check Codex's .agents/skills/suzi/SKILL.md
 
 Missing or malformed config, an unknown `env`, invalid argument types, a selection matching no requests, or unresolved dependency selection errors return a tool error without running requests. `list_requests`, `describe_requests`, `run_requests`, and the three names-only list tools return their JSON payload as text content and carry the same value in `structuredContent`. `list_environments`, `list_secrets`, and `list_sessions` return names only and never values or contents. `run_requests` `discover_config` is confined to the server root and never reads a parent outside the workspace. All tools reject paths outside the server root and ignore non-`.http` files. In `run_requests`, `config`, `env_file`, `cacert`, `client_cert`/`client_key`, and `record`/`replay` paths (including paths supplied by a config file or an implicit `suzi.toml`) are confined to the server root, and `@download` destinations are confined there too and must name a file location (the root directory itself is rejected). `run_requests` validates `body_limit`, TLS cert/key pairs, `timeout`, and `oauth_login_timeout` before running. Cancellation stops a run before its next request (an in-flight HTTP call still finishes), and MCP server shutdown is bounded to 5 seconds total.
 
+### Structured errors
+
+When a tool call fails (`isError: true`), both its text content and `structuredContent` carry the same JSON envelope:
+
+```json
+{"error":{"code":"parse","message":"broken.http:1: expected request line","context":{"tool":"list_requests","file":"broken.http","line":1}}}
+```
+
+Codes are stable: `parse` (malformed `.http`, with `file`/`line`), `config` (malformed/invalid config, env file, backend, session, TLS, or fixture problem; `file`/`line`/`column` when known), `usage` (invalid arguments, glob, option, or safety guard), `no_match` (no matching files or selection), plus `missing_var`, `transport`, `assertion`, `capture`, `io`, `cancelled`, and `internal` where applicable. Context contains only safe metadata (`tool`, plus optional `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`, `command`); invalid argument values are sanitized to `***`, and resolved secrets are never returned. Successful tool results keep their existing text/`structuredContent` payloads unchanged. In `run_requests`, per-request failures (`missing_var`, `transport`, assertion/capture/fixture errors) stay in the successful JSON run document with `isError: false`; use CLI `--error-json` for per-request error envelopes.
+
+CLI commands accept global `--error-json` (alias `--json-errors`) to emit the same envelope on stderr while preserving human stderr by default, exit codes, and successful `--json` stdout. For example, `suzi run api.http --json --error-json` keeps the JSON run document on stdout and writes one envelope line per failed request to stderr.
+
 ### Examples
 
 ```json

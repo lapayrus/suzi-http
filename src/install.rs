@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use crate::errors::SuziError;
 use crate::skill;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +158,17 @@ pub fn run(
     mcp_flag: bool,
     root: &Path,
 ) -> i32 {
+    run_with_error_json(harness_args, scope_flag, skill_flag, mcp_flag, root, false)
+}
+
+pub fn run_with_error_json(
+    harness_args: &[String],
+    scope_flag: Option<Scope>,
+    skill_flag: bool,
+    mcp_flag: bool,
+    root: &Path,
+    error_json: bool,
+) -> i32 {
     match select_and_install(harness_args, scope_flag, skill_flag, mcp_flag, root) {
         Ok(report) => {
             for item in &report.installed {
@@ -168,14 +180,23 @@ pub fn run(
                 );
             }
             for err in &report.errors {
-                eprintln!("error: {err}");
+                emit_install_error(error_json, err);
             }
             if report.errors.is_empty() { 0 } else { 2 }
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            emit_install_error(error_json, &err);
             2
         }
+    }
+}
+
+fn emit_install_error(error_json: bool, message: &str) {
+    if error_json {
+        let error = SuziError::classify(message).with_command("install");
+        eprintln!("{}", error.envelope_string());
+    } else {
+        eprintln!("error: {message}");
     }
 }
 
@@ -1454,7 +1475,7 @@ mod tests {
         let _guard = CLINE_ENV_LOCK.lock().unwrap();
         let root = temp_dir("copilotroot");
         let home = temp_dir("copilothome");
-        let copilot_home = temp_dir("copilothome-env");
+        let copilot_home = home.join("custom-copilot");
         // SAFETY: guarded by CLINE_ENV_LOCK; unique test path.
         unsafe { std::env::set_var("COPILOT_HOME", &copilot_home) };
         let report = install_selected(
@@ -1481,7 +1502,6 @@ mod tests {
         assert!(!home.join(".copilot").exists());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&copilot_home);
     }
 
     #[test]

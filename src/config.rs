@@ -80,8 +80,15 @@ struct RawEnvironment {
 }
 
 fn display_path(path: &Path, root: &Path) -> String {
+    let canonical_path;
     let display = if let Ok(rel) = path.strip_prefix(root) {
         rel
+    } else if let Ok(canonical) = fs::canonicalize(path) {
+        canonical_path = canonical;
+        fs::canonicalize(root)
+            .ok()
+            .and_then(|canonical_root| canonical_path.strip_prefix(&canonical_root).ok())
+            .unwrap_or(path)
     } else {
         path
     };
@@ -524,6 +531,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn display_path_relativizes_against_canonical_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("displaypath-root");
+        let parent = temp_root("displaypath-parent");
+        let path = root.join(CONFIG_FILE);
+        fs::write(&path, "").unwrap();
+        let link = parent.join("link");
+        symlink(&root, &link).unwrap();
+        assert_eq!(display_path(&path, &link), CONFIG_FILE);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]

@@ -121,6 +121,49 @@ fn write_gitignore_file(
 }
 
 #[cfg(unix)]
+fn create_gitignore_file(
+    dir: &crate::fs_secure::Dir,
+    gitignore: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("failed to generate secret store temp name: {e}"))?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_name = format!(".{GITIGNORE_FILE}-tmp-{}-{suffix}", std::process::id());
+    let result = (|| -> Result<(), String> {
+        let mut file = dir
+            .open_file(
+                OsStr::new(&tmp_name),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            )
+            .map_err(|e| {
+                if crate::fs_secure::is_symlink_error(&e) {
+                    symlink_error(gitignore, "secret store gitignore")
+                } else {
+                    format!("failed to write `{}`: {e}", gitignore.display())
+                }
+            })?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", gitignore.display()))?;
+        drop(file);
+        dir.rename_child(OsStr::new(&tmp_name), OsStr::new(GITIGNORE_FILE))
+            .map_err(|e| {
+                if crate::fs_secure::is_symlink_error(&e) {
+                    symlink_error(gitignore, "secret store gitignore")
+                } else {
+                    format!("failed to write `{}`: {e}", gitignore.display())
+                }
+            })
+    })();
+    if result.is_err() {
+        let _ = dir.unlink_file(OsStr::new(&tmp_name));
+    }
+    result
+}
+
+#[cfg(unix)]
 fn ensure_gitignore_dir(root: &Path) -> Result<crate::fs_secure::Dir, String> {
     use crate::fs_secure;
 
@@ -157,7 +200,9 @@ fn ensure_gitignore_dir(root: &Path) -> Result<crate::fs_secure::Dir, String> {
             Ok(dir)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            write_gitignore_file(&dir, &gitignore, &format!("{STORE_FILE}\n"))?;
+            // macOS can return a spurious ENOENT when threads race openat(O_CREAT)
+            // for the same absent name; create under a unique name and rename.
+            create_gitignore_file(&dir, &gitignore, &format!("{STORE_FILE}\n"))?;
             Ok(dir)
         }
         Err(e) if fs_secure::is_symlink_error(&e) => {
@@ -307,7 +352,7 @@ fn parse_store(content: &str, path: &Path) -> Result<BTreeMap<String, String>, S
             .unwrap_or_default();
         format!(
             "failed to parse {}{location}: invalid secret store (check TOML syntax and quote secret values)",
-            path.display()
+            crate::run::normalize_display_path(path)
         )
     })?;
     Ok(doc.secrets)
@@ -1110,6 +1155,31 @@ mod tests {
         fs::create_dir_all(root.join(".suzi/.gitignore")).unwrap();
         let err = load_store(&root).unwrap_err();
         assert!(err.contains("not a file"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_load_store_creates_gitignore_without_errors() {
+        let root = temp_root("concurrentignore");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_store(&root)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().is_ok());
+        }
+        assert_eq!(
+            fs::read_to_string(root.join(".suzi/.gitignore")).unwrap(),
+            "secrets.local.toml\n"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
