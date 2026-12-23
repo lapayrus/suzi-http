@@ -456,19 +456,29 @@ fn is_secret_ref_value(value: &Value) -> bool {
 }
 
 fn redact_json_secrets(value: &mut Value) {
+    redact_json_secrets_with_keys(value, None);
+}
+
+fn redact_json_secrets_with_keys(value: &mut Value, key_values: Option<&BTreeMap<String, String>>) {
     match value {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
-                if is_sensitive_key(key) && !child.is_null() && !is_secret_ref_value(child) {
-                    *child = Value::String(secret_ref_for_key(key));
+                let resolved_key = key_values
+                    .map(|values| resolve_scan_text(key, values))
+                    .unwrap_or_else(|| key.clone());
+                if is_sensitive_key(&resolved_key)
+                    && !child.is_null()
+                    && !is_secret_ref_value(child)
+                {
+                    *child = Value::String(secret_ref_for_key(&resolved_key));
                 } else {
-                    redact_json_secrets(child);
+                    redact_json_secrets_with_keys(child, key_values);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                redact_json_secrets(item);
+                redact_json_secrets_with_keys(item, key_values);
             }
         }
         _ => {}
@@ -695,7 +705,10 @@ fn strip_schemeless_userinfo(url: &str, warnings: &mut Vec<String>, label: &str)
     url.to_string()
 }
 
-fn redact_sensitive_pairs(text: &str) -> (String, bool) {
+fn redact_sensitive_pairs(
+    text: &str,
+    key_values: Option<&BTreeMap<String, String>>,
+) -> (String, bool) {
     let mut changed = false;
     let pairs: Vec<String> = text
         .split('&')
@@ -704,7 +717,10 @@ fn redact_sensitive_pairs(text: &str) -> (String, bool) {
                 Some((key, value)) => (key, Some(value)),
                 None => (pair, None),
             };
-            let decoded = percent_decode(key);
+            let resolved_key = key_values
+                .map(|values| resolve_scan_text(key, values))
+                .unwrap_or_else(|| key.to_string());
+            let decoded = percent_decode(&resolved_key);
             if is_sensitive_key(&decoded) && value.is_some_and(|value| !value.is_empty()) {
                 let value = value.unwrap_or("");
                 if is_secret_ref_value(&Value::String(value.trim().to_string())) {
@@ -719,7 +735,12 @@ fn redact_sensitive_pairs(text: &str) -> (String, bool) {
     (pairs.join("&"), changed)
 }
 
-fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
+fn sanitize_sensitive_query(
+    url: &str,
+    key_values: Option<&BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
+    label: &str,
+) -> String {
     let (before_fragment, fragment) = match url.split_once('#') {
         Some((before, fragment)) => (before, Some(fragment)),
         None => (url, None),
@@ -733,7 +754,7 @@ fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) 
     }
     let mut out = base.to_string();
     if let Some(query) = query {
-        let (redacted, changed) = redact_sensitive_pairs(query);
+        let (redacted, changed) = redact_sensitive_pairs(query, key_values);
         if changed {
             push_warning(
                 warnings,
@@ -744,7 +765,7 @@ fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) 
         out.push_str(&redacted);
     }
     if let Some(fragment) = fragment {
-        let (redacted, changed) = redact_sensitive_pairs(fragment);
+        let (redacted, changed) = redact_sensitive_pairs(fragment, key_values);
         if changed {
             push_warning(
                 warnings,
@@ -760,9 +781,18 @@ fn sanitize_sensitive_query(url: &str, warnings: &mut Vec<String>, label: &str) 
 }
 
 fn sanitize_url(url: &str, warnings: &mut Vec<String>, label: &str) -> String {
+    sanitize_url_with_keys(url, None, warnings, label)
+}
+
+fn sanitize_url_with_keys(
+    url: &str,
+    key_values: Option<&BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
+    label: &str,
+) -> String {
     let stripped = strip_schemeless_userinfo(url, warnings, label);
     let stripped = strip_userinfo(&stripped, warnings, label);
-    let queried = sanitize_sensitive_query(&stripped, warnings, label);
+    let queried = sanitize_sensitive_query(&stripped, key_values, warnings, label);
     sanitize_url_line(&queried)
 }
 
@@ -2141,7 +2171,11 @@ fn collect_postman_request_sensitive_vars(
                         collect_value_template_vars(file, out);
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(body_value) = request.get("body") {
+                        collect_value_template_vars(body_value, out);
+                    }
+                }
             }
         }
     }
@@ -2801,6 +2835,10 @@ fn postman_auth_parts(
     (headers, query)
 }
 
+fn postman_file_values(vars: &PostmanVars) -> BTreeMap<String, String> {
+    vars.file_vars.iter().cloned().collect()
+}
+
 fn postman_headers(
     request: &Map<String, Value>,
     vars: &PostmanVars,
@@ -2858,8 +2896,10 @@ fn postman_headers(
         );
         return headers;
     }
+    let key_values = postman_file_values(vars);
     for (key, value) in entries {
         let key = substitute_postman(&key, &vars.map, warnings, label);
+        let key = resolve_scan_text(key.trim(), &key_values);
         let key = key.trim();
         if key.eq_ignore_ascii_case("content-length") {
             push_warning(
@@ -2897,6 +2937,7 @@ fn postman_body(
         return (directives, None, None);
     };
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
+    let key_values = postman_file_values(vars);
     match mode {
         "raw" => {
             let raw = body.get("raw").and_then(Value::as_str).unwrap_or("");
@@ -2914,7 +2955,7 @@ fn postman_body(
             if is_json {
                 match serde_json::from_str::<Value>(&substituted) {
                     Ok(mut parsed) => {
-                        redact_json_secrets(&mut parsed);
+                        redact_json_secrets_with_keys(&mut parsed, Some(&key_values));
                         let pretty = serde_json::to_string_pretty(&parsed)
                             .unwrap_or_else(|_| substituted.clone());
                         (
@@ -2934,7 +2975,12 @@ fn postman_body(
             } else {
                 (
                     directives,
-                    Some(redact_form_body(&substituted, warnings, label)),
+                    Some(redact_form_body_with_keys(
+                        &substituted,
+                        Some(&key_values),
+                        warnings,
+                        label,
+                    )),
                     None,
                 )
             }
@@ -2967,6 +3013,12 @@ fn postman_body(
                 else {
                     continue;
                 };
+                let key = substitute_postman(key, &vars.map, warnings, label);
+                let key = resolve_scan_text(key.trim(), &key_values);
+                let key = key.trim();
+                if key.is_empty() {
+                    continue;
+                }
                 let value = substitute_postman(
                     obj.get("value").and_then(Value::as_str).unwrap_or(""),
                     &vars.map,
@@ -3016,7 +3068,7 @@ fn postman_body(
             if !variables_text.trim().is_empty() {
                 match serde_json::from_str::<Value>(&variables_text) {
                     Ok(mut parsed) => {
-                        redact_json_secrets(&mut parsed);
+                        redact_json_secrets_with_keys(&mut parsed, Some(&key_values));
                         if !parsed.as_object().is_some_and(|obj| obj.is_empty()) {
                             variables_text = parsed.to_string();
                             variables_json = Some(variables_text);
@@ -3183,7 +3235,8 @@ fn postman_items(
         url = expand_colon_params(&url, &url_vars, &vars.map, warnings, &label);
         url = absolutize_postman_leading_var(&url, vars, warnings, &label);
         url = ensure_absolute_url(&url, warnings, &label);
-        url = sanitize_url(&url, warnings, &label);
+        let key_values = postman_file_values(vars);
+        url = sanitize_url_with_keys(&url, Some(&key_values), warnings, &label);
         let mut headers = postman_headers(&request, vars, warnings, &label);
         if let Some(cookies) = request.get("cookie").and_then(Value::as_array)
             && !cookies.is_empty()
@@ -3239,7 +3292,16 @@ fn build_postman(
 }
 
 fn redact_form_body(text: &str, warnings: &mut Vec<String>, label: &str) -> String {
-    let (redacted, changed) = redact_sensitive_pairs(text);
+    redact_form_body_with_keys(text, None, warnings, label)
+}
+
+fn redact_form_body_with_keys(
+    text: &str,
+    key_values: Option<&BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
+    label: &str,
+) -> String {
+    let (redacted, changed) = redact_sensitive_pairs(text, key_values);
     if changed {
         push_warning(
             warnings,
@@ -3262,10 +3324,7 @@ fn redact_body_text(mime: &str, text: &str, warnings: &mut Vec<String>, label: &
             return String::new();
         }
     }
-    if mime_lower.contains("x-www-form-urlencoded") {
-        return redact_form_body(text, warnings, label);
-    }
-    text.to_string()
+    redact_form_body(text, warnings, label)
 }
 
 fn har_request_name(method: &str, raw_url: &str) -> String {
@@ -4335,6 +4394,93 @@ paths:
         assert!(warnings.iter().any(|w| w.contains("formdata")));
         assert!(warnings.iter().any(|w| w.contains("cookies")));
         assert_eq!(parse_imported(&content).requests.len(), 4);
+    }
+
+    #[test]
+    fn postman_resolved_variable_keys_redact_literal_sensitive_values() {
+        let text = r##"{
+            "variable": [
+                {"key": "qk", "value": "api_key"},
+                {"key": "bk", "value": "password"}
+            ],
+            "item": [
+                {"name": "q", "request": {
+                    "method": "GET",
+                    "url": "https://api.example.com/q?{{qk}}=hardcoded-query-secret-222"
+                }},
+                {"name": "b", "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/b",
+                    "body": {
+                        "mode": "raw",
+                        "raw": "{\"{{bk}}\":\"hardcoded-body-secret-333\"}",
+                        "options": {"raw": {"language": "json"}}
+                    }
+                }},
+                {"name": "f", "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/f",
+                    "body": {
+                        "mode": "urlencoded",
+                        "urlencoded": [{"key": "{{bk}}", "value": "hardcoded-form-secret-444"}]
+                    }
+                }}
+            ]
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        for secret in [
+            "hardcoded-query-secret-222",
+            "hardcoded-body-secret-333",
+            "hardcoded-form-secret-444",
+        ] {
+            assert!(!content.contains(secret), "leaked {secret}");
+        }
+        assert!(content.contains("?{{qk}}={{secret:API_KEY}}"));
+        assert!(content.contains("\"{{bk}}\": \"{{secret:PASSWORD}}\""));
+        assert!(content.contains("password={{secret:PASSWORD}}"));
+        assert_eq!(parse_imported(&content).requests.len(), 3);
+    }
+
+    #[test]
+    fn postman_resolved_variable_keys_generate_headers_and_form_fields() {
+        let text = r##"{
+            "variable": [
+                {"key": "hk", "value": "Accept"},
+                {"key": "bk", "value": "field"}
+            ],
+            "item": [
+                {"name": "h", "request": {
+                    "method": "GET",
+                    "url": "https://api.example.com/h",
+                    "header": [{"key": "{{hk}}", "value": "application/json"}]
+                }},
+                {"name": "f", "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/f",
+                    "body": {
+                        "mode": "urlencoded",
+                        "urlencoded": [{"key": "{{bk}}", "value": "hello"}]
+                    }
+                }}
+            ]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(content.contains("Accept: application/json"));
+        assert!(content.contains("field=hello"));
+        assert!(!warnings.iter().any(|w| w.contains("invalid header name")));
+        assert_eq!(parse_imported(&content).requests.len(), 2);
     }
 
     #[test]
