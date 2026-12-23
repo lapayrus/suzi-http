@@ -2118,6 +2118,36 @@ fn invalid_regex_and_duration_directives_are_parse_errors_with_line() {
         stderr(&out)
     );
     assert_eq!(server.request_count(), 0);
+
+    dir.write("oversized-schema.json", &" ".repeat(1024 * 1024 + 1));
+    dir.write(
+        "oversized-schema.http",
+        &format!(
+            "# @assert schema oversized-schema.json\nGET {}/status/200\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oversized-schema.http"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("exceeds 1048576 bytes"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
+
+    dir.write(
+        "directory-schema.http",
+        &format!("# @assert schema .\nGET {}/status/200\n", server.base()),
+    );
+    let out = suzi(dir.path(), &["run", "directory-schema.http"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not a regular file"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
 }
 
 #[test]

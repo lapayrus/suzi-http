@@ -621,9 +621,7 @@ fn validate_at(
 
 fn json_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Number(a), Value::Number(b)) => {
-            a == b || a.as_f64().zip(b.as_f64()).is_some_and(|(a, b)| a == b)
-        }
+        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| json_equal(a, b))
         }
@@ -634,6 +632,39 @@ fn json_equal(left: &Value, right: &Value) -> bool {
         }
         _ => left == right,
     }
+}
+
+fn numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    if left == right {
+        return true;
+    }
+    match (integer_as_i128(left), integer_as_i128(right)) {
+        (Some(left), Some(right)) => left == right,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| left == right),
+    }
+}
+
+fn integer_as_i128(number: &serde_json::Number) -> Option<i128> {
+    if number.is_i64() || number.is_u64() {
+        return number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from));
+    }
+    let float = number.as_f64()?;
+    if !float.is_finite() || float.fract() != 0.0 {
+        return None;
+    }
+    // f64-to-int casts saturate, so reject values outside i128's range first.
+    const LIMIT: f64 = 170141183460469231731687303715884105728.0; // 2^127
+    if float < -LIMIT || float >= LIMIT {
+        return None;
+    }
+    Some(float as i128)
 }
 
 fn push(errors: &mut Vec<String>, limit: usize, message: String) {
@@ -806,6 +837,34 @@ mod tests {
             validate(&false_schema, &json!(1)),
             vec!["$: rejected by schema"]
         );
+    }
+
+    #[test]
+    fn keeps_large_integers_distinct() {
+        let const_schema = json!({"const": 9_007_199_254_740_992_i64});
+        check_schema(&const_schema).unwrap();
+        assert!(validate(&const_schema, &json!(9_007_199_254_740_992_i64)).is_empty());
+        assert!(!validate(&const_schema, &json!(9_007_199_254_740_993_i64)).is_empty());
+        assert!(validate(&const_schema, &json!(9_007_199_254_740_992.0_f64)).is_empty());
+        let next_schema = json!({"const": 9_007_199_254_740_993_i64});
+        assert!(!validate(&next_schema, &json!(9_007_199_254_740_992.0_f64)).is_empty());
+        let big_u64 = json!({"const": 18_446_744_073_709_551_615_u64});
+        check_schema(&big_u64).unwrap();
+        assert!(validate(&big_u64, &json!(18_446_744_073_709_551_615_u64)).is_empty());
+        assert!(!validate(&big_u64, &json!(18_446_744_073_709_551_614_u64)).is_empty());
+        let enum_schema = json!({"enum": [9_007_199_254_740_993_i64]});
+        check_schema(&enum_schema).unwrap();
+        assert!(!validate(&enum_schema, &json!(9_007_199_254_740_992_i64)).is_empty());
+        let unique = json!({"type": "array", "uniqueItems": true});
+        check_schema(&unique).unwrap();
+        assert!(
+            validate(
+                &unique,
+                &json!([9_007_199_254_740_992_i64, 9_007_199_254_740_993_i64])
+            )
+            .is_empty()
+        );
+        assert!(!validate(&unique, &json!([1, 1.0])).is_empty());
     }
 
     #[test]

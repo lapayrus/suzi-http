@@ -22,6 +22,7 @@ use crate::output::BodyLimit;
 use crate::parser::{
     AssertTarget, Assertion, AuthDirective, Capture, CaptureSource, Directives, DurationOp, EqOp,
     FormPart, JsonOp, JsonType, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
+    confined_file_metadata, read_confined_file,
 };
 use crate::redact::{Redactor, collect_response_credentials};
 use crate::secrets;
@@ -2014,34 +2015,6 @@ fn set_content_type(headers: &mut Vec<(String, String)>, value: String) {
     if !replaced {
         headers.push(("Content-Type".to_string(), value));
     }
-}
-
-fn confined_file_metadata(
-    base_dir: &Path,
-    relative: &str,
-    label: &str,
-) -> Result<(PathBuf, u64), String> {
-    let base = fs::canonicalize(base_dir)
-        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    let joined = base_dir.join(relative);
-    let target = fs::canonicalize(&joined)
-        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    if !target.starts_with(&base) {
-        return Err(format!(
-            "{label} `{relative}` escapes the request directory"
-        ));
-    }
-    let metadata = fs::metadata(&target)
-        .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{label} `{relative}` is not a regular file"));
-    }
-    Ok((target, metadata.len()))
-}
-
-fn read_confined_file(base_dir: &Path, relative: &str, label: &str) -> Result<Vec<u8>, String> {
-    let (target, _) = confined_file_metadata(base_dir, relative, label)?;
-    fs::read(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
 }
 
 fn sanitize_form_filename(path: &str) -> String {

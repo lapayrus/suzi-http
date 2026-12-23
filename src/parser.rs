@@ -1353,17 +1353,27 @@ fn load_schema_spec(spec: &str, base_dir: &Path) -> Result<Value, String> {
     if inline {
         serde_json::from_str(spec).map_err(|err| format!("invalid inline JSON schema: {err}"))
     } else {
-        let content = read_schema_file(base_dir, spec)?;
-        serde_json::from_str(&content)
+        let (_, size) = confined_file_metadata(base_dir, spec, "schema file")?;
+        if size > MAX_SCHEMA_FILE_BYTES {
+            return Err(format!(
+                "schema file `{spec}` exceeds {MAX_SCHEMA_FILE_BYTES} bytes"
+            ));
+        }
+        let content = read_confined_file(base_dir, spec, "schema file")?;
+        serde_json::from_slice(&content)
             .map_err(|err| format!("invalid JSON schema file `{spec}`: {err}"))
     }
 }
 
-fn read_schema_file(base_dir: &Path, relative: &str) -> Result<String, String> {
-    let label = "schema file";
+pub(crate) fn confined_file_metadata(
+    base_dir: &Path,
+    relative: &str,
+    label: &str,
+) -> Result<(PathBuf, u64), String> {
     let base = fs::canonicalize(base_dir)
         .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
-    let target = fs::canonicalize(base_dir.join(relative))
+    let joined = base_dir.join(relative);
+    let target = fs::canonicalize(&joined)
         .map_err(|err| format!("failed to read {label} `{relative}`: {err}"))?;
     if !target.starts_with(&base) {
         return Err(format!(
@@ -1375,12 +1385,16 @@ fn read_schema_file(base_dir: &Path, relative: &str) -> Result<String, String> {
     if !metadata.is_file() {
         return Err(format!("{label} `{relative}` is not a regular file"));
     }
-    if metadata.len() > MAX_SCHEMA_FILE_BYTES {
-        return Err(format!(
-            "{label} `{relative}` exceeds {MAX_SCHEMA_FILE_BYTES} bytes"
-        ));
-    }
-    fs::read_to_string(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
+    Ok((target, metadata.len()))
+}
+
+pub(crate) fn read_confined_file(
+    base_dir: &Path,
+    relative: &str,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let (target, _) = confined_file_metadata(base_dir, relative, label)?;
+    fs::read(&target).map_err(|err| format!("failed to read {label} `{relative}`: {err}"))
 }
 
 fn parse_capture(rest: &str) -> Result<Capture, String> {
