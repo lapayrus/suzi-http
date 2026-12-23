@@ -61,7 +61,7 @@ pub fn schema_value() -> Value {
                     "name": "retry",
                     "syntax": "# @retry <attempts> [delay=<N>ms|<N>s] [backoff=<1..10>]",
                     "repeatable": false,
-                    "description": "Total attempts 2..=10 (default delay 250ms, factor 1); retries transport errors and statuses 429, 500, 502, 503, 504.",
+                    "description": "Total attempts 2..=10 (default delay 250ms, factor 1); honors retryable responses' Retry-After capped at 60s, otherwise backoff with up to 20% jitter; retries transport errors and statuses 429, 500, 502, 503, 504.",
                 },
                 {
                     "name": "oauth",
