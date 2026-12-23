@@ -447,13 +447,15 @@ impl ServerHandler for SuziServer {
 fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, SuziError> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|e| SuziError::config(format!("failed to resolve server root: {e}")))?;
-    let entries = glob::glob(pattern)
-        .map_err(|e| SuziError::usage(format!("invalid glob pattern `{pattern}`: {e}")))?;
+    let entries = glob::glob(pattern).map_err(|e| {
+        SuziError::usage(format!("invalid glob pattern `***`: {e}")).with_argument("pattern")
+    })?;
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| {
-            SuziError::io(format!("failed to scan paths matching `{pattern}`: {e}"))
+            SuziError::io(format!("failed to scan paths matching `***`: {e}"))
+                .with_argument("pattern")
         })?;
         if path.extension().and_then(|e| e.to_str()) != Some("http") {
             continue;
@@ -610,18 +612,17 @@ fn run_requests_impl_with_cancel(
     let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
     let files = matching_files(pattern, &root)?;
     if files.is_empty() {
-        return Err(SuziError::no_match(format!(
-            "no .http files match `{pattern}`"
-        )));
+        return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
     }
     let no_browser = args.no_browser.unwrap_or(true);
     let oauth_login_timeout = args
         .oauth_login_timeout
         .unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
     if oauth_login_timeout == 0 {
-        return Err(SuziError::usage(
-            "oauth login timeout must be greater than 0 seconds",
-        ));
+        return Err(
+            SuziError::usage("oauth login timeout must be greater than 0 seconds")
+                .with_argument("oauth_login_timeout"),
+        );
     }
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
@@ -637,7 +638,12 @@ fn run_requests_impl_with_cancel(
     options.timeout_override = args.timeout;
     if let Some(value) = &args.body_limit {
         options.body_limit_override =
-            Some(crate::output::BodyLimit::parse(value).map_err(SuziError::usage)?);
+            Some(crate::output::BodyLimit::parse(value).map_err(|_| {
+                SuziError::usage(
+                    "invalid body limit: `***` (expected a non-negative integer or `full`)",
+                )
+                .with_argument("body_limit")
+            })?);
     }
     options.cacert_override = args.cacert.as_ref().map(PathBuf::from);
     options.client_cert_override = args.client_cert.as_ref().map(PathBuf::from);

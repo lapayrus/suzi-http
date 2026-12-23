@@ -245,8 +245,20 @@ impl SuziError {
         } else {
             None
         };
+        let derived = context_from_message(&message);
+        let file = if message.starts_with("failed to parse fixture `")
+            || message.starts_with("failed to read fixture `")
+            || message.starts_with("failed to write fixture `")
+            || message.starts_with("failed to serialize fixture `")
+            || message.starts_with("failed to replace fixture `")
+            || message.starts_with("fixture `")
+        {
+            derived.file.or_else(|| Some(result.file.clone()))
+        } else {
+            Some(result.file.clone())
+        };
         let mut err = Self::new(code, message);
-        err.context.file = Some(result.file.clone());
+        err.context.file = file;
         err.context.request = Some(result.name.clone());
         err.context.variable = variable;
         Some(err.redacted(redactor))
@@ -288,9 +300,6 @@ fn classify_message(message: &str) -> ErrorCode {
     }
     if is_config_file_message(message) || parse_env_location(message).is_some() {
         return ErrorCode::Config;
-    }
-    if message.starts_with("failed to parse fixture") {
-        return ErrorCode::Parse;
     }
     if message.starts_with("no requests match selection")
         || message.starts_with("no .http files found in directory")
@@ -350,8 +359,8 @@ fn classify_result_error(message: &str) -> ErrorCode {
     if message.starts_with("capture ") {
         return ErrorCode::Capture;
     }
-    if message.starts_with("failed to parse fixture") {
-        return ErrorCode::Parse;
+    if message.starts_with("failed to parse fixture") || message.starts_with("fixture `") {
+        return ErrorCode::Config;
     }
     if message.starts_with("request failed:")
         || message.starts_with("failed to read response body")
@@ -376,6 +385,7 @@ fn classify_result_error(message: &str) -> ErrorCode {
 
 fn is_config_file_message(message: &str) -> bool {
     message.starts_with("config `")
+        || message.starts_with("failed to parse fixture `")
         || message.starts_with("failed to parse config ")
         || message.starts_with("failed to read config ")
         || message.starts_with("failed to resolve config ")
@@ -400,6 +410,12 @@ fn context_from_message(message: &str) -> ErrorContext {
     if let Some((file, line)) = parse_env_location(message) {
         context.file = Some(file);
         context.line = Some(line);
+        return context;
+    }
+    if let Some((file, line, column)) = parse_secret_store_parse_location(message) {
+        context.file = Some(file);
+        context.line = line;
+        context.column = column;
         return context;
     }
 
@@ -427,14 +443,24 @@ fn context_from_message(message: &str) -> ErrorContext {
         "fixture directory not found: `",
         "failed to create fixture directory `",
         "failed to parse fixture `",
+        "failed to read fixture `",
         "failed to write fixture `",
+        "failed to replace fixture `",
         "failed to serialize fixture `",
+        "fixture `",
+        "failed to write download `",
+        "failed to replace download `",
+        "duplicate fixture key: file `",
         "failed to read `",
         "failed to read directory `",
         "path not found: `",
         "no .http files found in directory `",
+        "failed to read CA certificate bundle `",
         "invalid CA certificate bundle `",
+        "failed to read client certificate `",
         "invalid client certificate `",
+        "failed to read client private key `",
+        "invalid client private key `",
     ] {
         if let Some(rest) = message.strip_prefix(prefix) {
             if let Some(end) = rest.find('`') {
@@ -466,6 +492,20 @@ fn parse_config_error_location(message: &str) -> Option<(String, usize, usize)> 
     let colon = column_rest.find(':')?;
     let column = column_rest[..colon].parse().ok()?;
     Some((file, line, column))
+}
+
+fn parse_secret_store_parse_location(
+    message: &str,
+) -> Option<(String, Option<usize>, Option<usize>)> {
+    let rest = message.strip_prefix("failed to parse ")?;
+    let (head, _) = rest.split_once(": invalid secret store")?;
+    if let Some((file, location)) = head.rsplit_once(" at line ") {
+        let (line, column) = location.split_once(", column ")?;
+        if let (Ok(line), Ok(column)) = (line.parse::<usize>(), column.parse::<usize>()) {
+            return Some((file.to_string(), Some(line), Some(column)));
+        }
+    }
+    Some((head.to_string(), None, None))
 }
 
 fn parse_env_location(message: &str) -> Option<(String, usize)> {
