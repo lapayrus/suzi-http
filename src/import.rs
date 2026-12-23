@@ -436,6 +436,8 @@ fn is_sensitive_key(key: &str) -> bool {
     ) || key.ends_with("token")
         || key.ends_with("secret")
         || key.ends_with("password")
+        || key.ends_with("signature")
+        || key.ends_with("sessionid")
         || key.ends_with("apikey")
         || key.ends_with("credential")
         || key.ends_with("credentials")
@@ -2016,6 +2018,45 @@ fn postman_sensitive_variables(
     out
 }
 
+fn sanitize_postman_variable_value(raw: &str, key: &str, warnings: &mut Vec<String>) -> String {
+    let mut clean = raw.trim().to_string();
+    let label = format!("Postman variable `{key}`");
+    if clean.contains("://") {
+        let mut sanitized = strip_userinfo(&clean, warnings, &label);
+        if let Some(index) = sanitized.find(['?', '#']) {
+            push_warning(
+                warnings,
+                format!("ignored query or fragment in Postman variable `{key}`"),
+            );
+            sanitized.truncate(index);
+        }
+        return sanitize_url_line(&sanitized);
+    }
+    let authority_end = clean.find(['/', '?', '#']).unwrap_or(clean.len());
+    if let Some(at) = clean[..authority_end].rfind('@')
+        && clean[..at].contains(':')
+    {
+        let mut sanitized = format!(
+            "{}{}",
+            &clean[at + 1..authority_end],
+            &clean[authority_end..]
+        );
+        push_warning(
+            warnings,
+            format!("stripped credentials from URL userinfo for {label}"),
+        );
+        if let Some(index) = sanitized.find(['?', '#']) {
+            push_warning(
+                warnings,
+                format!("ignored query or fragment in Postman variable `{key}`"),
+            );
+            sanitized.truncate(index);
+        }
+        clean = sanitize_url_line(&sanitized);
+    }
+    clean
+}
+
 fn postman_variables(
     root: &Map<String, Value>,
     sensitive: &BTreeSet<String>,
@@ -2122,19 +2163,7 @@ fn postman_variables(
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
             .collect();
-        let mut clean = clean.trim().to_string();
-        if clean.contains("://") {
-            let mut sanitized =
-                strip_userinfo(&clean, warnings, &format!("Postman variable `{key}`"));
-            if let Some(index) = sanitized.find(['?', '#']) {
-                push_warning(
-                    warnings,
-                    format!("ignored query or fragment in Postman variable `{key}`"),
-                );
-                sanitized.truncate(index);
-            }
-            clean = sanitize_url_line(&sanitized);
-        }
+        let clean = sanitize_postman_variable_value(&clean, &key, warnings);
         if clean.contains("}}") || clean.contains('\n') || clean.contains('\r') {
             push_warning(
                 warnings,
@@ -2472,10 +2501,11 @@ fn postman_url_variables(
         if is_sensitive_key(key) {
             out.insert(key.to_string(), secret_ref_for_key(key));
         } else {
-            let sample = if value.trim().is_empty() {
+            let sanitized = sanitize_postman_variable_value(&value, key, warnings);
+            let sample = if sanitized.trim().is_empty() {
                 "value".to_string()
             } else {
-                percent_encode(&value)
+                percent_encode(&sanitized)
             };
             out.insert(key.to_string(), placeholder_with_fallback(key, &sample));
         }
@@ -3528,6 +3558,8 @@ paths:
         assert!(is_sensitive_key("Authorization"));
         assert!(is_sensitive_key("x-api-key"));
         assert!(is_sensitive_key("refresh_token"));
+        assert!(is_sensitive_key("X-Amz-Signature"));
+        assert!(is_sensitive_key("X-Amz-SessionId"));
         assert!(is_sensitive_key("clientSecret"));
         assert!(is_sensitive_key("auth"));
         assert!(is_sensitive_key("key"));
@@ -3676,6 +3708,64 @@ paths:
                 .iter()
                 .any(|w| w.contains("used in a sensitive position"))
         );
+        assert_eq!(parse_imported(&content).requests.len(), 1);
+    }
+
+    #[test]
+    fn postman_scheme_less_userinfo_and_url_variable_fallback_do_not_leak() {
+        let text = r##"{
+            "variable": [
+                {"key": "host", "value": "alice:s3cr3t@localhost:9999"}
+            ],
+            "item": [
+                {"name": "one", "request": {"method": "GET", "url": "https://{{host}}/x"}},
+                {"name": "two", "request": {"method": "GET", "url": {
+                    "raw": "https://:host/x",
+                    "variable": [{"key": "host", "value": "alice:s3cr3t@localhost"}]
+                }}}
+            ]
+        }"##;
+        let (content, warnings) = generate(
+            ImportFormat::Postman,
+            text,
+            Path::new("collection.json"),
+            "collection.json",
+        )
+        .unwrap();
+        assert!(!content.contains("s3cr3t"));
+        assert!(!content.contains("alice"));
+        assert!(content.contains("@host = localhost:9999"));
+        assert!(content.contains("GET https://{{host ?? localhost}}/x"));
+        assert!(warnings.iter().any(|w| w.contains("userinfo")));
+        assert_eq!(parse_imported(&content).requests.len(), 2);
+    }
+
+    #[test]
+    fn har_prefixed_signature_and_session_id_keys_are_redacted() {
+        let text = r##"{
+            "log": {"entries": [{
+                "request": {
+                    "method": "GET",
+                    "url": "https://s3.example.com/obj?X-Amz-Signature=deadbeefsig&X-Amz-Credential=cred123&X-Amz-SessionId=sess-secret",
+                    "headers": [{"name": "X-Amz-Signature", "value": "header-sig-secret"}]
+                },
+                "response": {"status": 200}
+            }]}
+        }"##;
+        let (content, _) = generate(
+            ImportFormat::Har,
+            text,
+            Path::new("archive.har"),
+            "archive.har",
+        )
+        .unwrap();
+        assert!(!content.contains("deadbeefsig"));
+        assert!(!content.contains("cred123"));
+        assert!(!content.contains("sess-secret"));
+        assert!(!content.contains("header-sig-secret"));
+        assert!(content.contains("X-Amz-Signature={{secret:X_AMZ_SIGNATURE}}"));
+        assert!(content.contains("X-Amz-SessionId={{secret:X_AMZ_SESSIONID}}"));
+        assert!(content.contains("X-Amz-Signature: {{secret:X_AMZ_SIGNATURE}}"));
         assert_eq!(parse_imported(&content).requests.len(), 1);
     }
 
