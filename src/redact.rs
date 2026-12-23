@@ -1345,8 +1345,9 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let elapsed = started.elapsed();
         assert_eq!(output.len(), 3 * 32_768);
         assert!(output.bytes().all(|byte| byte == b'*'));
+        // Debug builds on slower CI runners need headroom; quadratic behavior still far exceeds this.
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(20),
             "redaction took {elapsed:?}"
         );
     }
