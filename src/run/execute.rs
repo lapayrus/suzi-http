@@ -384,7 +384,17 @@ pub fn run_file_groups_with_cancel(
         options.discover_config,
         confine,
     )
-    .map_err(RunFailure::Config)?;
+    .map_err(|message| {
+        let hint = crate::config::environment_hint(
+            &message,
+            config_path.as_deref(),
+            &options.root,
+            options.env.as_deref(),
+            options.discover_config,
+            confine,
+        );
+        RunFailure::config(message, hint)
+    })?;
     let record = match options.record.as_deref() {
         Some(dir) => Some(confine_option(dir, "--record")?),
         None => None,
@@ -509,7 +519,7 @@ pub fn run_file_groups_with_cancel(
         }
     }
 
-    let warnings = select_requests(&mut parsed_files, options)?;
+    let warnings = select_requests(&mut parsed_files, options, &env_file)?;
 
     if options.jobs == 0 {
         return Err(RunFailure::Config(

@@ -34,6 +34,10 @@
   - With `--fail-fast` it runs sequentially, and the rejections below do not apply.
   - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
 - `--body-limit <BYTES|full>` caps bodies in JSON and `--verbose` output. Default `4096`, or `[defaults] body_limit`; the CLI wins. `full` disables truncation. Invalid values exit `2`.
+- `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`.
+  - Failed results, `warnings`, `summary`, and `"unasserted": true` are unchanged. `--body-limit` still caps failure bodies.
+  - A passing download or stream keeps only `response.download` or `response.stream` (`content_type`, `event_count`).
+  - An unasserted 4xx/5xx passes, so its body is omitted too unless you add `--fail-on-status`.
 - `--verbose` adds redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
 - `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. **Agents should not use it.**
   - With `--json`, each run prints one line. Live mutating requests are sent again on every change.
@@ -71,6 +75,7 @@
 
 - `0` all passed. `1` a request failed, an assertion failed, or a variable was missing. `2` usage, parse, or config error.
 - The global `--error-json` (alias `--json-errors`), before or after the subcommand, writes one envelope per stderr line: `{"error":{"code":"...","message":"...","context":{...}}}`.
+- Some errors add `"hint"` (a `hint:` line in human output): the closest request, tag, environment, or directive name, or the expected syntax. Apply it and retry.
 - It changes neither exit codes nor successful stdout. Without it, stderr is human text. Help and version stay human.
 - With `suzi run --error-json`, failed requests keep exit `1` and normal stdout, plus one envelope each. Fatal errors exit `2` with one envelope and no stdout.
 

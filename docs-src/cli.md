@@ -3,7 +3,7 @@
 `suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
-suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
+suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
@@ -47,13 +47,21 @@ suzi ui [PATH] [--port <PORT>]
 
 ## Structured errors
 
-Pass the global `--error-json` flag (alias `--json-errors`) before or after any subcommand to emit machine-readable error envelopes on stderr. Default stderr messages (`error: ...`) and exit codes are unchanged; successful stdout, including `suzi run --json`, is byte-compatible with or without the flag. Help and version output stay human and exit `0`.
+Pass the global `--error-json` flag (alias `--json-errors`) before or after any subcommand to emit machine-readable error envelopes on stderr. Without the flag, stderr stays human (`error: ...`, sometimes followed by a `hint:` line); exit codes are the same either way; successful stdout, including `suzi run --json`, is byte-compatible with or without the flag. Help and version output stay human and exit `0`.
 
 Each error is one JSON object on one line:
 
 ```json
 {"error":{"code":"missing_var","message":"missing variable `token` ...","context":{"command":"run","file":"api.http","request":"get-users","variable":"token"}}}
 ```
+
+An error that suzi can suggest a fix for also has a `hint` string, printed as an indented `hint:` line in human output: the closest request, tag, environment, or directive names (or up to five existing ones), or the expected syntax of a malformed line:
+
+```json
+{"error":{"code":"no_match","message":"no requests match selection: --request `aa`","hint":"did you mean request `a`?","context":{"command":"run"}}}
+```
+
+Hints never repeat rejected input and leave out names that contain a known secret. Over MCP they name only requests and environments the list tools already show.
 
 Stable codes:
 
@@ -101,6 +109,7 @@ suzi run api.http --tag smoke --request get-users
 | --- | --- |
 | `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
+| `--compact` | With `--json`: passing results omit `response` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`). |
 | `--fail-fast` | Stop after the first failed request. |
 | `--fail-on-status` | Fail a request that has no `# @assert` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
 | `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
@@ -243,7 +252,8 @@ suzi list . --detailed --json | jq '.[0]'
       "file": "api.http",
       "line": 3,
       "message": "malformed @timeout directive: `soon`",
-      "expected": "# @timeout <secs>"
+      "expected": "# @timeout <secs>",
+      "hint": "expected syntax: # @timeout <secs>"
     }
   ],
   "warnings": [
@@ -259,7 +269,7 @@ suzi list . --detailed --json | jq '.[0]'
 ```
 
 - `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
-- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`.
+- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`. `hint` suggests a fix, or is `null`.
 - Warning `code` is one of:
   - `unasserted_request`: the request has no `# @assert`.
   - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
@@ -371,7 +381,7 @@ suzi install --harness cursor --skill
 
 ### MCP structured errors
 
-MCP tool errors return `isError: true` with the same `{"error":{"code","message","context"}}` envelope as both the text content and `structuredContent` (the envelope is an object, so it is available to legacy and modern peers). Error `context` includes `tool` plus safe fields such as `file`, `line`, `column`, `request`, `variable`, `environment`, or `argument`; resolved secret values are never included, and invalid argument values are replaced with `***`. Invalid tool arguments, invalid globs, and rejected run options map to `usage`; malformed `.http` files map to `parse` with `file`/`line`; malformed/unknown config maps to `config` with `file`/`line`/`column`/`environment`; missing files or empty selections map to `no_match`.
+MCP tool errors return `isError: true` with the same `{"error":{"code","message","hint","context"}}` envelope (`hint` only when there is a suggestion) as both the text content and `structuredContent` (the envelope is an object, so it is available to legacy and modern peers). Error `context` includes `tool` plus safe fields such as `file`, `line`, `column`, `request`, `variable`, `environment`, or `argument`; resolved secret values are never included, and invalid argument values are replaced with `***`. Invalid tool arguments, invalid globs, and rejected run options map to `usage`; malformed `.http` files map to `parse` with `file`/`line`; malformed/unknown config maps to `config` with `file`/`line`/`column`/`environment`; missing files or empty selections map to `no_match`.
 
 Successful MCP `structuredContent` payloads are unchanged. Per-request failures in `run_requests` (`missing_var`, `assertion`, `capture`, `transport`, fixture/download errors) remain in the successful JSON run document with `isError: false` (the same document as `suzi run --json`); use CLI `--error-json` to receive per-request envelopes.
 
