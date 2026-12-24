@@ -15,8 +15,8 @@ use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
 use super::results::{
-    DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, ResponseResult, RunFailure,
-    StreamResult, StreamSink,
+    DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
+    RunFailure, StreamResult, StreamSink,
 };
 use super::retry::{
     is_retryable_status, parse_retry_after_ms, poll_wait, retry_delay_with_jitter,
@@ -25,6 +25,7 @@ use super::retry::{
 use super::stream::{
     StreamMode, StreamRead, read_stream_body, stream_format, unsupported_stream_content_type,
 };
+use super::timing::{HttpClient, millis};
 use crate::parser::Request;
 use crate::redact::{
     Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
@@ -97,12 +98,13 @@ fn request_error_message(err: &reqwest::Error) -> String {
 fn send_target_request(
     request: &Request,
     resolved: &ResolvedRequest,
-    client: &reqwest::blocking::Client,
+    client: &HttpClient,
     request_timeout: Option<Duration>,
     download: Option<DownloadSpec<'_>>,
     record: bool,
     skip_unauthorized_body: bool,
     mut stream: Option<&mut StreamRead<'_>>,
+    timing: &mut Option<RequestTiming>,
 ) -> Result<TargetResponse, TargetSendError> {
     let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
@@ -142,6 +144,8 @@ fn send_target_request(
             }
         }
         let builder = make_request().map_err(TargetSendError::Build)?;
+        *timing = None;
+        let started = client.start();
         let mut response = match builder.send() {
             Ok(response) => response,
             Err(err) => {
@@ -149,6 +153,8 @@ fn send_target_request(
                 continue;
             }
         };
+        let received = Instant::now();
+        let phases = timing.insert(client.timing(started, received, &response));
         let status = response.status().as_u16();
         if attempt < attempts && is_retryable_status(status) {
             retry_after_ms = response
@@ -241,6 +247,9 @@ fn send_target_request(
             None
         };
         if let Some((bytes, stream_result, read_error)) = streamed {
+            if read_error.is_none() {
+                phases.download_ms = Some(millis(received.elapsed()));
+            }
             let body_len = bytes.len();
             return Ok(TargetResponse {
                 status,
@@ -288,6 +297,7 @@ fn send_target_request(
                 }
             }
         };
+        phases.download_ms = Some(millis(received.elapsed()));
         return Ok(TargetResponse {
             status,
             headers,
@@ -316,7 +326,7 @@ pub(super) fn run_live_resolved(
     file: &crate::parser::RequestFile,
     request: &Request,
     mut resolved: ResolvedRequest,
-    client: &reqwest::blocking::Client,
+    client: &HttpClient,
     oauth_client: &reqwest::blocking::Client,
     oauth: Option<OAuthSession>,
     cookie_jar: &crate::session::SessionCookieJar,
@@ -337,6 +347,7 @@ pub(super) fn run_live_resolved(
         url,
         status: None,
         duration_ms: 0,
+        timing: None,
         assertions: Vec::new(),
         error: None,
         response: None,
@@ -357,6 +368,7 @@ pub(super) fn run_live_resolved(
 
     loop {
         let pass_start = Instant::now();
+        let mut timing = None;
         let can_refresh_401 = !retried_after_401
             && oauth.as_ref().is_some_and(|session| {
                 token_cache
@@ -389,6 +401,7 @@ pub(super) fn run_live_resolved(
                 record,
                 can_refresh_401,
                 stream_ctx.as_mut(),
+                &mut timing,
             )
         };
         elapsed += pass_start.elapsed();
@@ -409,6 +422,7 @@ pub(super) fn run_live_resolved(
                 let mut result = base(resolved.url);
                 result.status = status;
                 result.duration_ms = elapsed.as_millis() as u64;
+                result.timing = timing;
                 collect_error_credentials(&message, known_values);
                 result.error = Some(message);
                 return Ok((result, None));
@@ -456,6 +470,7 @@ pub(super) fn run_live_resolved(
             let mut result = base(resolved.url);
             result.status = Some(response.status);
             result.duration_ms = duration_ms;
+            result.timing = timing;
             result.error = Some(read_error);
             result.response = Some(ResponseResult {
                 status: response.status,
@@ -529,6 +544,7 @@ pub(super) fn run_live_resolved(
         let mut result = base(resolved.url);
         result.status = Some(response.status);
         result.duration_ms = duration_ms;
+        result.timing = timing;
         result.assertions = assertions;
         result.error = error;
         result.response = Some(ResponseResult {
