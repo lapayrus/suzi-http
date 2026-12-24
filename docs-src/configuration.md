@@ -140,7 +140,18 @@ Known values are replaced with `***` in every string suzi renders: URLs, request
 - OAuth sensitive inputs (`client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, generated verifier/state), acquired and refreshed access tokens, and returned or rotated refresh tokens.
 - Credentials discovered by response scanning.
 
-Known values are matched in **raw**, **URL-percent-encoded**, **JSON-string-escaped**, and **standard/URL-safe Base64 (padded and unpadded)** forms.
+- Credentials written literally in a request: `Authorization`, `Proxy-Authorization`, `X-Api-Key` and similar headers, sensitive keys in the body, and recognizable tokens. Dry runs and echoed responses hide them.
+
+A known value is replaced in these forms:
+
+- raw, including each line of 8 or more bytes of a multi-line value, and the value without surrounding whitespace
+- percent-encoded once or twice, with `+` for a space, in any hex case
+- JSON-escaped once or twice (`\"`, `\/`, `\u0041`), and as `\x41`
+- HTML character references (`&amp;`, `&#38;`, `&#x26;`)
+- hex in any case, for values of at least 4 bytes
+- standard and URL-safe Base64, padded or not, also wrapped over lines, and inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes
+
+There is **no minimum length for a value suzi resolved, captured, or received as a cookie**: a one-character secret is replaced everywhere it occurs, which can hide unrelated text. Use real-length secrets.
 
 ```text
 $ suzi run api.http --dry-run --request login
@@ -155,22 +166,21 @@ After every HTTP response, suzi scans the response body and sensitive response h
 
 Sensitive headers (case-insensitive):
 
-- `authorization` and `proxy-authorization` — the credential after the scheme
-- `set-cookie` — cookie values
-- `x-api-key`
-- `x-auth-token`
+- `authorization` and `proxy-authorization`: the credential after the scheme
+- `set-cookie`: cookie values, also unquoted and percent-decoded
+- `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `x-refresh-token`, `x-session-token`, `x-csrf-token`, `x-xsrf-token`, `x-amz-security-token`
 
-Body patterns:
+Patterns, in the body and in every response header except authentication challenges:
 
-- `Bearer <token>` values of at least 8 characters
-- GitHub tokens: `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`
-- AWS access key IDs: `AKIA`/`ASIA` plus 16 uppercase alphanumerics
-- Slack tokens: `xox[baprs]-...`
+- `Bearer <token>` values of at least 8 characters, and `Basic <token>` that decodes to `user:password`
+- Tokens with the prefix of a known issuer: GitHub, GitLab, AWS access key ID, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, SendGrid, Shopify, DigitalOcean, and Hugging Face
 - JWTs: `eyJ...` with three dot-separated segments
-- JSON string values under sensitive keys (case-insensitive): `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, `token`
-- Form `key=value` pairs for those same keys, including percent-decoded values
+- Private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+- Passwords in URLs (`scheme://user:password@host`) and URL signatures of 16 or more characters (`X-Amz-Signature`, `X-Goog-Signature`, `sig`, `signature`)
+- JSON strings, and arrays of strings, under sensitive keys, ignoring case, `_`, and `-`: `password`, `passwd`, `passphrase`, `secret`, `client_secret`, `secret_key`, `secret_access_key`, `access_token`, `refresh_token`, `id_token`, `session_token`, `auth_token`, `bearer_token`, `api_key`, `authorization`, `private_key`, `token`. JSON inside a JSON string is read up to three levels deep. In text that is not one JSON document, such as NDJSON or a script, quoted `"key": "value"` pairs are used.
+- Form and URL `key=value` pairs, including in redirect targets and URL fragments, for `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, `token`, with their percent-decoded values
 
-JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of `[A-Za-z0-9+/=_-]`, with at least one ASCII letter and one digit and Shannon entropy of at least 4.0 bits/char. Skipped by this rule: pure ASCII hex, canonical UUIDs, `***`, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes.
+JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of `[A-Za-z0-9+/=_-]`, with at least one ASCII letter and one digit and Shannon entropy of at least 4.0 bits/char. Skipped by this rule: pure ASCII hex, canonical UUIDs, ULIDs, `***`, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes.
 
 Base64/Base64url-decoded credentials: JSON string values of 24–512 bytes in that token charset (including low-entropy ones) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with the existing heuristics above only (token patterns, sensitive form pairs + percent-decoded values, JSON string values under sensitive keys; **no** recursive entropy or Base64 scanning). If anything matches, the original Base64 string and every decoded matched value are added as known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path.
 
@@ -178,13 +188,44 @@ Small or ordinary values are not added: empty values, values shorter than 6 char
 
 ### Limits and raw artifacts
 
-JSON key, entropy, and Base64 scanning requires a valid JSON body (trimmed starts with `{` or `[` and parses). Non-JSON bodies receive only token patterns and form pairs. Unknown low-entropy tokens, pure hex hashes, UUIDs, Base64 of non-sensitive payloads, and other sensitive content are not added; an arbitrary-key value can still match the entropy rule. Base64 of larger payloads that embed a known value, hashing, and double encoding are not detected unless a template transform (`base64`, `urlencode`, `json`) produced the known value, in which case its output is redacted.
+The [threat model](#threat-model) lists what redaction does not cover.
 
 **Sensitive raw artifacts:**
 
 - `# @download` writes exact raw response bytes with no redaction or scrubbing; files are written to a random temp file with mode `0600` on Unix (preserving a restrictive existing mode), but the saved file may contain sensitive data.
 - `--record` fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or sensitive response content. Fixtures recorded for requests using `@auth` redact the resolved user/password and generated Basic token from saved URL, headers, and body (including binary bodies), but other fixture content remains raw. Fixtures use a random temp file with mode `0600` on Unix (preserving a restrictive existing mode). Do not commit, publish, or paste them.
 - `--session` directories contain raw tokens and cookies. Never commit, copy, or print them.
+
+### Threat model
+
+**Goal:** someone who reads suzi's output (a coding agent, a CI log, a pasted report) should not learn a credential from it. The server may echo, re-encode, or transform what it receives.
+
+**Trusted:** the machine, the user running suzi, the `.http` files, and the configuration. A process that runs as you can read the secret store or send a secret to a server of its choice. Redaction does not prevent that.
+
+**Tested:** `tests/redaction.rs` runs the real binary against loopback servers and checks each form above in human, verbose, JSON, `--error-json`, JUnit, stream, MCP, and UI output. Dry runs, transport errors, redirects, OAuth responses, cookies, curl import, and parse errors have their own cases, and ordinary JSON with ids, hashes, UUIDs, and dates must come through unchanged.
+
+**Not covered:**
+
+- Other transformations of a known value: hashes, encryption, compression, reversal, Base64 of Base64, hex with separators, three or more levels of escaping.
+- Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
+- A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
+- Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
+- Plain variables, `--var` values, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Use `{{secret:NAME}}`.
+- Side channels: the length of a body, whether an assertion passed, and timing.
+- The raw artifacts listed above.
+
+### How other tools document this
+
+Checked in December 2026 against each project's own documentation. "Not documented" means we did not find a statement, not that the tool lacks the behavior.
+
+| Tool | Documented behavior |
+| --- | --- |
+| Hurl | Redacts `--secret` values and captures marked `redact` from standard error logs and reports, by exact match; a transformed value must be added as another secret. Responses on standard output, `--json` output, and response files of the JSON report are not redacted. [Templates](https://hurl.dev/docs/templates.html), [captures](https://hurl.dev/docs/capturing-response.html) |
+| hen | Masks authorization, cookie, and API-key headers and values from `secret.env` and `secret.file`; `redact_header` and `redact_capture` add rules. Encoded forms are not documented. [Syntax reference](https://docs.rs/crate/hen/0.23.0/source/syntax-reference.md) |
+| httpYac | No secret-masking option is documented on the configuration page; its example shows a custom logging hook that removes the authorization header. [Configuration](https://httpyac.github.io/config/) |
+| Bruno | Masks secret variables as `****` in reports; CLI options omit headers or bodies from reports. Encoded forms are not documented. [Secret variables](https://docs.usebruno.com/secrets-management/secret-variables), [CLI options](https://docs.usebruno.com/bru-cli/commandOptions) |
+| Postman | Masks local vault secrets in the Postman Console by default; this can be turned off. Masking inside responses is not documented there. [Vault secrets](https://learning.postman.com/docs/use/postman-vault/use-vault-secrets) |
+| suzi | Redacts known values in the forms listed above, and credentials found by scanning, in all rendered output including response bodies. Raw artifacts are not redacted. |
 
 ## Sessions
 
@@ -226,7 +267,7 @@ suzi session rm dev
 - **Key:** `(file, name)`, where `file` is the request file display path passed to `run` and `name` is `# @name` or the default `<file-stem>#<n>`. Duplicate keys in selected requests are a config error (exit `2`) for both record and replay before any request runs.
 - **Filenames:** deterministic and safe, derived from the request key with no path separators or `..`.
 - **Recording:** fixtures are written after the live run via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing mode), sync, and rename. Responses over the 4 MiB in-memory cap fail that request and produce no fixture. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit `2`. For requests using `@auth`, resolved user/password and the generated Basic token are redacted from the saved URL, headers, and body (including binary bodies) before writing the fixture.
-- **Binary/download responses:** `@download` responses and any non-UTF-8/binary response store exact raw bytes base64-encoded in `body_base64` with `body: ""` (responses over the 4 MiB in-memory cap fail that request). Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid. Replay decodes `body_base64` when present and asserts/captures against a lossy UTF-8 view.
+- **Binary/download responses:** `@download` responses and any response that is not plain UTF-8 text store exact raw bytes base64-encoded in `body_base64` with `body: ""` (responses over the 4 MiB in-memory cap fail that request). Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid. Replay decodes `body_base64` when present and reads it with the saved `Content-Type` charset, as a live run does; a `body` string is used as is.
 - **Replay behavior:** resolves variables/secrets, evaluates assertions, captures, cookie handling, response credential scanning, and known-value redaction against saved status/headers/body. It sends no HTTP, skips OAuth token acquisition and `@auth` resolution/injection (explicit headers are kept, and missing auth secrets do not fail replay), and never reads body or form files (saved fixtures still replay after files are deleted; resolved form field secrets remain known and redacted). For `@download`, replay reports `download: {path, bytes}` from the saved raw bytes but never writes a file.
 - **Errors:** missing or malformed fixtures (including invalid `body_base64`) are per-request failures naming the fixture path (exit `1`); other requests still run unless `--fail-fast`. Conflicting flags (`--record` + `--replay`, or `--replay` + `--dry-run`) are config errors (exit `2`).
 
@@ -246,7 +287,7 @@ To serve the same fixtures to an app or another tool, use [`suzi mock`](cli.html
 - **HTTP/2:** negotiated via ALPN over TLS when the server supports it; otherwise HTTP/1.1.
 - **Compression:** `Content-Encoding: gzip`, `deflate`, and `brotli` responses are decoded automatically.
 - **Proxies:** standard `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` environment variables are honored; `ALL_PROXY` is also supported by reqwest's system proxy support.
-- **Bodies:** decoded as lossy UTF-8; no charset transcoding is performed.
+- **Bodies:** decoded to text with the `Content-Type` charset (for example ISO-8859-1, Shift_JIS, or UTF-16), and a byte-order mark overrides it and is removed. A missing, unknown, or clearly wrong charset means lossy UTF-8. SSE and NDJSON are always UTF-8. Assertions, captures, redaction, and output all use the decoded text; the 4 MiB cap counts received bytes.
 - **Redirects:** default limit `10`; override per request with `# @redirects <N>` (`0..=100`). OAuth token acquisition/refresh always uses the default limit of `10`.
 - **Timeouts:** default `30` seconds, configurable via `--timeout <secs>` or `[defaults] timeout_secs`; a per-request `# @timeout <secs>` overrides both for that request (and its OAuth acquisition/refresh).
 - **Retries:** per-request `# @retry`; semantics and retryable statuses are in [`.http` files](http-files.html#retries).

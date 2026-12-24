@@ -290,6 +290,22 @@ pub(crate) fn skill_check_paths(
         .collect())
 }
 
+/// Harness id and project skill path of every supported harness.
+pub(crate) fn project_skill_paths() -> impl Iterator<Item = (&'static str, &'static str)> {
+    HARNESSES
+        .iter()
+        .map(|harness| (harness.id, harness.skill_project))
+}
+
+/// Command that installs or updates the project skill of `harness`.
+pub(crate) fn skill_command(harness: &str) -> String {
+    if harness == "claude" {
+        "suzi skill".to_string()
+    } else {
+        format!("suzi install --harness {harness} --skill")
+    }
+}
+
 fn parse_harness_args(args: &[String]) -> Result<Vec<&'static Harness>, String> {
     let mut selected: Vec<&'static Harness> = Vec::new();
     for raw in args {

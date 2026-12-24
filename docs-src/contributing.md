@@ -54,6 +54,7 @@ cargo run -- --help
 | `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `src/mcp.rs` | Stdio MCP server |
+| `src/init.rs`, `src/doctor.rs` | `suzi init` example files; `suzi doctor` setup report |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |
 | `src/curl.rs`, `src/import.rs` | curl command parser and importers |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |

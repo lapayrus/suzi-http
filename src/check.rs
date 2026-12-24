@@ -119,16 +119,20 @@ impl Checker {
         };
         let sources = match crate::config::variable_sources(root, confine) {
             Ok(sources) => sources,
-            Err(message) => {
+            Err(_) => {
                 checker.config_failed = true;
-                checker.report.errors.push(CheckError {
-                    code: ErrorCode::Config,
-                    file: crate::config::CONFIG_FILE.to_string(),
-                    line: None,
-                    message,
-                    expected: None,
-                    hint: None,
-                });
+                let problems = crate::config::problems(root, confine);
+                checker
+                    .report
+                    .errors
+                    .extend(problems.into_iter().map(|message| CheckError {
+                        code: ErrorCode::Config,
+                        file: crate::config::CONFIG_FILE.to_string(),
+                        line: None,
+                        message,
+                        expected: None,
+                        hint: None,
+                    }));
                 return checker;
             }
         };
@@ -166,7 +170,7 @@ impl Checker {
                 code: ErrorCode::Parse,
                 file: display.to_string(),
                 line: Some(error.line),
-                message: without_credentials(&error.message),
+                message: error.message.clone(),
                 expected: crate::hints::expected_syntax(line, &error.message),
                 hint: error.hint.clone(),
             });
@@ -339,21 +343,6 @@ fn reference_lines(lines: &[&str], span: &RequestSpan) -> BTreeMap<String, usize
         }
     }
     found
-}
-
-/// Parse errors quote the rejected text. Drop the quote for directives that hold credentials.
-fn without_credentials(message: &str) -> String {
-    let quotes_credentials = [
-        "malformed @auth directive",
-        "malformed @oauth directive",
-        "malformed @form-field directive",
-    ]
-    .iter()
-    .any(|prefix| message.starts_with(prefix));
-    match message.split_once(':') {
-        Some((summary, _)) if quotes_credentials => summary.to_string(),
-        _ => message.to_string(),
-    }
 }
 
 pub fn render_human(report: &CheckReport) -> String {

@@ -2,12 +2,14 @@ pub mod check;
 pub mod cli;
 pub mod config;
 pub mod curl;
+pub mod doctor;
 pub mod errors;
 pub mod export;
 #[cfg(unix)]
 mod fs_secure;
 mod hints;
 pub mod import;
+pub mod init;
 pub mod install;
 pub mod jsonschema;
 pub mod mcp;

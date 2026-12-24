@@ -154,6 +154,18 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Add a small working example to this project, without overwriting anything
+    Init {
+        /// Print the created, updated, and skipped files as a single JSON document
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report every setup problem at once: config, secrets, environments, gitignore, and skill
+    Doctor {
+        /// Print the report as a single JSON document
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the supported .http directive and suzi.toml setting schema
     Schema {
         /// Print the schema as a single JSON document
@@ -473,6 +485,8 @@ pub fn execute(cli: Cli) -> i32 {
             no_ignore,
             json,
         } => check_command(&path, no_ignore, json, error_json),
+        Command::Init { json } => init_command(json, error_json),
+        Command::Doctor { json } => doctor_command(json, error_json),
         Command::Schema { json } => schema_command(json, error_json),
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
@@ -1040,6 +1054,56 @@ fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i
     if report.ok { 0 } else { 2 }
 }
 
+fn init_command(json: bool, error_json: bool) -> i32 {
+    let root = match current_root(error_json, "init") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let report = crate::init::init(&root);
+    let text = if json {
+        format!("{}\n", serde_json::json!(report))
+    } else {
+        crate::init::render_human(&report)
+    };
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "init") {
+        return code;
+    }
+    for problem in &report.errors {
+        let error = SuziError::io(problem.message.clone())
+            .with_command("init")
+            .with_file(problem.path);
+        emit_error(error_json, &error);
+    }
+    if report.ok { 0 } else { 2 }
+}
+
+fn doctor_command(json: bool, error_json: bool) -> i32 {
+    let root = match current_root(error_json, "doctor") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let report = crate::doctor::diagnose(&root);
+    let text = if json {
+        format!("{}\n", serde_json::json!(report))
+    } else {
+        crate::doctor::render_human(&report)
+    };
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "doctor") {
+        return code;
+    }
+    if error_json {
+        for finding in report.errors() {
+            let mut error = SuziError::new(finding.code.error_code(), finding.message.clone())
+                .with_command("doctor")
+                .with_hint(Some(finding.fix.clone()));
+            error.context.file = finding.file.clone();
+            error.context.line = finding.line;
+            emit_error(true, &error);
+        }
+    }
+    if report.ok { 0 } else { 2 }
+}
+
 fn schema_command(json: bool, error_json: bool) -> i32 {
     let text = if json {
         format!("{}\n", crate::schema::schema_json())
@@ -1369,11 +1433,7 @@ fn skill_command(
         };
         let mut failed = false;
         for (harness, relative) in targets {
-            let hint = if harness == "claude" {
-                "suzi skill".to_string()
-            } else {
-                format!("suzi install --harness {harness} --skill")
-            };
+            let hint = install::skill_command(harness);
             match skill::check_skill_at(&root, relative) {
                 Ok(skill::SkillStatus::UpToDate) => {}
                 Ok(skill::SkillStatus::Missing(path)) => {

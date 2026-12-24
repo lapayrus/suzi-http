@@ -17,7 +17,7 @@ description: Run, author, and debug .http API requests with suzi, keeping secret
    ```
 4. **Dry-run first when it mutates:** `suzi run api.http --request create-user --dry-run --json`.
 5. **Run it:** `suzi run api.http --request create-user --json --compact --fail-on-status`. Use `--tag smoke` for a group, and `--with-deps` to also run the requests whose captures it needs.
-6. **Read the result:** exit `0` all passed, `1` a request failed, `2` usage, parse, or config error (read stderr before retrying). In the JSON, check `summary`, then each result's `error` and `assertions`. `--compact` (MCP `compact: true`) shortens passing results and keeps failures whole; drop it when you need a passing response.
+6. **Read the result:** exit `0` all passed, `1` a request failed, `2` usage, parse, or config error (read stderr before retrying; `suzi doctor --json` lists every setup problem and its fix). In the JSON, check `summary`, then each result's `error` and `assertions`. `--compact` (MCP `compact: true`) shortens passing results and keeps failures whole; drop it when you need a passing response.
 
 With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `validate`, and `run_requests` (the last two take one-off `.http` text as `source`).
 
@@ -78,5 +78,5 @@ Open one only when the task needs it. If the file is not next to this skill, run
 | [config](references/config.md) | `suzi.toml`, environments, env files, precedence, secret backends, sessions, TLS certificates |
 | [fixtures](references/fixtures.md) | `--record`, `--replay`, `suzi mock` |
 | [mcp](references/mcp.md) | MCP tools, arguments, mutation guard, path confinement |
-| [commands](references/commands.md) | `import`, `export`, `list`, `check`, `schema`, `secret`, `session`, `env`, `config`, `skill`, `install`, `ui`, `completions` |
+| [commands](references/commands.md) | `init`, `doctor`, `import`, `export`, `list`, `check`, `schema`, `secret`, `session`, `env`, `config`, `skill`, `install`, `ui`, `completions` |
 | [redaction](references/redaction.md) | What is redacted, response scanning, and the limits |

@@ -48,6 +48,15 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 
 ## Start in a minute
 
+In a new project, two commands reach a passing request, offline:
+
+```bash
+suzi init
+suzi run example.http --replay example-fixtures
+```
+
+[`suzi doctor`](cli.html#suzi-doctor) lists every setup problem at once. For your own API:
+
 Store a secret, install the agent integration, and run a file:
 
 ```bash
@@ -137,7 +146,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 2. **Resolve deterministically.** Plain variables prefer earlier captures, then file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.
 3. **Execute in order.** Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. `--jobs N` runs requests on up to N workers: each waits for the requests whose captures it uses and gets their cookies, and output keeps file/request order. `--stream` or `# @stream` emits redacted SSE/NDJSON events incrementally as they arrive.
 4. **Evaluate and capture.** Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.
-5. **Redact before rendering.** Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.
+5. **Redact before rendering.** Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, percent-encoded, JSON-escaped, HTML-escaped, hex, and Base64 variants are covered; see the [threat model](configuration.html#threat-model) for limits.
 6. **Share one core.** The CLI, `suzi mcp`, and `suzi ui` call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.
 
 ## Secrets and safety
