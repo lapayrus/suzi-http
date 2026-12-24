@@ -20445,9 +20445,15 @@ fn watch_reruns_after_a_file_changes() {
     });
     let first = rx.recv_timeout(Duration::from_secs(10));
     dir.write("b.http", "# @name second\nGET http://127.0.0.1:1/\n");
-    let second = rx.recv_timeout(Duration::from_secs(10));
     assert!(!first.unwrap().contains("second"));
-    assert!(second.unwrap().contains("second"));
+    // A run may start between creating the file and writing it, so an earlier rerun can miss it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rerun = String::new();
+    while !rerun.contains("second") {
+        rerun = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("no rerun included the new file");
+    }
 }
 
 #[test]
