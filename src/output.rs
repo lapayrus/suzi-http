@@ -257,9 +257,9 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     for assertion in &result.assertions {
         if !assertion.passed {
             lines.push(format!(
-                "  {} (actual: {})",
+                "  {} {}",
                 redactor.redact(&assertion.expr),
-                redactor.redact(&assertion.actual)
+                redactor.redact(&assertion.outcome())
             ));
         }
     }
@@ -409,11 +409,15 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                     .assertions
                     .iter()
                     .map(|assertion| {
-                        json!({
+                        let mut fields = json!({
                             "expr": redactor.redact(&assertion.expr),
                             "passed": assertion.passed,
                             "actual": redactor.redact(&assertion.actual),
-                        })
+                        });
+                        if let Some(expected) = &assertion.expected {
+                            fields["expected"] = json!(redactor.redact(expected));
+                        }
+                        fields
                     })
                     .collect();
                 obj.insert("assertions".into(), json!(assertions));
@@ -588,9 +592,9 @@ pub fn render_junit(output: &RunOutput) -> String {
             for assertion in &result.assertions {
                 if !assertion.passed {
                     details.push(format!(
-                        "assertion failed: {} (actual: {})",
+                        "assertion failed: {} {}",
                         redactor.redact(&assertion.expr),
-                        redactor.redact(&assertion.actual)
+                        redactor.redact(&assertion.outcome())
                     ));
                 }
             }
@@ -730,6 +734,7 @@ mod tests {
             expr: "status == 200".into(),
             passed: true,
             actual: "200".into(),
+            expected: None,
         });
         ok.response = Some(response("{}"));
         let mut bad = base_result();
@@ -741,6 +746,7 @@ mod tests {
             expr: "status == 200".into(),
             passed: false,
             actual: "500".into(),
+            expected: None,
         });
         bad.response = Some(ResponseResult {
             status: 500,
@@ -901,6 +907,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.x == y".into(),
             passed: false,
             actual: "z".into(),
+            expected: None,
         });
         result.error = None;
         result.response = Some(ResponseResult {
@@ -956,6 +963,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.x == y".into(),
             passed: false,
             actual: "cap123".into(),
+            expected: None,
         });
         result.response = Some(ResponseResult {
             status: 200,
@@ -1066,11 +1074,13 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "status == 200".into(),
             passed: false,
             actual: "500".into(),
+            expected: None,
         });
         bad.assertions.push(AssertionResult {
             expr: "jsonpath $.x == y".into(),
             passed: true,
             actual: "y".into(),
+            expected: None,
         });
         bad.error = Some("capture `t` failed: missing".into());
         let output = RunOutput {
@@ -1111,6 +1121,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.v == cap123".into(),
             passed: false,
             actual: "<cap123&>".into(),
+            expected: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1160,6 +1171,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.v == x".into(),
             passed: false,
             actual: "\u{0}bad\u{b}\u{ffff}".into(),
+            expected: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1284,6 +1296,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "status == 200".into(),
             passed: false,
             actual: "500".into(),
+            expected: None,
         });
         result.response = Some(ResponseResult {
             status: 500,

@@ -207,7 +207,8 @@ The [threat model](#threat-model) lists what redaction does not cover.
 
 **Not covered:**
 
-- Other transformations of a known value: hashes, encryption, compression, reversal, Base64 of Base64, hex with separators, three or more levels of escaping.
+- A known value whose letter case the server changed, such as an uppercased token, or that it reversed.
+- Other transformations of a known value: hashes, encryption, compression, Base64 of Base64, hex with separators, three or more levels of escaping.
 - Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
 - A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.

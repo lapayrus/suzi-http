@@ -22,6 +22,19 @@ pub struct AssertionResult {
     pub expr: String,
     pub passed: bool,
     pub actual: String,
+    /// The resolved value of a failed assertion whose `expr` shows only its templates. Raw:
+    /// renderers must redact it.
+    pub expected: Option<String>,
+}
+
+impl AssertionResult {
+    /// What a failure shows after `expr`. Raw: renderers must redact it.
+    pub(crate) fn outcome(&self) -> String {
+        match &self.expected {
+            Some(expected) => format!("(actual: {}, expected: {expected})", self.actual),
+            None => format!("(actual: {})", self.actual),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

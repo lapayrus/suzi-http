@@ -182,6 +182,7 @@ A request without assertions passes whatever status the server returns. Its resu
 
 - `status` and `error` are `null` when absent.
 - `response` is omitted unless the HTTP call completed.
+- An assertion has `expected` only when it failed and its value uses [variables](http-files.html#variables-in-assertions).
 - `row` is present only in a [`--data`](#data-driven-runs) run.
 - `timing` shows where the time of the last send went. A phase that was not measured is `null`, never estimated. The field is omitted when no response headers arrived, and with `--replay` and `--dry-run`.
   - `dns_ms` and `connect_ms` (TCP, proxy tunnel, and TLS) describe the connection that carried the response. Both are `null` when it was reused, and `dns_ms` is `null` for an IP address.
@@ -488,7 +489,7 @@ The output is for POSIX `sh` (also bash and zsh), not PowerShell, `cmd`, or fish
 
 - **Secrets:** `{{secret:NAME}}` becomes `${NAME}`, or `${SUZI_SECRET_NAME}` when another value or the shell itself uses that name.
 - **Plain variables:** values from the `.http` file, the `--env` environment in `suzi.toml`, or a `??` fallback are copied. Captured values and values from the process or an env file stay `${NAME}`. Precedence is that of `suzi run --request`.
-- **Literal credentials:** what `suzi import` would replace, such as an `Authorization` header or a JSON `password`, becomes a variable too, with a warning. So does a variable with a name such as `token`.
+- **Literal credentials:** what `suzi import` would replace, such as an `Authorization` header or a JSON `password`, becomes a variable too, with a warning. So does what a dry run hides, such as `Bearer <token>` in any header or body, and a variable with a name such as `token`.
 - **Transforms and built-ins:** `base64`, `urlencode`, and `json` of a variable, `$uuid`, and the timestamps are computed in the shell with `base64`, `od`, `awk`, `tr`, and `date`. `$randomInt` is generated once, with a warning.
 - **Not exported:** `@oauth` (the command expects an access token in a variable), `@assert`, `@snapshot`, `@capture`, `@retry`, `@poll`, `@download`, and sessions. Each prints a `warning: ...` line on stderr.
 - **Differences:** curl adds its own `User-Agent`, and a `Content-Type` to each `@form-file` part. It repeats methods such as `PUT` after a `303` redirect, where suzi switches to `GET`; the last two print a warning. It follows more than suzi's 10 redirects unless `# @redirects` is set, and has no 30-second default timeout.

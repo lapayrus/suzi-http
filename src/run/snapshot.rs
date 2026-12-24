@@ -94,6 +94,7 @@ pub(super) fn finish(
             expr: "snapshot".to_string(),
             passed: outcome.is_ok(),
             actual: outcome.unwrap_or_else(|reason| reason),
+            expected: None,
         });
     }
     notices

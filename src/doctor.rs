@@ -9,7 +9,9 @@ use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
 
-use crate::check::{CheckReport, WarningCode, check_files};
+use crate::check::{
+    CheckReport, WarningCode, broken_config_secrets, check_files, unusable_env_file_secrets,
+};
 use crate::config::{CONFIG_FILE, ConfigSettings, SecretBackend};
 use crate::errors::{ErrorCode, SuziError};
 use crate::redact::Redactor;
@@ -215,6 +217,17 @@ pub fn diagnose(root: &Path) -> DoctorReport {
     let redactor = Redactor::new(
         crate::hints::process_secret_values()
             .chain(env_files.values().flatten().flat_map(secret_values))
+            .chain(
+                env_files
+                    .iter()
+                    .filter(|(_, vars)| vars.is_none())
+                    .flat_map(|(path, _)| unusable_env_file_secrets(path)),
+            )
+            .chain(if environments.is_none() {
+                broken_config_secrets(root, false)
+            } else {
+                Vec::new()
+            })
             .chain(stored.into_values()),
     );
     let mut findings = findings.0;

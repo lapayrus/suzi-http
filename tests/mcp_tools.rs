@@ -396,6 +396,50 @@ fn unknown_arguments_are_rejected_without_running_or_echoing_anything() {
 }
 
 #[test]
+fn a_wrong_type_names_its_argument_and_never_the_value() {
+    let mut mcp = Mcp::new(&[("a.http", "GET https://x.invalid/\n")]);
+    for (tool, arguments, name) in [
+        (
+            "run_requests",
+            json!({"pattern": "a.http", "jobs": 2, "dry_run": SECRET}),
+            "dry_run",
+        ),
+        (
+            "run_requests",
+            json!({"pattern": "a.http", "jobs": SECRET, "fail_fast": true}),
+            "jobs",
+        ),
+        // Text in the value cannot pass for a name.
+        (
+            "run_requests",
+            json!({"pattern": "a.http", "vars": {SECRET: [SECRET]}, "tags": ["a"]}),
+            "vars",
+        ),
+        (
+            "list_requests",
+            json!({"pattern": "a.http", "tags": format!("missing field `{SECRET}`")}),
+            "tags",
+        ),
+        ("validate", json!({"pattern": 5}), "pattern"),
+    ] {
+        let error = mcp.error(tool, arguments);
+        let message = error["message"].as_str().unwrap();
+        assert_eq!(error["context"]["argument"], name, "{error}");
+        assert!(
+            message.starts_with(&format!(
+                "invalid arguments for tool `{tool}`: `{name}`: invalid type: "
+            )),
+            "{message}"
+        );
+    }
+    // With an unknown name in the call too, whichever error comes first, no input is repeated.
+    for name in [SECRET.to_string(), format!("zz{SECRET}")] {
+        mcp.error("run_requests", json!({"jobs": SECRET, name: 1}));
+    }
+    assert!(!mcp.printed.contains(SECRET), "{}", mcp.printed);
+}
+
+#[test]
 fn broken_rules_say_how_to_fix_the_call() {
     let oauth = "GET https://x.invalid/\n";
     let mut mcp = Mcp::new(&[

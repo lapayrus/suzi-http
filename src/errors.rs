@@ -244,7 +244,7 @@ impl SuziError {
             let failed: Vec<_> = result.assertions.iter().filter(|a| !a.passed).collect();
             let details = failed
                 .iter()
-                .map(|a| format!("{} (actual: {})", a.expr, a.actual))
+                .map(|a| format!("{} {}", a.expr, a.outcome()))
                 .collect::<Vec<_>>()
                 .join("; ");
             let message = if failed.len() == 1 {

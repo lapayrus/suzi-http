@@ -78,6 +78,7 @@
  "summary":{"total","passed","failed"}}
 ```
 
+- A failed assertion whose value uses `{{...}}` adds `expected`, the resolved value, unless it looks like a credential.
 - `status` and `error` are `null` when absent. `response` is omitted unless the HTTP call completed. `"unasserted": true` means nothing was checked.
 - `timing` covers the last send; unmeasured phases are `null`. `dns_ms` and `connect_ms` (TCP and TLS) are `null` on a reused connection. `headers_ms` is the time to first byte, including both and any redirects. `timing` is omitted without a live response.
 - Response headers are lowercased; duplicates are joined by `, `.
