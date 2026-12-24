@@ -165,6 +165,9 @@ struct RunRequestsArgs {
     /// Stop after the first failed request (default false)
     #[serde(default)]
     fail_fast: Option<bool>,
+    /// Fail 4xx/5xx responses of requests that have no assertions (default false; such results carry `unasserted: true` either way)
+    #[serde(default)]
+    fail_on_status: Option<bool>,
     /// Stream recognized SSE and NDJSON responses as redacted events in the returned JSON aggregate (default false)
     #[serde(default)]
     stream: Option<bool>,
@@ -469,7 +472,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, vars (plain variable overrides), fail_fast, stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -724,6 +727,7 @@ fn run_requests_impl_with_cancel(
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
     options.fail_fast = args.fail_fast.unwrap_or(false);
+    options.fail_on_status = args.fail_on_status.unwrap_or(false);
     options.stream = args.stream.unwrap_or(false);
     options.jobs = args.jobs.unwrap_or(1);
     options.tags = args.tags.clone().unwrap_or_default();

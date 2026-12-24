@@ -20476,3 +20476,133 @@ fn mcp_runs_inline_source_with_vars_and_exposes_schema() {
     assert_eq!(result(6)["structuredContent"]["schema_version"], 1);
     assert!(result(6).to_string().contains("# @poll"));
 }
+
+#[test]
+fn unasserted_responses_are_marked_and_fail_on_status_is_opt_in() {
+    let dir = TestDir::new("unasserted");
+    let server = TestServer::start();
+    let base = format!("base={}", server.base());
+    dir.write(
+        "a.http",
+        "\
+# @name broken
+GET {{base}}/status/500
+###
+# @name missing
+GET {{base}}/status/404
+###
+# @name fine
+GET {{base}}/status/200
+###
+# @name expected
+# @assert status == 500
+GET {{base}}/status/500
+",
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "a.http", "--var", &base];
+        args.extend(extra);
+        suzi(dir.path(), &args)
+    };
+
+    // Default: same verdicts and exit code as before, but the gap is visible everywhere.
+    let human = run(&["--junit", "r.xml"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for (name, status, unasserted) in [
+        ("broken", 500, true),
+        ("missing", 404, true),
+        ("fine", 200, true),
+        ("expected", 500, false),
+    ] {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("PASS  {name}  {status}  ")))
+            .unwrap_or_else(|| panic!("no line for {name}: {text}"));
+        assert_eq!(line.ends_with("ms  (unasserted)"), unasserted, "{line}");
+    }
+    let xml = fs::read_to_string(dir.path().join("r.xml")).unwrap();
+    assert_eq!(xml.matches("<system-out>unasserted").count(), 3, "{xml}");
+    assert!(!xml.contains("<failure"), "{xml}");
+    let doc = json(&run(&["--json", "--record", "fixtures"]));
+    for index in 0..3 {
+        assert_eq!(doc["results"][index]["unasserted"], true);
+    }
+    assert!(doc["results"][3].get("unasserted").is_none());
+
+    // Opt-in: only unasserted 4xx/5xx fail, live and replayed.
+    let live = run(&[
+        "--json",
+        "--fail-on-status",
+        "--error-json",
+        "--junit",
+        "f.xml",
+    ]);
+    let replayed = run(&[
+        "--json",
+        "--fail-on-status",
+        "--error-json",
+        "--replay",
+        "fixtures",
+    ]);
+    for out in [&live, &replayed] {
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(out));
+        let doc = json(out);
+        assert_eq!(
+            doc["summary"],
+            serde_json::json!({"total": 4, "passed": 2, "failed": 2})
+        );
+        let error = doc["results"][0]["error"].as_str().unwrap();
+        assert!(error.starts_with("unexpected status 500 "), "{error}");
+        assert!(doc["results"][2]["error"].is_null());
+        assert!(doc["results"][3]["error"].is_null());
+        let envelopes = error_envelopes(out);
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes[0]["error"]["code"], "assertion");
+        assert_eq!(envelopes[1]["error"]["context"]["request"], "missing");
+    }
+    let xml = fs::read_to_string(dir.path().join("f.xml")).unwrap();
+    assert_eq!(
+        xml.matches("<failure message=\"request error: unexpected status ")
+            .count(),
+        2
+    );
+
+    let stopped = json(&run(&["--json", "--fail-on-status", "--fail-fast"]));
+    assert_eq!(stopped["results"].as_array().unwrap().len(), 1);
+
+    // No response, so there is nothing to mark or fail.
+    let dry = run(&["--json", "--fail-on-status", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!stdout(&dry).contains("unasserted"));
+    let refused = suzi_piped(
+        dir.path(),
+        &["run", "-", "--json"],
+        "GET http://127.0.0.1:1/\n",
+    );
+    assert!(json(&refused)["results"][0].get("unasserted").is_none());
+}
+
+#[test]
+fn mcp_fail_on_status_fails_unasserted_errors() {
+    let dir = TestDir::new("mcp-fail-on-status");
+    let server = TestServer::start();
+    let source = format!("GET {}/status/503\n", server.base());
+    let call = |id: i64, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_requests", "arguments": arguments}});
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, serde_json::json!({"source": source})),
+        call(3, serde_json::json!({"source": source, "fail_on_status": true})),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect::<String>();
+    let (_, out, err) = run_mcp_session(&dir, &[], &input);
+    let responses = parse_mcp_responses(&out, &err);
+    for (id, failed) in [(2, 0), (3, 1)] {
+        let doc = &responses[&id]["result"]["structuredContent"];
+        assert_eq!(doc["results"][0]["unasserted"], true, "{doc}");
+        assert_eq!(doc["summary"]["failed"], failed, "{doc}");
+    }
+}

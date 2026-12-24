@@ -364,6 +364,9 @@ fn classify_result_error(message: &str) -> ErrorCode {
     {
         return ErrorCode::MissingVar;
     }
+    if message.starts_with("unexpected status ") {
+        return ErrorCode::Assertion;
+    }
     if message.starts_with("capture ") {
         return ErrorCode::Capture;
     }

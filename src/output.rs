@@ -205,10 +205,15 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
         (None, None) => String::new(),
     };
     lines.push(format!(
-        "{label}  {}  {}  {}ms",
+        "{label}  {}  {}  {}ms{}",
         redactor.redact(&result.name),
         status_or_error,
-        result.duration_ms
+        result.duration_ms,
+        if result.unasserted {
+            "  (unasserted)"
+        } else {
+            ""
+        }
     ));
     if let Some(download) = result
         .response
@@ -334,6 +339,9 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                     None => Value::Null,
                 },
             );
+            if result.unasserted {
+                obj.insert("unasserted".into(), json!(true));
+            }
             if let Some(response) = &result.response {
                 let headers: serde_json::Map<String, Value> = response
                     .headers
@@ -437,7 +445,7 @@ pub fn render_junit(output: &RunOutput) -> String {
         let name = xml_escape(&redactor.redact(&result.name));
         let classname = xml_escape(&redactor.redact(&result.file));
         let time = format_seconds(result.duration_ms);
-        if result.passed() {
+        if result.passed() && !result.unasserted {
             xml.push_str(&format!(
                 "  <testcase name=\"{name}\" classname=\"{classname}\" time=\"{time}\"/>\n"
             ));
@@ -456,11 +464,21 @@ pub fn render_junit(output: &RunOutput) -> String {
                 }
             }
             let details: Vec<String> = details.iter().map(|line| xml_escape(line)).collect();
-            let message = details.first().cloned().unwrap_or_default();
-            let body = details.join("\n");
             xml.push_str(&format!(
-                "  <testcase name=\"{name}\" classname=\"{classname}\" time=\"{time}\">\n    <failure message=\"{message}\">{body}</failure>\n  </testcase>\n"
+                "  <testcase name=\"{name}\" classname=\"{classname}\" time=\"{time}\">\n"
             ));
+            if let Some(message) = details.first() {
+                let body = details.join("\n");
+                xml.push_str(&format!(
+                    "    <failure message=\"{message}\">{body}</failure>\n"
+                ));
+            }
+            if result.unasserted {
+                xml.push_str(
+                    "    <system-out>unasserted: no assertions checked this response</system-out>\n",
+                );
+            }
+            xml.push_str("  </testcase>\n");
         }
     }
     xml.push_str("</testsuite>\n");
@@ -530,6 +548,7 @@ mod tests {
             assertions: Vec::new(),
             error: None,
             response: None,
+            unasserted: false,
             dry_run_request: None,
         }
     }

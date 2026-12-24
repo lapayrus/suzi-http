@@ -3,7 +3,7 @@
 `suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
-suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--jobs <N>] [--timeout <secs>] [--verbose]
+suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
@@ -99,6 +99,7 @@ suzi run api.http --tag smoke --request get-users
 | `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
 | `--fail-fast` | Stop after the first failed request. |
+| `--fail-on-status` | Fail a request that has no `# @assert` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
 | `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead. |
 | `--stream` | Auto-detect SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. `# @stream` requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with `--json`, so stdout stays one JSON document; with `--json --error-json`, incremental lines are omitted so stderr stays newline-delimited JSON; if any selected request in the run has `@capture`, incremental lines are suppressed for the whole run because captured values are only known after response bodies complete (final output still redacts them), and credentials first detected by a later response are redacted in final output but cannot retroactively redact already-emitted lines. `--dry-run` and `--replay` never stream. Cannot combine `@stream` with `@download`. See [Streaming](http-files.html#streaming). |
 | `--jobs <N>` | Maximum concurrent independent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth` or has `@capture` directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |
@@ -154,6 +155,8 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
   "summary": { "total": 1, "passed": 1, "failed": 0 }
 }
 ```
+
+A request without assertions passes whatever status the server returns. Its result then has `"unasserted": true`, its human output line ends with `(unasserted)`, and its JUnit testcase carries a `<system-out>` note. Add an `# @assert`, or pass `--fail-on-status` to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.
 
 - `status` and `error` are `null` when absent.
 - `response` is omitted unless the HTTP call completed.

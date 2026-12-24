@@ -168,6 +168,8 @@ pub struct RequestResult {
     pub assertions: Vec<AssertionResult>,
     pub error: Option<String>,
     pub response: Option<ResponseResult>,
+    /// A response arrived but the request has no assertions, so nothing about it was checked.
+    pub unasserted: bool,
     /// Request headers/body resolved for human dry-run output; never serialized.
     pub dry_run_request: Option<DryRunRequest>,
 }
@@ -218,6 +220,8 @@ impl From<ParseError> for RunFailure {
 pub struct RunOptions {
     pub dry_run: bool,
     pub fail_fast: bool,
+    /// Fail 4xx/5xx responses of requests that have no assertions.
+    pub fail_on_status: bool,
     /// Maximum concurrent independent requests (default 1).
     pub jobs: u64,
     pub timeout_secs: u64,
@@ -285,6 +289,7 @@ impl RunOptions {
         Self {
             dry_run: false,
             fail_fast: false,
+            fail_on_status: false,
             jobs: 1,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             root,
@@ -1116,6 +1121,20 @@ fn fixture_from_result(
     Some(fixture)
 }
 
+/// Flag a response nobody asserted on, and fail it on 4xx/5xx when the caller opted in.
+fn mark_unasserted(result: &mut RequestResult, request: &Request, fail_on_status: bool) {
+    let Some(response) = &result.response else {
+        return;
+    };
+    result.unasserted = request.directives.assertions.is_empty();
+    if fail_on_status && result.unasserted && result.error.is_none() && response.status >= 400 {
+        result.error = Some(format!(
+            "unexpected status {} (fail-on-status is set and the request has no assertions)",
+            response.status
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_request(
     ctx: &ExecutionContext<'_>,
@@ -1125,7 +1144,7 @@ fn execute_request(
 ) -> Result<ExecutedRequest, RunFailure> {
     let options = ctx.options;
     let mut recorded_auth_values: Vec<String> = Vec::new();
-    let (result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
+    let (mut result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
         let (resolved, fatal) = {
             let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
                 .with_config_vars(ctx.config_vars)
@@ -1292,6 +1311,7 @@ fn execute_request(
             Err((err, url)) => (failure_result(&file.path, request, url, err), None),
         }
     };
+    mark_unasserted(&mut result, request, options.fail_on_status);
     Ok((result, raw_body, recorded_auth_values))
 }
 
@@ -2265,6 +2285,7 @@ fn replay_response(
             download,
             stream: None,
         }),
+        unasserted: false,
         dry_run_request: None,
     }
 }
@@ -3791,6 +3812,7 @@ fn failure_result(file: &str, request: &Request, url: String, error: String) -> 
         assertions: Vec::new(),
         error: Some(error),
         response: None,
+        unasserted: false,
         dry_run_request: None,
     }
 }
@@ -3812,6 +3834,7 @@ fn run_dry(
             assertions: Vec::new(),
             error: None,
             response: None,
+            unasserted: false,
             dry_run_request: Some(DryRunRequest {
                 headers: resolved.headers,
                 body: resolved.dry_body,
@@ -4406,6 +4429,7 @@ fn run_live_resolved(
         assertions: Vec::new(),
         error: None,
         response: None,
+        unasserted: false,
         dry_run_request: None,
     };
 

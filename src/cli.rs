@@ -48,6 +48,9 @@ pub enum Command {
         /// Stop after the first failed request
         #[arg(long)]
         fail_fast: bool,
+        /// Fail requests that have no assertions when the response status is 4xx or 5xx
+        #[arg(long)]
+        fail_on_status: bool,
         /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
@@ -353,6 +356,7 @@ pub fn execute(cli: Cli) -> i32 {
             dry_run,
             json,
             fail_fast,
+            fail_on_status,
             jobs,
             verbose,
             stream,
@@ -381,6 +385,7 @@ pub fn execute(cli: Cli) -> i32 {
             dry_run,
             json,
             fail_fast,
+            fail_on_status,
             jobs,
             verbose,
             stream,
@@ -622,6 +627,7 @@ fn run_command(
     dry_run: bool,
     json: bool,
     fail_fast: bool,
+    fail_on_status: bool,
     jobs: Option<u64>,
     verbose: bool,
     stream: bool,
@@ -652,6 +658,7 @@ fn run_command(
     let mut options = RunOptions::new(root);
     options.dry_run = dry_run;
     options.fail_fast = fail_fast;
+    options.fail_on_status = fail_on_status;
     options.jobs = jobs.unwrap_or(1);
     options.stream = stream;
     if !(json && error_json) {
@@ -1257,6 +1264,7 @@ mod tests {
                 dry_run,
                 json,
                 fail_fast,
+                fail_on_status,
                 jobs,
                 verbose,
                 stream,
@@ -1285,6 +1293,7 @@ mod tests {
                 assert!(!dry_run);
                 assert!(!json);
                 assert!(!fail_fast);
+                assert!(!fail_on_status);
                 assert_eq!(jobs, None);
                 assert!(!verbose);
                 assert!(!stream);
@@ -1316,6 +1325,7 @@ mod tests {
             "--dry-run",
             "--json",
             "--fail-fast",
+            "--fail-on-status",
             "--jobs",
             "4",
             "--verbose",
@@ -1365,6 +1375,7 @@ mod tests {
                 dry_run,
                 json,
                 fail_fast,
+                fail_on_status,
                 jobs,
                 verbose,
                 stream,
@@ -1393,6 +1404,7 @@ mod tests {
                 assert!(dry_run);
                 assert!(json);
                 assert!(fail_fast);
+                assert!(fail_on_status);
                 assert_eq!(jobs, Some(4));
                 assert!(verbose);
                 assert!(stream);

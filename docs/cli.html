@@ -57,7 +57,7 @@
 <main id="main">
 <h1 id="cli">CLI</h1>
 <p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
-<pre><code class="language-text">suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
+<pre><code class="language-text">suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
          [--stream] [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
          [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
@@ -189,6 +189,10 @@ suzi run api.http --tag smoke --request get-users
 <td>Stop after the first failed request.</td>
 </tr>
 <tr>
+<td><code>--fail-on-status</code></td>
+<td>Fail a request that has no <code># @assert</code> when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and <code>--replay</code> runs.</td>
+</tr>
+<tr>
 <td><code>--verbose</code></td>
 <td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead.</td>
 </tr>
@@ -308,6 +312,7 @@ suzi run api.http --tag smoke --request get-users
   &quot;summary&quot;: { &quot;total&quot;: 1, &quot;passed&quot;: 1, &quot;failed&quot;: 0 }
 }
 </code></pre>
+<p>A request without assertions passes whatever status the server returns. Its result then has <code>&quot;unasserted&quot;: true</code>, its human output line ends with <code>(unasserted)</code>, and its JUnit testcase carries a <code>&lt;system-out&gt;</code> note. Add an <code># @assert</code>, or pass <code>--fail-on-status</code> to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.</p>
 <ul>
 <li><code>status</code> and <code>error</code> are <code>null</code> when absent.</li>
 <li><code>response</code> is omitted unless the HTTP call completed.</li>

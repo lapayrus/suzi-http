@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `suzi run --watch` re-runs when `.http` files, `suzi.toml`, or the env file change.
 - `suzi import curl <FILE|->` converts pasted curl commands, replacing credentials with `{{secret:NAME}}` placeholders. All import formats accept `-` for stdin.
 - `suzi mock <DIR>` serves recorded fixtures on `127.0.0.1`.
+- `suzi run --fail-on-status` and MCP `fail_on_status` fail 4xx/5xx responses from requests that have no assertions. Off by default.
+- Responses that nothing was asserted about are marked: `"unasserted": true` in JSON, `(unasserted)` in human output, and a `<system-out>` note in JUnit. Verdicts and exit codes are unchanged.
 - MCP: `run_requests` accepts inline `source` and `vars`, and the read-only `get_schema` tool returns the directive and config schema.
 
 ### Changed
