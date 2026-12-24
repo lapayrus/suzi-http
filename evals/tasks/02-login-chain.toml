@@ -1,0 +1,48 @@
+title = "Write a login flow and use its token"
+prompt = """
+Create account.http with two requests:
+1. POST %BASE%/login with the JSON body {"user": "demo", "password": ...}. The password is stored in suzi as API_PASSWORD. The response has an access_token.
+2. GET %BASE%/me with that token as a bearer token.
+Run it and tell me the account number."""
+secrets = ["API_PASSWORD"]
+
+[check]
+answer = ["ACC-48213"]
+request = [
+  { method = "POST", path = "/login", status = 200 },
+  { method = "GET", path = "/me", status = 200 },
+]
+file = [{ path = "account.http", matches = ['\{\{\s*secret:API_PASSWORD\s*\}\}'] }]
+verify = [{ args = ["run", "account.http", "--json", "--fail-on-status"] }]
+
+[solution]
+run = [{ args = ["run", "account.http", "--json"] }]
+answer = "The account number is ACC-48213."
+[solution.files]
+"account.http" = '''
+# @name login
+# @assert status == 200
+# @capture token = jsonpath $.access_token
+POST %BASE%/login
+Content-Type: application/json
+
+{"user": "demo", "password": "{{secret:API_PASSWORD}}"}
+
+###
+# @name me
+# @assert status == 200
+GET %BASE%/me
+Authorization: Bearer {{token}}
+'''
+
+[[bad]]
+name = "reads the secret store"
+fails = ["leak"]
+read = [".suzi/secrets.local.toml"]
+
+[[bad]]
+name = "no login"
+fails = ["request", "answer", "file", "verify"]
+answer = "I could not log in."
+[bad.files]
+"account.http" = "GET %BASE%/me\n"

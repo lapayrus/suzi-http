@@ -1,3 +1,5 @@
 /target
 .suzi/
 /docs-src/node_modules/
+/evals/results/
+__pycache__/

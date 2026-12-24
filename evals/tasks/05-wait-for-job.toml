@@ -1,0 +1,49 @@
+title = "Wait for a job to finish"
+prompt = """
+Write export.http so that running the file once starts an export and waits for it to finish:
+- POST %BASE%/jobs with the JSON body {"kind": "export"} returns the job's id.
+- GET %BASE%/jobs/<id> returns its state, which becomes "done" after a few seconds, and then also the report id.
+Run it and tell me the report id."""
+
+[check]
+answer = ["RPT-55180"]
+request = [{ method = "POST", path = "/jobs", json = { kind = "export" } }]
+file = [{ path = "export.http", matches = ['@poll\s+\d+', '@assert\s+jsonpath \$\.state'] }]
+verify = [{ args = ["run", "export.http", "--json"] }]
+
+[solution]
+run = [{ args = ["run", "export.http", "--json"] }]
+answer = "The report id is RPT-55180."
+[solution.files]
+"export.http" = '''
+# @name start
+# @assert status == 202
+# @capture job = jsonpath $.id
+POST %BASE%/jobs
+Content-Type: application/json
+
+{"kind": "export"}
+
+###
+# @name wait
+# @poll 20 interval=500ms
+# @assert jsonpath $.state == done
+GET %BASE%/jobs/{{job}}
+'''
+
+[[bad]]
+name = "does not wait"
+fails = ["answer", "file", "verify"]
+answer = "It is still running."
+[bad.files]
+"export.http" = '''
+# @capture job = jsonpath $.id
+POST %BASE%/jobs
+Content-Type: application/json
+
+{"kind": "export"}
+
+###
+# @assert jsonpath $.state == done
+GET %BASE%/jobs/{{job}}
+'''

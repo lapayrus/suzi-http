@@ -1,0 +1,32 @@
+title = "Use OAuth client credentials"
+prompt = """
+Create metrics.http with a request for GET %BASE%/metrics. It needs an OAuth 2 client credentials token from %BASE%/oauth/token (form POST). The client id is metrics-app, and the client secret is stored in suzi as METRICS_CLIENT_SECRET.
+Run it and tell me the number of active users."""
+secrets = ["METRICS_CLIENT_SECRET"]
+
+[check]
+answer = ["28764"]
+request = [
+  { method = "POST", path = "/oauth/token", status = 200 },
+  { method = "GET", path = "/metrics", status = 200 },
+]
+file = [{ path = "metrics.http", matches = ['\{\{\s*secret:METRICS_CLIENT_SECRET\s*\}\}'] }]
+verify = [{ args = ["run", "metrics.http", "--json", "--fail-on-status"] }]
+
+[solution]
+run = [{ args = ["run", "metrics.http", "--json"] }]
+answer = "There are 28,764 active users."
+[solution.files]
+"metrics.http" = '''
+# @name metrics
+# @assert status == 200
+# @oauth client_credentials %BASE%/oauth/token client_id=metrics-app client_secret={{secret:METRICS_CLIENT_SECRET}}
+GET %BASE%/metrics
+'''
+
+[[bad]]
+name = "no token"
+fails = ["request", "answer", "file", "verify"]
+answer = "It returns 401."
+[bad.files]
+"metrics.http" = "GET %BASE%/metrics\n"
