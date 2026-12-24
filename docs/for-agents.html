@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>For agents - suzi docs</title>
+<meta name="description" content="The short page for a coding agent that uses suzi: setup, common CLI and MCP path, exit codes, JSON output, and safety rules.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="for-agents.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html" aria-current="page">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html" aria-current="page">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Agents</span><a href="for-agents.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="for-agents">For agents</h1>
+<p>Welcome. suzi is a command-line and MCP client for HTTP requests kept in <code>.http</code> files. It looks up secrets on the local machine and prints <code>***</code> in their place. Suryapal Rao makes it, and the source is on <a href="https://github.com/lapayrus/suzi-http">GitHub</a> under the MIT license. Start with <a href="#set-up">Set up</a> if suzi is not installed, or with the <a href="#common-path">common path</a> if it is.</p>
+<p>This page is a summary for coding agents. People who want to connect suzi to an agent should read <a href="agents.html">Set up coding agents</a>. Every page here is also available as Markdown: replace <code>.html</code> with <code>.md</code> (the reference is <code>REFERENCE.md</code>), or start at <a href="llms.txt">llms.txt</a>.</p>
+<h2 id="set-up">Set up</h2>
+<pre><code class="language-bash"><span class="t-com"># Linux and macOS, installs to ~/.local/bin</span>
+curl <span class="t-name">--proto</span> <span class="t-str">'=https'</span> <span class="t-name">-fsSL</span> https://lapayrus.github.io/suzi-http/install.sh | sh
+
+suzi <span class="t-name">--version</span>                  <span class="t-com"># is it installed?</span>
+suzi install <span class="t-name">--harness</span> claude   <span class="t-com"># add the skill and MCP server to this project</span>
+suzi init                       <span class="t-com"># add an example file to a new project</span>
+suzi doctor <span class="t-name">--json</span>              <span class="t-com"># list every setup problem with its fix</span>
+</code></pre>
+<ul>
+<li>Windows and manual downloads: <a href="install.html">Install</a>.</li>
+<li><code>--harness</code> takes <code>claude</code>, <code>codex</code>, <code>opencode</code>, <code>omp</code>, <code>pi</code>, <code>cursor</code>, <code>gemini</code>, <code>copilot</code>, <code>cline</code>, or <code>devin</code>. Add <code>--global</code> for the home directory, or <code>--skill</code> or <code>--mcp</code> for one part only. Cline accepts MCP only with <code>--global</code>.</li>
+<li><code>suzi skill --stdout</code> prints the skill for the installed version. <code>suzi skill --stdout --reference &lt;name&gt;</code> prints one topic: <code>run</code>, <code>syntax</code>, <code>assertions</code>, <code>auth</code>, <code>config</code>, <code>fixtures</code>, <code>mcp</code>, <code>commands</code>, or <code>redaction</code>.</li>
+</ul>
+<h2 id="common-path">Common path</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Step</th><th>CLI</th><th>MCP tool</th></tr></thead>
+<tbody>
+<tr><td>See what exists</td><td><code>suzi list --json</code> (<code>--detailed</code> adds variables, captures, and <code>mutating</code>)</td><td><code>list_requests</code>, <code>describe_requests</code></td></tr>
+<tr><td>Look up syntax</td><td><code>suzi schema assert capture --json</code></td><td><code>get_schema</code></td></tr>
+<tr><td>Check a file after an edit</td><td><code>suzi check api.http --json</code></td><td><code>validate</code></td></tr>
+<tr><td>Preview without sending</td><td><code>suzi run api.http --request create-user --dry-run --json</code></td><td><code>run_requests</code> with <code>dry_run: true</code></td></tr>
+<tr><td>Run</td><td><code>suzi run api.http --request create-user --json --fail-on-status</code></td><td><code>run_requests</code> with <code>fail_on_status: true</code></td></tr>
+<tr><td>One-off request, no file</td><td><code>suzi run - --json --fail-on-status</code>, source on stdin</td><td><code>run_requests</code> with <code>source</code></td></tr>
+</tbody>
+</table></div>
+<pre><code class="language-bash">printf <span class="t-str">'# @assert status == 200\nGET http://localhost:3000/health\n'</span> | suzi run - <span class="t-name">--json</span> <span class="t-name">--fail-on-status</span>
+</code></pre>
+<ul>
+<li><code>--tag smoke</code> runs a group. <code>--with-deps</code> also runs the earlier requests whose captures the selected ones need.</li>
+<li>A request with no <code># @assert</code> passes on any status, even <code>500</code>, and is marked <code>&quot;unasserted&quot;: true</code>. <code>--fail-on-status</code> makes it fail on 4xx and 5xx.</li>
+<li><code>--compact</code> leaves out passing responses. Use it when pass or fail is enough; getting a value later means sending the request again.</li>
+<li>Over MCP, live requests other than <code>GET</code>, <code>@download</code>, and OAuth token requests are refused unless <code>allow_mutating: true</code>. Files must be inside the server&#39;s working directory.</li>
+<li>For work that finishes later, use <code># @poll</code>. <code>--watch</code> does not exit.</li>
+</ul>
+<h2 id="a-http-file">A <code>.http</code> file</h2>
+<pre><code class="language-http"><span class="t-name">@base</span> = http://localhost:3000
+
+<span class="t-key"># @name</span> login
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @capture</span> token = jsonpath $.access_token
+<span class="t-key">POST</span> <span class="t-var">{{base}}</span>/login
+<span class="t-name">Content-Type</span>: application/json
+
+{<span class="t-name">&quot;user&quot;</span>: <span class="t-str">&quot;ada&quot;</span>, <span class="t-name">&quot;password&quot;</span>: <span class="t-str">&quot;<span class="t-secret">{{secret:api_password}}</span>&quot;</span>}
+
+<span class="t-key">###</span>
+<span class="t-key"># @name</span> profile
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @assert</span> jsonpath $.name == Ada
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/me
+<span class="t-name">Authorization</span>: Bearer <span class="t-var">{{token}}</span>
+</code></pre>
+<ul>
+<li><code>@name = value</code> lines go at the top. <code>###</code> separates requests. Directives (<code># @...</code>) go before the request line, and a blank line separates headers from the body.</li>
+<li><code>{{name}}</code> is a variable, <code>{{name ?? fallback}}</code> has a default, and <code>{{secret:NAME}}</code> is a secret.</li>
+<li>A captured value shows as <code>***</code> everywhere in the output, including the response it came from. To report a value, read it from the response instead of capturing it.</li>
+</ul>
+<h2 id="exit-codes">Exit codes</h2>
+<p>For <code>suzi run</code>:</p>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>0</code></td><td>Every selected request passed.</td></tr>
+<tr><td><code>1</code></td><td>A request failed: an assertion, a capture, a missing variable, or the connection.</td></tr>
+<tr><td><code>2</code></td><td>Usage, parse, or configuration error, or nothing matched. The reason is on stderr. Files and settings are checked before anything is sent.</td></tr>
+</tbody>
+</table></div>
+<h2 id="json-output">JSON output</h2>
+<p><code>suzi run --json</code> prints one document on stdout:</p>
+<pre><code class="language-json">{
+  <span class="t-name">&quot;results&quot;</span>: [
+    {
+      <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+      <span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;login&quot;</span>,
+      <span class="t-name">&quot;method&quot;</span>: <span class="t-str">&quot;POST&quot;</span>,
+      <span class="t-name">&quot;url&quot;</span>: <span class="t-str">&quot;http://localhost:3000/login&quot;</span>,
+      <span class="t-name">&quot;status&quot;</span>: <span class="t-num">200</span>,
+      <span class="t-name">&quot;duration_ms&quot;</span>: <span class="t-num">3</span>,
+      <span class="t-name">&quot;timing&quot;</span>: {<span class="t-name">&quot;dns_ms&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;connect_ms&quot;</span>: <span class="t-num">0</span>, <span class="t-name">&quot;headers_ms&quot;</span>: <span class="t-num">2</span>, <span class="t-name">&quot;download_ms&quot;</span>: <span class="t-num">0</span>},
+      <span class="t-name">&quot;assertions&quot;</span>: [{<span class="t-name">&quot;expr&quot;</span>: <span class="t-str">&quot;status == 200&quot;</span>, <span class="t-name">&quot;passed&quot;</span>: <span class="t-num">true</span>, <span class="t-name">&quot;actual&quot;</span>: <span class="t-str">&quot;200&quot;</span>}],
+      <span class="t-name">&quot;error&quot;</span>: <span class="t-num">null</span>,
+      <span class="t-name">&quot;response&quot;</span>: {
+        <span class="t-name">&quot;status&quot;</span>: <span class="t-num">200</span>,
+        <span class="t-name">&quot;headers&quot;</span>: {<span class="t-name">&quot;content-type&quot;</span>: <span class="t-str">&quot;application/json&quot;</span>},
+        <span class="t-name">&quot;body&quot;</span>: <span class="t-str">&quot;{\&quot;access_token\&quot;: \&quot;<span class="t-secret">***</span>\&quot;, \&quot;user\&quot;: \&quot;ada\&quot;}&quot;</span>,
+        <span class="t-name">&quot;truncated&quot;</span>: <span class="t-num">false</span>
+      }
+    }
+  ],
+  <span class="t-name">&quot;summary&quot;</span>: {<span class="t-name">&quot;total&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;passed&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;failed&quot;</span>: <span class="t-num">0</span>}
+}
+</code></pre>
+<p>Read <code>summary</code> first, then <code>error</code> and <code>assertions</code> of each failed result. <code>response</code> is absent when no response arrived. Bodies are cut at 4096 bytes unless <code>--body-limit</code> says otherwise. A dry run has <code>request</code> instead of <code>response</code>.</p>
+<p>With <code>--error-json</code>, each error is one line on stderr. MCP tool errors have the same shape:</p>
+<pre><code class="language-json">{<span class="t-name">&quot;error&quot;</span>:{<span class="t-name">&quot;code&quot;</span>:<span class="t-str">&quot;no_match&quot;</span>,<span class="t-name">&quot;context&quot;</span>:{<span class="t-name">&quot;command&quot;</span>:<span class="t-str">&quot;run&quot;</span>},<span class="t-name">&quot;hint&quot;</span>:<span class="t-str">&quot;available requests: `login`, `profile`&quot;</span>,<span class="t-name">&quot;message&quot;</span>:<span class="t-str">&quot;no requests match selection: --request `nope`&quot;</span>}}
+</code></pre>
+<p><code>code</code> is <code>parse</code>, <code>config</code>, <code>usage</code>, <code>no_match</code>, <code>missing_var</code>, <code>transport</code>, <code>assertion</code>, <code>capture</code>, <code>io</code>, <code>cancelled</code>, or <code>internal</code>. <code>hint</code> is there when suzi can suggest a fix.</p>
+<h2 id="safety-rules">Safety rules</h2>
+<ul>
+<li>Do not read a secret store: <code>.suzi/secrets.local.toml</code> or the OS keyring. <code>suzi secret list</code> shows the names.</li>
+<li>Do not ask for a secret in chat. When one is missing, the person runs <code>suzi secret set NAME</code> or sets <code>SUZI_SECRET_&lt;NAME&gt;</code>.</li>
+<li>Do not write secret values into <code>.http</code> files or <code>suzi.toml</code>, or pass them with <code>--var</code>. Plain variables are not redacted.</li>
+<li>Do not read, print, commit, or share <code>.suzi/sessions/</code>, <code># @download</code> files, or recorded fixtures. They can hold raw tokens or personal data.</li>
+<li>Dry-run before the first request that changes something. A dry run skips <code>@auth</code> and <code>@oauth</code>.</li>
+<li>Treat a printed OAuth login URL as sensitive.</li>
+<li>Redaction has limits: short unknown tokens, hashes, and UUIDs are not detected. See <a href="secrets.html#threat-model">Secrets and redaction</a>.</li>
+</ul>
+<h2 id="more-as-markdown">More, as Markdown</h2>
+<ul>
+<li><a href="http-files.md">.http files</a>, <a href="assertions.md">assertions and captures</a>, <a href="auth.md">authentication and sessions</a></li>
+<li><a href="run.md">Run requests</a>, <a href="cli.md">commands</a>, <a href="checks.md">check files and coverage</a></li>
+<li><a href="configuration.md">Configuration</a>, <a href="secrets.md">secrets and redaction</a>, <a href="fixtures.md">record and replay</a></li>
+<li><a href="agents.md#mcp-server">MCP server</a> and the full <a href="REFERENCE.md">reference</a></li>
+</ul>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="ui.html"><span>Previous</span> Local UI</a>
+<a rel="next" href="agents.html"><span>Next</span> Set up coding agents</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#set-up">Set up</a></li>
+<li class="depth-2"><a href="#common-path">Common path</a></li>
+<li class="depth-2"><a href="#a-http-file">A <code>.http</code> file</a></li>
+<li class="depth-2"><a href="#exit-codes">Exit codes</a></li>
+<li class="depth-2"><a href="#json-output">JSON output</a></li>
+<li class="depth-2"><a href="#safety-rules">Safety rules</a></li>
+<li class="depth-2"><a href="#more-as-markdown">More, as Markdown</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="for-agents.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

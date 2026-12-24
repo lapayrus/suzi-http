@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Authentication and sessions - suzi docs</title>
+<meta name="description" content="Basic auth, OAuth 2 grants and browser login, cookies, and sessions that persist between runs.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="auth.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html" aria-current="page">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Guides</span><a href="auth.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="authentication-and-sessions">Authentication and sessions</h1>
+<p>Suzi can add Basic credentials, get and refresh OAuth 2 tokens, and keep login cookies. Credentials are named with <code>{{secret:NAME}}</code> and <a href="secrets.html">hidden from the output</a>.</p>
+<h2 id="basic-auth">Basic auth</h2>
+<pre><code class="language-http"><span class="t-key"># @auth</span> basic user=<span class="t-secret">{{secret:api_user}}</span> password=<span class="t-secret">{{secret:api_password}}</span>
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/profile
+</code></pre>
+<p><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code> requires both fields once; values support variables, secrets, captures, built-ins, defaults, and template transforms. On a live request, unless an explicit <code>Authorization</code> header already exists in any case spelling (which skips resolving the directive&#39;s values), suzi resolves both fields and adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> using standard padded Base64. Missing variables/secrets fail before any HTTP call, naming only the variable/secret and its environment hint, never a resolved value. Resolved user/password and the generated Basic token are known values redacted from every rendered field, including URLs, response headers/bodies, JSON, JUnit, dry-run, fixtures, and errors. <code>--dry-run</code> and <code>--replay</code> skip <code>@auth</code> resolution and automatic header injection like <code>@oauth</code>; explicit headers are kept, and missing auth secrets do not fail dry-run/replay. See <a href="fixtures.html#what-fixtures-hide">What fixtures hide</a> for recorded fixtures.</p>
+<h2 id="oauth-2">OAuth 2</h2>
+<p>Declare a grant before the request line. Options may appear in any order after the flow and token URL; values support <code>{{name}}</code> and <code>{{secret:NAME}}</code>. Unless the request already has an explicit <code>Authorization</code> header (case-insensitive), suzi adds <code>Authorization: Bearer &lt;token&gt;</code> and refreshes on expiry or a <code>401</code>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Grant</th><th>Required fields</th><th>Optional fields</th></tr></thead>
+<tbody>
+<tr><td><code>client_credentials</code></td><td><code>client_id</code>, <code>client_secret</code></td><td><code>scope</code></td></tr>
+<tr><td><code>refresh_token</code></td><td><code>client_id</code>, <code>refresh_token</code></td><td><code>client_secret</code>, <code>scope</code></td></tr>
+<tr><td><code>authorization_code</code></td><td><code>client_id</code>, <code>code</code>, <code>redirect_uri</code></td><td><code>client_secret</code>, <code>code_verifier</code>, <code>scope</code></td></tr>
+<tr><td><code>browser</code></td><td><code>authorize_url</code>, <code>client_id</code></td><td><code>client_secret</code>, <code>scope</code></td></tr>
+</tbody>
+</table></div>
+<p>Syntax examples:</p>
+<pre><code class="language-http"><span class="t-key"># @oauth</span> client_credentials <span class="t-var">{{base}}</span>/oauth/token client_id=<span class="t-var">{{oauth_client}}</span> client_secret=<span class="t-secret">{{secret:oauth_secret}}</span> scope=api.read
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/profile
+
+<span class="t-key">###</span>
+<span class="t-key"># @oauth</span> refresh_token <span class="t-var">{{base}}</span>/oauth/token client_id=<span class="t-var">{{oauth_client}}</span> refresh_token=<span class="t-secret">{{secret:oauth_refresh_token}}</span> scope=offline_access
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/protected
+
+<span class="t-key">###</span>
+<span class="t-key"># @oauth</span> authorization_code <span class="t-var">{{base}}</span>/oauth/token client_id=<span class="t-var">{{oauth_client}}</span> code=<span class="t-var">{{auth_code}}</span> redirect_uri=https://app.example/callback code_verifier=<span class="t-secret">{{secret:pkce_verifier}}</span>
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/protected
+
+<span class="t-key">###</span>
+<span class="t-key"># @oauth</span> browser <span class="t-var">{{base}}</span>/oauth/token authorize_url=<span class="t-var">{{base}}</span>/oauth/authorize client_id=<span class="t-var">{{oauth_client}}</span> scope=openid profile
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/profile
+</code></pre>
+<p>How it works:</p>
+<ul>
+<li>Token requests are <code>application/x-www-form-urlencoded</code> POSTs to <code>&lt;token-url&gt;</code> using the request&#39;s effective timeout, <code>--cacert</code>, and any configured client certificate/key identity. Token acquisition/refresh redirects always use the default limit of <code>10</code>.</li>
+<li>A non-2xx response, transport error, invalid JSON, or missing/empty <code>access_token</code> fails the request (exit <code>1</code>). Token response bodies are never printed.</li>
+<li>Tokens are cached per run by resolved <code>(token-url, form body)</code>, so repeated matching requests make one token call; differing grant inputs make separate calls. With <code>--session</code>, entries persist across live runs.</li>
+<li>A numeric <code>expires_in</code> sets an absolute expiry 30 seconds early. Expired tokens are renewed in place; a target <code>401</code> triggers one refresh/retry when a refresh path exists. A retried <code>401</code> is returned normally for assertions; the intermediate response is not evaluated, captured, downloaded, scanned, or recorded.</li>
+<li><strong>Browser login (PKCE):</strong> generates a 43-character URL-safe <code>code_verifier</code> from 32 random bytes, its S256 <code>code_challenge</code>, and a random <code>state</code>; binds a loopback listener on <code>127.0.0.1</code> at an ephemeral port; prints the authorization URL alone on stderr; opens the browser unless <code>--no-browser</code> is set. The callback listens only on <code>GET /callback</code> and validates <code>state</code>, duplicate params, and error fields. <code>--oauth-login-timeout &lt;secs&gt;</code> sets the callback wait timeout (default <code>300</code>; <code>0</code> or non-integer is exit <code>2</code>).</li>
+<li><strong>Browser URL safety:</strong> the printed authorization URL deliberately carries <code>state</code>/<code>code_challenge</code> for manual login; existing known secrets in it are redacted, and <code>client_secret</code>, callback code, verifier, and tokens never appear elsewhere. Treat stderr authorisation URLs as sensitive in shared logs.</li>
+<li><strong>Explicit <code>Authorization</code>:</strong> skips token acquisition, browser login/listener, and placeholder resolution for the <code>@oauth</code> directive.</li>
+<li><code>--dry-run</code> and <code>--replay</code> skip token acquisition and browser flow (no listener, no URL, no automatic <code>Authorization</code> header; explicit headers are kept).</li>
+<li>Generated <code>code_verifier</code>, <code>state</code>, callback code, access/refresh tokens, client secrets, and grant inputs are known values and redacted from all output, headers, response bodies, and errors. Token response bodies never appear in output or errors.</li>
+<li>Unsupported flows, unknown/duplicate keys, missing/empty values, malformed URLs, or duplicate <code>@oauth</code> directives are parse errors.</li>
+</ul>
+<p>For persisted sessions and cookie reuse across runs, see <a href="#sessions">Sessions</a>.</p>
+<h2 id="cookies-and-sessions">Cookies and sessions</h2>
+<p>When a response sends <code>Set-Cookie</code>, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit <code>Cookie</code> header is needed. Without a session, the jar is in-memory only and is not persisted across runs.</p>
+<p>With <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code>, accepted cookies and OAuth token cache entries persist under <code>.suzi/sessions/&lt;NAME&gt;/</code> and are reused by later live runs. Session directories are <code>0700</code> and files <code>0600</code> on Unix; <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code> and <code>session-locks/</code>. Concurrent live runs for the same session serialize load through save; runs on distinct sessions remain concurrent. Session files hold raw tokens and cookies — never commit, copy, or print them. See <a href="#sessions">Sessions</a> for lifecycle and commands.</p>
+<h2 id="sessions">Sessions</h2>
+<p>Live runs persist cookies and OAuth tokens only when you opt in with <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code> in <code>suzi.toml</code>. CLI <code>--session</code> overrides config. Names must match <code>[A-Za-z0-9_.-]+</code>; invalid names are config errors (exit <code>2</code>).</p>
+<ul>
+<li>State lives under <code>.suzi/sessions/&lt;NAME&gt;/</code>; directories are mode <code>0700</code> and files mode <code>0600</code> on Unix. <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code> and <code>session-locks/</code>.</li>
+<li>Concurrent live runs for the same session serialize from lock acquisition through load, run, and save using a lock file under <code>.suzi/session-locks/&lt;NAME&gt;.lock</code> (directories mode <code>0700</code>, files mode <code>0600</code> on Unix). Runs on different session names do not block each other, and lock files are never listed as sessions or read as session state.</li>
+<li>A live run loads state before any request. A missing session is empty; malformed or corrupt state is a config error (exit <code>2</code>) before any request.</li>
+<li>Runs reuse valid cached OAuth tokens and matching cookies, and can refresh expired tokens with persisted refresh tokens.</li>
+<li>Updated state is saved after the run even when requests or assertions fail or <code>--fail-fast</code> stops early. Save failures are config errors (exit <code>2</code>).</li>
+<li><code>--dry-run</code> and <code>--replay</code> do not mutate network-side state; replay skips OAuth token acquisition. With no session, cookies are in-memory only for that run.</li>
+<li>OAuth cache entries persist access token, expiry metadata, refresh token where present, token URL, and grant inputs needed to refresh, keyed opaquely by resolved token URL plus grant form (raw secrets are not used in the key).</li>
+</ul>
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--session</span> dev
+suzi session list
+suzi session rm dev
+</code></pre>
+<p><code>session list</code> prints names sorted, one per line, without reading contents. <code>session rm</code> removes the directory and prints only the name; removing a missing session is idempotent (exit <code>0</code>); invalid names exit <code>2</code>. Never print, copy, or commit session contents.</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="assertions.html"><span>Previous</span> Assertions and captures</a>
+<a rel="next" href="run.html"><span>Next</span> Run requests</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#basic-auth">Basic auth</a></li>
+<li class="depth-2"><a href="#oauth-2">OAuth 2</a></li>
+<li class="depth-2"><a href="#cookies-and-sessions">Cookies and sessions</a></li>
+<li class="depth-2"><a href="#sessions">Sessions</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="auth.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

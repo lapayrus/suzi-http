@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Record and replay - suzi docs</title>
+<meta name="description" content="Record responses as fixtures, replay them offline, serve them with suzi mock, and what fixtures hide.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="fixtures.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html" aria-current="page">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Guides</span><a href="fixtures.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="record-and-replay">Record and replay</h1>
+<p><code>--record &lt;dir&gt;</code> saves each completed HTTP response after a live run as a deterministic JSON fixture under <code>&lt;dir&gt;</code>. <code>--replay &lt;dir&gt;</code> loads those fixtures by request file display path + request name and evaluates them with no network calls.</p>
+<pre><code class="language-json">{
+  <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+  <span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;login&quot;</span>,
+  <span class="t-name">&quot;method&quot;</span>: <span class="t-str">&quot;POST&quot;</span>,
+  <span class="t-name">&quot;url&quot;</span>: <span class="t-str">&quot;http://localhost:3000/auth/login&quot;</span>,
+  <span class="t-name">&quot;status&quot;</span>: <span class="t-num">200</span>,
+  <span class="t-name">&quot;headers&quot;</span>: {<span class="t-name">&quot;content-type&quot;</span>: <span class="t-str">&quot;application/json&quot;</span>},
+  <span class="t-name">&quot;body&quot;</span>: <span class="t-str">&quot;{\&quot;token\&quot;:\&quot;REDACTED1xxxxxxxxxxxx\&quot;}&quot;</span>,
+  <span class="t-name">&quot;body_base64&quot;</span>: <span class="t-str">&quot;&lt;optional: base64 of the body when it is not plain UTF-8 text&gt;&quot;</span>,
+  <span class="t-name">&quot;redacted&quot;</span>: [<span class="t-str">&quot;REDACTED1xxxxxxxxxxxx&quot;</span>]
+}
+</code></pre>
+<ul>
+<li><strong>Key:</strong> <code>(file, name)</code>, where <code>file</code> is the request file display path passed to <code>run</code> and <code>name</code> is <code># @name</code> or the default <code>&lt;file-stem&gt;#&lt;n&gt;</code>. Duplicate keys in selected requests are a config error (exit <code>2</code>) for both record and replay before any request runs.</li>
+<li><strong>Filenames:</strong> deterministic and safe, derived from the request key with no path separators or <code>..</code>.</li>
+<li><strong>Recording:</strong> fixtures are written after the live run via a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing mode), sync, and rename. Responses over the 4 MiB in-memory cap fail that request and produce no fixture. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit <code>2</code>.</li>
+<li><strong>Download and non-UTF-8 responses:</strong> <code>@download</code> responses and any response that is not plain UTF-8 text store the bytes base64-encoded in <code>body_base64</code> with <code>body: &quot;&quot;</code> (responses over the 4 MiB in-memory cap fail that request). Text responses recorded without <code>@download</code> keep the legacy <code>body</code> string; legacy fixtures without <code>body_base64</code> remain valid. Replay decodes <code>body_base64</code> when present and reads it with the saved <code>Content-Type</code> charset, as a live run does; a <code>body</code> string is used as is.</li>
+<li><strong>Replay behavior:</strong> resolves variables/secrets, evaluates assertions, captures, cookie handling, response credential scanning, and known-value redaction against saved status/headers/body. It sends no HTTP, skips OAuth token acquisition and <code>@auth</code> resolution/injection (explicit headers are kept, and missing auth secrets do not fail replay), and never reads body or form files (saved fixtures still replay after files are deleted; resolved form field secrets remain known and redacted). For <code>@download</code>, replay reports <code>download: {path, bytes}</code> from the saved raw bytes but never writes a file.</li>
+<li><strong>Errors:</strong> missing or malformed fixtures (including invalid <code>body_base64</code>) are per-request failures naming the fixture path (exit <code>1</code>); other requests still run unless <code>--fail-fast</code>. Conflicting flags (<code>--record</code> + <code>--replay</code>, or <code>--replay</code> + <code>--dry-run</code>) are config errors (exit <code>2</code>).</li>
+</ul>
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--record</span> fixtures
+suzi run api.http <span class="t-name">--replay</span> fixtures
+suzi run api.http <span class="t-name">--tag</span> smoke <span class="t-name">--record</span> fixtures/smoke
+suzi run api.http <span class="t-name">--tag</span> smoke <span class="t-name">--replay</span> fixtures/smoke <span class="t-name">--json</span>
+</code></pre>
+<p>To serve the same fixtures to an app or another tool, use <a href="#suzi-mock"><code>suzi mock</code></a>.</p>
+<ul>
+<li><strong>Fixtures can still hold personal data and unknown credentials</strong>, so review them before you commit them. Never commit fixtures recorded with <code>--record-raw</code> or before v2.3.0. See <a href="#what-fixtures-hide">What fixtures hide</a> for the rules.</li>
+<li><strong>Replay still resolves <code>{{secret:NAME}}</code></strong> in URLs, headers, and bodies. Where the real secret is not available, such as in CI, a dummy value works: <code>SUZI_SECRET_NAME=dummy</code>.</li>
+</ul>
+<h2 id="what-fixtures-hide">What fixtures hide</h2>
+<ul>
+<li><strong>Fixtures hold placeholders instead of secrets.</strong> Before anything is written, every value that suzi hides in its output is replaced in the saved URL, headers, and body: resolved secrets, <code>@auth</code> and OAuth credentials, cookies, captured values, and credentials found by scanning. Replacement waits until the run has ended, so a value captured by the last request is also removed from the first fixture, with <code>--jobs</code> and <code>--fail-fast</code> too. It finds the same <a href="secrets.html#what-gets-redacted">encodings</a> as output redaction.</li>
+<li><strong>Placeholders</strong> look like <code>REDACTED1xxxxxxxx</code>. Within a run, the same value gets the same placeholder in every fixture, so captures and later requests still fit together. A placeholder keeps the length of longer values, and numbers, UUIDs, URLs, and JWTs keep their kind. It is numbered by first appearance and not computed from the value. The optional <code>redacted</code> field lists the placeholders of a fixture.</li>
+<li><strong>Short values:</strong> captured, cookie, and scanned values under 6 characters stay, because replacing every <code>1</code> or <code>true</code> would break the response. Secrets and <code>@auth</code> values are replaced at any length. A captured JSON object or array keeps its structure; the values in it are replaced.</li>
+<li><strong>Binary bodies are not saved.</strong> Suzi cannot see a secret inside a compressed or binary format, so the fixture gets <code>body_omitted</code> with the size instead, and the run prints a warning. Replay then sees an empty body but reports the original download size, and <code>suzi mock</code> sends an empty body. Text in any supported charset is saved, also for <code>@download</code>. The downloaded file itself is never changed.</li>
+<li><strong>Warnings:</strong> if an assertion or capture gives another result on the placeholders than on the live response, such as <code>jsonpath $.token == &lt;real value&gt;</code>, the run prints a warning that names it.</li>
+<li><strong><code>--record-raw</code></strong> (with <code>--record</code>) saves the exact response instead, as versions before 2.3 did; only <code>@auth</code> values are replaced, with <code>***</code>. Treat such fixtures, and those recorded by older versions, as secret material. They replay as before. MCP has no such option.</li>
+<li><strong>Still not covered:</strong> names, email addresses, and other personal data that suzi does not know about, unknown credentials that match no <a href="secrets.html#response-credential-scanning">scanning rule</a>, hashes, and compressed or doubly encoded values inside text. Request names, file paths, and header names are saved as they are. Review fixtures before you commit them, and record against test accounts.</li>
+</ul>
+<h2 id="suzi-mock">suzi mock</h2>
+<p><code>suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]</code> serves fixtures written by <code>suzi run --record</code> on <code>127.0.0.1</code> and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return <code>404</code>, and recorded paths with another method return <code>405</code>. Where a fixture has a <a href="#what-fixtures-hide">placeholder</a> in its path or query, any value matches, after exact matches. Fixtures load once at startup, <code>Host</code> must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits <code>2</code>.</p>
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--record</span> fixtures
+suzi mock fixtures <span class="t-name">--port</span> 4000
+suzi run api.http <span class="t-name">--var</span> base=http://127.0.0.1:4000
+</code></pre>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="configuration.html"><span>Previous</span> Configuration</a>
+<a rel="next" href="checks.html"><span>Next</span> Check files and coverage</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#what-fixtures-hide">What fixtures hide</a></li>
+<li class="depth-2"><a href="#suzi-mock">suzi mock</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="fixtures.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

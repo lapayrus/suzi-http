@@ -1,0 +1,38 @@
+{
+  "agents.html": { "coding-agents": "#set-up-coding-agents" },
+  "cli.html": {
+    "cli": "#commands",
+    "selection": "run.html#selection",
+    "flags": "run.html#flags",
+    "json-output": "run.html#json-output",
+    "data-driven-runs": "run.html#data-driven-runs",
+    "requests-from-stdin": "run.html#requests-from-stdin",
+    "common-run-examples": "run.html#common-run-examples",
+    "response-checks": "checks.html#response-checks"
+  },
+  "configuration.html": {
+    "plain-name-variables": "http-files.html#plain-variable-precedence",
+    "secrets-secretname": "http-files.html#secret-precedence",
+    "file-backend": "secrets.html#file-backend",
+    "keyring-backend": "secrets.html#keyring-backend",
+    "what-gets-redacted": "secrets.html#what-gets-redacted",
+    "response-credential-scanning": "secrets.html#response-credential-scanning",
+    "limits-and-raw-artifacts": "secrets.html#limits-and-raw-artifacts",
+    "threat-model": "secrets.html#threat-model",
+    "how-other-tools-document-this": "secrets.html#how-other-tools-document-this",
+    "what-fixtures-hide": "fixtures.html#what-fixtures-hide"
+  },
+  "http-files.html": {
+    "variables-in-assertions": "assertions.html#variables-in-assertions",
+    "json-schema-assertions": "assertions.html#json-schema-assertions",
+    "snapshots": "assertions.html#snapshots"
+  },
+  "index.html": {
+    "why-suzi": "overview.html#why-suzi",
+    "how-suzi-compares": "overview.html#how-suzi-compares",
+    "start-in-a-minute": "quickstart.html#start-in-a-minute",
+    "what-you-can-do": "overview.html#what-you-can-do",
+    "how-it-works": "overview.html#how-it-works",
+    "secrets-and-safety": "overview.html#secrets-and-safety"
+  }
+}

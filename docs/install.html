@@ -4,139 +4,123 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Install — suzi docs</title>
+<title>Install - suzi docs</title>
 <meta name="description" content="Install prebuilt suzi binaries for Linux, macOS, or Windows, verify checksums, build from source, and set up shell completions.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="alternate" type="text/markdown" href="install.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
 <link rel="stylesheet" href="assets/docs.css">
 <script src="assets/docs.js" defer></script>
 </head>
-<body data-page="install">
+<body class="doc">
 <a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
 <header class="site-header">
 <div class="header-inner">
-<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
-<div class="header-actions">
-<a class="version-pill" href="versions.html">v2.3.0</a>
-<a class="header-link docs-link" href="reference.html">Reference</a>
-<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
-<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
-</div>
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar">
-<nav aria-label="Documentation">
-<div class="nav-group">
-<p class="nav-label">Guide</p>
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
 <ul>
-<li><a class="nav-link" href="index.html">Overview</a></li>
-<li><a class="nav-link" href="install.html" aria-current="page">Install</a></li>
-<li><a class="nav-link" href="http-files.html">.http files</a></li>
-<li><a class="nav-link" href="cli.html">CLI</a></li>
-<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html" aria-current="page">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
 </ul>
-</div>
-<div class="nav-group">
-<p class="nav-label">Agents &amp; UI</p>
+<p class="nav-label">Guides</p>
 <ul>
-<li><a class="nav-link" href="agents.html">Coding agents</a></li>
-<li><a class="nav-link" href="ui.html">Local UI</a></li>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
 </ul>
-</div>
-<div class="nav-group">
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
 <p class="nav-label">Project</p>
 <ul>
-<li><a class="nav-link" href="versions.html">Versions</a></li>
-<li><a class="nav-link" href="contributing.html">Contributing</a></li>
-<li><a class="nav-link" href="reference.html">Reference</a></li>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
 </ul>
-</div>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
 </nav>
-</aside>
-<main id="main">
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Start</span><a href="install.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
 <h1 id="install-suzi">Install suzi</h1>
 <p><code>suzi</code> ships as a single self-contained binary for Linux, macOS, and Windows. Prebuilt archives are attached to every <a href="https://github.com/lapayrus/suzi-http/releases/latest">GitHub Release</a> together with a <code>SHA256SUMS</code> file. The binary uses <code>rustls</code>, so OpenSSL is not required.</p>
 <h2 id="install-script">Install script</h2>
 <p>Linux and macOS (needs <code>curl</code>):</p>
-<pre><code class="language-bash">curl --proto &#39;=https&#39; -fsSL https://lapayrus.github.io/suzi-http/install.sh | sh
+<pre><code class="language-bash">curl <span class="t-name">--proto</span> <span class="t-str">'=https'</span> <span class="t-name">-fsSL</span> https://lapayrus.github.io/suzi-http/install.sh | sh
 </code></pre>
 <p>Windows 10 1803 or later (PowerShell):</p>
 <pre><code class="language-powershell">irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
 </code></pre>
 <p>The script picks the archive for your system, downloads it from the GitHub Release over HTTPS, and installs nothing unless it matches the release&#39;s <code>SHA256SUMS</code>. It needs no <code>sudo</code> or administrator rights. If the install directory is not on your <code>PATH</code>, it tells you what to add; it never edits your shell profile. To read it first, open <a href="https://lapayrus.github.io/suzi-http/install.sh">install.sh</a> or <a href="https://lapayrus.github.io/suzi-http/install.ps1">install.ps1</a>.</p>
-<table>
-<thead>
-<tr>
-<th>Variable</th>
-<th>Meaning</th>
-<th>Default</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>SUZI_VERSION</code></td>
-<td>Version to install, for example <code>2.3.0</code></td>
-<td>The latest release</td>
-</tr>
-<tr>
-<td><code>SUZI_INSTALL_DIR</code></td>
-<td>Directory for the binary</td>
-<td><code>~/.local/bin</code>, or <code>%LOCALAPPDATA%\Programs\suzi</code> on Windows</td>
-</tr>
-</tbody></table>
-<pre><code class="language-bash">curl --proto &#39;=https&#39; -fsSL https://lapayrus.github.io/suzi-http/install.sh | SUZI_VERSION=2.3.0 SUZI_INSTALL_DIR=&quot;$HOME/bin&quot; sh
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Meaning</th><th>Default</th></tr></thead>
+<tbody>
+<tr><td><code>SUZI_VERSION</code></td><td>Version to install, for example <code>2.3.0</code></td><td>The latest release</td></tr>
+<tr><td><code>SUZI_INSTALL_DIR</code></td><td>Directory for the binary</td><td><code>~/.local/bin</code>, or <code>%LOCALAPPDATA%\Programs\suzi</code> on Windows</td></tr>
+</tbody>
+</table></div>
+<pre><code class="language-bash">curl <span class="t-name">--proto</span> <span class="t-str">'=https'</span> <span class="t-name">-fsSL</span> https://lapayrus.github.io/suzi-http/install.sh | SUZI_VERSION=2.3.0 SUZI_INSTALL_DIR=<span class="t-str">&quot;$HOME/bin&quot;</span> sh
 </code></pre>
 <p>On Linux the script uses the static <code>-musl</code> build when glibc is older than 2.39 or absent. Linux ARM64 and static builds start with v2.3.0; for earlier releases the script stops and says that the archive does not exist.</p>
 <p>The checksum catches a damaged or incomplete download. It comes from the same release as the archive, so it does not prove who built it; for that, download the archive yourself and <a href="#verify-who-built-it">verify its attestation</a>.</p>
 <h2 id="prebuilt-binaries">Prebuilt binaries</h2>
-<table>
-<thead>
-<tr>
-<th>Platform</th>
-<th>Rust target</th>
-<th>Archive (v2.3.0)</th>
-</tr>
-</thead>
-<tbody><tr>
-<td>Linux x86_64</td>
-<td><code>x86_64-unknown-linux-gnu</code></td>
-<td><code>suzi-2.3.0-x86_64-unknown-linux-gnu.tar.gz</code></td>
-</tr>
-<tr>
-<td>Linux ARM64</td>
-<td><code>aarch64-unknown-linux-gnu</code></td>
-<td><code>suzi-2.3.0-aarch64-unknown-linux-gnu.tar.gz</code></td>
-</tr>
-<tr>
-<td>Linux x86_64, static (Alpine)</td>
-<td><code>x86_64-unknown-linux-musl</code></td>
-<td><code>suzi-2.3.0-x86_64-unknown-linux-musl.tar.gz</code></td>
-</tr>
-<tr>
-<td>Linux ARM64, static (Alpine)</td>
-<td><code>aarch64-unknown-linux-musl</code></td>
-<td><code>suzi-2.3.0-aarch64-unknown-linux-musl.tar.gz</code></td>
-</tr>
-<tr>
-<td>macOS Intel</td>
-<td><code>x86_64-apple-darwin</code></td>
-<td><code>suzi-2.3.0-x86_64-apple-darwin.tar.gz</code></td>
-</tr>
-<tr>
-<td>macOS Apple Silicon</td>
-<td><code>aarch64-apple-darwin</code></td>
-<td><code>suzi-2.3.0-aarch64-apple-darwin.tar.gz</code></td>
-</tr>
-<tr>
-<td>Windows x86_64</td>
-<td><code>x86_64-pc-windows-msvc</code></td>
-<td><code>suzi-2.3.0-x86_64-pc-windows-msvc.zip</code></td>
-</tr>
-</tbody></table>
+<div class="table-wrap"><table>
+<thead><tr><th>Platform</th><th>Rust target</th><th>Archive (v2.3.0)</th></tr></thead>
+<tbody>
+<tr><td>Linux x86_64</td><td><code>x86_64-unknown-linux-gnu</code></td><td><code>suzi-2.3.0-x86_64-unknown-linux-gnu.tar.gz</code></td></tr>
+<tr><td>Linux ARM64</td><td><code>aarch64-unknown-linux-gnu</code></td><td><code>suzi-2.3.0-aarch64-unknown-linux-gnu.tar.gz</code></td></tr>
+<tr><td>Linux x86_64, static (Alpine)</td><td><code>x86_64-unknown-linux-musl</code></td><td><code>suzi-2.3.0-x86_64-unknown-linux-musl.tar.gz</code></td></tr>
+<tr><td>Linux ARM64, static (Alpine)</td><td><code>aarch64-unknown-linux-musl</code></td><td><code>suzi-2.3.0-aarch64-unknown-linux-musl.tar.gz</code></td></tr>
+<tr><td>macOS Intel</td><td><code>x86_64-apple-darwin</code></td><td><code>suzi-2.3.0-x86_64-apple-darwin.tar.gz</code></td></tr>
+<tr><td>macOS Apple Silicon</td><td><code>aarch64-apple-darwin</code></td><td><code>suzi-2.3.0-aarch64-apple-darwin.tar.gz</code></td></tr>
+<tr><td>Windows x86_64</td><td><code>x86_64-pc-windows-msvc</code></td><td><code>suzi-2.3.0-x86_64-pc-windows-msvc.zip</code></td></tr>
+</tbody>
+</table></div>
 <p>Every archive contains the <code>suzi</code> binary (or <code>suzi.exe</code>), <code>README.md</code>, and <code>LICENSE</code>. Download the archive and <code>SHA256SUMS</code> from the same release, verify the checksum, then put the binary on your <code>PATH</code>.</p>
 <h3 id="verify-who-built-it">Verify who built it</h3>
 <p><code>SHA256SUMS</code> shows that a download matches the release, not who built it. From v2.3.0, every archive and <code>SHA256SUMS</code> also has a <a href="https://docs.github.com/en/actions/concepts/security/artifact-attestations">GitHub build attestation</a>. With the <a href="https://cli.github.com/">GitHub CLI</a> signed in (<code>gh auth login</code>), check any downloaded file:</p>
-<pre><code class="language-bash">gh attestation verify &lt;file&gt; --repo lapayrus/suzi-http
+<pre><code class="language-bash">gh attestation verify &lt;file&gt; <span class="t-name">--repo</span> lapayrus/suzi-http
 </code></pre>
 <p>A non-zero exit means the file could not be verified; do not install it. To also require that the release workflow built it, add <code>--signer-workflow lapayrus/suzi-http/.github/workflows/release.yml</code>. Releases before v2.3.0 have no attestations.</p>
 <h3 id="no-apple-or-windows-code-signing">No Apple or Windows code signing</h3>
@@ -148,64 +132,64 @@
 <h3 id="linux">Linux</h3>
 <p>The <code>-gnu</code> builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The <code>-musl</code> builds are static and run on any distribution, including Alpine and older glibc systems. ARM64 and static archives start with v2.3.0.</p>
 <pre><code class="language-bash">version=2.3.0
-# v2.3.0 and later also have aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl.
+<span class="t-com"># v2.3.0 and later also have aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl.</span>
 target=x86_64-unknown-linux-gnu
-curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
-curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf &quot;suzi-${version}-${target}.tar.gz&quot;
-install -m 755 &quot;suzi-${version}-${target}/suzi&quot; ~/.local/bin/suzi
-suzi --version
+curl <span class="t-name">-fLO</span> <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;</span>
+curl <span class="t-name">-fLO</span> <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;</span>
+sha256sum <span class="t-name">-c</span> SHA256SUMS <span class="t-name">--ignore-missing</span>
+tar <span class="t-name">-xzf</span> <span class="t-str">&quot;suzi-${version}-${target}.tar.gz&quot;</span>
+install <span class="t-name">-m</span> 755 <span class="t-str">&quot;suzi-${version}-${target}/suzi&quot;</span> ~/.local/bin/suzi
+suzi <span class="t-name">--version</span>
 </code></pre>
 <p><code>sha256sum -c --ignore-missing</code> reports <code>OK</code> for the archive you downloaded and ignores the other platform entries in <code>SHA256SUMS</code>. Make sure <code>~/.local/bin</code> is on your <code>PATH</code>.</p>
 <h3 id="macos">macOS</h3>
 <pre><code class="language-bash">version=2.3.0
-# Use x86_64-apple-darwin on Intel Macs.
+<span class="t-com"># Use x86_64-apple-darwin on Intel Macs.</span>
 target=aarch64-apple-darwin
-curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
-curl -fLO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
-grep &quot;suzi-${version}-${target}.tar.gz&quot; SHA256SUMS | shasum -a 256 -c -
-tar -xzf &quot;suzi-${version}-${target}.tar.gz&quot;
-install -m 755 &quot;suzi-${version}-${target}/suzi&quot; ~/.local/bin/suzi
-suzi --version
+curl <span class="t-name">-fLO</span> <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;</span>
+curl <span class="t-name">-fLO</span> <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;</span>
+grep <span class="t-str">&quot;suzi-${version}-${target}.tar.gz&quot;</span> SHA256SUMS | shasum <span class="t-name">-a</span> 256 <span class="t-name">-c</span> -
+tar <span class="t-name">-xzf</span> <span class="t-str">&quot;suzi-${version}-${target}.tar.gz&quot;</span>
+install <span class="t-name">-m</span> 755 <span class="t-str">&quot;suzi-${version}-${target}/suzi&quot;</span> ~/.local/bin/suzi
+suzi <span class="t-name">--version</span>
 </code></pre>
 <p>On macOS, verify with <code>shasum -a 256</code> against the matching line in <code>SHA256SUMS</code> rather than <code>sha256sum</code>.</p>
 <h3 id="windows-powershell">Windows (PowerShell)</h3>
-<pre><code class="language-powershell">$version = &quot;2.3.0&quot;
-$target = &quot;x86_64-pc-windows-msvc&quot;
-$zip = &quot;suzi-$version-$target.zip&quot;
-Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot; -OutFile $zip
-Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS&quot; -OutFile SHA256SUMS
-$expected = ((Get-Content SHA256SUMS | Where-Object { $_ -like &quot;*$zip&quot; }) -split &#39;\s+&#39;)[0]
-$actual = (Get-FileHash $zip -Algorithm SHA256).Hash
-if ($actual -ne $expected) { throw &quot;SHA-256 mismatch&quot; }
-Expand-Archive $zip -DestinationPath .
-# Move suzi-$version-$target\suzi.exe into a directory on PATH.
-suzi --version
+<pre><code class="language-powershell"><span class="t-var">$version</span> = <span class="t-str">&quot;2.3.0&quot;</span>
+<span class="t-var">$target</span> = <span class="t-str">&quot;x86_64-pc-windows-msvc&quot;</span>
+<span class="t-var">$zip</span> = <span class="t-str">&quot;suzi-$version-$target.zip&quot;</span>
+Invoke-WebRequest <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot;</span> -OutFile <span class="t-var">$zip</span>
+Invoke-WebRequest <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS&quot;</span> -OutFile SHA256SUMS
+<span class="t-var">$expected</span> = ((Get-Content SHA256SUMS | Where-Object { <span class="t-var">$_</span> <span class="t-name">-like</span> <span class="t-str">&quot;*$zip&quot;</span> }) <span class="t-name">-split</span> <span class="t-str">'\s+'</span>)[0]
+<span class="t-var">$actual</span> = (Get-FileHash <span class="t-var">$zip</span> -Algorithm SHA256).Hash
+if (<span class="t-var">$actual</span> <span class="t-name">-ne</span> <span class="t-var">$expected</span>) { throw <span class="t-str">&quot;SHA-256 mismatch&quot;</span> }
+Expand-Archive <span class="t-var">$zip</span> -DestinationPath .
+<span class="t-com"># Move suzi-$version-$target\suzi.exe into a directory on PATH.</span>
+suzi <span class="t-name">--version</span>
 </code></pre>
 <h2 id="build-from-source">Build from source</h2>
 <p>You need a stable Rust toolchain with edition 2024 support and <code>git</code>:</p>
 <pre><code class="language-bash">git clone https://github.com/lapayrus/suzi-http.git
 cd suzi-http
-cargo build --release --locked
-# binary: target/release/suzi (target\release\suzi.exe on Windows)
+cargo build <span class="t-name">--release</span> <span class="t-name">--locked</span>
+<span class="t-com"># binary: target/release/suzi (target\release\suzi.exe on Windows)</span>
 </code></pre>
 <p>Copy <code>target/release/suzi</code> to a directory on your <code>PATH</code>, or run it directly with <code>cargo run -- --help</code>. The test suite and release build work offline against loopback servers; see <a href="contributing.html">Contributing</a> for the full check list.</p>
 <p>suzi is not on Homebrew, the AUR, or crates.io yet.</p>
 <h2 id="shell-completions">Shell completions</h2>
 <p><code>suzi completions &lt;SHELL&gt;</code> prints a completion script to stdout and exits. Supported shells are <code>bash</code>, <code>zsh</code>, <code>fish</code>, <code>powershell</code>, and <code>elvish</code> (exact lowercase):</p>
-<pre><code class="language-bash"># bash: install for future shells
-mkdir -p ~/.local/share/bash-completion/completions
+<pre><code class="language-bash"><span class="t-com"># bash: install for future shells</span>
+mkdir <span class="t-name">-p</span> ~/.local/share/bash-completion/completions
 suzi completions bash &gt; ~/.local/share/bash-completion/completions/suzi
-# or enable in the current shell only
+<span class="t-com"># or enable in the current shell only</span>
 source &lt;(suzi completions bash)
 
-# zsh (ensure ~/.zfunc is in your fpath)
-mkdir -p ~/.zfunc
+<span class="t-com"># zsh (ensure ~/.zfunc is in your fpath)</span>
+mkdir <span class="t-name">-p</span> ~/.zfunc
 suzi completions zsh &gt; ~/.zfunc/_suzi
 
-# fish
-mkdir -p ~/.config/fish/completions
+<span class="t-com"># fish</span>
+mkdir <span class="t-name">-p</span> ~/.config/fish/completions
 suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 </code></pre>
 <p>PowerShell and Elvish users can write the output of <code>suzi completions powershell</code> or <code>suzi completions elvish</code> to their shell&#39;s completion location.</p>
@@ -221,12 +205,39 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 <li><a href="cli.html">CLI</a>: run, select, list, record, and report results.</li>
 <li><a href="reference.html">Reference</a>: the complete command, format, and redaction contract.</li>
 </ul>
-
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="index.html"><span>Previous</span> Home</a>
+<a rel="next" href="quickstart.html"><span>Next</span> Quickstart</a>
+</nav>
 </main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#install-script">Install script</a></li>
+<li class="depth-2"><a href="#prebuilt-binaries">Prebuilt binaries</a></li>
+<li class="depth-3"><a href="#verify-who-built-it">Verify who built it</a></li>
+<li class="depth-3"><a href="#no-apple-or-windows-code-signing">No Apple or Windows code signing</a></li>
+<li class="depth-3"><a href="#linux">Linux</a></li>
+<li class="depth-3"><a href="#macos">macOS</a></li>
+<li class="depth-3"><a href="#windows-powershell">Windows (PowerShell)</a></li>
+<li class="depth-2"><a href="#build-from-source">Build from source</a></li>
+<li class="depth-2"><a href="#shell-completions">Shell completions</a></li>
+<li class="depth-2"><a href="#update-or-remove">Update or remove</a></li>
+<li class="depth-2"><a href="#next-steps">Next steps</a></li>
+</ul>
+</nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
-<p>HTTP requests as code. Secrets stay secrets.</p>
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="install.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
 </body>
 </html>

@@ -123,7 +123,7 @@ cargo build --release --locked
 # binary: target/release/suzi (target\release\suzi.exe on Windows)
 ```
 
-Copy `target/release/suzi` to a directory on your `PATH`, or run it directly with `cargo run -- --help`. The test suite and release build work offline against loopback servers; see [Contributing](contributing.html) for the full check list.
+Copy `target/release/suzi` to a directory on your `PATH`, or run it directly with `cargo run -- --help`. The test suite and release build work offline against loopback servers; see [Contributing](contributing.md) for the full check list.
 
 suzi is not on Homebrew, the AUR, or crates.io yet.
 
@@ -151,12 +151,12 @@ PowerShell and Elvish users can write the output of `suzi completions powershell
 
 ## Update or remove
 
-- **Update:** run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.html) and `CHANGELOG.md` for user-visible changes.
+- **Update:** run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.md) and `CHANGELOG.md` for user-visible changes.
 - **Uninstall:** remove the `suzi` binary and any completion script you installed. Remove `.suzi/` directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.
 
 ## Next steps
 
-- [Coding agents](agents.html): run `suzi install` to add the skill and MCP server to your harness.
-- [.http files](http-files.html): write requests, assertions, captures, and auth flows.
-- [CLI](cli.html): run, select, list, record, and report results.
-- [Reference](reference.html): the complete command, format, and redaction contract.
+- [Coding agents](agents.md): run `suzi install` to add the skill and MCP server to your harness.
+- [.http files](http-files.md): write requests, assertions, captures, and auth flows.
+- [CLI](cli.md): run, select, list, record, and report results.
+- [Reference](REFERENCE.md): the complete command, format, and redaction contract.

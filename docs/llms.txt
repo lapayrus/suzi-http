@@ -1,22 +1,40 @@
 # suzi
 
-> suzi is a single-binary HTTP client for .http files committed to your repository. Secrets stay named and redacted; run locally, in CI, or from coding agents.
+> suzi is a command-line and MCP client for HTTP requests kept in .http files. It looks up secrets on the local machine and prints *** in their place.
 
-## Guide
+Welcome. Suryapal Rao makes suzi, and the source is at https://github.com/lapayrus/suzi-http under the MIT license. Start with [For agents](https://lapayrus.github.io/suzi-http/for-agents.md): setup, the common path, exit codes, JSON output, and safety rules. These pages describe v2.3.0; `suzi skill --stdout` prints the skill for the installed version.
 
-- [Overview](https://lapayrus.github.io/suzi-http/index.md): suzi is a single-binary HTTP client for .http files committed to your repository. Secrets stay named and redacted; run locally, in CI, or from coding agents.
+## Agents
+
+- [For agents](https://lapayrus.github.io/suzi-http/for-agents.md): The short page for a coding agent that uses suzi: setup, common CLI and MCP path, exit codes, JSON output, and safety rules.
+- [Set up coding agents](https://lapayrus.github.io/suzi-http/agents.md): For people: install the suzi skill and MCP server into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, Copilot, Cline, and Devin.
+
+## Start
+
+- [Home](https://lapayrus.github.io/suzi-http/index.md): suzi is a single-binary HTTP client for .http files committed to your repository. Secrets stay named and redacted; run locally, in CI, or from coding agents.
 - [Install](https://lapayrus.github.io/suzi-http/install.md): Install prebuilt suzi binaries for Linux, macOS, or Windows, verify checksums, build from source, and set up shell completions.
-- [.http files](https://lapayrus.github.io/suzi-http/http-files.md): Write .http request files with variables, assertions, captures, OAuth, GraphQL, multipart uploads, downloads, retries, and cookies.
-- [CLI](https://lapayrus.github.io/suzi-http/cli.md): suzi command-line reference: run, list, check, init, doctor, coverage, import, export, mock, secret, session, skill, install, mcp, ui, output formats, and exit codes.
-- [Configuration](https://lapayrus.github.io/suzi-http/configuration.md): Configure suzi.toml, environments, env files, secret backends, sessions, redaction, transport, TLS, and fixtures.
+- [Quickstart](https://lapayrus.github.io/suzi-http/quickstart.md): Write a .http request, store a secret, run it, and connect a coding agent.
+- [How suzi works](https://lapayrus.github.io/suzi-http/overview.md): Why suzi exists, how a run works, what it can do, and how it compares with Postman and Bruno.
 
-## Agents & UI
+## Guides
 
-- [Coding agents](https://lapayrus.github.io/suzi-http/agents.md): Install the suzi skill and MCP server into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, Copilot, Cline, and Devin.
+- [.http files](https://lapayrus.github.io/suzi-http/http-files.md): Write .http request files with variables, directives, retries, polling, GraphQL, file and multipart bodies, streaming, and downloads.
+- [Assertions and captures](https://lapayrus.github.io/suzi-http/assertions.md): Check status, JSON, headers, body, duration, schemas, and snapshots, and capture values for later requests.
+- [Authentication and sessions](https://lapayrus.github.io/suzi-http/auth.md): Basic auth, OAuth 2 grants and browser login, cookies, and sessions that persist between runs.
+- [Run requests](https://lapayrus.github.io/suzi-http/run.md): suzi run: selection, every flag, JSON output, data-driven runs, and requests from stdin.
+- [Secrets and redaction](https://lapayrus.github.io/suzi-http/secrets.md): Where secrets are stored, what suzi redacts, how responses are scanned, and the threat model with its limits.
+- [Configuration](https://lapayrus.github.io/suzi-http/configuration.md): Configure suzi.toml, environments, env files, transport, custom CA bundles, and mutual TLS.
+- [Record and replay](https://lapayrus.github.io/suzi-http/fixtures.md): Record responses as fixtures, replay them offline, serve them with suzi mock, and what fixtures hide.
+- [Check files and coverage](https://lapayrus.github.io/suzi-http/checks.md): suzi check, suzi coverage, OpenAPI response checks, and suzi schema.
+- [Import and export](https://lapayrus.github.io/suzi-http/import-export.md): Import OpenAPI, Postman, HAR, and curl into .http files, and export a request as curl.
 - [Local UI](https://lapayrus.github.io/suzi-http/ui.md): Run the loopback-only suzi browser UI and use its local JSON API with redacted results and environment selection.
+
+## Look up
+
+- [Commands](https://lapayrus.github.io/suzi-http/cli.md): Every suzi command, exit codes, and structured errors.
+- [Reference](https://lapayrus.github.io/suzi-http/REFERENCE.md): Full suzi reference for CLI, config, .http file format, transport, OAuth, fixtures, secrets and redaction, MCP server, and UI API.
 
 ## Project
 
 - [Versions](https://lapayrus.github.io/suzi-http/versions.md): suzi release history, versioning policy, supported platforms, release assets, and upgrade notes.
 - [Contributing](https://lapayrus.github.io/suzi-http/contributing.md): Develop suzi locally, run format/clippy/tests, understand the project layout, and update the docs or reference.
-- [Reference](https://lapayrus.github.io/suzi-http/REFERENCE.md): Full suzi reference for CLI, config, .http file format, transport, OAuth, fixtures, secrets and redaction, MCP server, and UI API.

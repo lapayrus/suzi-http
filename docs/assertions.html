@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Assertions and captures - suzi docs</title>
+<meta name="description" content="Check status, JSON, headers, body, duration, schemas, and snapshots, and capture values for later requests.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="assertions.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html" aria-current="page">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Guides</span><a href="assertions.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="assertions-and-captures">Assertions and captures</h1>
+<p>An assertion says what a response must look like. A capture keeps part of a response for a later request. Both are comment lines above the request in the <a href="http-files.html"><code>.http</code> file</a>.</p>
+<h2 id="assertions">Assertions</h2>
+<p>Assertions run in order against each response. A failed assertion marks the request failed (exit <code>1</code>) and appears in human, JSON, and JUnit output. Literals are the trimmed rest of the line, with one surrounding pair of double quotes stripped if present.</p>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Form</th><th>Behavior</th></tr></thead>
+<tbody>
+<tr><td><code># @assert status &lt;op&gt; &lt;int&gt;</code></td><td>Compares the HTTP status. <code>&lt;op&gt;</code> is <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Works on non-JSON responses.</td></tr>
+<tr><td><code># @assert status == 2xx</code> / <code>!=</code></td><td>Checks the status class, <code>1xx</code> to <code>5xx</code>. Actual is the status.</td></tr>
+<tr><td><code># @assert jsonpath &lt;expr&gt; == &lt;literal&gt;</code> / <code>!=</code> / <code>contains</code></td><td>Compares the first JSONPath match. Strings are compared raw; numbers/booleans use JSON text; arrays/objects compact JSON. Missing path fails with actual <code>&quot;&lt;missing&gt;&quot;</code>; non-JSON fails with <code>&quot;not JSON&quot;</code>.</td></tr>
+<tr><td><code># @assert jsonpath &lt;expr&gt; &lt;op&gt; &lt;number&gt;</code></td><td>With <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>, compares the first match numerically. Any other JSON type, including a numeric string, fails with <code>not a number (&lt;type&gt;)</code>. Integers up to 64 bits compare exactly, other numbers as doubles.</td></tr>
+<tr><td><code># @assert jsonpath &lt;expr&gt; length &lt;op&gt; &lt;int&gt;</code></td><td>Compares the number of array items, string characters, or object keys. <code>&lt;op&gt;</code> is <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Actual is the length, or <code>no length (&lt;type&gt;)</code> for other types.</td></tr>
+<tr><td><code># @assert jsonpath &lt;expr&gt; matches &lt;regex&gt;</code></td><td>Regex match against the same scalar rendering. Actual is <code>&quot;match&quot;</code> or <code>&quot;no match&quot;</code>; regex compiles at parse time.</td></tr>
+<tr><td><code># @assert jsonpath &lt;expr&gt; exists</code></td><td>Passes when the JSONPath matches a value (including <code>null</code>). Actual is <code>&quot;present&quot;</code>, <code>&quot;&lt;missing&gt;&quot;</code>, or <code>&quot;not JSON&quot;</code>.</td></tr>
+<tr><td><code># @assert jsonpath &lt;expr&gt; type &lt;type&gt;</code></td><td>Checks the matched JSON value&#39;s type: <code>string</code>, <code>number</code>, <code>boolean</code>, <code>array</code>, <code>object</code>, or <code>null</code>. Actual is the matched type name, <code>&quot;&lt;missing&gt;&quot;</code>, or <code>&quot;not JSON&quot;</code>.</td></tr>
+<tr><td><code># @assert schema &lt;file-or-inline-json&gt;</code></td><td>Validates the JSON response against a JSON Schema. Actual is <code>&quot;valid&quot;</code> or up to eight <code>; </code>-joined path errors (never instance values); non-JSON actual is <code>&quot;not JSON&quot;</code>.</td></tr>
+<tr><td><code># @assert header &lt;name&gt; == &lt;literal&gt;</code> / <code>!=</code> / <code>contains</code></td><td>Case-insensitive header lookup; duplicates joined with <code>, </code>. Missing header fails with <code>&quot;&lt;missing&gt;&quot;</code>. Does not require JSON.</td></tr>
+<tr><td><code># @assert header &lt;name&gt; matches &lt;regex&gt;</code></td><td>Matches the full header value case-insensitively. Actual is <code>&quot;match&quot;</code>/<code>&quot;no match&quot;</code>, never the header value.</td></tr>
+<tr><td><code># @assert body contains &lt;literal&gt;</code></td><td>Substring match against the body. Actual is <code>&quot;match&quot;</code>/<code>&quot;no match&quot;</code>, never echoes the body.</td></tr>
+<tr><td><code># @assert body matches &lt;regex&gt;</code></td><td>Regex match against the body. Actual is <code>&quot;match&quot;</code>/<code>&quot;no match&quot;</code>, never echoes the body.</td></tr>
+<tr><td><code># @assert duration &lt;op&gt; &lt;ms&gt;</code></td><td>Compares reported <code>duration_ms</code> with a non-negative integer threshold. <code>&lt;op&gt;</code> is <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Actual is <code>&lt;N&gt;ms</code>.</td></tr>
+</tbody>
+</table></div>
+<p>A JSONPath may contain spaces and operators inside <code>[...]</code>, such as <code># @assert jsonpath $.items[?(@.price &gt; 10)].qty &gt;= 1</code>.</p>
+<p>An invalid regex in <code>body</code>, <code>jsonpath</code>, or <code>header</code> <code>matches</code> is a parse error (<code>file:line</code>, exit <code>2</code>).</p>
+<h3 id="variables-in-assertions">Variables in assertions</h3>
+<p>The value on the right of an <code>@assert</code> can use <code>{{...}}</code> templates, with the same <a href="http-files.html#plain-variable-precedence">precedence</a>, defaults, and built-ins as the request:</p>
+<pre><code class="language-http"><span class="t-key"># @assert</span> status == <span class="t-var">{{expected}}</span>
+<span class="t-key"># @assert</span> jsonpath $.id == <span class="t-var">{{user_id}}</span>
+<span class="t-key"># @assert</span> jsonpath $.items length &gt;= <span class="t-var">{{min ?? 1}}</span>
+</code></pre>
+<ul>
+<li>This works for <code>status</code>, <code>duration</code>, <code>body contains</code>, <code>header</code> and <code>jsonpath</code> with <code>==</code>, <code>!=</code>, or <code>contains</code>, and <code>jsonpath</code> with <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, or <code>length</code>. JSONPaths, header names, <code>matches</code>, <code>type</code>, <code>schema</code>, and <code>@snapshot</code> stay literal.</li>
+<li>Values are resolved once, before the request is sent, so they cannot use what the same request captures. An undefined variable fails the request without sending it. So does a value that is not a number, status, or class (such as <code>2xx</code>) where one is needed; the error does not show the value.</li>
+<li>Results show the expression as written. A failure also shows the resolved value: <code>(actual: Bob, expected: Alice)</code>, and <code>expected</code> in JSON. Secrets and captures used in it are redacted everywhere. <code>expected</code> is left out when the value looks like a credential by the response scanning rules, such as one compared with <code>$.token</code>.</li>
+<li>Text is compared exactly as resolved: quotes in a variable are part of its value, and <code>contains</code> with an empty value always passes.</li>
+<li>To compare with literal <code>{{name}}</code> text, put it in a file variable, which is never expanded: <code>@raw = {{name}}</code>, then <code>== {{raw}}</code>.</li>
+</ul>
+<h3 id="json-schema-assertions">JSON Schema assertions</h3>
+<p><code># @assert schema &lt;spec&gt;</code> accepts inline JSON when <code>&lt;spec&gt;</code> starts with <code>{</code> or <code>[</code> or is exactly <code>true</code>/<code>false</code>; otherwise <code>&lt;spec&gt;</code> is a file path relative to the <code>.http</code> file&#39;s directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit <code>2</code> before any request is sent). Validation error paths use <code>$.key</code>, <code>$[&quot;special-key&quot;]</code>, and <code>$.items[0]</code> notation and never include response values; the run&#39;s known-value redaction applies to the paths shown in assertion results.</p>
+<p>Supported JSON Schema keywords: boolean schemas; <code>type</code> (including <code>integer</code> and type arrays); <code>enum</code>; <code>const</code>; <code>properties</code>; <code>patternProperties</code>; <code>required</code>; <code>additionalProperties</code>; <code>items</code> (schema or tuple), <code>prefixItems</code>, <code>additionalItems</code>; <code>minItems</code>; <code>maxItems</code>; <code>uniqueItems</code>; <code>contains</code>; <code>minLength</code>; <code>maxLength</code>; <code>pattern</code>; <code>minimum</code>; <code>maximum</code>; <code>exclusiveMinimum</code>; <code>exclusiveMaximum</code>; <code>multipleOf</code>; <code>minProperties</code>; <code>maxProperties</code>; <code>allOf</code>; <code>anyOf</code>; <code>oneOf</code>; <code>not</code>; <code>if</code>/<code>then</code>/<code>else</code>; and local <code>$ref</code> pointers (<code>#</code> or <code>#/...</code> into <code>$defs</code>/<code>definitions</code>). Other vocabulary keywords are ignored; remote or unresolved <code>$ref</code> values are parse errors. Validation depth is capped at 64 and each assertion reports at most eight errors.</p>
+<h2 id="snapshots">Snapshots</h2>
+<p><code># @snapshot</code> compares the whole response with a copy saved earlier, instead of one assertion per field:</p>
+<pre><code class="language-http"><span class="t-key"># @name</span> get-user
+<span class="t-key"># @snapshot</span> ignore $.updated_at $.items[*].id
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/users/1
+</code></pre>
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--update-snapshots</span>  <span class="t-com"># save the current responses; review and commit the files</span>
+suzi run api.http                     <span class="t-com"># compare; a difference fails the request</span>
+</code></pre>
+<pre><code class="language-text"><span class="t-bad">FAIL</span>  get-user  200  12ms
+  snapshot (actual: 2 differences from `api.http.snapshots/get-user.json`:
+    ~ $.name: &quot;Ada&quot; -&gt; &quot;Bob&quot;
+    - $.role: &quot;admin&quot;)
+</code></pre>
+<ul>
+<li><strong>Files:</strong> <code>&lt;file&gt;.http.snapshots/&lt;request&gt;.json</code>, next to the <code>.http</code> file. A name that is not all lowercase letters, digits, <code>.</code>, <code>_</code>, and <code>-</code> gets a readable form plus a short hash. A <a href="run.html#data-driven-runs"><code>--data</code></a> run uses <code>&lt;request&gt;@row-&lt;N&gt;.json</code>. Two <code>@snapshot</code> requests with the same name in one file are a parse error. Give the request a <code># @name</code>: default names change when requests move. Files of removed or renamed requests are not deleted.</li>
+<li><strong>Updates:</strong> only <code>--update-snapshots</code> (MCP <code>update_snapshots</code>, which needs <code>allow_mutating=true</code>) writes files; add <code>--request</code> to limit it. A missing or invalid snapshot fails a normal run. Each written file is listed as a warning. A response that fails another check is not saved. Without other assertions any response is saved, so add <code>--fail-on-status</code> to refuse 4xx and 5xx. It cannot combine with <code>--dry-run</code>, and works with <code>--replay</code>.</li>
+<li><strong>Compared:</strong> the status and the body, not headers or timing. JSON is compared by structure: key order and formatting do not matter, array order does. Other text is compared exactly and shown by line. Binary bodies and bodies or snapshots over 1 MiB fail the assertion.</li>
+<li><strong>Ignored paths:</strong> everything after <code>ignore</code> is a list of JSONPaths, applied to every match. The value and its type may change, but the field must still exist. They have no effect on a body that is not JSON.</li>
+<li><strong>Redaction:</strong> known secrets, captured values, and detected credentials are saved as <code>***</code>, or as <code>&lt;redacted number&gt;</code> and similar when they are not strings. Such a value may differ in the next run, but it must be there, not empty, and of the same type. Capturing a very short value such as <code>1</code> hides every number that contains it. If a captured value covers several JSON fields, the snapshot is refused. Diffs are redacted, and limited to 20 lines. <a href="secrets.html#limits-and-raw-artifacts">Undetected secrets</a> are saved as they are, so review new files before committing.</li>
+<li><strong>Output:</strong> a snapshot is one more assertion, <code>snapshot</code>, in every output format. <code>actual</code> is <code>match</code> or the differences; after an update it is <code>created</code>, <code>updated</code>, or <code>unchanged</code>.</li>
+<li><strong>Other directives:</strong> <code># @poll</code> waits only for <code># @assert</code>; the last response is compared. A <code># @stream</code> body is compared as text. <code># @download</code> cannot be combined (parse error), and inline source (stdin or MCP <code>source</code>) fails the assertion because it has no file to keep a snapshot next to. Symlinked snapshot files and folders are refused.</li>
+</ul>
+<h2 id="captures">Captures</h2>
+<p>Captures store values in a run-scoped map for use as <code>{{name}}</code> in later requests. A capture failure marks the request failed with an <code>error</code>, stops later captures while keeping earlier captures, and never echoes the response body.</p>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Form</th><th>Captures</th></tr></thead>
+<tbody>
+<tr><td><code># @capture &lt;ident&gt; = status</code></td><td>Response status code as decimal text.</td></tr>
+<tr><td><code># @capture &lt;ident&gt; = body regex &lt;pattern&gt;</code></td><td>First regex match; if the pattern has capture groups, group 1 is captured (a non-participating group 1 is an error), otherwise the full match.</td></tr>
+<tr><td><code># @capture &lt;ident&gt; = jsonpath &lt;expr&gt;</code></td><td>First match: strings raw, numbers/booleans JSON text, arrays/objects compact JSON.</td></tr>
+<tr><td><code># @capture &lt;ident&gt; = header &lt;name&gt;</code></td><td>Header value (case-insensitive, duplicates joined with <code>, </code>). Missing header is a capture error.</td></tr>
+</tbody>
+</table></div>
+<p>Assertions still run when captures fail; failed assertions still allow captures to run.</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="http-files.html"><span>Previous</span> .http files</a>
+<a rel="next" href="auth.html"><span>Next</span> Authentication and sessions</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#assertions">Assertions</a></li>
+<li class="depth-3"><a href="#variables-in-assertions">Variables in assertions</a></li>
+<li class="depth-3"><a href="#json-schema-assertions">JSON Schema assertions</a></li>
+<li class="depth-2"><a href="#snapshots">Snapshots</a></li>
+<li class="depth-2"><a href="#captures">Captures</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="assertions.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

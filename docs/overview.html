@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>How suzi works - suzi docs</title>
+<meta name="description" content="Why suzi exists, how a run works, what it can do, and how it compares with Postman and Bruno.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="overview.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html" aria-current="page">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Start</span><a href="overview.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="how-suzi-works">How suzi works</h1>
+<p>Requests are text files in your repository. One binary reads them, looks up the secrets on your machine, sends them, and hides the secrets again in everything it prints.</p>
+<h2 id="why-suzi">Why suzi</h2>
+<ul>
+<li><strong>Requests live in git.</strong> No workspace import/export, no account, no cloud sync. Your API workflows are plain <code>.http</code> files next to the code they test.</li>
+<li><strong>Secrets do not enter your terminal history or agent context.</strong> A request says <code>{{secret:api_token}}</code>, never the value. <code>suzi</code> resolves it locally and replaces it with <code>***</code> in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.</li>
+<li><strong>Built for agents.</strong> <code>suzi install</code> adds the embedded agent skill and/or MCP server to ten coding-agent harnesses, and <code>suzi mcp</code> exposes <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, <code>validate</code>, <code>get_schema</code>, and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> over stdio. <code>suzi run --json</code>, <code>suzi list --detailed --json</code>, <code>suzi check --json</code>, <code>suzi schema --json</code>, <code>suzi env list --json</code>, and <code>suzi config show --json</code> share stable machine-readable output; commands without a <code>--json</code> flag remain human-oriented.</li>
+<li><strong>Fits CI and local development.</strong> One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.</li>
+<li><strong>A local UI when you want one.</strong> <code>suzi ui</code> serves a fast, light/dark, loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond <code>127.0.0.1</code>.</li>
+</ul>
+<h2 id="how-it-works">How it works</h2>
+<ol>
+<li><strong>Parse first.</strong> All selected <code>.http</code> files are parsed before any request is sent. A parse error exits <code>2</code> with nothing on the wire.</li>
+<li><strong>Resolve deterministically.</strong> Plain variables prefer earlier captures, then <code>--var</code>, <code>--data</code> columns, file variables, process env, the selected environment, and env-file values. Secrets prefer process env, then env-file, then the configured backend. A missing value fails the request before any HTTP call.</li>
+<li><strong>Execute in order.</strong> Live requests run sequentially by default with cookies, redirects, retries, OAuth token handling, and optional persisted sessions; captures from earlier requests become available to later ones. <code>--jobs N</code> runs requests on up to N workers: each waits for the requests whose captures it uses and gets their cookies, and output keeps file/request order. <code>--stream</code> or <code># @stream</code> emits redacted SSE/NDJSON events incrementally as they arrive.</li>
+<li><strong>Evaluate and capture.</strong> Assertions run in order; captures still run when assertions fail. A capture failure marks the request failed.</li>
+<li><strong>Redact before rendering.</strong> Known values — resolved secrets, captures, cookies, OAuth tokens, downloaded and response-scanned credentials — are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. Raw, percent-encoded, JSON-escaped, HTML-escaped, hex, and Base64 variants are covered; see the <a href="secrets.html#threat-model">threat model</a> for limits.</li>
+<li><strong>Share one core.</strong> The CLI, <code>suzi mcp</code>, and <code>suzi ui</code> call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.</li>
+</ol>
+<h2 id="secrets-and-safety">Secrets and safety</h2>
+<p>Secret values never belong in <code>.http</code> files, <code>suzi.toml</code>, git, or agent chat. Use <code>{{secret:NAME}}</code> references, <code>SUZI_SECRET_NAME</code> environment variables, or a dotenv file, and see <a href="secrets.html">Secrets and redaction</a> for the backends and precedence.</p>
+<p><strong>Raw artifacts are opt-in:</strong> <code># @download</code> files, <code>--record-raw</code> fixtures, and <code>--session</code> directories intentionally hold raw response or token data. Treat them as sensitive: do not commit, share, or print them. <code>--record</code> fixtures have <a href="fixtures.html#what-fixtures-hide">placeholders for known secrets</a>, but review them for personal data. Fixture and download temp files use mode <code>0600</code> on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request. Normal human, JSON, JUnit, MCP, and UI output still applies known-value redaction. The MCP server confines matched <code>.http</code> files, run path options, config-derived paths, and <code>@download</code> destinations to its working-directory root, blocks live non-GET/<code>@download</code>/OAuth-token-exchange requests unless <code>allow_mutating=true</code>, and refuses interactive browser OAuth unless <code>no_browser=false</code> and <code>allow_mutating=true</code>.</p>
+<h2 id="what-you-can-do">What you can do</h2>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Area</th><th>Capabilities</th></tr></thead>
+<tbody>
+<tr><td>Import</td><td><code>suzi import &lt;format&gt; &lt;FILE&gt; [--out DIR]</code> (OpenAPI, Postman, HAR, curl) bootstraps <code>.http</code> files with names, variables, example bodies, and status assertions; secrets are emitted only as <code>{{secret:NAME}}</code> placeholders and unsupported constructs warn</td></tr>
+<tr><td>Export</td><td><code>suzi export curl [PATH] --request NAME</code> prints a request as a <code>curl</code> command for POSIX shells; secrets become shell variables, never values</td></tr>
+<tr><td>Files and selection</td><td>Plain <code>.http</code> files, file variables, <code>###</code> separators, <code># @name</code>, <code># @tag</code>, <code>--tag</code>/<code>--request</code> filters, <code>--with-deps</code> dependency-aware selection, <code>suzi list</code> (including masked <code>--detailed --json</code> metadata), <code>suzi schema --json</code>, shell completions</td></tr>
+<tr><td>Variables</td><td>Captures, <code>--data</code> rows from CSV or JSON, file variables, process environment, <code>suzi.toml</code> environments, dotenv-style <code>--env-file</code>, built-ins (<code>$uuid</code>, <code>$timestamp</code>, <code>$isoTimestamp</code>, <code>$randomInt</code>), <code>{{name ?? fallback}}</code> defaults</td></tr>
+<tr><td>Assertions and captures</td><td>Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar</td></tr>
+<tr><td>Auth</td><td>OAuth 2 <code>client_credentials</code>, <code>refresh_token</code>, <code>authorization_code</code>, and browser PKCE login; token caching, refresh on expiry or <code>401</code>; secret-safe <code>@auth basic</code>; nested template transforms (<code>base64</code>, <code>urlencode</code>, <code>json</code>); opt-in persisted sessions</td></tr>
+<tr><td>Transport</td><td>HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries</td></tr>
+<tr><td>Payloads</td><td>JSON, GraphQL, raw binary <code>@body-file</code>, <code>multipart/form-data</code> fields and files, streamed private-temp <code>@download</code> responses</td></tr>
+<tr><td>Output and CI</td><td>Human output, <code>--json</code> (<code>--compact</code> for short passing results), <code>--verbose</code>, DNS/connect/headers/download timing, <code>--junit</code>, body limits, <code>--fail-fast</code>, <code>--fail-on-status</code>, structured <code>--error-json</code> envelopes, opt-in parallel requests (<code>--jobs N</code>, ordered output, captures and cookies follow dependencies), opt-in SSE/NDJSON streaming (<code>--stream</code>, <code>@stream</code>), stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td></tr>
+<tr><td>Fixtures and replay</td><td><code>--record</code> writes private-temp response fixtures; <code>--replay</code> evaluates assertions and captures offline with no network calls</td></tr>
+<tr><td>Secrets</td><td>File store (<code>0600</code>, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning</td></tr>
+<tr><td>Agent and UI surfaces</td><td>Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (<code>suzi skill</code>, <code>suzi skill --check [--harness NAME]</code>), stdio MCP server (<code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, <code>validate</code>, <code>get_schema</code>, read-only <code>list_environments</code>, <code>list_secrets</code>, <code>list_sessions</code>), loopback-only <code>suzi ui</code></td></tr>
+</tbody>
+</table></div>
+<h2 id="how-suzi-compares">How suzi compares</h2>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th>suzi</th><th>Postman</th><th>Bruno</th></tr></thead>
+<tbody>
+<tr><td>Requests live in</td><td><code>.http</code> files in your repository</td><td>Collections in a Postman workspace, with Git support</td><td>Collection files in your repository</td></tr>
+<tr><td>Main interface</td><td>CLI, MCP server, agent skill, small local UI</td><td>Desktop and web app, CLI for CI</td><td>Desktop app, CLI for CI</td></tr>
+<tr><td>Good fit when</td><td>API checks live beside the code and agents or CI run them</td><td>A team shares workspaces, docs, and mocks on one platform</td><td>You want a click-first app with files in Git</td></tr>
+</tbody>
+</table></div>
+<p>Use <code>suzi</code> when your API workflow should run from a terminal, a CI job, or a coding agent without showing it your secrets. Use Postman or Bruno when you want a full desktop app.</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="quickstart.html"><span>Previous</span> Quickstart</a>
+<a rel="next" href="http-files.html"><span>Next</span> .http files</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#why-suzi">Why suzi</a></li>
+<li class="depth-2"><a href="#how-it-works">How it works</a></li>
+<li class="depth-2"><a href="#secrets-and-safety">Secrets and safety</a></li>
+<li class="depth-2"><a href="#what-you-can-do">What you can do</a></li>
+<li class="depth-2"><a href="#how-suzi-compares">How suzi compares</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="overview.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

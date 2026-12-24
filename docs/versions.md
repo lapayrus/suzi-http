@@ -35,11 +35,11 @@ Compatibility surfaces include the CLI (`run`, `list`, `check`, `init`, `doctor`
 | macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.3.0-aarch64-apple-darwin.tar.gz` |
 | Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.3.0-x86_64-pc-windows-msvc.zip` |
 
-Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The `-musl` builds are static and run on any distribution, including Alpine and older glibc systems. Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. The binary is built with `rustls`, so OpenSSL is not required. Installation and checksum verification commands are on the [Install](install.html#prebuilt-binaries) page.
+Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The `-musl` builds are static and run on any distribution, including Alpine and older glibc systems. Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. The binary is built with `rustls`, so OpenSSL is not required. Installation and checksum verification commands are on the [Install](install.md#prebuilt-binaries) page.
 
 ## Upgrading
 
-1. Run the [install script](install.html#install-script) again and go to step 3, or download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
+1. Run the [install script](install.md#install-script) again and go to step 3, or download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
 2. Verify the checksum, extract the archive, and replace the `suzi` binary on your `PATH` with the new one.
 3. Confirm the version:
    ```bash
@@ -75,6 +75,6 @@ No breaking changes. Existing `.http` files, `suzi.toml` files, `.suzi/secrets.l
 
 ## Verifying and reporting
 
-- Compare archives against `SHA256SUMS` from the same release before installing. From v2.3.0, `gh attestation verify <file> --repo lapayrus/suzi-http` also checks who built a file; see [Verify who built it](install.html#verify-who-built-it). Apple and Windows code signing is [not done](install.html#no-apple-or-windows-code-signing). Release assets are produced by `.github/workflows/release.yml`; CI runs formatting, clippy, and tests on Linux, macOS, and Windows.
+- Compare archives against `SHA256SUMS` from the same release before installing. From v2.3.0, `gh attestation verify <file> --repo lapayrus/suzi-http` also checks who built a file; see [Verify who built it](install.md#verify-who-built-it). Apple and Windows code signing is [not done](install.md#no-apple-or-windows-code-signing). Release assets are produced by `.github/workflows/release.yml`; CI runs formatting, clippy, and tests on Linux, macOS, and Windows.
 - Report bugs or feature requests through [GitHub Issues](https://github.com/lapayrus/suzi-http/issues). Report security vulnerabilities privately as described in [SECURITY.md](https://github.com/lapayrus/suzi-http/blob/master/SECURITY.md); do not open a public issue or paste real secrets.
 - Maintainers: update the version in `Cargo.toml`/`Cargo.lock`, `docs-src/build.mjs`, and the docs pages when preparing a release; add a dated entry to `CHANGELOG.md`, rebuild the docs site, and push an annotated `vX.Y.Z` tag to trigger the release workflow.

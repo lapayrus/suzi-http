@@ -51,7 +51,7 @@ pub enum Command {
         /// Print results as a single JSON document
         #[arg(long)]
         json: bool,
-        /// With --json, shorten passing requests to status, timing, and an assertion count; failures keep full detail
+        /// With --json, shorten passing requests to status, duration, and an assertion count; failures keep full detail
         #[arg(long, requires = "json")]
         compact: bool,
         /// Stop after the first failed request

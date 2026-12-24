@@ -65,7 +65,7 @@ cargo run -- --help
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
 | `fuzz/`, `evals/` | Fuzz targets; on-demand agent evals |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
-| `docs-src/` | Markdown sources, build script (`build.mjs`), and package manifest for the documentation site |
+| `docs-src/` | Markdown sources, build scripts, and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo video/poster, `REFERENCE.md`, and `.nojekyll` for GitHub Pages |
 | `docs/install.sh`, `docs/install.ps1` | Install scripts, served by GitHub Pages |
 | `packaging/` | Homebrew and AUR file generator; tests for it and for the install scripts |
@@ -78,13 +78,14 @@ The published documentation site lives in `docs/` and is built from `docs-src/*.
 
 ```bash
 npm --prefix docs-src ci        # install Marked (once; node_modules is gitignored)
-npm --prefix docs-src run build # build docs-src/*.md -> docs/*.html
+npm --prefix docs-src run build # build docs-src/*.md -> docs/, then check links
 npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
 ```
 
-- **Page content:** edit the relevant Markdown file in `docs-src/` (for example `http-files.md`, `configuration.md`, or `agents.md`). Add a page by creating `docs-src/<key>.md` and registering it in `navGroups` and `pageMeta` in `docs-src/build.mjs`, then rebuild.
+- **Page content:** edit the relevant Markdown file in `docs-src/` (for example `http-files.md`, `configuration.md`, or `agents.md`). Add a page by creating `docs-src/<key>.md` and registering it in `groups` in `docs-src/build.mjs`, then rebuild. Keep `for-agents.md` short and in line with the embedded skill.
 - **Reference page:** edit `docs/REFERENCE.md` and rebuild; `build.mjs` generates `docs/reference.html` from it and rewrites its `../README.md` link to the GitHub copy. Do not maintain a separate copy of the reference in `docs-src/`.
-- **Styling and behavior:** `docs/assets/docs.css` and `docs/assets/docs.js` hold the shared theme toggle, copy buttons, table wrapping, and video controls. The theme script is inlined early by the layout template in `build.mjs` to avoid a flash of the wrong color scheme.
+- **Styling and behavior:** `docs/assets/docs.css` and `docs/assets/docs.js` hold the shared styles, theme toggle, copy buttons, and search. The page template is `docs-src/layout.mjs`; its inline script picks the theme and the Product Hunt welcome before the first paint. The site makes no third-party requests and must stay readable without JavaScript.
+- **Moving or renaming a heading:** published anchors must keep working. The build fails when one disappears; add the old anchor and its new place to `docs-src/moved.json`.
 - **Check the built output:** inspect the affected pages in light and dark themes, verify keyboard navigation and copy buttons, and confirm links and headings work. `docs-src/README.md` covers previewing new pages and adding sidebar entries.
 - **Never commit** `docs-src/node_modules/` or local build output outside the expected `docs/` files.
 

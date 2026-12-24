@@ -11,7 +11,7 @@ cargo build --locked
 cargo test --locked                                    # offline
 cargo clippy --all-targets --locked -- -D warnings     # lint
 cargo fmt --all -- --check                             # format check
-npm --prefix docs-src ci && npm --prefix docs-src run build   # docs site
+npm --prefix docs-src ci && npm --prefix docs-src run build   # docs site; also checks links and old anchors
 ```
 
 ## Docs to update
@@ -22,10 +22,11 @@ npm --prefix docs-src ci && npm --prefix docs-src run build   # docs site
 | `.http` directive or `suzi.toml` setting | The above, plus `src/schema.rs` and `tests/schema-v1.json` |
 | Common agent path or safety rule | `src/skill/skill.md` (keep under 8 KB) |
 | MCP tool, UI, or agent integration | `docs/REFERENCE.md`, `docs-src/agents.md` or `docs-src/ui.md` |
+| Common agent path, exit code, JSON shape, or safety rule | `docs-src/for-agents.md` (keep under 1,500 words and in line with the skill) |
 | Positioning or headline examples | `README.md` |
 | Release | `CHANGELOG.md` |
 
-Do not edit `docs/*.html`, `docs/llms.txt`, or `docs/*.md` other than `docs/REFERENCE.md`: the docs build generates them.
+Do not edit `docs/*.html`, `docs/llms.txt`, `docs/assets/search.json`, or `docs/*.md` other than `docs/REFERENCE.md`: the docs build generates them.
 
 ## Redaction
 

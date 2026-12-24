@@ -53,7 +53,7 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @retry <attempts> [delay=<duration>] [backoff=<factor>]` | Retries transient failures. Attempts `2..=10` total including the first; duration is positive integer plus `ms` or `s` (default `250ms`); backoff factor is integer `1..=10` (default `1`). |
 | `# @poll <attempts> [interval=<duration>]` | Re-sends until every `# @assert` passes. Attempts `2..=100` total; interval default `1s`, max `60s`. See [Polling](#polling). |
 | `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
-| `# @snapshot [ignore <jsonpath>...]` | Compares status and body with a saved, redacted copy. See [Snapshots](#snapshots). |
+| `# @snapshot [ignore <jsonpath>...]` | Compares status and body with a saved, redacted copy. See [Snapshots](assertions.md#snapshots). |
 | `# @stream` | Require a live streaming response (`text/event-stream` or `application/x-ndjson`) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with `@download`. |
 
 ### Retries
@@ -85,107 +85,25 @@ It needs at least one `# @assert` and cannot combine with `# @stream` or `# @dow
 
 ## Assertions
 
-Assertions run in order against each response. A failed assertion marks the request failed (exit `1`) and appears in human, JSON, and JUnit output. Literals are the trimmed rest of the line, with one surrounding pair of double quotes stripped if present.
-
-| Form | Behavior |
-| --- | --- |
-| `# @assert status <op> <int>` | Compares the HTTP status. `<op>` is `==`, `!=`, `<`, `<=`, `>`, or `>=`. Works on non-JSON responses. |
-| `# @assert status == 2xx` / `!=` | Checks the status class, `1xx` to `5xx`. Actual is the status. |
-| `# @assert jsonpath <expr> == <literal>` / `!=` / `contains` | Compares the first JSONPath match. Strings are compared raw; numbers/booleans use JSON text; arrays/objects compact JSON. Missing path fails with actual `"<missing>"`; non-JSON fails with `"not JSON"`. |
-| `# @assert jsonpath <expr> <op> <number>` | With `<`, `<=`, `>`, or `>=`, compares the first match numerically. Any other JSON type, including a numeric string, fails with `not a number (<type>)`. Integers up to 64 bits compare exactly, other numbers as doubles. |
-| `# @assert jsonpath <expr> length <op> <int>` | Compares the number of array items, string characters, or object keys. `<op>` is `==`, `!=`, `<`, `<=`, `>`, or `>=`. Actual is the length, or `no length (<type>)` for other types. |
-| `# @assert jsonpath <expr> matches <regex>` | Regex match against the same scalar rendering. Actual is `"match"` or `"no match"`; regex compiles at parse time. |
-| `# @assert jsonpath <expr> exists` | Passes when the JSONPath matches a value (including `null`). Actual is `"present"`, `"<missing>"`, or `"not JSON"`. |
-| `# @assert jsonpath <expr> type <type>` | Checks the matched JSON value's type: `string`, `number`, `boolean`, `array`, `object`, or `null`. Actual is the matched type name, `"<missing>"`, or `"not JSON"`. |
-| `# @assert schema <file-or-inline-json>` | Validates the JSON response against a JSON Schema. Actual is `"valid"` or up to eight `; `-joined path errors (never instance values); non-JSON actual is `"not JSON"`. |
-| `# @assert header <name> == <literal>` / `!=` / `contains` | Case-insensitive header lookup; duplicates joined with `, `. Missing header fails with `"<missing>"`. Does not require JSON. |
-| `# @assert header <name> matches <regex>` | Matches the full header value case-insensitively. Actual is `"match"`/`"no match"`, never the header value. |
-| `# @assert body contains <literal>` | Substring match against the body. Actual is `"match"`/`"no match"`, never echoes the body. |
-| `# @assert body matches <regex>` | Regex match against the body. Actual is `"match"`/`"no match"`, never echoes the body. |
-| `# @assert duration <op> <ms>` | Compares reported `duration_ms` with a non-negative integer threshold. `<op>` is `<`, `<=`, `>`, or `>=`. Actual is `<N>ms`. |
-
-A JSONPath may contain spaces and operators inside `[...]`, such as `# @assert jsonpath $.items[?(@.price > 10)].qty >= 1`.
-
-An invalid regex in `body`, `jsonpath`, or `header` `matches` is a parse error (`file:line`, exit `2`).
-
-### Variables in assertions
-
-The value on the right of an `@assert` can use `{{...}}` templates, with the same [precedence](#plain-variable-precedence), defaults, and built-ins as the request:
-
-```http
-# @assert status == {{expected}}
-# @assert jsonpath $.id == {{user_id}}
-# @assert jsonpath $.items length >= {{min ?? 1}}
-```
-
-- This works for `status`, `duration`, `body contains`, `header` and `jsonpath` with `==`, `!=`, or `contains`, and `jsonpath` with `<`, `<=`, `>`, `>=`, or `length`. JSONPaths, header names, `matches`, `type`, `schema`, and `@snapshot` stay literal.
-- Values are resolved once, before the request is sent, so they cannot use what the same request captures. An undefined variable fails the request without sending it. So does a value that is not a number, status, or class (such as `2xx`) where one is needed; the error does not show the value.
-- Results show the expression as written. A failure also shows the resolved value: `(actual: Bob, expected: Alice)`, and `expected` in JSON. Secrets and captures used in it are redacted everywhere. `expected` is left out when the value looks like a credential by the response scanning rules, such as one compared with `$.token`.
-- Text is compared exactly as resolved: quotes in a variable are part of its value, and `contains` with an empty value always passes.
-- To compare with literal `{{name}}` text, put it in a file variable, which is never expanded: `@raw = {{name}}`, then `== {{raw}}`.
-
-### JSON Schema assertions
-
-`# @assert schema <spec>` accepts inline JSON when `<spec>` starts with `{` or `[` or is exactly `true`/`false`; otherwise `<spec>` is a file path relative to the `.http` file's directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit `2` before any request is sent). Validation error paths use `$.key`, `$["special-key"]`, and `$.items[0]` notation and never include response values; the run's known-value redaction applies to the paths shown in assertion results.
-
-Supported JSON Schema keywords: boolean schemas; `type` (including `integer` and type arrays); `enum`; `const`; `properties`; `patternProperties`; `required`; `additionalProperties`; `items` (schema or tuple), `prefixItems`, `additionalItems`; `minItems`; `maxItems`; `uniqueItems`; `contains`; `minLength`; `maxLength`; `pattern`; `minimum`; `maximum`; `exclusiveMinimum`; `exclusiveMaximum`; `multipleOf`; `minProperties`; `maxProperties`; `allOf`; `anyOf`; `oneOf`; `not`; `if`/`then`/`else`; and local `$ref` pointers (`#` or `#/...` into `$defs`/`definitions`). Other vocabulary keywords are ignored; remote or unresolved `$ref` values are parse errors. Validation depth is capped at 64 and each assertion reports at most eight errors.
-
-### Snapshots
-
-`# @snapshot` compares the whole response with a copy saved earlier, instead of one assertion per field:
-
-```http
-# @name get-user
-# @snapshot ignore $.updated_at $.items[*].id
-GET {{base}}/users/1
-```
-
-```bash
-suzi run api.http --update-snapshots  # save the current responses; review and commit the files
-suzi run api.http                     # compare; a difference fails the request
-```
-
-```text
-FAIL  get-user  200  12ms
-  snapshot (actual: 2 differences from `api.http.snapshots/get-user.json`:
-    ~ $.name: "Ada" -> "Bob"
-    - $.role: "admin")
-```
-
-- **Files:** `<file>.http.snapshots/<request>.json`, next to the `.http` file. A name that is not all lowercase letters, digits, `.`, `_`, and `-` gets a readable form plus a short hash. A [`--data`](cli.html#data-driven-runs) run uses `<request>@row-<N>.json`. Two `@snapshot` requests with the same name in one file are a parse error. Give the request a `# @name`: default names change when requests move. Files of removed or renamed requests are not deleted.
-- **Updates:** only `--update-snapshots` (MCP `update_snapshots`, which needs `allow_mutating=true`) writes files; add `--request` to limit it. A missing or invalid snapshot fails a normal run. Each written file is listed as a warning. A response that fails another check is not saved. Without other assertions any response is saved, so add `--fail-on-status` to refuse 4xx and 5xx. It cannot combine with `--dry-run`, and works with `--replay`.
-- **Compared:** the status and the body, not headers or timing. JSON is compared by structure: key order and formatting do not matter, array order does. Other text is compared exactly and shown by line. Binary bodies and bodies or snapshots over 1 MiB fail the assertion.
-- **Ignored paths:** everything after `ignore` is a list of JSONPaths, applied to every match. The value and its type may change, but the field must still exist. They have no effect on a body that is not JSON.
-- **Redaction:** known secrets, captured values, and detected credentials are saved as `***`, or as `<redacted number>` and similar when they are not strings. Such a value may differ in the next run, but it must be there, not empty, and of the same type. Capturing a very short value such as `1` hides every number that contains it. If a captured value covers several JSON fields, the snapshot is refused. Diffs are redacted, and limited to 20 lines. [Undetected secrets](configuration.html#limits-and-raw-artifacts) are saved as they are, so review new files before committing.
-- **Output:** a snapshot is one more assertion, `snapshot`, in every output format. `actual` is `match` or the differences; after an update it is `created`, `updated`, or `unchanged`.
-- **Other directives:** `# @poll` waits only for `# @assert`; the last response is compared. A `# @stream` body is compared as text. `# @download` cannot be combined (parse error), and inline source (stdin or MCP `source`) fails the assertion because it has no file to keep a snapshot next to. Symlinked snapshot files and folders are refused.
+`# @assert` checks a response, `# @snapshot` compares all of it with a saved copy, and `# @capture` keeps a value for a later request. See [Assertions](assertions.md#assertions), [variables in assertions](assertions.md#variables-in-assertions), [JSON Schema assertions](assertions.md#json-schema-assertions), and [snapshots](assertions.md#snapshots).
 
 ## Captures
 
-Captures store values in a run-scoped map for use as `{{name}}` in later requests. A capture failure marks the request failed with an `error`, stops later captures while keeping earlier captures, and never echoes the response body.
-
-| Form | Captures |
-| --- | --- |
-| `# @capture <ident> = status` | Response status code as decimal text. |
-| `# @capture <ident> = body regex <pattern>` | First regex match; if the pattern has capture groups, group 1 is captured (a non-participating group 1 is an error), otherwise the full match. |
-| `# @capture <ident> = jsonpath <expr>` | First match: strings raw, numbers/booleans JSON text, arrays/objects compact JSON. |
-| `# @capture <ident> = header <name>` | Header value (case-insensitive, duplicates joined with `, `). Missing header is a capture error. |
-
-Assertions still run when captures fail; failed assertions still allow captures to run.
+`# @capture token = jsonpath $.access_token` makes `{{token}}` available to later requests in the run. See [Captures](assertions.md#captures).
 
 ## Variables and templates
 
-`{{name}}` (plain variable) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, form field values, and [assertion values](#variables-in-assertions).
+`{{name}}` (plain variable) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, form field values, and [assertion values](assertions.md#variables-in-assertions).
 
 ### Plain variable precedence
 
 1. Earlier captures from the current run
 2. `--var NAME=VALUE` (or MCP `vars`)
-3. Columns of the current [`--data`](cli.html#data-driven-runs) row
+3. Columns of the current [`--data`](run.md#data-driven-runs) row
 4. File-level `@name = value` variables
 5. Process environment
-6. Variables from the selected `suzi.toml` environment
-7. Values from the effective env file (`--env-file` overrides environment/config `env_file`)
+6. Selected `[environments.<name>]` variables in `suzi.toml`
+7. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
 
 Missing plain variables fail the request before any HTTP call.
 
@@ -195,7 +113,7 @@ Missing plain variables fail the request before any HTTP call.
 2. Effective env file `SUZI_SECRET_<NAME>`
 3. Configured secret backend — file store or project-scoped OS keyring (`suzi.toml` is never a secret source)
 
-Missing secrets fail the request before any HTTP call. Keyring availability is lazy: runs that never resolve a keyring-backed secret do not touch it. See [Configuration](configuration.html) for backends, env files, and redaction.
+Missing secrets fail the request before any HTTP call. Keyring availability is lazy: runs that never resolve a keyring-backed secret do not touch it. See [Secrets and redaction](secrets.md) for the backends and [env files](configuration.md#env-files).
 
 ### Built-ins and defaults
 
@@ -236,57 +154,11 @@ Transforms resolve nested templates first, including secrets, captures, built-in
 
 ## Basic auth
 
-```http
-# @auth basic user={{secret:api_user}} password={{secret:api_password}}
-GET {{base}}/api/profile
-```
-
-`# @auth basic user=<template> password=<template>` requires both fields once; values support variables, secrets, captures, built-ins, defaults, and template transforms. On a live request, unless an explicit `Authorization` header already exists in any case spelling (which skips resolving the directive's values), suzi resolves both fields and adds `Authorization: Basic <base64(user:password)>` using standard padded Base64. Missing variables/secrets fail before any HTTP call, naming only the variable/secret and its environment hint, never a resolved value. Resolved user/password and the generated Basic token are known values redacted from every rendered field, including URLs, response headers/bodies, JSON, JUnit, dry-run, fixtures, and errors. `--dry-run` and `--replay` skip `@auth` resolution and automatic header injection like `@oauth`; explicit headers are kept, and missing auth secrets do not fail dry-run/replay. See [What fixtures hide](configuration.html#what-fixtures-hide) for recorded fixtures.
+`# @auth basic user=<template> password=<template>` adds the `Authorization` header. See [Basic auth](auth.md#basic-auth).
 
 ## OAuth 2
 
-Declare a grant before the request line. Options may appear in any order after the flow and token URL; values support `{{name}}` and `{{secret:NAME}}`. Unless the request already has an explicit `Authorization` header (case-insensitive), suzi adds `Authorization: Bearer <token>` and refreshes on expiry or a `401`.
-
-| Grant | Required fields | Optional fields |
-| --- | --- | --- |
-| `client_credentials` | `client_id`, `client_secret` | `scope` |
-| `refresh_token` | `client_id`, `refresh_token` | `client_secret`, `scope` |
-| `authorization_code` | `client_id`, `code`, `redirect_uri` | `client_secret`, `code_verifier`, `scope` |
-| `browser` | `authorize_url`, `client_id` | `client_secret`, `scope` |
-
-Syntax examples:
-
-```http
-# @oauth client_credentials {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} scope=api.read
-GET {{base}}/api/profile
-
-###
-# @oauth refresh_token {{base}}/oauth/token client_id={{oauth_client}} refresh_token={{secret:oauth_refresh_token}} scope=offline_access
-GET {{base}}/api/protected
-
-###
-# @oauth authorization_code {{base}}/oauth/token client_id={{oauth_client}} code={{auth_code}} redirect_uri=https://app.example/callback code_verifier={{secret:pkce_verifier}}
-GET {{base}}/api/protected
-
-###
-# @oauth browser {{base}}/oauth/token authorize_url={{base}}/oauth/authorize client_id={{oauth_client}} scope=openid profile
-GET {{base}}/api/profile
-```
-
-How it works:
-
-- Token requests are `application/x-www-form-urlencoded` POSTs to `<token-url>` using the request's effective timeout, `--cacert`, and any configured client certificate/key identity. Token acquisition/refresh redirects always use the default limit of `10`.
-- A non-2xx response, transport error, invalid JSON, or missing/empty `access_token` fails the request (exit `1`). Token response bodies are never printed.
-- Tokens are cached per run by resolved `(token-url, form body)`, so repeated matching requests make one token call; differing grant inputs make separate calls. With `--session`, entries persist across live runs.
-- A numeric `expires_in` sets an absolute expiry 30 seconds early. Expired tokens are renewed in place; a target `401` triggers one refresh/retry when a refresh path exists. A retried `401` is returned normally for assertions; the intermediate response is not evaluated, captured, downloaded, scanned, or recorded.
-- **Browser login (PKCE):** generates a 43-character URL-safe `code_verifier` from 32 random bytes, its S256 `code_challenge`, and a random `state`; binds a loopback listener on `127.0.0.1` at an ephemeral port; prints the authorization URL alone on stderr; opens the browser unless `--no-browser` is set. The callback listens only on `GET /callback` and validates `state`, duplicate params, and error fields. `--oauth-login-timeout <secs>` sets the callback wait timeout (default `300`; `0` or non-integer is exit `2`).
-- **Browser URL safety:** the printed authorization URL deliberately carries `state`/`code_challenge` for manual login; existing known secrets in it are redacted, and `client_secret`, callback code, verifier, and tokens never appear elsewhere. Treat stderr authorisation URLs as sensitive in shared logs.
-- **Explicit `Authorization`:** skips token acquisition, browser login/listener, and placeholder resolution for the `@oauth` directive.
-- `--dry-run` and `--replay` skip token acquisition and browser flow (no listener, no URL, no automatic `Authorization` header; explicit headers are kept).
-- Generated `code_verifier`, `state`, callback code, access/refresh tokens, client secrets, and grant inputs are known values and redacted from all output, headers, response bodies, and errors. Token response bodies never appear in output or errors.
-- Unsupported flows, unknown/duplicate keys, missing/empty values, malformed URLs, or duplicate `@oauth` directives are parse errors.
-
-For persisted sessions and cookie reuse across runs, see [Sessions](configuration.html#sessions).
+`# @oauth <grant> <token-url> ...` gets a token, sends it, and refreshes it. See [OAuth 2](auth.md#oauth-2).
 
 ## GraphQL
 
@@ -390,26 +262,14 @@ GET {{base}}/reports/latest
 - JSON response: `status`, `headers`, `body: ""`, `truncated: false`, plus `"download": {"path": "...", "bytes": N}`.
 - Human output: `  download: <path> (<N> bytes)` under the result line.
 
-`--dry-run` writes nothing. `--replay` never writes download files but still reports `download: {path, bytes}` from saved raw bytes. **Downloaded files are raw response bytes and are not redacted** — treat them as sensitive. See [Configuration](configuration.html#secrets-and-redaction).
+`--dry-run` writes nothing. `--replay` never writes download files but still reports `download: {path, bytes}` from saved raw bytes. **Downloaded files are raw response bytes and are not redacted** — treat them as sensitive. See [Configuration](secrets.md).
 
 With `--jobs > 1`, preflight rejects duplicate, ancestor/descendant-overlapping, or symlink-aliased `@download` destinations, and destinations overlapping selected `@body-file`/`@form-file` input paths (exit `2`, no HTTP). `--fail-fast` runs sequentially and skips these checks.
 
 ## Cookies and sessions
 
-When a response sends `Set-Cookie`, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit `Cookie` header is needed. Without a session, the jar is in-memory only and is not persisted across runs.
-
-With `--session <NAME>` or `[defaults] session`, accepted cookies and OAuth token cache entries persist under `.suzi/sessions/<NAME>/` and are reused by later live runs. Session directories are `0700` and files `0600` on Unix; `.suzi/.gitignore` is updated to ignore `sessions/` and `session-locks/`. Concurrent live runs for the same session serialize load through save; runs on distinct sessions remain concurrent. Session files hold raw tokens and cookies — never commit, copy, or print them. See [Sessions](configuration.html#sessions) for lifecycle and commands.
+Cookies from a response are sent with later requests in the same run. See [Cookies and sessions](auth.md#cookies-and-sessions).
 
 ## Fixtures and replay
 
-`--record <dir>` runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. Known secrets and captured values are saved as placeholders that still replay, and binary bodies are left out; `--record-raw` keeps both. `--replay <dir>` evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition and `@auth` resolution/injection (explicit headers are kept; missing auth secrets do not fail replay). Missing/malformed fixtures are per-request failures naming the path; other requests still run unless `--fail-fast`.
-
-- **Fixtures can still hold personal data and unknown credentials**, so review them before you commit them. Never commit fixtures recorded with `--record-raw` or before v2.3.0. See [What fixtures hide](configuration.html#what-fixtures-hide) for the rules.
-- **Replay still resolves `{{secret:NAME}}`** in URLs, headers, and bodies. Where the real secret is not available, such as in CI, a dummy value works: `SUZI_SECRET_NAME=dummy`.
-
-```bash
-suzi run api.http --record fixtures
-suzi run api.http --replay fixtures
-```
-
-Next: [CLI](cli.html) for all commands and flags, or [Reference](reference.html) for the complete contract.
+Save responses with `--record` and run the same checks offline with `--replay`. See [Record and replay](fixtures.md).
