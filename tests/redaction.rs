@@ -1249,7 +1249,7 @@ fn curl_import_keeps_literals_out_of_files_and_warnings() {
     }
 }
 
-/// The limits stated in docs-src/configuration.md. If one of these starts passing the other
+/// The limits stated in docs-src/secrets.md. If one of these starts passing the other
 /// way, update the documentation.
 #[test]
 fn documented_limits_are_accurate() {
