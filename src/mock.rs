@@ -1,5 +1,6 @@
 //! Loopback mock server that answers from fixtures saved by `suzi run --record`.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::json;
 
 use crate::errors::SuziError;
@@ -18,11 +20,69 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Route {
     method: String,
-    path: String,
-    query: Vec<String>,
+    path: Part,
+    query: Vec<Part>,
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+/// A recorded path or query pair. Its placeholders stand for values the client still sends.
+struct Part {
+    text: String,
+    pattern: Option<Regex>,
+}
+
+impl Part {
+    fn new(text: String, placeholders: Option<&Regex>) -> Self {
+        let pattern = placeholders
+            .filter(|placeholders| placeholders.is_match(&text))
+            .and_then(|placeholders| {
+                let fixed: Vec<String> = placeholders.split(&text).map(regex::escape).collect();
+                Regex::new(&format!("^{}$", fixed.join(".+"))).ok()
+            });
+        Self { text, pattern }
+    }
+
+    fn matches(&self, actual: &str, exact: bool) -> bool {
+        self.text == actual
+            || !exact
+                && self
+                    .pattern
+                    .as_ref()
+                    .is_some_and(|pattern| pattern.is_match(actual))
+    }
+}
+
+impl Route {
+    /// Compare query pairs without regard to order.
+    fn query_matches(&self, query: &[String], exact: bool) -> bool {
+        let mut left: Vec<&String> = query.iter().collect();
+        self.query.len() == query.len()
+            && self.query.iter().all(|part| {
+                let found = left
+                    .iter()
+                    .position(|pair| part.matches(pair, true))
+                    .or_else(|| left.iter().position(|pair| part.matches(pair, exact)));
+                found.map(|index| left.swap_remove(index)).is_some()
+            })
+    }
+}
+
+/// A pattern that finds any of `placeholders`, the longest first.
+fn placeholder_pattern(placeholders: &BTreeSet<String>) -> Option<Regex> {
+    let mut placeholders: Vec<&String> = placeholders
+        .iter()
+        .filter(|placeholder| !placeholder.is_empty())
+        .collect();
+    placeholders.sort_by_key(|placeholder| std::cmp::Reverse(placeholder.len()));
+    let escaped: Vec<String> = placeholders
+        .iter()
+        .map(|placeholder| regex::escape(placeholder))
+        .collect();
+    (!escaped.is_empty())
+        .then(|| Regex::new(&escaped.join("|")).ok())
+        .flatten()
 }
 
 struct Reply<'a> {
@@ -31,15 +91,13 @@ struct Reply<'a> {
     body: std::borrow::Cow<'a, [u8]>,
 }
 
-/// Query pairs compare without regard to order.
 fn split_target(target: &str) -> (&str, Vec<String>) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut pairs: Vec<String> = query
+    let pairs = query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(str::to_string)
         .collect();
-    pairs.sort();
     (path, pairs)
 }
 
@@ -75,10 +133,12 @@ fn route_from_fixture(fixture: Fixture, display: &str) -> Result<Route, RunFailu
         None => url.path().to_string(),
     };
     let (path, query) = split_target(&target);
+    let placeholders = placeholder_pattern(&fixture.redacted);
+    let part = |text: String| Part::new(text, placeholders.as_ref());
     Ok(Route {
         method: fixture.method,
-        path: path.to_string(),
-        query,
+        path: part(path.to_string()),
+        query: query.into_iter().map(part).collect(),
         status: fixture.status,
         headers: fixture
             .headers
@@ -103,15 +163,24 @@ fn load_routes(dir: &Path) -> Result<Vec<Route>, RunFailure> {
     Ok(routes)
 }
 
-/// Prefer an exact query match, then any fixture for the same method and path.
+/// Prefer an exact path, and for one path an exact query, then one that differs only where the
+/// fixture has a placeholder, then any query.
 fn find_reply<'a>(routes: &'a [Route], method: &str, target: &str) -> Reply<'a> {
     let (path, query) = split_target(target);
     let find = |method: &str| {
-        let mut candidates = routes
-            .iter()
-            .filter(|route| route.path == path && route.method.eq_ignore_ascii_case(method));
-        let first = candidates.clone().next();
-        candidates.find(|route| route.query == query).or(first)
+        [true, false].into_iter().find_map(|exact_path| {
+            let candidates = routes.iter().filter(|route| {
+                route.path.matches(path, exact_path) && route.method.eq_ignore_ascii_case(method)
+            });
+            [true, false]
+                .into_iter()
+                .find_map(|exact| {
+                    candidates
+                        .clone()
+                        .find(|route| route.query_matches(&query, exact))
+                })
+                .or_else(|| candidates.clone().next())
+        })
     };
     let route = find(method).or_else(|| (method == "HEAD").then(|| find("GET")).flatten());
     if let Some(route) = route {
@@ -121,7 +190,7 @@ fn find_reply<'a>(routes: &'a [Route], method: &str, target: &str) -> Reply<'a> 
             body: (&route.body).into(),
         };
     }
-    let (status, message) = if routes.iter().any(|route| route.path == path) {
+    let (status, message) = if routes.iter().any(|route| route.path.matches(path, false)) {
         (405, "no fixture for this method on a recorded path")
     } else {
         (404, "no fixture for this path")
@@ -228,10 +297,12 @@ mod tests {
 
     fn route(method: &str, target: &str, status: u16) -> Route {
         let (path, query) = split_target(target);
+        let placeholders = placeholder_pattern(&BTreeSet::from(["REDACTED1".to_string()]));
+        let part = |text: String| Part::new(text, placeholders.as_ref());
         Route {
             method: method.to_string(),
-            path: path.to_string(),
-            query,
+            path: part(path.to_string()),
+            query: query.into_iter().map(part).collect(),
             status,
             headers: Vec::new(),
             body: Vec::new(),
@@ -252,6 +323,25 @@ mod tests {
         assert_eq!(status("HEAD", "/a"), 202);
         assert_eq!(status("GET", "/b"), 405);
         assert_eq!(status("GET", "/c"), 404);
+    }
+
+    #[test]
+    fn placeholders_match_any_value_after_exact_routes() {
+        let routes = [
+            route("GET", "/u/REDACTED1/x", 201),
+            route("GET", "/u/me/x", 202),
+            route("GET", "/s?key=REDACTED1&page=1", 203),
+            route("GET", "/s?key=REDACTED1&page=2", 204),
+        ];
+        let status = |method, target| find_reply(&routes, method, target).status;
+        assert_eq!(status("GET", "/u/real-value/x"), 201);
+        assert_eq!(status("GET", "/u/REDACTED1/x"), 201);
+        assert_eq!(status("GET", "/u/me/x"), 202);
+        assert_eq!(status("GET", "/s?page=2&key=real%2Fvalue"), 204);
+        assert_eq!(status("GET", "/s?page=1&key=real"), 203);
+        assert_eq!(status("GET", "/u//x"), 404);
+        assert_eq!(status("GET", "/u/real/y"), 404);
+        assert_eq!(status("POST", "/u/real/x"), 405);
     }
 
     #[test]

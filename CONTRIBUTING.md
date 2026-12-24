@@ -47,7 +47,7 @@ cargo run -- --help
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
 | `src/run/data.rs` | `--data` files: CSV, JSON, and NDJSON rows |
 | `src/run/timing.rs` | DNS and connection timing inside the HTTP client |
-| `src/run/assertions.rs`, `src/run/fixtures.rs` | Assertions and captures; fixture recording and replay |
+| `src/run/assertions.rs`, `src/run/fixtures.rs`, `src/run/scrub.rs` | Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures |
 | `src/run/snapshot.rs` | `@snapshot` files, comparison, and diffs |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |

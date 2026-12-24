@@ -158,7 +158,7 @@ fn encoded_responses_assert_display_and_redact_live_replayed_and_mocked() {
         let base = serve(&format!("application/json{charset}"), body.clone());
         let expected = format!("{{\"word\":\"{word}\",\"echo\":\"***\",\"sid\":\"***\"}}");
 
-        let (code, live) = dir.suzi(&base, &["--record", "fixtures", "--json"]);
+        let (code, live) = dir.suzi(&base, &["--record", "fixtures", "--record-raw", "--json"]);
         assert_eq!(code, 0, "{charset}: {live}");
         assert_hidden(&live);
         let live: Value = serde_json::from_str(&live).unwrap();
@@ -235,7 +235,7 @@ fn auth_values_are_removed_from_encoded_fixtures() {
     let dir = TestDir::new("# @auth basic user=user-name password={{secret:KEY}}\nGET {{base}}/\n");
     let body = utf16le(&format!("é {SECRET} end"));
     let base = serve("text/plain; charset=utf-16le", body);
-    let (code, out) = dir.suzi(&base, &["--record", "fixtures", "--json"]);
+    let (code, out) = dir.suzi(&base, &["--record", "fixtures", "--record-raw", "--json"]);
     assert_eq!(code, 0, "{out}");
     let encoded = dir.fixture()["body_base64"].as_str().unwrap().to_string();
     assert_eq!(STANDARD.decode(encoded).unwrap(), utf16le("é *** end"));
