@@ -257,9 +257,17 @@ fn mcp_call(dir: &Path, secrets: &[(&str, &str)], tool: &str, arguments: Value) 
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
+    // Like a real client, keep stdin open until the reply: once it closes, the server gives a call
+    // only a few seconds, which slow machines can exceed.
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{input}").unwrap();
+    let mut reply = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    drop(stdin);
     let out = child.wait_with_output().unwrap();
-    text(&out)
+    reply + &text(&out)
 }
 
 fn ui_run(dir: &Path, secrets: &[(&str, &str)]) -> String {
