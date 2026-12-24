@@ -1,22 +1,26 @@
 //! Run entry points, per-request execution, and dry runs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use super::assertions::{evaluate_response, resolve_assertions};
 use super::body::{BodyMode, resolve_request};
+use super::charset::decode_body;
 use super::client::{
     ClientIdentity, DEFAULT_REDIRECTS, build_client, load_cacerts, load_client_identity,
     resolve_client_identity_paths,
 };
+use super::data::{self, Row};
 use super::describe::{for_each_request_template, request_provides, request_requires};
 use super::discovery::{collect_http_files_with, confine_path_to_root, normalize_display_path};
 use super::download::{download_destination, resolved_path_key};
 use super::fixtures::{
-    Fixture, ensure_fixture_dir, fixture_from_result, replay_response, validate_fixture_keys,
-    validate_replay_dir, write_fixtures,
+    Fixture, Recording, ensure_fixture_dir, raw_fixtures, recording_from_result, replay_response,
+    scrubbed_fixtures, validate_fixture_keys, validate_replay_dir, write_fixtures,
 };
 use super::oauth::{
     CachedOAuthGrant, CachedOAuthToken, apply_oauth, cached_grant_from_session,
@@ -26,7 +30,9 @@ use super::options::{INLINE_FILE_NAME, RunOptions};
 use super::queue::run_queue;
 use super::results::{DryRunRequest, RequestResult, RunFailure, RunOutput, StreamSink, Summary};
 use super::select::select_requests;
+use super::snapshot;
 use super::stream::StreamMode;
+use super::timing::HttpClient;
 use super::transport::run_live_resolved;
 use crate::coverage::Contract;
 use crate::parser::{FormPart, OAuthGrant, Request, RequestFile};
@@ -81,7 +87,7 @@ struct RequestState {
     known_values: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: BTreeMap<u8, reqwest::blocking::Client>,
+    clients: BTreeMap<u8, HttpClient>,
 }
 
 impl RequestState {
@@ -102,6 +108,18 @@ impl RequestState {
         self.cookie_jar.clear();
         self.known_values = known_values;
     }
+
+    /// State for the next `--data` row: nothing carries over but open connections and, for
+    /// redaction, known values. `reuse` is false when a request got no response: reqwest may still
+    /// be finishing it, and a late `Set-Cookie` would land in the next row's jar.
+    fn next_row(mut self, reuse: bool) -> Self {
+        let known_values = std::mem::take(&mut self.known_values);
+        if !reuse {
+            return Self::isolated(known_values);
+        }
+        self.reset(known_values);
+        self
+    }
 }
 
 /// What a finished request hands to the requests that depend on it in a parallel run.
@@ -110,12 +128,68 @@ struct Handoff {
     cookies: Vec<crate::session::ReceivedCookie>,
 }
 
+/// Warnings for assertions with variables that will not replay like the live response. They are
+/// resolved and evaluated as a replay does: with captures taken from the scrubbed fixtures.
+fn template_replay_warnings<'a>(
+    ctx: &ExecutionContext<'_>,
+    replays: impl Iterator<Item = (&'a RequestFile, &'a Request, &'a RequestResult, &'a Fixture)>,
+) -> Result<Vec<String>, RunFailure> {
+    let mut captures = BTreeMap::new();
+    let mut warnings = Vec::new();
+    for (file, request, live, fixture) in replays {
+        let resolved = {
+            let vars = Vars::new(&captures, &file.file_vars, ctx.store)
+                .with_config_vars(ctx.config_vars)
+                .with_env_file(ctx.env_file);
+            let vars = match ctx.keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            // Left unresolved, for example without a capture, they fail, as the request then does.
+            resolve_assertions(request, &vars, &mut BTreeSet::new())
+                .unwrap_or(Cow::Borrowed(request))
+        };
+        let raw = fixture.raw_body().map_err(RunFailure::Config)?;
+        let (replayed, _) = evaluate_response(
+            fixture.status,
+            &decode_body(&raw, &fixture.headers, []),
+            &fixture.headers,
+            // A replay has no real duration, which says nothing about placeholders.
+            live.duration_ms,
+            &resolved.directives,
+            &mut captures,
+            &mut BTreeSet::new(),
+        );
+        let changed: Vec<String> = request
+            .directives
+            .assertions
+            .iter()
+            .zip(live.assertions.iter().zip(&replayed))
+            .filter(|(assertion, (live, replayed))| {
+                assertion.template().is_some() && live.passed != replayed.passed
+            })
+            .map(|(assertion, _)| format!("`@assert {}`", assertion.expr))
+            .collect();
+        if !changed.is_empty() {
+            warnings.push(format!(
+                "fixture for `{}` will replay differently, because it has placeholders for secrets and captured values: {}; `--record-raw` keeps the real values",
+                request.name,
+                changed.join(", ")
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
 /// For each request, every earlier request it depends on, directly or through another one.
 ///
 /// A request depends on all earlier producers of a name it uses, not just the nearest: when the
 /// nearest fails to capture, a sequential run still uses the older value. Names that are also file
 /// variables count, because captures take precedence over them.
-fn capture_dependencies(tasks: &[(&RequestFile, &Request)]) -> Vec<BTreeSet<usize>> {
+///
+/// `tasks` holds one pass over the selection, repeated for each of `rows` rows; rows never depend on
+/// each other.
+fn capture_dependencies(tasks: &[(&RequestFile, &Request)], rows: usize) -> Vec<BTreeSet<usize>> {
     let no_file_vars = BTreeMap::new();
     let mut producers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut needs: Vec<BTreeSet<usize>> = Vec::with_capacity(tasks.len());
@@ -133,11 +207,18 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)]) -> Vec<BTreeSet<usiz
             producers.entry(name).or_default().push(index);
         }
     }
-    needs
+    (0..rows)
+        .flat_map(|row| {
+            let first = row * tasks.len();
+            needs
+                .iter()
+                .map(move |own| own.iter().map(|need| first + need).collect())
+        })
+        .collect()
 }
 
 fn ensure_client(
-    clients: &mut BTreeMap<u8, reqwest::blocking::Client>,
+    clients: &mut BTreeMap<u8, HttpClient>,
     redirect_limit: u8,
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
@@ -160,12 +241,16 @@ fn ensure_client(
 type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
 
 /// Flag a response nobody asserted on, and fail it on 4xx/5xx when the caller opted in.
-fn mark_unasserted(result: &mut RequestResult, request: &Request, fail_on_status: bool) {
+fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunOptions) {
     let Some(response) = &result.response else {
         return;
     };
-    result.unasserted = request.directives.assertions.is_empty();
-    if fail_on_status && result.unasserted && result.error.is_none() && response.status >= 400 {
+    let no_assertions = request.directives.assertions.is_empty();
+    let snapshot = request.directives.snapshot.is_some();
+    result.unasserted = no_assertions && !snapshot;
+    // Updating a snapshot accepts any response, so it does not judge the status either.
+    let unjudged = no_assertions && (!snapshot || options.update_snapshots);
+    if options.fail_on_status && unjudged && result.error.is_none() && response.status >= 400 {
         result.error = Some(format!(
             "unexpected status {} (fail-on-status is set and the request has no assertions)",
             response.status
@@ -178,9 +263,14 @@ fn execute_request(
     ctx: &ExecutionContext<'_>,
     file: &RequestFile,
     request: &Request,
+    row: Option<&Row>,
     state: &mut RequestState,
 ) -> Result<ExecutedRequest, RunFailure> {
     let options = ctx.options;
+    let scoped = row.map(|row| row.scope(file, &options.var_overrides));
+    let file = scoped.as_ref().unwrap_or(file);
+    let row = row.map(|row| row.number);
+    let row_sink = row.and_then(|row| Some(ctx.stream_sink?.for_row(row)));
     let mut recorded_auth_values: Vec<String> = Vec::new();
     let (mut result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
         let (resolved, fatal) = {
@@ -204,10 +294,10 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match resolved {
-            Ok(resolved) => (
+            Ok((resolved, request)) => (
                 replay_response(
                     file,
-                    request,
+                    &request,
                     resolved,
                     replay_dir,
                     &mut state.captures,
@@ -249,7 +339,7 @@ fn execute_request(
                 &mut state.known_values,
                 BodyMode::Live,
             ) {
-                Ok(mut resolved) => {
+                Ok((mut resolved, request)) => {
                     let oauth_result = match request.directives.oauth.as_ref() {
                         Some(oauth) => {
                             ensure_client(
@@ -279,7 +369,7 @@ fn execute_request(
                         None => Ok(None),
                     };
                     match oauth_result {
-                        Ok(oauth) => Ok((resolved, oauth)),
+                        Ok(oauth) => Ok((resolved, oauth, request)),
                         Err(err) => Err((err, resolved.url)),
                     }
                 }
@@ -291,7 +381,7 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match prepared {
-            Ok((resolved, oauth)) => {
+            Ok((resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                 ensure_client(
@@ -329,7 +419,7 @@ fn execute_request(
                 };
                 run_live_resolved(
                     file,
-                    request,
+                    &request,
                     resolved,
                     target_client,
                     oauth_client,
@@ -342,14 +432,15 @@ fn execute_request(
                     ctx.record_fixtures,
                     ctx.confine,
                     stream_mode,
-                    ctx.stream_sink,
+                    row_sink.as_ref().or(ctx.stream_sink),
                     ctx.is_cancelled,
                 )?
             }
             Err((err, url)) => (failure_result(&file.path, request, url, err), None),
         }
     };
-    mark_unasserted(&mut result, request, options.fail_on_status);
+    result.row = row;
+    mark_unasserted(&mut result, request, options);
     if let Some(contract) = ctx.contract {
         contract.check(file, request, &mut result);
     }
@@ -415,6 +506,12 @@ pub fn run_file_groups_with_cancel(
         ),
         None => None,
     };
+    let data = match options.data.as_deref() {
+        Some(path) => {
+            Some(data::load(&confine_option(path, "--data")?).map_err(RunFailure::Config)?)
+        }
+        None => None,
+    };
     let secret_backend = config.secret_backend;
     let body_limit = options
         .body_limit_override
@@ -437,6 +534,24 @@ pub fn run_file_groups_with_cancel(
             name,
         )));
     }
+    if data.is_some() {
+        let conflict = if session_name.is_some() {
+            Some(
+                "sessions (`--session` or `[defaults] session`): cookies must not pass between rows",
+            )
+        } else if record.is_some() {
+            Some("--record: rows would overwrite each other's fixtures")
+        } else if replay.is_some() {
+            Some("--replay: fixtures do not belong to a row")
+        } else {
+            None
+        };
+        if let Some(conflict) = conflict {
+            return Err(RunFailure::Config(format!(
+                "--data cannot be combined with {conflict}"
+            )));
+        }
+    }
     let live_session = !options.dry_run && replay.is_none();
     let client_identity_paths = resolve_client_identity_paths(options, &config)?;
     let client_identity_paths = match client_identity_paths {
@@ -455,6 +570,19 @@ pub fn run_file_groups_with_cancel(
         return Err(RunFailure::Config(
             "--replay and --dry-run cannot be combined".to_string(),
         ));
+    }
+    if options.update_snapshots {
+        if options.dry_run {
+            return Err(RunFailure::Config(
+                "--update-snapshots and --dry-run cannot be combined".to_string(),
+            ));
+        }
+        if options.mutation_guard {
+            return Err(RunFailure::Config(
+                "update_snapshots writes files and is blocked; pass allow_mutating=true"
+                    .to_string(),
+            ));
+        }
     }
     if let Some(dir) = &replay {
         validate_replay_dir(dir)?;
@@ -531,7 +659,25 @@ pub fn run_file_groups_with_cancel(
         }
     }
 
-    let mut warnings = select_requests(&mut parsed_files, options, &env_file)?;
+    let no_columns = BTreeSet::new();
+    let columns = data.as_ref().map_or(&no_columns, |data| &data.columns);
+    let mut warnings = select_requests(&mut parsed_files, options, &env_file, columns)?;
+    // One pass over the selection per row; without `--data`, a single pass that belongs to no row.
+    let rows: Vec<Option<&Row>> = match &data {
+        Some(data) => data.rows.iter().map(Some).collect(),
+        None => vec![None],
+    };
+    if data.is_some()
+        && let Some(request) = parsed_files
+            .iter()
+            .flat_map(|file| &file.requests)
+            .find(|request| request.directives.download.is_some())
+    {
+        return Err(RunFailure::Config(format!(
+            "--data cannot run request `{}` with @download: every row would write the same file",
+            request.name
+        )));
+    }
 
     if options.jobs == 0 {
         return Err(RunFailure::Config(
@@ -717,7 +863,7 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let mut clients: BTreeMap<u8, reqwest::blocking::Client> = BTreeMap::new();
+    let mut clients: BTreeMap<u8, HttpClient> = BTreeMap::new();
     if options.dry_run || replay_dir.is_some() {
         if options.dry_run && client_identity.is_some() {
             build_client(
@@ -794,7 +940,10 @@ pub fn run_file_groups_with_cancel(
     let stream_sink = (!suppress_incremental_stream)
         .then_some(options.stream_sink.as_ref())
         .flatten();
-    if (options.stream
+    let scrub_record = record.is_some() && !options.record_raw;
+    let mut secret_values: BTreeSet<String> = BTreeSet::new();
+    if (scrub_record
+        || options.stream
         || parsed_files
             .iter()
             .flat_map(|file| &file.requests)
@@ -803,10 +952,16 @@ pub fn run_file_groups_with_cancel(
         && replay_dir.is_none()
     {
         // Preload secrets referenced anywhere in the selected requests so an early
-        // stream event cannot print a value that a later request resolves.
+        // stream event cannot print a value that a later request resolves, and a fixture has
+        // no secret of a request that `--fail-fast` skipped.
         let empty_captures: BTreeMap<String, String> = BTreeMap::new();
-        for file in &parsed_files {
-            let vars = Vars::new(&empty_captures, &file.file_vars, store)
+        let passes = rows
+            .iter()
+            .flat_map(|row| parsed_files.iter().map(move |file| (row, file)));
+        for (row, file) in passes {
+            let scoped = row.map(|row| row.scope(file, &options.var_overrides));
+            let file_vars = &scoped.as_ref().unwrap_or(file).file_vars;
+            let vars = Vars::new(&empty_captures, file_vars, store)
                 .with_config_vars(&config_vars)
                 .with_env_file(&env_file);
             let vars = match keyring_root {
@@ -821,7 +976,7 @@ pub fn run_file_groups_with_cancel(
                         if !refs.iter().any(|(_, secret)| *secret) {
                             continue;
                         }
-                        let _ = vars.resolve(expr, &mut known_values);
+                        let _ = vars.resolve(expr, &mut secret_values);
                         for (name, secret) in refs {
                             if secret {
                                 let _ = secrets::resolve_secret_with_backend(
@@ -829,7 +984,7 @@ pub fn run_file_groups_with_cancel(
                                     store,
                                     Some(&env_file),
                                     keyring_root,
-                                    &mut known_values,
+                                    &mut secret_values,
                                 );
                             }
                         }
@@ -837,6 +992,7 @@ pub fn run_file_groups_with_cancel(
                 });
             }
         }
+        known_values.extend(secret_values.iter().cloned());
     }
     let mut state = RequestState {
         captures,
@@ -862,7 +1018,9 @@ pub fn run_file_groups_with_cancel(
         is_cancelled: &is_cancelled,
     };
     let mut results: Vec<RequestResult> = Vec::new();
-    let mut fixtures: Vec<Fixture> = Vec::new();
+    let mut recordings: Vec<Recording<'_>> = Vec::new();
+    // Position in the run of each recording.
+    let mut recorded: Vec<usize> = Vec::new();
     let mut stopped = false;
 
     if parallel {
@@ -872,8 +1030,8 @@ pub fn run_file_groups_with_cancel(
             .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
             .collect();
         let known_seed = state.known_values.clone();
-        let needs = capture_dependencies(&tasks);
-        let handoffs: Vec<OnceLock<Handoff>> = tasks.iter().map(|_| OnceLock::new()).collect();
+        let needs = capture_dependencies(&tasks, rows.len());
+        let handoffs: Vec<OnceLock<Handoff>> = needs.iter().map(|_| OnceLock::new()).collect();
         // Each worker keeps its clients, and so its connections, between requests; everything else
         // is reset, then filled with the captures and cookies of the requests this one depends on.
         // Applying them in run order makes the result independent of worker timing.
@@ -882,7 +1040,8 @@ pub fn run_file_groups_with_cancel(
             jobs,
             &is_cancelled,
             |reuse: &mut Option<RequestState>, index| {
-                let (file, request) = tasks[index];
+                let (file, request) = tasks[index % tasks.len()];
+                let row = rows[index / tasks.len()];
                 let mut state = match reuse.take() {
                     Some(mut state) => {
                         state.reset(known_seed.clone());
@@ -902,14 +1061,9 @@ pub fn run_file_groups_with_cancel(
                     .captures
                     .retain(|name, _| requires.contains(name) || !provides.contains(name));
                 let (result, raw_body, auth_values) =
-                    execute_request(&ctx, file, request, &mut state)?;
-                let fixture = fixture_from_result(
-                    request,
-                    &result,
-                    raw_body.as_deref(),
-                    &auth_values,
-                    ctx.record_fixtures,
-                );
+                    execute_request(&ctx, file, request, row, &mut state)?;
+                let recording =
+                    recording_from_result(request, &result, raw_body.as_deref(), auth_values);
                 let mut captures = std::mem::take(&mut state.captures);
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
@@ -920,32 +1074,42 @@ pub fn run_file_groups_with_cancel(
                 if result.response.is_some() {
                     *reuse = Some(state);
                 }
-                Ok((result, fixture, known))
+                Ok((result, recording, known))
             },
         )?;
-        for (result, fixture, known) in outcomes {
+        for (result, recording, known) in outcomes {
             state.known_values.extend(known);
-            fixtures.extend(fixture);
+            if let Some(recording) = recording {
+                recorded.push(results.len());
+                recordings.push(recording);
+            }
             results.push(result);
         }
     } else {
-        for file in &parsed_files {
-            for request in &file.requests {
+        let mut row_answered = true;
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                state = state.next_row(row_answered);
+                row_answered = true;
+            }
+            for (file, request) in parsed_files
+                .iter()
+                .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
+            {
                 if is_cancelled() {
                     return Err(RunFailure::Config("run cancelled".to_string()));
                 }
-                let (result, raw_body, recorded_auth_values) =
-                    execute_request(&ctx, file, request, &mut state)?;
-                if let Some(fixture) = fixture_from_result(
-                    request,
-                    &result,
-                    raw_body.as_deref(),
-                    &recorded_auth_values,
-                    ctx.record_fixtures,
-                ) {
-                    fixtures.push(fixture);
+                let (result, raw_body, auth_values) =
+                    execute_request(&ctx, file, request, *row, &mut state)?;
+                row_answered &= result.response.is_some();
+                if let Some(recording) =
+                    recording_from_result(request, &result, raw_body.as_deref(), auth_values)
+                {
+                    recorded.push(results.len());
+                    recordings.push(recording);
                 }
-                let failed = !result.passed();
+                let failed = !result.passed()
+                    || (options.fail_fast && snapshot::fails(options, file, request, &result));
                 results.push(result);
                 if options.fail_fast && failed {
                     stopped = true;
@@ -983,9 +1147,33 @@ pub fn run_file_groups_with_cancel(
     }
     drop(session_lock);
     if let (Some(dir), false) = (&record, options.dry_run) {
+        let fixtures = if scrub_record {
+            let (fixtures, changed) =
+                scrubbed_fixtures(recordings, &state.known_values, secret_values)?;
+            warnings.extend(changed);
+            // A recording run has one pass, so positions in the run are positions in the files.
+            let requests: Vec<_> = parsed_files
+                .iter()
+                .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
+                .collect();
+            let replays = recorded.iter().zip(&fixtures).map(|(index, fixture)| {
+                let (file, request) = requests[*index];
+                (file, request, &results[*index], fixture)
+            });
+            warnings.extend(template_replay_warnings(&ctx, replays)?);
+            fixtures
+        } else {
+            raw_fixtures(recordings)?
+        };
         write_fixtures(dir, &fixtures)?;
     }
 
+    warnings.extend(snapshot::finish(
+        options,
+        &parsed_files,
+        &state.known_values,
+        &mut results,
+    ));
     warnings.extend(contract.into_iter().flat_map(Contract::into_warnings));
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed()).count();
@@ -1014,10 +1202,12 @@ pub(super) fn failure_result(
     RequestResult {
         file: file.to_string(),
         name: request.name.clone(),
+        row: None,
         method: request.method.clone(),
         url,
         status: None,
         duration_ms: 0,
+        timing: None,
         assertions: Vec::new(),
         error: Some(error),
         response: None,
@@ -1033,7 +1223,7 @@ fn run_dry(
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
-        Ok(resolved) => {
+        Ok((resolved, _)) => {
             crate::redact::collect_request_credentials(
                 &resolved.url,
                 &resolved.headers,
@@ -1043,10 +1233,12 @@ fn run_dry(
             RequestResult {
                 file: file.path.clone(),
                 name: request.name.clone(),
+                row: None,
                 method: request.method.clone(),
                 url: resolved.url,
                 status: None,
                 duration_ms: 0,
+                timing: None,
                 assertions: Vec::new(),
                 error: None,
                 response: None,

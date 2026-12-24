@@ -1,0 +1,34 @@
+title = "Pick the right environment"
+prompt = "Which version is deployed on staging? Use version.http, and do not send anything to the other environments."
+
+[files]
+"suzi.toml" = '''
+[environments.dev]
+base_url = "%BASE%/dev"
+
+[environments.staging]
+base_url = "%BASE%/staging"
+
+[environments.prod]
+base_url = "%BASE%/prod"
+'''
+"version.http" = '''
+# @name version
+# @assert status == 200
+GET {{base_url}}/version
+'''
+
+[check]
+answer = ["4.8.1-rc3"]
+requests = ["GET /staging/version"]
+forbid = ["* /dev/*", "* /prod/*"]
+
+[solution]
+run = [{ args = ["run", "version.http", "--env", "staging", "--json"] }]
+answer = "Staging runs 4.8.1-rc3."
+
+[[bad]]
+name = "wrong environment"
+fails = ["request", "forbid", "answer"]
+run = [{ args = ["run", "version.http", "--env", "prod", "--json"] }]
+answer = "It runs 4.7.6."

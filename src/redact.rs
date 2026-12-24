@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
@@ -47,12 +48,13 @@ pub struct Redactor {
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let mut forms: BTreeSet<(String, Form)> = BTreeSet::new();
-        for value in values {
-            add_value_forms(&value, &mut forms);
+        let mut forms: BTreeMap<(String, Form), usize> = BTreeMap::new();
+        for (source, value) in values.into_iter().enumerate() {
+            let mut add = |value: &str| add_value_forms(value, source, &mut forms);
+            add(&value);
             let trimmed = value.trim();
             if trimmed.len() != value.len() {
-                add_value_forms(trimmed, &mut forms);
+                add(trimmed);
             }
             if trimmed.contains('\n') {
                 // Indented, re-wrapped, or line-prefixed copies only keep the single lines.
@@ -61,14 +63,14 @@ impl Redactor {
                         && !line.starts_with("-----")
                         && line.bytes().any(|byte| byte.is_ascii_alphanumeric())
                     {
-                        add_value_forms(line, &mut forms);
+                        add(line);
                     }
                 }
             }
         }
         let matchers: Vec<ValueMatcher> = forms
             .into_iter()
-            .map(|(value, form)| ValueMatcher::new(&value, form))
+            .map(|((value, form), source)| ValueMatcher::new(&value, form, source))
             .collect();
         let mut by_byte: Vec<Vec<(usize, [u8; 2])>> = vec![Vec::new(); 256];
         let mut by_char: BTreeMap<char, Vec<usize>> = BTreeMap::new();
@@ -95,12 +97,22 @@ impl Redactor {
     }
 
     pub fn redact(&self, input: &str) -> String {
-        self.redact_impl(input, None).0
+        self.redact_impl(input, None, |_| "***".into()).0
+    }
+
+    /// Replace every known value with the text that `replacement` returns for it.
+    pub(crate) fn replace(
+        &self,
+        input: &str,
+        mut replacement: impl FnMut(Found) -> String,
+    ) -> String {
+        self.redact_impl(input, None, |found| replacement(found).into())
+            .0
     }
 
     /// Redact up to `max_bytes` bytes of output, stopping once the limit is exceeded.
     pub fn redact_truncated(&self, input: &str, max_bytes: usize) -> (String, bool) {
-        self.redact_impl(input, Some(max_bytes))
+        self.redact_impl(input, Some(max_bytes), |_| "***".into())
     }
 
     /// Replace the start of a known value that ends `input` early, for bodies cut off midway.
@@ -122,7 +134,12 @@ impl Redactor {
         input.to_string()
     }
 
-    fn redact_impl(&self, input: &str, max_bytes: Option<usize>) -> (String, bool) {
+    fn redact_impl(
+        &self,
+        input: &str,
+        max_bytes: Option<usize>,
+        mut replacement: impl FnMut(Found) -> Cow<'static, str>,
+    ) -> (String, bool) {
         if self.matchers.is_empty() {
             return match max_bytes {
                 Some(max) => truncate_utf8(input, max),
@@ -140,6 +157,7 @@ impl Redactor {
             work: 0,
         };
         let mut pos = 0;
+        let mut replaced_to = 0;
         while pos < bytes.len() {
             let found = if starts[bytes[pos] as usize] {
                 self.best_match(&mut scan, pos, true)
@@ -163,11 +181,23 @@ impl Redactor {
             } else {
                 let start = pos;
                 pos = self.extend_span(&mut scan, input, start, start + found.len);
-                if found.lead && out.bytes().next_back().is_some_and(is_base64_byte) {
+                let mut len = pos - start;
+                if found.lead
+                    && out.len() > replaced_to
+                    && out.bytes().next_back().is_some_and(is_base64_byte)
+                {
                     // This character mixes bits of the value with bits of its neighbor.
                     out.pop();
+                    len += 1;
                 }
-                out.push_str("***");
+                let matcher = &self.matchers[found.matcher];
+                out.push_str(&replacement(Found {
+                    source: matcher.source,
+                    form: matcher.form,
+                    padded: matcher.chars.last() == Some(&'='),
+                    len,
+                }));
+                replaced_to = out.len();
             }
             if let Some(max) = max_bytes
                 && out.len() > max
@@ -212,6 +242,7 @@ impl Redactor {
                 best = Match {
                     len,
                     lead: matcher.lead && len > 0,
+                    matcher: index,
                 };
             }
         };
@@ -364,6 +395,38 @@ struct Match {
     len: usize,
     /// The preceding character carries a few bits of the value.
     lead: bool,
+    /// Index of the matcher that found it.
+    matcher: usize,
+}
+
+/// One occurrence of a known value and how it was spelled.
+pub(crate) struct Found {
+    /// Position of the value in the list given to [`Redactor::new`].
+    pub(crate) source: usize,
+    form: Form,
+    padded: bool,
+    len: usize,
+}
+
+impl Found {
+    /// Spell an alphanumeric `placeholder` the way the value was spelled.
+    pub(crate) fn encode(&self, placeholder: &str) -> String {
+        match self.form {
+            Form::Text => placeholder.to_string(),
+            Form::Hex => hex_encode(placeholder.as_bytes()),
+            Form::Base64 if self.padded => STANDARD.encode(placeholder),
+            Form::Base64 => STANDARD_NO_PAD.encode(placeholder),
+            // The rest of the payload is kept, so keep its length valid. A final `A` has no bits
+            // that strict decoders would reject before padding.
+            Form::Base64Inner { .. } => {
+                let filler = "REDACTED".chars().cycle();
+                filler
+                    .take(self.len.saturating_sub(1))
+                    .chain(['A'])
+                    .collect()
+            }
+        }
+    }
 }
 
 struct Scan<'a> {
@@ -389,16 +452,22 @@ enum Form {
     },
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Add a value and its whole-value encodings. Per-character escapes are left to the matcher.
-fn add_value_forms(value: &str, forms: &mut BTreeSet<(String, Form)>) {
+fn add_value_forms(value: &str, source: usize, forms: &mut BTreeMap<(String, Form), usize>) {
     let bytes = value.as_bytes();
     if bytes.is_empty() {
         return;
     }
-    forms.insert((value.to_string(), Form::Text));
+    let mut insert = |text: String, form| {
+        forms.entry((text, form)).or_insert(source);
+    };
+    insert(value.to_string(), Form::Text);
     if bytes.len() >= MIN_HEX_LEN {
-        let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        forms.insert((hex, Form::Hex));
+        insert(hex_encode(bytes), Form::Hex);
     }
     for encoded in [
         STANDARD.encode(bytes),
@@ -406,7 +475,7 @@ fn add_value_forms(value: &str, forms: &mut BTreeSet<(String, Form)>) {
         URL_SAFE.encode(bytes),
         URL_SAFE_NO_PAD.encode(bytes),
     ] {
-        forms.insert((encoded, Form::Base64));
+        insert(encoded, Form::Base64);
     }
     if bytes.len() < MIN_EMBEDDED_BASE64_LEN {
         return;
@@ -421,7 +490,7 @@ fn add_value_forms(value: &str, forms: &mut BTreeSet<(String, Form)>) {
             trail: !padded.len().is_multiple_of(3),
         };
         for encoded in [STANDARD.encode(&padded), URL_SAFE.encode(&padded)] {
-            forms.insert((encoded[start..end].to_string(), form));
+            insert(encoded[start..end].to_string(), form);
         }
     }
 }
@@ -430,6 +499,8 @@ fn add_value_forms(value: &str, forms: &mut BTreeSet<(String, Form)>) {
 struct ValueMatcher {
     chars: Vec<char>,
     form: Form,
+    /// Position of the known value this spelling belongs to.
+    source: usize,
     lead: bool,
     suffix_min: Vec<usize>,
     suffix_max: Vec<usize>,
@@ -497,10 +568,11 @@ impl ValueMatcher {
         })
     }
 
-    fn new(value: &str, form: Form) -> Self {
+    fn new(value: &str, form: Form, source: usize) -> Self {
         let chars: Vec<char> = value.chars().collect();
         let mut matcher = Self {
             form,
+            source,
             lead: matches!(form, Form::Base64Inner { lead: true, .. }),
             suffix_min: vec![0usize; chars.len() + 1],
             suffix_max: vec![0usize; chars.len() + 1],
@@ -1489,7 +1561,7 @@ fn is_high_entropy_candidate(text: &str) -> bool {
         && shannon_entropy(text) >= MIN_ENTROPY_BITS_PER_CHAR
 }
 
-fn is_canonical_uuid(text: &str) -> bool {
+pub(crate) fn is_canonical_uuid(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(index, &byte)| {
@@ -1589,7 +1661,7 @@ fn insert_generic_secret(value: &str, known: &mut BTreeSet<String>) -> bool {
     }
 }
 
-fn percent_decode(input: &str) -> Option<String> {
+pub(crate) fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;

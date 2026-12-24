@@ -1,13 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, JsonObject, ServerCapabilities, ServerConfig, object};
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::errors::SuziError;
 use crate::parser;
@@ -17,7 +18,90 @@ use crate::vars;
 const DEFAULT_PATTERN: &str = "**/*.http";
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn tool_error(tool: &str, error: SuziError) -> CallToolResult {
+/// How to fix a call that broke a rule. The rules are not in the tool descriptions, which agents carry
+/// in every session. Matches fixed message text only, so a hint never repeats input.
+fn rule_hint(message: &str) -> Option<&'static str> {
+    const HINTS: &[(&str, &str)] = &[
+        (
+            "source cannot be combined with pattern",
+            "pass only one of source and pattern",
+        ),
+        (
+            "live ",
+            "pass dry_run=true to inspect the request, or allow_mutating=true if you intend its effects",
+        ),
+        (
+            "interactive browser OAuth is disabled",
+            "pass no_browser=false and allow_mutating=true if a user can sign in, or dry_run=true",
+        ),
+        (
+            "update_snapshots writes files",
+            "omit update_snapshots to compare, or pass allow_mutating=true to overwrite the snapshots",
+        ),
+        (
+            "--update-snapshots and --dry-run",
+            "pass only one of update_snapshots and dry_run",
+        ),
+        (
+            "--record and --replay",
+            "pass only one of record and replay",
+        ),
+        (
+            "--replay and --dry-run",
+            "pass only one of replay and dry_run",
+        ),
+        (
+            "--data cannot",
+            "omit data, or remove what the message names; a session can also come from suzi.toml",
+        ),
+        ("--jobs greater than 1", "omit jobs or pass jobs=1"),
+        ("jobs must be", "omit jobs or pass 1 or more"),
+        (
+            "--client-cert and --client-key",
+            "pass both client_cert and client_key, or neither",
+        ),
+        (
+            "timeout must be",
+            "pass timeout as whole seconds, 1 or more",
+        ),
+        (
+            "oauth login timeout",
+            "omit oauth_login_timeout or pass fewer whole seconds, 1 or more",
+        ),
+        (
+            "invalid body limit",
+            "pass body_limit as a string, such as `4096` or `full`",
+        ),
+        (
+            "invalid session name",
+            "use only letters, digits, `_`, `.`, and `-`",
+        ),
+        (
+            "cannot resolve dependency",
+            "reorder the requests in the file, or omit with_deps and pass the value in vars",
+        ),
+        (
+            "no .http files match",
+            "pass a pattern relative to the server's directory, such as `api/**/*.http`",
+        ),
+        (
+            "invalid glob pattern",
+            "pass a pattern such as `api/**/*.http`",
+        ),
+    ];
+    if message.ends_with("is outside the server root") {
+        return Some("use a path inside the directory where `suzi mcp` was started");
+    }
+    HINTS
+        .iter()
+        .find(|(start, _)| message.starts_with(start))
+        .map(|(_, hint)| *hint)
+}
+
+fn tool_error(tool: &str, mut error: SuziError) -> CallToolResult {
+    if error.hint.is_none() {
+        error.hint = rule_hint(&error.message).map(str::to_string);
+    }
     CallToolResult::structured_error(error.with_tool(tool).envelope())
 }
 
@@ -28,13 +112,31 @@ struct ArgumentProblem {
 }
 
 fn argument_error(tool: &str, problem: ArgumentProblem) -> SuziError {
-    let sanitized = replace_quoted_values(&problem.message);
-    let error = SuziError::usage(format!("invalid arguments for tool `{tool}`: {sanitized}"))
-        .with_tool(tool);
+    let sanitized = match unknown_argument(&problem.message) {
+        Some(message) => message,
+        None => replace_quoted_values(&problem.message),
+    };
+    let named = match &problem.argument {
+        Some(argument) if is_value_error(&problem.message) => format!("`{argument}`: {sanitized}"),
+        _ => sanitized,
+    };
+    let error =
+        SuziError::usage(format!("invalid arguments for tool `{tool}`: {named}")).with_tool(tool);
     match problem.argument {
         Some(argument) => error.with_argument(argument),
         None => error,
     }
+}
+
+/// Rewrites serde's "unknown field" message to list the accepted names without repeating the one sent.
+/// The last `, expected ` is serde's own, so text after it never contains input.
+fn unknown_argument(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("unknown field `")?;
+    if rest.ends_with("there are no fields") {
+        return Some("unknown argument, this tool takes none".to_string());
+    }
+    let at = rest.rfind(", expected ")?;
+    Some(format!("unknown argument{}", &rest[at..]))
 }
 
 fn replace_quoted_values(message: &str) -> String {
@@ -70,7 +172,18 @@ fn replace_quoted_values(message: &str) -> String {
     out
 }
 
-fn infer_argument(value: &serde_json::Value, message: &str) -> Option<String> {
+fn is_value_error(message: &str) -> bool {
+    ["invalid type", "invalid value", "invalid length"]
+        .iter()
+        .any(|start| message.starts_with(start))
+}
+
+/// The argument that `message` is about. A name the caller made up is never returned: it fails
+/// with "unknown field" instead, both here and in the whole call.
+fn infer_argument<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+    message: &str,
+) -> Option<String> {
     for marker in ["missing field `", "duplicate field `"] {
         if let Some(rest) = message.strip_prefix(marker)
             && let Some(end) = rest.find('`')
@@ -78,15 +191,15 @@ fn infer_argument(value: &serde_json::Value, message: &str) -> Option<String> {
             return Some(rest[..end].to_string());
         }
     }
-    if (message.starts_with("invalid type")
-        || message.starts_with("invalid value")
-        || message.starts_with("invalid length"))
-        && let Some(object) = value.as_object()
-        && object.len() == 1
-    {
-        return object.keys().next().cloned();
+    if !is_value_error(message) {
+        return None;
     }
-    None
+    // serde does not say which argument it was, but the same one fails the same way alone.
+    let (name, _) = value.as_object()?.iter().find(|(name, value)| {
+        let alone = serde_json::json!({ name.as_str(): value });
+        T::deserialize(&alone).is_err_and(|err| err.to_string() == message)
+    })?;
+    Some(name.clone())
 }
 
 /// Wraps tool arguments so schema/type errors become MCP tool errors instead of JSON-RPC protocol errors.
@@ -101,7 +214,7 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
         let value = serde_json::Value::deserialize(deserializer)?;
         Ok(Self(T::deserialize(&value).map_err(|e| {
             let message = e.to_string();
-            let argument = infer_argument(&value, &message);
+            let argument = infer_argument::<T>(&value, &message);
             ArgumentProblem { message, argument }
         })))
     }
@@ -117,128 +230,140 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for Lenient<T> {
     }
 }
 
+// Doc comments here are sent to agents in every session: keep them short, and leave out what the
+// argument name already says. Rare rules belong in `rule_hint` and the skill's references/mcp.md.
+
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListRequestsArgs {
-    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
-    #[serde(default)]
+    /// Glob; default **/*.http
     pattern: Option<String>,
-    /// Only list requests matching any listed tag; empty or omitted means no tag filter
-    #[serde(default)]
     tags: Option<Vec<String>>,
-    /// Only list requests whose name equals one listed name; empty or omitted means no name filter
-    #[serde(default)]
     request: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ValidateArgs {
-    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
-    #[serde(default)]
+    /// Glob; default **/*.http
     pattern: Option<String>,
-    /// Inline .http source to check instead of files; cannot combine with pattern, and relative file directives resolve from the server root
-    #[serde(default)]
     source: Option<String>,
+    /// Same as in run_requests
+    data: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RunRequestsArgs {
-    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
-    #[serde(default)]
+    /// Glob; default **/*.http
     pattern: Option<String>,
-    /// Inline .http source to run instead of files; cannot combine with pattern, and relative file directives resolve from the server root
-    #[serde(default)]
     source: Option<String>,
-    /// Plain variable overrides as a name-to-value object; they beat file and environment values (never pass secrets)
-    #[serde(default)]
+    /// Plain variables, never secrets
     vars: Option<std::collections::BTreeMap<String, String>>,
-    /// Resolve variables and print requests without sending HTTP (default false)
-    #[serde(default)]
+    /// CSV, JSON, or NDJSON file; one run per row. Never secrets
+    data: Option<String>,
     dry_run: Option<bool>,
-    /// Only run requests matching any listed tag; empty or omitted means no tag filter
-    #[serde(default)]
     tags: Option<Vec<String>>,
-    /// Only run requests whose name equals one listed name; empty or omitted means no name filter
-    #[serde(default)]
+    /// Exact names
     request: Option<Vec<String>>,
-    /// Include earlier same-file capture dependencies of selected requests transitively (default false)
-    #[serde(default)]
+    /// Also run earlier requests it needs
     with_deps: Option<bool>,
-    /// Named environment from `suzi.toml`
-    #[serde(default)]
     env: Option<String>,
-    /// Explicit config path (relative paths resolve from the current directory)
-    #[serde(default)]
     config: Option<String>,
-    /// Search parent directories for suzi.toml when config is omitted (confined to the server root; default false)
-    #[serde(default)]
     discover_config: Option<bool>,
-    /// Stop after the first failed request (default false)
-    #[serde(default)]
     fail_fast: Option<bool>,
-    /// Fail 4xx/5xx responses of requests that have no assertions (default false; such results carry `unasserted: true` either way)
-    #[serde(default)]
+    /// Fail 4xx/5xx without assertions
     fail_on_status: Option<bool>,
-    /// Stream recognized SSE and NDJSON responses as redacted events in the returned JSON aggregate (default false)
-    #[serde(default)]
+    /// Return SSE/NDJSON as events
     stream: Option<bool>,
-    /// Maximum concurrent requests (default 1; requests wait for the captures they use; >1 rejects OAuth, sessions)
-    #[serde(default)]
     jobs: Option<u64>,
-    /// Dotenv-style env file providing plain variables and secrets
-    #[serde(default)]
     env_file: Option<String>,
-    /// Session name for cookies and OAuth tokens
-    #[serde(default)]
     session: Option<String>,
-    /// Request timeout override in seconds (must be greater than 0)
-    #[serde(default)]
+    /// Seconds
     timeout: Option<u64>,
-    /// Response (and dry-run request) body display limit in bytes or `full`
-    #[serde(default)]
+    /// Bytes or `full`
     body_limit: Option<String>,
-    /// Shorten passing requests to status, timing, and an assertion count; failures keep full detail (default false; recommended unless you need a passing response)
-    #[serde(default)]
     compact: Option<bool>,
-    /// PEM CA certificate bundle trusted for HTTPS requests
-    #[serde(default)]
     cacert: Option<String>,
-    /// Client certificate path (requires client_key)
-    #[serde(default)]
     client_cert: Option<String>,
-    /// Client private key path (requires client_cert)
-    #[serde(default)]
     client_key: Option<String>,
-    /// Record completed responses as fixtures under this directory
-    #[serde(default)]
+    /// Directory to save fixtures in
     record: Option<String>,
-    /// Replay saved fixtures from this directory without network calls
-    #[serde(default)]
+    /// Fixture directory to answer from
     replay: Option<String>,
-    /// OpenAPI document (YAML or JSON) to check each response against: status, content type, and JSON body schema become ordinary assertions; anything not checked is listed in `warnings`
-    #[serde(default)]
+    update_snapshots: Option<bool>,
+    /// OpenAPI file to check against
     spec: Option<String>,
-    /// Disable launching a browser for OAuth (default true; browser OAuth fails unless false)
-    #[serde(default)]
+    /// false allows browser OAuth
     no_browser: Option<bool>,
-    /// Seconds to wait for an OAuth browser callback (must be greater than 0)
-    #[serde(default)]
     oauth_login_timeout: Option<u64>,
-    /// Allow live non-GET requests, `@download` writes, and OAuth token exchanges (default false; live runs are GET-only without OAuth token acquisition by default)
-    #[serde(default)]
     allow_mutating: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListEnvironmentsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListSecretsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListSessionsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct GetSchemaArgs {}
+
+/// Drop generated keywords that agents do not need. The server still rejects unknown arguments, so
+/// `additionalProperties` would only repeat that. `null` stays allowed: strict clients make every
+/// argument required and send `null` for the ones they leave out.
+fn trim_input_schema(schema: &mut Arc<JsonObject>) {
+    let schema = Arc::make_mut(schema);
+    schema.remove("$schema");
+    schema.remove("additionalProperties");
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    for property in properties.into_iter().flat_map(|map| map.values_mut()) {
+        if let Some(property) = property.as_object_mut() {
+            property.remove("format");
+        }
+    }
+}
+
+/// Result fields worth knowing before a call. Nothing is `required`, because some clients also check
+/// `{"error": ...}` results against this schema and would hide the error if it did not match.
+fn output_schema(tool: &str) -> Arc<JsonObject> {
+    let objects = |names: &[&str]| {
+        let properties: JsonObject = names
+            .iter()
+            .map(|name| ((*name).to_string(), json!({})))
+            .collect();
+        json!({"type": "array", "items": {"type": "object", "properties": properties}})
+    };
+    let strings = json!({"type": "array", "items": {"type": "string"}});
+    let properties = match tool {
+        "run_requests" => json!({
+            "summary": {"type": "object", "properties": {
+                "total": {"type": "integer"},
+                "passed": {"type": "integer"},
+                "failed": {"type": "integer"},
+            }},
+            "results": objects(&["file", "name", "row", "status", "error", "assertions", "request", "response"]),
+            "warnings": strings,
+        }),
+        "validate" => json!({
+            "ok": {"type": "boolean"},
+            "errors": objects(&["file", "line", "message", "expected", "hint"]),
+            "warnings": objects(&["file", "line", "message"]),
+        }),
+        "list_environments" => json!({"environments": strings}),
+        "list_secrets" => json!({"secrets": strings}),
+        "list_sessions" => json!({"sessions": strings}),
+        _ => unreachable!("no output schema for {tool}"),
+    };
+    Arc::new(object(json!({"type": "object", "properties": properties})))
+}
 
 #[derive(Debug, Clone)]
 pub struct SuziServer {
@@ -247,9 +372,11 @@ pub struct SuziServer {
 
 impl SuziServer {
     pub fn new() -> Self {
-        Self {
-            tool_router: Self::tool_router(),
+        let mut tool_router = Self::tool_router();
+        for route in tool_router.map.values_mut() {
+            trim_input_schema(&mut route.attr.input_schema);
         }
+        Self { tool_router }
     }
 }
 
@@ -263,7 +390,7 @@ impl Default for SuziServer {
 impl SuziServer {
     #[tool(
         name = "list_requests",
-        description = "List requests from .http files matching a glob pattern, optionally filtered by tags or exact request names. Secret placeholders are shown as *** and other placeholders stay literal.",
+        description = "List requests in .http files. Secrets show as ***.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -304,7 +431,7 @@ impl SuziServer {
 
     #[tool(
         name = "describe_requests",
-        description = "Describe requests from .http files matching a glob pattern with masked structured metadata: method, redacted URL, headers, body type/template, tags, assertions, captures, required/provided variables, static requires/provides dependency lists, OAuth/GraphQL/form/download directives, mutating flag, 1-based request index, and file. Secret placeholders are shown as *** and other placeholders stay literal; raw secret values are never resolved or exposed.",
+        description = "Show each request's headers, body, variables, assertions, and captures. Secrets show as ***.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -345,7 +472,8 @@ impl SuziServer {
 
     #[tool(
         name = "list_environments",
-        description = "List environment names defined under [environments.<name>] in the project suzi.toml. Returns names only, never environment variable values.",
+        description = "List environment names for env. Never their values.",
+        output_schema = output_schema("list_environments"),
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -386,7 +514,8 @@ impl SuziServer {
 
     #[tool(
         name = "list_secrets",
-        description = "List stored secret names from the configured secret backend for the server working-directory root. Returns names only, never values, and does not read secret values.",
+        description = "List secret names for {{secret:NAME}}. Never values.",
+        output_schema = output_schema("list_secrets"),
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -427,7 +556,8 @@ impl SuziServer {
 
     #[tool(
         name = "list_sessions",
-        description = "List persisted session names under the server working-directory root. Returns names only, never session contents.",
+        description = "List saved session names. Never their contents.",
+        output_schema = output_schema("list_sessions"),
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -468,7 +598,7 @@ impl SuziServer {
 
     #[tool(
         name = "get_schema",
-        description = "Return the supported .http directives and suzi.toml settings with exact syntax, the same document as `suzi schema --json`. Call this before authoring .http source.",
+        description = "Get .http and suzi.toml syntax. Call before writing .http source.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -488,7 +618,8 @@ impl SuziServer {
 
     #[tool(
         name = "validate",
-        description = "Check .http files matching a glob pattern, or inline .http text passed as source, and report every problem at once: the same document as `suzi check --json`. `errors` lists each parse error with file, line, message, and expected syntax; `warnings` lists requests without assertions, undefined variables, and duplicate request names; `ok` is true when there are no errors. Sends no requests and never resolves secrets. Call this after writing .http source and before run_requests.",
+        description = "Report errors and warnings in .http files, or in .http text passed as source. Sends nothing. Call before run_requests.",
+        output_schema = output_schema("validate"),
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -526,7 +657,8 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay/spec paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, compact (recommended: passing requests omit headers, body, and assertion details, failures keep full detail; leave it off when you need a passing response), TLS (cacert/client_cert/client_key), record/replay, spec (check responses against an OpenAPI document), vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; with jobs greater than 1 a request waits for the earlier requests whose captures it uses and starts with only their cookies (none when it uses no capture), everything else runs in parallel, and results keep file order; jobs greater than 1 rejects sessions, @oauth, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything, and each result has the redacted request (headers, body), also with compact. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files, or .http text passed as source. Secrets are never returned. Call validate, then dry_run (sends nothing, shows redacted requests), then run with fail_on_status and compact (recommended unless you need a passing response; failures keep full detail). Live non-GET, @download, OAuth token requests, and update_snapshots need allow_mutating. Paths must be inside the server's directory. Conflicts: source with pattern; replay with record; dry_run with replay or update_snapshots; data with session, record, replay, or @download; jobs above 1 with session or @oauth.",
+        output_schema = output_schema("run_requests"),
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -706,9 +838,8 @@ fn describe_requests_impl(
     Ok(serde_json::Value::Array(out))
 }
 
-pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, String> {
-    let paths =
-        run::collect_http_files(path).map_err(|e| SuziError::from_run_failure(e).message)?;
+pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, SuziError> {
+    let paths = run::collect_http_files(path).map_err(SuziError::from_run_failure)?;
     let files = paths
         .into_iter()
         .map(|p| {
@@ -716,18 +847,24 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
             (display, p)
         })
         .collect();
-    let out = parsed_requests(files)
-        .map_err(|e| e.message)?
+    let out = parsed_requests(files)?
         .into_iter()
         .map(|(display, index, _, request)| {
-            json!({
+            let mut item = json!({
                 "file": display,
                 "index": index,
                 "name": request.name,
                 "method": request.method,
                 "url": vars::mask_secret_refs(&request.url_template),
                 "tags": request.tags,
-            })
+            });
+            if let Some(poll) = &request.directives.poll {
+                item["poll"] = json!({
+                    "attempts": poll.attempts,
+                    "interval_ms": poll.interval_ms,
+                });
+            }
+            item
         })
         .collect();
     Ok(serde_json::Value::Array(out))
@@ -762,9 +899,10 @@ fn requested_files(
 
 fn validate_impl(args: &ValidateArgs, root: &Path) -> Result<serde_json::Value, SuziError> {
     let files = requested_files(args.pattern.as_deref(), args.source.is_some(), root)?;
+    let data = args.data.as_deref().map(Path::new);
     let report = match &args.source {
-        Some(source) => crate::check::check_source(source, root, true),
-        None => crate::check::check_files(&files, root, true),
+        Some(source) => crate::check::check_source(source, root, true, data),
+        None => crate::check::check_files(&files, root, true, data),
     };
     Ok(json!(report))
 }
@@ -837,6 +975,7 @@ fn run_requests_impl_with_cancel(
     options.client_key_override = args.client_key.as_ref().map(PathBuf::from);
     options.record = args.record.as_ref().map(PathBuf::from);
     options.replay = args.replay.as_ref().map(PathBuf::from);
+    options.update_snapshots = args.update_snapshots.unwrap_or(false);
     options.spec = args.spec.as_ref().map(PathBuf::from);
     options.no_browser = no_browser;
     options.allow_interactive_oauth = !no_browser;
@@ -844,6 +983,7 @@ fn run_requests_impl_with_cancel(
     options.mutation_guard = !args.allow_mutating.unwrap_or(false);
     options.confine_paths_to_root = true;
     options.var_overrides = var_overrides;
+    options.data = args.data.as_ref().map(PathBuf::from);
     options.inline_source = args.source.clone();
     let outcome = if options.inline_source.is_some() {
         run::run_inline(&options, is_cancelled)

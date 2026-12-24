@@ -62,6 +62,8 @@ pub struct ErrorContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
@@ -242,7 +244,7 @@ impl SuziError {
             let failed: Vec<_> = result.assertions.iter().filter(|a| !a.passed).collect();
             let details = failed
                 .iter()
-                .map(|a| format!("{} (actual: {})", a.expr, a.actual))
+                .map(|a| format!("{} {}", a.expr, a.outcome()))
                 .collect::<Vec<_>>()
                 .join("; ");
             let message = if failed.len() == 1 {
@@ -277,6 +279,7 @@ impl SuziError {
         let mut err = Self::new(code, message);
         err.context.file = file;
         err.context.request = Some(result.name.clone());
+        err.context.row = result.row;
         err.context.variable = variable;
         Some(err.redacted(redactor))
     }
@@ -369,6 +372,9 @@ fn classify_message(message: &str) -> ErrorCode {
 
 fn classify_result_error(message: &str) -> ErrorCode {
     let message = message.trim();
+    if message.starts_with(crate::run::INVALID_ASSERT_VALUE) {
+        return ErrorCode::Assertion;
+    }
     if message.starts_with("missing variable ")
         || message.starts_with("missing secret ")
         || message.contains("missing variable `")

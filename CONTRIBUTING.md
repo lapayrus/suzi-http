@@ -45,7 +45,10 @@ cargo run -- --help
 | `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
 | `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
-| `src/run/assertions.rs`, `src/run/fixtures.rs` | Assertions and captures; fixture recording and replay |
+| `src/run/data.rs` | `--data` files: CSV, JSON, and NDJSON rows |
+| `src/run/timing.rs` | DNS and connection timing inside the HTTP client |
+| `src/run/assertions.rs`, `src/run/fixtures.rs`, `src/run/scrub.rs` | Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures |
+| `src/run/snapshot.rs` | `@snapshot` files, comparison, and diffs |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |
 | `src/session.rs` | Persisted cookie/OAuth session storage |
@@ -65,6 +68,9 @@ cargo run -- --help
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script, and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo media, and `.nojekyll` for GitHub Pages |
+| `docs/install.sh`, `docs/install.ps1` | Install scripts, served by GitHub Pages |
+| `evals/` | On-demand agent evals with a recorded baseline; see `evals/README.md`. They use a model, so they are not part of CI |
+| `packaging/` | Homebrew and AUR file generator; tests for it and for the install scripts |
 
 Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 

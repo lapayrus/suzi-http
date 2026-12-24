@@ -24,6 +24,9 @@ Each form is followed by the `actual` it reports.
 A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema` assertion on a non-JSON body gives `"not JSON"`.
 
 - A literal is the rest of the line, trimmed, with one surrounding pair of double quotes removed.
+- A value can use `{{name}}`, `{{secret:NAME}}`, defaults, and built-ins: `status == {{expected}}`. Not in JSONPaths, header names, `matches`, `type`, or `schema`.
+  - It resolves before the request is sent. An undefined variable, or a value that is not a number or status where one is needed, fails the request unsent.
+  - It cannot use a capture of the same request. For literal `{{name}}` text, use a file variable: `@raw = {{name}}`, then `== {{raw}}`.
 - `<`, `<=`, `>`, `>=` compare numerically and need a JSON number: the string `"10"` fails. `==` and `!=` compare text, so `1.0` is not `1`.
 - `length` counts array items, string characters, or object keys. Its operand is a non-negative integer.
 - A JSONPath may contain spaces and operators inside `[...]`: `jsonpath $.items[?(@.price > 10)].qty >= 1`. Only the first match is checked.
@@ -43,6 +46,18 @@ A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema`
 - Arrays: `items`/`prefixItems`/`additionalItems`, `minItems`/`maxItems`/`uniqueItems`/`contains`.
 - Strings and numbers: length, `pattern`, numeric bounds, `multipleOf`.
 - Local `$ref` (`#` or `#/...`) works. A remote or unresolved `$ref`, or a malformed schema, is a parse error. Other keywords are ignored.
+
+## Snapshots
+
+`# @snapshot [ignore <jsonpath>...]` compares status and body with a redacted copy in `<file>.http.snapshots/<request>.json` (`<request>@row-<N>.json` with `--data`). `actual` is `"match"` or up to 20 redacted differences by JSON path or line.
+
+- Only `suzi run ... --update-snapshots` writes the copy. A missing one fails the request. **Check that a changed response is intended before updating**, and update only the requests you mean with `--request`.
+- Without an `@assert`, an update saves any response; add `--fail-on-status`. A response that fails another check is never saved.
+- JSON key order does not matter; array order does. Headers are not compared.
+- Ignored values may change, but the fields must exist. Use this for ids and timestamps.
+- Secrets and captured values are saved as `***` or `<redacted number>`. They may change between runs, but not their type.
+- The request needs a unique name. It cannot combine with `@download` or inline source. Binary bodies and bodies over 1 MiB fail.
+- Snapshots are meant to be committed. Look for undetected secrets first: see [redaction](redaction.md#limits).
 
 ## Captures
 

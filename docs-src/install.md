@@ -2,6 +2,35 @@
 
 `suzi` ships as a single self-contained binary for Linux, macOS, and Windows. Prebuilt archives are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest) together with a `SHA256SUMS` file. The binary uses `rustls`, so OpenSSL is not required.
 
+## Install script
+
+Linux and macOS (needs `curl`):
+
+```bash
+curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | sh
+```
+
+Windows 10 1803 or later (PowerShell):
+
+```powershell
+irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
+```
+
+The script picks the archive for your system, downloads it from the GitHub Release over HTTPS, and installs nothing unless it matches the release's `SHA256SUMS`. It needs no `sudo` or administrator rights. If the install directory is not on your `PATH`, it tells you what to add; it never edits your shell profile. To read it first, open [install.sh](https://lapayrus.github.io/suzi-http/install.sh) or [install.ps1](https://lapayrus.github.io/suzi-http/install.ps1).
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `SUZI_VERSION` | Version to install, for example `2.2.0` | The latest release |
+| `SUZI_INSTALL_DIR` | Directory for the binary | `~/.local/bin`, or `%LOCALAPPDATA%\Programs\suzi` on Windows |
+
+```bash
+curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | SUZI_VERSION=2.2.0 SUZI_INSTALL_DIR="$HOME/bin" sh
+```
+
+On Linux the script uses the static `-musl` build when glibc is older than 2.39 or absent. Linux ARM64 and static builds start with v2.3.0; for earlier releases the script stops and says that the archive does not exist.
+
+The checksum catches a damaged or incomplete download. It comes from the same release as the archive, so it does not prove who built it; for that, download the archive yourself and [verify its attestation](#verify-who-built-it).
+
 ## Prebuilt binaries
 
 | Platform | Rust target | Archive (v2.2.0) |
@@ -15,6 +44,23 @@
 | Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.2.0-x86_64-pc-windows-msvc.zip` |
 
 Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. Download the archive and `SHA256SUMS` from the same release, verify the checksum, then put the binary on your `PATH`.
+
+### Verify who built it
+
+`SHA256SUMS` shows that a download matches the release, not who built it. From v2.3.0, every archive and `SHA256SUMS` also has a [GitHub build attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations). With the [GitHub CLI](https://cli.github.com/) signed in (`gh auth login`), check any downloaded file:
+
+```bash
+gh attestation verify <file> --repo lapayrus/suzi-http
+```
+
+A non-zero exit means the file could not be verified; do not install it. To also require that the release workflow built it, add `--signer-workflow lapayrus/suzi-http/.github/workflows/release.yml`. Releases before v2.3.0 have no attestations.
+
+### No Apple or Windows code signing
+
+The macOS binaries are not signed with an Apple Developer ID or notarized, and the Windows binary has no Authenticode signature. An attestation does not change what the operating system shows:
+
+- **macOS:** a binary from an archive downloaded with a browser may be blocked because Apple cannot check it or verify the developer. After verifying the file, try to run it once, then choose **Open Anyway** under System Settings > Privacy & Security ([Apple's instructions](https://support.apple.com/en-us/102445)). The `curl` commands below normally do not trigger this.
+- **Windows:** SmartScreen may show "Windows protected your PC" or an unknown publisher warning (**More info** > **Run anyway**). Smart App Control, antivirus software, or an organization policy may block the binary with no override.
 
 ### Linux
 
@@ -79,7 +125,7 @@ cargo build --release --locked
 
 Copy `target/release/suzi` to a directory on your `PATH`, or run it directly with `cargo run -- --help`. The test suite and release build work offline against loopback servers; see [Contributing](contributing.html) for the full check list.
 
-Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
+suzi is not on Homebrew, the AUR, or crates.io yet.
 
 ## Shell completions
 
@@ -105,7 +151,7 @@ PowerShell and Elvish users can write the output of `suzi completions powershell
 
 ## Update or remove
 
-- **Update:** download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.html) and `CHANGELOG.md` for user-visible changes.
+- **Update:** run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.html) and `CHANGELOG.md` for user-visible changes.
 - **Uninstall:** remove the `suzi` binary and any completion script you installed. Remove `.suzi/` directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.
 
 ## Next steps

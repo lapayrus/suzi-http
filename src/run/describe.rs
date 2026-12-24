@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::results::RunFailure;
 use super::select::{ListedRequest, visit_selected};
 use crate::parser::{
-    AuthDirective, Capture, CaptureSource, FormPart, OAuthDirective, OAuthGrant, Request,
+    Assertion, AuthDirective, Capture, CaptureSource, FormPart, OAuthDirective, OAuthGrant, Request,
 };
 
 /// List matching requests without resolving variables or sending HTTP.
@@ -235,6 +235,14 @@ pub(crate) fn for_each_request_template<'a>(request: &'a Request, mut visit: imp
             visit(value);
         }
     }
+    for value in request
+        .directives
+        .assertions
+        .iter()
+        .filter_map(Assertion::template)
+    {
+        visit(value);
+    }
 }
 
 /// Plain variable names a request needs from earlier captures or the environment.
@@ -352,7 +360,7 @@ pub fn request_detail(
 
     let mutating = mutation_reason(request).is_some();
 
-    json!({
+    let mut detail = json!({
         "file": file,
         "index": index,
         "name": request.name,
@@ -400,5 +408,9 @@ pub fn request_detail(
             "interval_ms": poll.interval_ms,
         })),
         "mutating": mutating,
-    })
+    });
+    if let Some(snapshot) = &directives.snapshot {
+        detail["snapshot"] = json!({"ignore": snapshot.ignore});
+    }
+    detail
 }

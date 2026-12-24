@@ -485,7 +485,9 @@ pub fn report(args: &CoverageArgs) -> Result<CoverageReport, SuziError> {
             match spec.find(&request.method, path.as_ref()) {
                 Ok(index) => {
                     let operation = &mut covered[index];
-                    if request.directives.assertions.is_empty() {
+                    if request.directives.assertions.is_empty()
+                        && request.directives.snapshot.is_none()
+                    {
                         unasserted.push(UnassertedRequest {
                             file: file.clone(),
                             name: name.clone(),
@@ -721,6 +723,7 @@ impl Contract {
                 expr: format!("{label} {what}"),
                 passed,
                 actual,
+                expected: None,
             });
         };
 

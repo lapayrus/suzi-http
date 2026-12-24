@@ -1,5 +1,6 @@
 //! Request resolution: headers, bodies, and multipart forms.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -7,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde_json::Value;
 
+use super::assertions::resolve_assertions;
 use super::transport::add_cookie_request_values;
 use crate::parser::{AuthDirective, FormPart, Request, confined_file_metadata, read_confined_file};
 use crate::redact::Redactor;
@@ -229,7 +231,23 @@ fn build_multipart(boundary: &str, parts: &[ResolvedFormPart]) -> Vec<u8> {
     out
 }
 
-pub(super) fn resolve_request(
+/// Resolve everything a request needs before it is sent. The returned request has its assertion
+/// values resolved too.
+pub(super) fn resolve_request<'a>(
+    request: &'a Request,
+    base_dir: &Path,
+    vars: &Vars<'_>,
+    known: &mut BTreeSet<String>,
+    mode: BodyMode,
+) -> Result<(ResolvedRequest, Cow<'a, Request>), (String, String)> {
+    let resolved = resolve_message(request, base_dir, vars, known, mode)?;
+    match resolve_assertions(request, vars, known) {
+        Ok(request) => Ok((resolved, request)),
+        Err(err) => Err((err, resolved.url)),
+    }
+}
+
+fn resolve_message(
     request: &Request,
     base_dir: &Path,
     vars: &Vars<'_>,

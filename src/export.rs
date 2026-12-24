@@ -15,7 +15,7 @@ use crate::import::{is_sensitive_key, percent_decode, sanitize_secret_name};
 use crate::parser::{
     FormPart, Request, RequestFile, confined_file_metadata, is_valid_ident, template_ranges_checked,
 };
-use crate::redact::Redactor;
+use crate::redact::{Redactor, collect_request_credentials};
 use crate::run::{self, RunFailure, RunOptions, normalize_display_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -154,7 +154,8 @@ fn export_selected(
         .collect();
     let mut options = RunOptions::new(root.to_path_buf());
     options.request_names = vec![name.to_string()];
-    run::select_requests(&mut files, &options, env_file).map_err(SuziError::from_run_failure)?;
+    run::select_requests(&mut files, &options, env_file, &Default::default())
+        .map_err(SuziError::from_run_failure)?;
     let matches: Vec<(&RequestFile, &Request)> = files
         .iter()
         .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
@@ -172,6 +173,7 @@ fn export_selected(
         env_file,
         captured,
         redactor,
+        literals: BTreeSet::new(),
         reserved: BTreeSet::new(),
         references: Vec::new(),
         functions: Vec::new(),
@@ -188,7 +190,7 @@ fn export_selected(
                 .with_request(request.name.clone())
         })?;
     if exporter.masked {
-        exporter.warn("a stored secret value is written out in this request and was replaced with `***`, so the command will not work as is; use {{secret:NAME}} in the .http file".to_string());
+        exporter.warn("a secret value is written out in this request and was replaced with `***`, so the command will not work as is; use {{secret:NAME}} in the .http file".to_string());
     }
     let warnings = exporter
         .warnings
@@ -237,6 +239,8 @@ struct Exporter<'a> {
     /// Names captured anywhere in the exported path.
     captured: BTreeSet<String>,
     redactor: &'a Redactor,
+    /// Credentials written in the request, which a dry run hides wherever they appear.
+    literals: BTreeSet<String>,
     /// Names of plain variables, which keep their name whatever else wants it.
     reserved: BTreeSet<String>,
     references: Vec<Reference>,
@@ -579,11 +583,12 @@ impl Exporter<'_> {
 
     /// Quote resolved text as one shell word.
     fn word(&mut self, text: &str) -> String {
+        let literals = Redactor::new(self.literals.iter().cloned());
         let mut parts = Vec::new();
         for piece in pieces(text) {
             match piece {
                 Piece::Literal(literal) => {
-                    let safe = self.redactor.redact(literal);
+                    let safe = literals.redact(&self.redactor.redact(literal));
                     self.masked |= safe != literal;
                     parts.push((safe, false));
                 }
@@ -633,6 +638,33 @@ impl Exporter<'_> {
     }
 
     // --- Credentials written in the file ---
+
+    /// Learn what a dry run would hide in these parts of the request.
+    fn learn(&mut self, url: &str, headers: &[(String, String)], body: Option<&str>) {
+        collect_request_credentials(url, headers, body, &mut self.literals);
+        // A value with a variable in it is not a credential written in the file.
+        self.literals.retain(|value| !value.contains([OPEN, CLOSE]));
+    }
+
+    /// Replace learned credentials that the rules for names did not find.
+    fn redact_literals(&mut self, mut text: String, key: &str, place: &str) -> String {
+        let mut values: Vec<String> = self.literals.iter().cloned().collect();
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        for value in values {
+            if !text.contains(&value) {
+                continue;
+            }
+            let known = self.references.iter().position(
+                |known| matches!(&known.origin, Origin::Literal(_, literal) if *literal == value),
+            );
+            let secret = match known {
+                Some(index) => marker(index),
+                None => self.credential(key, &value, place),
+            };
+            text = text.replace(&value, &secret);
+        }
+        text
+    }
 
     fn redact_header(&mut self, name: &str, value: String) -> String {
         if !is_sensitive_key(name) {
@@ -992,6 +1024,7 @@ impl Exporter<'_> {
         });
 
         let url = self.resolve(&request.url_template)?;
+        self.learn(&url, &[], None);
         let (url, userinfo) = self.url(&url)?;
         let mut headers = Vec::new();
         for (name, value) in &request.headers {
@@ -1002,6 +1035,7 @@ impl Exporter<'_> {
                         .map_err(|err| format!("invalid header value for `{name}`: {err}"))?;
                 }
             }
+            self.learn("", &[(name.clone(), value.clone())], None);
             headers.push((name.clone(), self.redact_header(name, value)));
         }
 
@@ -1061,7 +1095,9 @@ impl Exporter<'_> {
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                     .map_or("", |(_, value)| value.as_str())
                     .to_string();
+                self.learn("", &[], Some(&body));
                 let body = self.redact_body(&content_type, &body);
+                let body = self.redact_literals(body, "BODY_TOKEN", "the body");
                 if body.len() > MAX_ARGUMENT_BYTES {
                     self.warn("the body is too long for a command-line argument on some systems; move it to a file with `# @body-file`".to_string());
                 }
@@ -1070,6 +1106,12 @@ impl Exporter<'_> {
             }
         }
 
+        // Only now is everything known that the request contains.
+        let url = self.redact_literals(url, "URL_TOKEN", "the URL");
+        for (name, value) in &mut headers {
+            let text = std::mem::take(value);
+            *value = self.redact_literals(text, name, &format!("header `{name}`"));
+        }
         let mut args = vec![format!("curl {}", self.word(&url))];
         let default_method = if data.is_empty() { "GET" } else { "POST" };
         if request.method == "HEAD" {
@@ -1158,9 +1200,11 @@ impl Exporter<'_> {
         match part {
             FormPart::Field { name, value } => {
                 let mut value = self.resolve(value)?;
+                self.learn("", &[], Some(&format!("{name}={value}")));
                 if is_sensitive_key(name) && !value.is_empty() && !has_reference(&value) {
                     value = self.credential(name, &value, &format!("form field `{name}`"));
                 }
+                value = self.redact_literals(value, name, &format!("form field `{name}`"));
                 // Unlike --form, this never interprets `@`, `<`, or `;type=` in the value.
                 Ok(format!(
                     "--form-string {}",
@@ -1223,6 +1267,7 @@ impl Exporter<'_> {
         let directives = &request.directives;
         let left_out: Vec<&str> = [
             (!directives.assertions.is_empty(), "@assert"),
+            (directives.snapshot.is_some(), "@snapshot"),
             (!directives.captures.is_empty(), "@capture"),
             (directives.retry.is_some(), "@retry"),
             (directives.poll.is_some(), "@poll"),

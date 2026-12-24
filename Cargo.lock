@@ -2184,6 +2184,7 @@ dependencies = [
  "glob",
  "h2",
  "http",
+ "hyper-util",
  "ignore",
  "jsonpath-rust",
  "keyring",
@@ -2201,6 +2202,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tower-layer",
+ "tower-service",
  "url",
 ]
 

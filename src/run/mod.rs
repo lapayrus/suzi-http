@@ -4,6 +4,7 @@ mod assertions;
 mod body;
 mod charset;
 mod client;
+pub(crate) mod data;
 mod describe;
 mod discovery;
 mod download;
@@ -14,8 +15,11 @@ mod options;
 mod queue;
 mod results;
 mod retry;
+mod scrub;
 mod select;
+mod snapshot;
 mod stream;
+mod timing;
 mod transport;
 
 pub use assertions::{evaluate_assertions, evaluate_response, render_json_value};
@@ -32,14 +36,16 @@ pub use options::{
 };
 pub use results::{
     AssertionResult, DownloadResult, DryRunRequest, EmittedStreamEvent, MAX_IN_MEMORY_BODY_BYTES,
-    RequestResult, ResponseResult, RunFailure, RunOutput, StreamEvent, StreamResult, StreamSink,
-    Summary,
+    RequestResult, RequestTiming, ResponseResult, RunFailure, RunOutput, StreamEvent, StreamResult,
+    StreamSink, Summary,
 };
 pub use select::{ListedRequest, RequestTarget, selection_matches};
 
+pub(crate) use assertions::INVALID_ASSERT_VALUE;
 pub(crate) use body::sanitize_form_filename;
 pub(crate) use client::resolve_client_identity_paths;
 pub(crate) use describe::for_each_request_template;
 pub(crate) use discovery::confine_path_to_root;
 pub(crate) use fixtures::{Fixture, load_fixtures};
+pub(crate) use results::row_suffix;
 pub(crate) use select::{select_requests, visit_selected};

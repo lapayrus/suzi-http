@@ -15,9 +15,9 @@
 
 ## Variables
 
-`{{name}}` and `{{secret:NAME}}` work in URLs, header values, bodies, and most directive values.
+`{{name}}` and `{{secret:NAME}}` work in URLs, header values, bodies, `@assert` values, and most other directive values.
 
-- Plain names resolve from: captures, `--var`, file variables, process environment, the selected `suzi.toml` environment, then the env file.
+- Plain names resolve from: captures, `--var`, `--data` columns, file variables, process environment, the selected `suzi.toml` environment, then the env file.
 - Secrets resolve from: process `SUZI_SECRET_<NAME>`, env-file `SUZI_SECRET_<NAME>`, then the configured backend. See [config](config.md#secrets).
 - A missing value fails the request before HTTP. The message names it, the environment variable to set, and available captures.
 - `{{name ?? <fallback>}}` uses the trimmed literal fallback only when `name` is unavailable. Empty is allowed; nested templates are not. `{{secret:NAME}}` does not accept defaults.

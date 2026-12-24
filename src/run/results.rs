@@ -22,6 +22,19 @@ pub struct AssertionResult {
     pub expr: String,
     pub passed: bool,
     pub actual: String,
+    /// The resolved value of a failed assertion whose `expr` shows only its templates. Raw:
+    /// renderers must redact it.
+    pub expected: Option<String>,
+}
+
+impl AssertionResult {
+    /// What a failure shows after `expr`. Raw: renderers must redact it.
+    pub(crate) fn outcome(&self) -> String {
+        match &self.expected {
+            Some(expected) => format!("(actual: {}, expected: {expected})", self.actual),
+            None => format!("(actual: {})", self.actual),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +85,17 @@ impl StreamSink {
         Self(Arc::new(handler))
     }
 
+    /// The same sink, with the `--data` row added to request names.
+    pub(super) fn for_row(&self, row: usize) -> Self {
+        let inner = self.clone();
+        Self::new(move |event| {
+            inner.emit(&EmittedStreamEvent {
+                request: format!("{}{}", event.request, row_suffix(Some(row))),
+                ..event.clone()
+            });
+        })
+    }
+
     pub(super) fn emit(&self, event: &EmittedStreamEvent) {
         (self.0)(event);
     }
@@ -92,14 +116,31 @@ pub struct DryRunRequest {
     pub body: Option<String>,
 }
 
+/// Where the time of one send went, in whole milliseconds. Unknown phases are `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTiming {
+    /// DNS lookup for the connection that carried the response, if this send opened it.
+    pub dns_ms: Option<u64>,
+    /// TCP connect, any proxy tunnel, and TLS handshake for that connection.
+    pub connect_ms: Option<u64>,
+    /// From the start of the send, including DNS, connect, and redirects, to the response headers.
+    pub headers_ms: u64,
+    /// From the response headers to the end of the body.
+    pub download_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestResult {
     pub file: String,
     pub name: String,
+    /// 1-based `--data` row this request ran for.
+    pub row: Option<usize>,
     pub method: String,
     pub url: String,
     pub status: Option<u16>,
     pub duration_ms: u64,
+    /// Breakdown of the last send, when it got response headers from a live server.
+    pub timing: Option<RequestTiming>,
     pub assertions: Vec<AssertionResult>,
     pub error: Option<String>,
     pub response: Option<ResponseResult>,
@@ -113,6 +154,11 @@ impl RequestResult {
     pub fn passed(&self) -> bool {
         self.error.is_none() && self.assertions.iter().all(|a| a.passed)
     }
+}
+
+/// What follows a request name wherever it is shown, to tell the rows of a `--data` run apart.
+pub(crate) fn row_suffix(row: Option<usize>) -> String {
+    row.map_or_else(String::new, |row| format!(" [row {row}]"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -578,6 +578,82 @@ fn every_surface_hides_every_encoding() {
     );
 }
 
+/// Setup commands run before any request, on whatever state the project is in.
+fn setup_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let run = |args: &[&str]| text(&command(&dir.0, args, secrets).output().unwrap());
+    // `init` last, because it adds files.
+    [
+        ("doctor", &["doctor"][..]),
+        ("doctor json", &["doctor", "--json", "--error-json"]),
+        ("check", &["check", "."]),
+        ("check json", &["check", ".", "--json", "--error-json"]),
+        ("init", &["init"]),
+        ("init json", &["init", "--json", "--error-json"]),
+    ]
+    .into_iter()
+    .flat_map(|(surface, args)| {
+        let out = run(args);
+        [(surface, json_strings(&out)), (surface, out)]
+    })
+    .collect()
+}
+
+/// `init`, `doctor`, and `check` know secrets from the environment and from env files. Each value is put
+/// where a finding quotes the project: names, paths, settings, and broken lines.
+#[test]
+fn setup_commands_hide_secrets() {
+    let secrets = [("from_env", "env-Alpha-7391")];
+    let in_file = "file-Bravo-5528";
+    let env_file = format!("SUZI_SECRET_FROM_FILE={in_file}\n");
+    let mut leaks = Vec::new();
+    for (label, env_file, toml_end) in [
+        ("good project", env_file.clone(), ""),
+        (
+            "quoted value",
+            format!("export SUZI_SECRET_FROM_FILE=\"{in_file}\"\n"),
+            "",
+        ),
+        ("broken env file", format!("{env_file}no equals sign\n"), ""),
+        (
+            "unterminated value",
+            format!("SUZI_SECRET_FROM_FILE=\"{in_file}\n"),
+            "",
+        ),
+        ("broken config", env_file.clone(), "[bogus]\n"),
+    ] {
+        for value in [secrets[0].1, in_file] {
+            let dir = TestDir::new("setup");
+            dir.write(".env", &env_file);
+            dir.write(
+                "suzi.toml",
+                &format!(
+                    "[defaults]\nenv_file = \".env\"\ncacert = \"{value}.pem\"\n[environments.{value}]\nenv_file = \"{value}.env\"\n{toml_end}"
+                ),
+            );
+            let request = format!("# @name {value}\nGET http://127.0.0.1:9/{{{{{value}}}}}\n");
+            dir.write(
+                &format!("{value}.http"),
+                &format!("{request}\n###\n{request}"),
+            );
+            let hex = hex(value, lower);
+            dir.write(
+                "broken.http",
+                &format!("# @assert {value}\n# @{value}\n# @tag {value} {hex}\n{value} http://127.0.0.1:9/{{{{secret:{value}}}}}\n"),
+            );
+            // `init` cannot write here, and reports it.
+            fs::create_dir_all(dir.0.join(".gitignore").join(value)).unwrap();
+            for (surface, output) in setup_surfaces(&dir, &secrets) {
+                for needle in [value, &hex] {
+                    if let Some(line) = output.lines().find(|line| line.contains(needle)) {
+                        leaks.push(format!("{label}: {surface} shows {needle}: {line}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_no_leaks(leaks);
+}
+
 /// One request whose response is `reply`; every surface must hide all `needles`.
 fn assert_hidden(
     label: &str,
@@ -1153,9 +1229,12 @@ fn documented_limits_are_accurate() {
     let secret = "limit-Secret-0123456789";
     let reversed: String = secret.chars().rev().collect();
     let twice = STANDARD.encode(STANDARD.encode(secret));
+    let (upper, lower) = (secret.to_uppercase(), secret.to_lowercase());
     let start = &secret[..12];
-    let shown = [reversed.as_str(), twice.as_str(), start];
-    let server = Server::one(reply(format!("{reversed} {twice} {start}...")));
+    let shown = [&reversed, &twice, &upper, &lower, start];
+    let server = Server::one(reply(format!(
+        "{reversed} {twice} {upper} {lower} {start}..."
+    )));
     let dir = TestDir::new("limits");
     dir.write(
         "api.http",

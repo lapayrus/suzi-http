@@ -180,6 +180,58 @@ fn literal_credentials_are_replaced_as_import_does() {
     assert!(out.contains("\"user=me&password=${PASSWORD}\""), "{out}");
 }
 
+/// Credentials are recognised by their form too, by the same rule as in a dry run.
+#[test]
+fn what_a_dry_run_hides_is_not_exported() {
+    let bearer = "dummyBearer0123456789";
+    let github = "ghp_dummyGithub0123456789";
+    let basic = "bWU6ZHVtbXktYmFzaWM="; // me:dummy-basic
+    let key = "-----BEGIN PRIVATE KEY-----\\ndummyKeyLine0123\\n-----END PRIVATE KEY-----";
+    let part = |text: &str| format!("# @name r\n{text}\n");
+    let cases = [
+        part(&format!("GET http://h.test/\nX-Bearer: Bearer {bearer}")),
+        part(&format!("GET http://h.test/\nX-Upstream: Basic {basic}")),
+        part(&format!("GET http://h.test/{github}/x?next={github}")),
+        part(&format!(
+            "GET http://h.test/\nX-Note: a, {github}; b={{{{secret:b}}}}"
+        )),
+        part(&format!("POST http://h.test/\n\nuse Bearer {bearer} here")),
+        part(&format!(
+            "POST http://h.test/\nContent-Type: application/json\n\n{{\"note\":\"{github}\",\"pem\":\"{key}\"}}"
+        )),
+        part(&format!(
+            "# @form-field note=Bearer {bearer}\nPOST http://h.test/"
+        )),
+        // Known from one place, hidden in every other.
+        part(&format!(
+            "POST http://h.test/{bearer}\nX-Copy: {bearer}\nAuthorization: Bearer {bearer}\n\n{bearer}"
+        )),
+    ];
+    for source in cases {
+        let dir = TestDir::new(&[("api.http", &source)]);
+        let envs = [("SUZI_SECRET_B", "unused-value")];
+        let (_, dry, _) = dir.suzi(&["run", "api.http", "--dry-run"], &envs, "");
+        let (out, err) = dir.export(&[], &envs);
+        for text in [dry, format!("{out}{err}")] {
+            for value in [bearer, github, basic, "dummyKeyLine0123"] {
+                assert!(!text.contains(value), "{value} from {source} in {text}");
+            }
+        }
+    }
+    let (out, err) = export(
+        &format!(
+            "# @name r\nGET http://h.test/\nX-Bearer: Bearer {bearer}\nX-Trace: plain-value\n"
+        ),
+        &[],
+    );
+    assert!(out.contains("\"X-Bearer: Bearer ${X_BEARER}\""), "{out}");
+    assert!(out.contains("'X-Trace: plain-value'"), "{out}");
+    assert!(
+        err.contains("header `X-Bearer` was not copied; set X_BEARER"),
+        "{err}"
+    );
+}
+
 #[test]
 fn different_values_never_share_a_variable() {
     let source = "# @name r\nPOST http://h.test/?token=dummy-1&password={{password}}\nX-Path: {{secret:PATH}}\nX-Plain: {{token}}\nX-Secret: {{secret:token}}\n\n{\"token\":\"dummy-2\",\"password\":\"dummy-3\"}\n";

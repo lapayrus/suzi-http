@@ -7891,12 +7891,7 @@ GET {{{{base}}}}/oauth/protected?flow=code\n"
         assert!(!name.contains("token"), "{name}");
         assert_eq!(value["method"], "GET");
         assert_eq!(value["status"], 200);
-        assert!(
-            value["headers"]["x-oauth-seen"]
-                .as_str()
-                .unwrap()
-                .contains(token)
-        );
+        assert!(!value.to_string().contains(token), "{value}");
         names.push(name);
     }
     names.sort();
@@ -8291,13 +8286,21 @@ GET {{{{base}}}}/session-me?token={{{{token}}}}
     }
     let login = &parsed["login"];
     assert_eq!(login["method"], "POST");
-    assert!(login["body"].as_str().unwrap().contains(cookie));
+    let set_cookie = login["headers"]["set-cookie"].as_str().unwrap();
+    let placeholder = &set_cookie[4..4 + cookie.len()];
+    assert!(placeholder.starts_with("REDACTED"), "{set_cookie}");
+    assert!(login["body"].as_str().unwrap().contains(placeholder));
+    assert_eq!(set_cookie, format!("sid={placeholder}; Path=/; HttpOnly"));
     assert!(
-        login["headers"]["set-cookie"]
+        parsed["me"]["url"]
             .as_str()
             .unwrap()
-            .contains(cookie)
+            .ends_with(&format!("?token={placeholder}"))
     );
+    for bytes in first.values() {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(secret) && !text.contains(cookie), "{text}");
+    }
     assert_eq!(parsed["me"]["method"], "GET");
 
     let out = suzi_with_env(dir.path(), &record_args, &[("SUZI_SECRET_API_KEY", secret)]);
@@ -8648,13 +8651,7 @@ GET {{{{base}}}}/oauth/protected?n=1
     assert_eq!(value["name"], "protected");
     assert_eq!(value["method"], "GET");
     assert_eq!(value["status"], 200);
-    assert!(
-        value["headers"]["x-oauth-seen"]
-            .as_str()
-            .unwrap()
-            .contains(token)
-    );
-    assert!(value["body"].as_str().unwrap().contains(token));
+    assert!(!value.to_string().contains(token), "{value}");
 
     let requests = server.requests();
     assert_eq!(
@@ -9015,7 +9012,14 @@ fn record_then_replay_preserves_entropy_and_base64_response_redaction() {
 
     let record = suzi(
         dir.path(),
-        &["run", "scan.http", "--record", "fixtures", "--json"],
+        &[
+            "run",
+            "scan.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+        ],
     );
     assert_eq!(record.status.code(), Some(1), "stderr: {}", stderr(&record));
     assert_eq!(server.request_count(), 2);
@@ -12667,7 +12671,10 @@ GET {base}/final\n"
     assert_eq!(fixture["name"], "final-only");
     assert_eq!(fixture["status"], 200);
     let fixture_body = fixture["body"].as_str().unwrap();
-    assert!(fixture_body.contains(token), "{fixture_body}");
+    assert_eq!(
+        fixture_body,
+        r#"{"token":"REDACTED1xxxxxxxxxxxxxxx","ok":true}"#
+    );
     assert!(
         !fixture_body.contains("first-attempt-token"),
         "{fixture_body}"
@@ -13768,10 +13775,7 @@ POST {base}/redact-echo?token={{{{secret:REPLAY_TOKEN}}}}\n"
         fixture_text.push_str(&fs::read_to_string(&path).unwrap());
     }
     assert_eq!(fixture_count, 3);
-    assert!(
-        fixture_text.contains(secret),
-        "fixture retains raw response body for replay redaction"
-    );
+    assert!(!fixture_text.contains(secret), "{fixture_text}");
 
     fs::remove_file(dir.path().join("payload.bin")).unwrap();
     fs::remove_file(dir.path().join("asset.bin")).unwrap();
@@ -14337,7 +14341,14 @@ GET {base}/download-binary\n"
 
     let record = suzi(
         dir.path(),
-        &["run", "replay.http", "--record", "fixtures", "--json"],
+        &[
+            "run",
+            "replay.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+        ],
     );
     assert_eq!(
         record.status.code(),
@@ -14484,7 +14495,14 @@ GET {base}/login\n"
     dir.write("legacy.http", &original);
     let record = suzi(
         dir.path(),
-        &["run", "legacy.http", "--record", "fixtures", "--json"],
+        &[
+            "run",
+            "legacy.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+        ],
     );
     assert_eq!(
         record.status.code(),
@@ -18399,8 +18417,9 @@ hello
         );
     }
     let fixture: Value = serde_json::from_str(&fixture_text).unwrap();
-    assert!(fixture["body"].as_str().unwrap().contains("***"));
-    assert_eq!(fixture["headers"]["x-echo-custom"], "***");
+    let user = fixture["headers"]["x-echo-custom"].as_str().unwrap();
+    assert!(user.starts_with("REDACTED"), "{fixture}");
+    assert!(fixture["body"].as_str().unwrap().contains(user));
 
     let out = suzi(
         dir.path(),
@@ -19553,8 +19572,10 @@ fn structured_errors_cli_envelope_context_redaction_and_compatibility() {
     let opt_value = json(&opt_json);
     let mut plain_compare = plain_value.clone();
     let mut opt_compare = opt_value.clone();
-    plain_compare["results"][0]["duration_ms"] = 0.into();
-    opt_compare["results"][0]["duration_ms"] = 0.into();
+    for key in ["duration_ms", "timing"] {
+        plain_compare["results"][0][key] = 0.into();
+        opt_compare["results"][0][key] = 0.into();
+    }
     assert_eq!(plain_compare, opt_compare);
     assert!(opt_value.get("error").is_none(), "{opt_value}");
     assert_eq!(stderr(&opt_json), "");
@@ -20424,9 +20445,15 @@ fn watch_reruns_after_a_file_changes() {
     });
     let first = rx.recv_timeout(Duration::from_secs(10));
     dir.write("b.http", "# @name second\nGET http://127.0.0.1:1/\n");
-    let second = rx.recv_timeout(Duration::from_secs(10));
     assert!(!first.unwrap().contains("second"));
-    assert!(second.unwrap().contains("second"));
+    // A run may start between creating the file and writing it, so an earlier rerun can miss it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rerun = String::new();
+    while !rerun.contains("second") {
+        rerun = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("no rerun included the new file");
+    }
 }
 
 #[test]

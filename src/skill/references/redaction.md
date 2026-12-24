@@ -34,6 +34,7 @@ These are **not scanned** or not detected:
 - Unknown low-entropy tokens, pure hex hashes, UUIDs, ULIDs, prose, and Base64 of non-sensitive data.
 - Scanned values that are shorter than 6 characters or have no ASCII letters or digits. Resolved secrets and captures have no minimum.
 - Entropy and Base64 in bodies that are not valid JSON.
+- A known value in another letter case (such as uppercased) or reversed.
 - Hashes, compression, Base64 of Base64, or part of a known value.
 - A secret split across two stream events.
-- Raw files: fixtures, downloads, and sessions. Do not print or share them.
+- Raw files: downloads, sessions, and `--record-raw` fixtures. Do not print or share them. Other [fixtures](fixtures.md) have placeholders for known values.

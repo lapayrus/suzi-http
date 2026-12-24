@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::redact::Redactor;
 use crate::run::{
-    DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, ResponseResult, RunOutput,
+    DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, RequestTiming, ResponseResult,
+    RunOutput, row_suffix,
 };
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
@@ -117,7 +118,7 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
     for result in &output.results {
         if output.dry_run && result.error.is_none() {
-            lines.push(format!("DRY-RUN  {}", redactor.redact(&result.name)));
+            lines.push(format!("DRY-RUN  {}", shown_name(result, &redactor)));
             lines.push(format!(
                 "  {} {}",
                 redactor.redact(&result.method),
@@ -141,6 +142,9 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             }
         } else {
             push_result_lines(&mut lines, result, &redactor);
+            if verbose && let Some(timing) = &result.timing {
+                lines.push(timing_line(timing));
+            }
             if verbose
                 && !output.dry_run
                 && let Some(response) = &result.response
@@ -200,6 +204,11 @@ pub fn render_list_human(entries: &[ListedRequest]) -> String {
     rendered
 }
 
+/// The redacted request name, with its row in a `--data` run.
+fn shown_name(result: &RequestResult, redactor: &Redactor) -> String {
+    redactor.redact(&result.name) + &row_suffix(result.row)
+}
+
 fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: &Redactor) {
     let label = if result.passed() { "PASS" } else { "FAIL" };
     let status_or_error = match (&result.status, &result.error) {
@@ -209,7 +218,7 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     };
     lines.push(format!(
         "{label}  {}  {}  {}ms{}",
-        redactor.redact(&result.name),
+        shown_name(result, redactor),
         status_or_error,
         result.duration_ms,
         if result.unasserted {
@@ -248,12 +257,26 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     for assertion in &result.assertions {
         if !assertion.passed {
             lines.push(format!(
-                "  {} (actual: {})",
+                "  {} {}",
                 redactor.redact(&assertion.expr),
-                redactor.redact(&assertion.actual)
+                redactor.redact(&assertion.outcome())
             ));
         }
     }
+}
+
+/// Measured phases only: a reused connection has no `dns` or `connect` part.
+fn timing_line(timing: &RequestTiming) -> String {
+    let phases: Vec<String> = [
+        ("dns", timing.dns_ms),
+        ("connect", timing.connect_ms),
+        ("headers", Some(timing.headers_ms)),
+        ("download", timing.download_ms),
+    ]
+    .into_iter()
+    .filter_map(|(phase, ms)| Some(format!("{phase} {}ms", ms?)))
+    .collect();
+    format!("  timing: {}", phases.join(", "))
 }
 
 fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (String, bool) {
@@ -336,7 +359,7 @@ pub fn to_json_value(output: &RunOutput) -> Value {
     json_document(output, false)
 }
 
-/// Like `to_json_value`, but passing results drop the response (keeping only download and stream
+/// Like `to_json_value`, but passing results drop `timing` and the response (keeping only download and stream
 /// summaries) and replace `assertions`, whose `actual` can hold most of a body, with an
 /// `assertions_passed` count. Failed results and the dry-run `request` are unchanged, and
 /// top-level `compact: true` marks the omission.
@@ -355,6 +378,9 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
             let mut obj = serde_json::Map::new();
             obj.insert("file".into(), json!(redactor.redact(&result.file)));
             obj.insert("name".into(), json!(redactor.redact(&result.name)));
+            if let Some(row) = result.row {
+                obj.insert("row".into(), json!(row));
+            }
             obj.insert("method".into(), json!(redactor.redact(&result.method)));
             obj.insert("url".into(), json!(redactor.redact(&result.url)));
             obj.insert(
@@ -365,6 +391,17 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                 },
             );
             obj.insert("duration_ms".into(), json!(result.duration_ms));
+            if !brief && let Some(timing) = &result.timing {
+                obj.insert(
+                    "timing".into(),
+                    json!({
+                        "dns_ms": timing.dns_ms,
+                        "connect_ms": timing.connect_ms,
+                        "headers_ms": timing.headers_ms,
+                        "download_ms": timing.download_ms,
+                    }),
+                );
+            }
             if brief {
                 obj.insert("assertions_passed".into(), json!(result.assertions.len()));
             } else {
@@ -372,11 +409,15 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                     .assertions
                     .iter()
                     .map(|assertion| {
-                        json!({
+                        let mut fields = json!({
                             "expr": redactor.redact(&assertion.expr),
                             "passed": assertion.passed,
                             "actual": redactor.redact(&assertion.actual),
-                        })
+                        });
+                        if let Some(expected) = &assertion.expected {
+                            fields["expected"] = json!(redactor.redact(expected));
+                        }
+                        fields
                     })
                     .collect();
                 obj.insert("assertions".into(), json!(assertions));
@@ -536,7 +577,7 @@ pub fn render_junit(output: &RunOutput) -> String {
         format_seconds(total_ms)
     ));
     for result in &output.results {
-        let name = xml_escape(&redactor.redact(&result.name));
+        let name = xml_escape(&shown_name(result, &redactor));
         let classname = xml_escape(&redactor.redact(&result.file));
         let time = format_seconds(result.duration_ms);
         if result.passed() && !result.unasserted {
@@ -551,9 +592,9 @@ pub fn render_junit(output: &RunOutput) -> String {
             for assertion in &result.assertions {
                 if !assertion.passed {
                     details.push(format!(
-                        "assertion failed: {} (actual: {})",
+                        "assertion failed: {} {}",
                         redactor.redact(&assertion.expr),
-                        redactor.redact(&assertion.actual)
+                        redactor.redact(&assertion.outcome())
                     ));
                 }
             }
@@ -646,16 +687,34 @@ mod tests {
         RequestResult {
             file: "demo.http".into(),
             name: "ping".into(),
+            row: None,
             method: "GET".into(),
             url: "http://127.0.0.1/x".into(),
             status: Some(200),
             duration_ms: 5,
+            timing: None,
             assertions: Vec::new(),
             error: None,
             response: None,
             unasserted: false,
             dry_run_request: None,
         }
+    }
+
+    #[test]
+    fn timing_line_lists_only_measured_phases() {
+        let mut timing = RequestTiming {
+            dns_ms: Some(0),
+            connect_ms: Some(20),
+            headers_ms: 120,
+            download_ms: Some(3),
+        };
+        assert_eq!(
+            timing_line(&timing),
+            "  timing: dns 0ms, connect 20ms, headers 120ms, download 3ms"
+        );
+        (timing.dns_ms, timing.connect_ms, timing.download_ms) = (None, None, None);
+        assert_eq!(timing_line(&timing), "  timing: headers 120ms");
     }
 
     fn response(body: &str) -> ResponseResult {
@@ -675,6 +734,7 @@ mod tests {
             expr: "status == 200".into(),
             passed: true,
             actual: "200".into(),
+            expected: None,
         });
         ok.response = Some(response("{}"));
         let mut bad = base_result();
@@ -686,6 +746,7 @@ mod tests {
             expr: "status == 200".into(),
             passed: false,
             actual: "500".into(),
+            expected: None,
         });
         bad.response = Some(ResponseResult {
             status: 500,
@@ -846,6 +907,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.x == y".into(),
             passed: false,
             actual: "z".into(),
+            expected: None,
         });
         result.error = None;
         result.response = Some(ResponseResult {
@@ -901,6 +963,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.x == y".into(),
             passed: false,
             actual: "cap123".into(),
+            expected: None,
         });
         result.response = Some(ResponseResult {
             status: 200,
@@ -1011,11 +1074,13 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "status == 200".into(),
             passed: false,
             actual: "500".into(),
+            expected: None,
         });
         bad.assertions.push(AssertionResult {
             expr: "jsonpath $.x == y".into(),
             passed: true,
             actual: "y".into(),
+            expected: None,
         });
         bad.error = Some("capture `t` failed: missing".into());
         let output = RunOutput {
@@ -1056,6 +1121,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.v == cap123".into(),
             passed: false,
             actual: "<cap123&>".into(),
+            expected: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1105,6 +1171,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "jsonpath $.v == x".into(),
             passed: false,
             actual: "\u{0}bad\u{b}\u{ffff}".into(),
+            expected: None,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1229,6 +1296,7 @@ Summary: 1 passed, 1 failed, 2 total
             expr: "status == 200".into(),
             passed: false,
             actual: "500".into(),
+            expected: None,
         });
         result.response = Some(ResponseResult {
             status: 500,

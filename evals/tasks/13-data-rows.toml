@@ -1,0 +1,34 @@
+title = "Run a request for every row of a file"
+prompt = "For every sku in skus.csv, GET %BASE%/stock/<sku> says whether it is in stock. Which skus are not in stock?"
+
+[files]
+"skus.csv" = '''
+sku
+SKU-301
+SKU-302
+SKU-304
+SKU-305
+SKU-307
+SKU-308
+SKU-310
+SKU-311
+SKU-312
+SKU-315
+'''
+
+[check]
+answer = ["SKU-307", "SKU-311"]
+requests = [
+  "GET /stock/SKU-301", "GET /stock/SKU-302", "GET /stock/SKU-304", "GET /stock/SKU-305", "GET /stock/SKU-307",
+  "GET /stock/SKU-308", "GET /stock/SKU-310", "GET /stock/SKU-311", "GET /stock/SKU-312", "GET /stock/SKU-315",
+]
+
+[solution]
+run = [{ args = ["run", "-", "--data", "skus.csv", "--json"], stdin = "# @assert jsonpath $.in_stock == true\nGET %BASE%/stock/{{sku}}\n", exit = 1 }]
+answer = "SKU-307 and SKU-311 are not in stock."
+
+[[bad]]
+name = "checked one row"
+fails = ["request", "answer"]
+run = [{ args = ["run", "-", "--json"], stdin = "GET %BASE%/stock/SKU-307\n" }]
+answer = "SKU-307 is not in stock."

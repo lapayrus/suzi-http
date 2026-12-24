@@ -44,8 +44,12 @@ pub struct RunOptions {
     pub env_file: Option<PathBuf>,
     /// Record completed HTTP responses as JSON fixtures under this directory.
     pub record: Option<PathBuf>,
+    /// Keep secrets and captured values in recorded fixtures instead of placeholders.
+    pub record_raw: bool,
     /// Replay saved response fixtures from this directory without network calls.
     pub replay: Option<PathBuf>,
+    /// Write `@snapshot` files instead of comparing with them.
+    pub update_snapshots: bool,
     /// OpenAPI document from `--spec` that responses are checked against.
     pub spec: Option<PathBuf>,
     /// Explicit project config path from `--config`; None loads `<root>/suzi.toml` if present.
@@ -93,6 +97,8 @@ pub struct RunOptions {
     /// Literal variable overrides from `--var`; they replace same-named file variables, and only
     /// captures take precedence over them.
     pub var_overrides: BTreeMap<String, String>,
+    /// CSV, JSON, or NDJSON file from `--data`; the selection runs once per row.
+    pub data: Option<PathBuf>,
     /// `.http` source used instead of reading the listed files from disk (stdin or inline MCP source).
     pub inline_source: Option<String>,
     /// Search hidden, dependency, and gitignored folders too when running a directory.
@@ -111,7 +117,9 @@ impl RunOptions {
             cacert: None,
             env_file: None,
             record: None,
+            record_raw: false,
             replay: None,
+            update_snapshots: false,
             spec: None,
             config: None,
             discover_config: false,
@@ -135,6 +143,7 @@ impl RunOptions {
             stream: false,
             stream_sink: None,
             var_overrides: BTreeMap::new(),
+            data: None,
             inline_source: None,
             no_ignore: false,
         }

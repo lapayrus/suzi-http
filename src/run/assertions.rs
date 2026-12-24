@@ -1,5 +1,6 @@
 //! Assertion and capture evaluation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jsonpath_rust::JsonPath;
@@ -7,9 +8,90 @@ use serde_json::{Number, Value};
 
 use super::results::AssertionResult;
 use crate::parser::{
-    AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp, JsonType,
+    AssertSubject, AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp,
+    JsonType, Request,
 };
 use crate::redact::collect_response_credentials;
+use crate::vars::Vars;
+
+/// Start of the error for a resolved assertion value that cannot be compared.
+pub(crate) const INVALID_ASSERT_VALUE: &str = "invalid @assert value";
+
+/// The request with the templates in its assertion values resolved. Expressions stay as written.
+/// Errors name the assertion, never the resolved value.
+pub(super) fn resolve_assertions<'a>(
+    request: &'a Request,
+    vars: &Vars<'_>,
+    known: &mut BTreeSet<String>,
+) -> Result<Cow<'a, Request>, String> {
+    let mut request = Cow::Borrowed(request);
+    for index in 0..request.directives.assertions.len() {
+        let assertion = &request.directives.assertions[index];
+        let AssertTarget::Template { subject, value } = &assertion.target else {
+            continue;
+        };
+        let (value, sensitive) = vars.resolve_inner(value, known)?;
+        let target = match subject.needs() {
+            None => subject.target(&value),
+            Some(needs) => {
+                let target = subject.target(value.trim()).ok_or_else(|| {
+                    format!(
+                        "{INVALID_ASSERT_VALUE}: `{}` needs {needs}, but its variables give something else",
+                        assertion.expr
+                    )
+                })?;
+                if sensitive {
+                    known.extend(number_spellings(&target));
+                }
+                Some(target)
+            }
+        };
+        let target = target.expect("text subjects accept any value");
+        let expected = shown_expected(subject, &value);
+        let assertion = &mut request.to_mut().directives.assertions[index];
+        assertion.target = target;
+        assertion.expected = expected;
+    }
+    Ok(request)
+}
+
+/// The resolved value as a failure shows it. Secrets and captures in it are known values by now.
+/// `None` for a plain variable that would count as a credential if the response had it there.
+fn shown_expected(subject: &AssertSubject, value: &str) -> Option<String> {
+    let place = match subject {
+        AssertSubject::Jsonpath { expr, .. } => expr
+            .rsplit(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '-'))
+            .find(|part| !part.is_empty() && !part.bytes().all(|byte| byte.is_ascii_digit()))
+            .unwrap_or_default(),
+        AssertSubject::Header { name, .. } => name,
+        _ => "",
+    };
+    let mut found = BTreeSet::new();
+    let body = Value::from_iter([(place, value)]).to_string();
+    let headers = BTreeMap::from([(place.to_string(), value.to_string())]);
+    collect_response_credentials(&body, &headers, &mut found);
+    found.is_empty().then(|| value.to_string())
+}
+
+/// How `actual` could spell the number an assertion compares with, which can differ from how a
+/// secret spells it: ` 0200`, `5e3`.
+fn number_spellings(target: &AssertTarget) -> Vec<String> {
+    match target {
+        AssertTarget::Status { code, .. } => vec![code.to_string()],
+        AssertTarget::JsonpathLength { length: number, .. }
+        | AssertTarget::Duration { ms: number, .. } => vec![number.to_string()],
+        AssertTarget::JsonpathNumber { number, .. } => {
+            let mut spellings = vec![number.to_string()];
+            if let Some(number) = number.as_f64() {
+                spellings.push(Value::from(number).to_string());
+                // Without an exponent or `.0`, as JSON integers are written.
+                spellings.push(number.to_string());
+            }
+            spellings
+        }
+        _ => Vec::new(),
+    }
+}
 
 /// Evaluate assertions in order, then captures regardless of assertion outcomes.
 /// Returns assertion results and the first capture error (stops further captures).
@@ -76,6 +158,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let Some(value) = query_first(json, expr) else {
@@ -83,6 +166,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let actual = render_json_value(value);
@@ -99,6 +183,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let Some(value) = query_first(json, expr) else {
@@ -106,6 +191,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let passed = regex.is_match(&render_json_value(value));
@@ -123,6 +209,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     match query_first(json, expr) {
@@ -136,6 +223,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let Some(value) = query_first(json, expr) else {
@@ -143,6 +231,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let actual_type = JsonType::of(value);
@@ -154,6 +243,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let errors = crate::jsonschema::validate(schema, json);
@@ -169,6 +259,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let passed = match op {
@@ -184,6 +275,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let passed = regex.is_match(&value);
@@ -200,12 +292,22 @@ pub fn evaluate_assertions(
                 AssertTarget::Duration { op, ms } => {
                     (op.accepts(duration_ms.cmp(ms)), format!("{duration_ms}ms"))
                 }
+                // `resolve_assertions` replaces these before anything is sent.
+                AssertTarget::Template { .. } => (false, "not resolved".to_string()),
             };
             AssertionResult {
                 expr: assertion.expr.clone(),
                 passed,
                 actual,
+                expected: None,
             }
+        })
+        .zip(assertions)
+        .map(|(mut result, assertion)| {
+            if !result.passed {
+                result.expected.clone_from(&assertion.expected);
+            }
+            result
         })
         .collect()
 }

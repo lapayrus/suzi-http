@@ -20,7 +20,7 @@ suzi follows [Semantic Versioning](https://semver.org/):
 - **Minor** versions add backward-compatible commands, flags, directives, configuration, integrations, and UI improvements.
 - **Patch** versions ship backward-compatible bug and security fixes.
 
-Compatibility surfaces include the CLI (`run`, `list`, `schema`, `secret`, `session`, `skill`, `install`, `mcp`, `ui`, `completions`), `.http` files and directives, `suzi.toml`, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including `describe_requests`), and the `/api/*` JSON endpoints. Release tags use the `vMAJOR.MINOR.PATCH` format; pushing a `v*` tag runs the release workflow, which builds the platform archives, generates `SHA256SUMS`, and publishes the GitHub Release.
+Compatibility surfaces include the CLI (`run`, `list`, `schema`, `secret`, `session`, `skill`, `install`, `mcp`, `ui`, `completions`), `.http` files and directives, `suzi.toml`, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including `describe_requests`), and the `/api/*` JSON endpoints. Release tags use the `vMAJOR.MINOR.PATCH` format; pushing a `v*` tag runs the release workflow, which builds the platform archives, generates `SHA256SUMS`, attests the release files, and publishes the GitHub Release.
 
 ## Supported platforms and release assets
 
@@ -38,7 +38,7 @@ Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` 
 
 ## Upgrading
 
-1. Download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
+1. Run the [install script](install.html#install-script) again and go to step 3, or download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
 2. Verify the checksum, extract the archive, and replace the `suzi` binary on your `PATH` with the new one.
 3. Confirm the version:
    ```bash
@@ -62,6 +62,6 @@ No breaking changes. Existing `.http` files, `suzi.toml` files, `.suzi/secrets.l
 
 ## Verifying and reporting
 
-- Compare archives against `SHA256SUMS` from the same release before installing. Release assets are produced by `.github/workflows/release.yml`; CI runs formatting, clippy, and tests on Linux, macOS, and Windows.
+- Compare archives against `SHA256SUMS` from the same release before installing. From v2.3.0, `gh attestation verify <file> --repo lapayrus/suzi-http` also checks who built a file; see [Verify who built it](install.html#verify-who-built-it). Apple and Windows code signing is [not done](install.html#no-apple-or-windows-code-signing). Release assets are produced by `.github/workflows/release.yml`; CI runs formatting, clippy, and tests on Linux, macOS, and Windows.
 - Report bugs or feature requests through [GitHub Issues](https://github.com/lapayrus/suzi-http/issues). Report security vulnerabilities privately as described in [SECURITY.md](https://github.com/lapayrus/suzi-http/blob/master/SECURITY.md); do not open a public issue or paste real secrets.
 - Maintainers: update the version in `Cargo.toml`/`Cargo.lock`, `docs-src/build.mjs`, and the docs pages when preparing a release; add a dated entry to `CHANGELOG.md`, rebuild the docs site, and push an annotated `vX.Y.Z` tag to trigger the release workflow.

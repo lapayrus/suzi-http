@@ -35,17 +35,21 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 
 ## Install
 
-Prebuilt archives for Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64 are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest), along with `SHA256SUMS`. Releases from v2.3.0 on add Linux ARM64 and static musl (Alpine) archives. Linux x86_64:
+Linux and macOS:
 
 ```bash
-version=2.2.0
-target=x86_64-unknown-linux-gnu
-curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
-curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf "suzi-${version}-${target}.tar.gz"
-install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
+curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | sh
 ```
+
+Windows (PowerShell):
+
+```powershell
+irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
+```
+
+The script verifies the download against the release's `SHA256SUMS` and installs to `~/.local/bin` (`%LOCALAPPDATA%\Programs\suzi` on Windows) without `sudo`. Set `SUZI_VERSION` or `SUZI_INSTALL_DIR` to change the version or directory. See [Install](https://lapayrus.github.io/suzi-http/install.html) for details.
+
+To install by hand, take an archive and `SHA256SUMS` from the [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest): Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64, plus Linux ARM64 and static musl (Alpine) from v2.3.0 on.
 
 Or build from source with a stable Rust toolchain:
 
@@ -114,16 +118,18 @@ suzi doctor                           # every setup problem at once: config, sec
 suzi check api.http                   # every parse error and likely mistake at once
 suzi coverage --spec openapi.yaml     # operations that no request tests
 suzi run api.http --spec openapi.yaml # check responses against the OpenAPI document
+suzi run api.http --update-snapshots  # save responses that `# @snapshot` compares with
 suzi schema --json                    # deterministic directive/config schema
 suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR/curl
 suzi export curl api.http --request login  # share a request; secrets become shell variables
 suzi env list --json                  # environment names from suzi.toml
 suzi config show --json               # effective redacted settings (env_vars are ***)
 suzi run service.http --discover-config  # opt in to closest parent suzi.toml
-suzi run api.http --record fixtures   # save responses for offline replay
+suzi run api.http --record fixtures   # save responses, without known secrets
 suzi run api.http --replay fixtures   # replay with no network
 suzi mock fixtures --port 4000        # serve recorded responses as a local API
 suzi run api.http --var base=http://localhost:4000  # override a variable
+suzi run api.http --data users.csv    # once per CSV or JSON row, columns as variables
 suzi run api.http --watch             # re-run on every save
 printf 'GET http://localhost:3000/health\n' | suzi run -  # one-off request, no file
 ```
@@ -137,17 +143,17 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Import | `suzi import <format> <FILE> [--out DIR]` (OpenAPI, Postman, HAR, curl) bootstraps `.http` files with names, variables, example bodies, and status assertions; secrets are emitted only as `{{secret:NAME}}` placeholders and unsupported constructs warn |
 | Export | `suzi export curl [PATH] --request NAME` prints a request as a `curl` command for POSIX shells; secrets become shell variables, never values |
 | Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi check` (all parse errors and lint warnings at once), `suzi init` and `suzi doctor` (project setup), `suzi schema --json`, shell completions |
-| Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
-| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
+| Variables | Captures, `--data` rows from CSV or JSON, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
+| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration, whole-response `# @snapshot` with redacted files and diffs; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries, `# @poll` until assertions pass |
 | Streaming | Opt-in SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) via `--stream` (auto-detect) or `# @stream` (required): incremental redacted events with timestamps and 1-based indexes, aggregated `response.stream` JSON, timeout/disconnect keeps completed events and fails the request |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
-| Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
+| Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, DNS/connect/headers/download timing, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls; `suzi mock` serves the same fixtures over loopback HTTP |
 | OpenAPI checks | `suzi coverage --spec <FILE>` lists tested and untested operations without sending anything; `suzi run --spec <FILE>` checks response status, content type, and JSON body, and reports what it could not check |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`, `validate`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (with opt-in With deps control) |
+| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`, `validate`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (variables, record/replay, opt-in With deps) |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 
@@ -180,7 +186,7 @@ flowchart LR
 5. **Redact before rendering.** Known values (resolved secrets, captures, cookies, OAuth tokens, downloaded/response-scanned credentials) are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. The raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.
 6. **Share one core.** The CLI, `suzi mcp`, and `suzi ui` call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.
 
-Fixtures, downloaded files, and persisted session directories are intentionally raw opt-in artifacts. They are documented as sensitive material and are not scrubbed. Fixture and download temp files are created with mode `0600` on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request to bound memory. For `@download` responses, assertions/captures and response credential body scanning cover only the buffered first 4 MiB (sensitive response headers are always scanned). The MCP server confines matched `.http` files, run path options, config-derived paths, and `@download` destinations to its working-directory root, blocks live non-GET/`@download`/OAuth-token-exchange requests unless `allow_mutating=true`, and refuses interactive browser OAuth unless `no_browser=false` and `allow_mutating=true`.
+`--record` fixtures get placeholders for known secrets and captured values and still replay; review them for personal data before you commit them. Downloaded files, session directories, and `--record-raw` fixtures are intentionally raw opt-in artifacts and are not scrubbed. Fixture and download temp files are created with mode `0600` on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request to bound memory. For `@download` responses, assertions/captures and response credential body scanning cover only the buffered first 4 MiB (sensitive response headers are always scanned). The MCP server confines matched `.http` files, run path options, config-derived paths, and `@download` destinations to its working-directory root, blocks live non-GET/`@download`/OAuth-token-exchange requests unless `allow_mutating=true`, and refuses interactive browser OAuth unless `no_browser=false` and `allow_mutating=true`.
 
 ### Code layout
 
@@ -223,7 +229,7 @@ cargo test --locked
 - [CHANGELOG.md](CHANGELOG.md): release history.
 - [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
 - [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing workflow and safety rules, with topic files in [src/skill/references](src/skill/references) (`--reference <name>`). Install it into your harnesses with `suzi install`.
-- Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags.
+- Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags. `packaging/` holds the Homebrew and AUR file generator and the install script tests.
 
 ## License
 

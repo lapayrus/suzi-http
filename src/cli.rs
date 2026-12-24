@@ -36,7 +36,10 @@ pub enum Command {
         /// Set a plain variable, overriding file and environment values (repeatable; not for secrets)
         #[arg(long = "var", value_name = "NAME=VALUE", value_parser = run::parse_var_override)]
         vars: Vec<(String, String)>,
-        /// Re-run whenever a .http file, suzi.toml, the --env-file, or the --spec changes, until interrupted
+        /// Run once per row of a .csv (with a header row), .json (array of objects), or .ndjson file; columns become variables
+        #[arg(long, value_name = "FILE")]
+        data: Option<std::path::PathBuf>,
+        /// Re-run whenever a .http file, suzi.toml, the --env-file, the --spec, or the --data file changes, until interrupted
         #[arg(long)]
         watch: bool,
         /// Also run .http files in hidden folders, node_modules, target, and .gitignore matches
@@ -60,7 +63,7 @@ pub enum Command {
         /// Maximum concurrent requests (default 1; requests wait for the captures they use; >1 rejects OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
-        /// Print indented response status, headers, and body (human output; ignored with --json)
+        /// Print a timing breakdown and indented response status, headers, and body (human output; ignored with --json)
         #[arg(long)]
         verbose: bool,
         /// Stream SSE and NDJSON responses as redacted events as they arrive
@@ -90,9 +93,15 @@ pub enum Command {
         /// Save completed HTTP responses as JSON fixtures under DIR after a live run
         #[arg(long, value_name = "DIR", conflicts_with = "replay")]
         record: Option<std::path::PathBuf>,
+        /// With --record, keep secrets and captured values instead of saving placeholders
+        #[arg(long, requires = "record")]
+        record_raw: bool,
         /// Replay saved response fixtures from DIR without network calls
         #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "dry_run"])]
         replay: Option<std::path::PathBuf>,
+        /// Save responses of requests with `# @snapshot` as their new snapshots instead of comparing
+        #[arg(long, conflicts_with = "dry_run")]
+        update_snapshots: bool,
         /// Check each response against this OpenAPI document (YAML or JSON)
         #[arg(long, value_name = "FILE")]
         spec: Option<std::path::PathBuf>,
@@ -153,6 +162,9 @@ pub enum Command {
         /// Also check .http files in hidden folders, node_modules, target, and .gitignore matches
         #[arg(long)]
         no_ignore: bool,
+        /// Data file you will pass to `suzi run --data`: check it, and count its columns as defined variables
+        #[arg(long, value_name = "FILE")]
+        data: Option<std::path::PathBuf>,
         /// Print the report as a single JSON document
         #[arg(long)]
         json: bool,
@@ -416,6 +428,7 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Run {
             path,
             vars,
+            data,
             watch,
             no_ignore,
             dry_run,
@@ -434,7 +447,9 @@ pub fn execute(cli: Cli) -> i32 {
             junit,
             env_file,
             record,
+            record_raw,
             replay,
+            update_snapshots,
             spec,
             config,
             discover_config,
@@ -448,6 +463,7 @@ pub fn execute(cli: Cli) -> i32 {
         } => run_command(
             &path,
             vars,
+            data,
             watch,
             no_ignore,
             dry_run,
@@ -466,7 +482,9 @@ pub fn execute(cli: Cli) -> i32 {
             junit,
             env_file,
             record,
+            record_raw,
             replay,
+            update_snapshots,
             spec,
             config,
             discover_config,
@@ -490,8 +508,9 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Check {
             path,
             no_ignore,
+            data,
             json,
-        } => check_command(&path, no_ignore, json, error_json),
+        } => check_command(&path, no_ignore, data.as_deref(), json, error_json),
         Command::Coverage(args) => coverage_command(&args, error_json),
         Command::Init { json } => init_command(json, error_json),
         Command::Doctor { json } => doctor_command(json, error_json),
@@ -754,6 +773,7 @@ fn current_root(error_json: bool, command: &str) -> Result<std::path::PathBuf, i
 fn run_command(
     path: &str,
     vars: Vec<(String, String)>,
+    data: Option<std::path::PathBuf>,
     watch: bool,
     no_ignore: bool,
     dry_run: bool,
@@ -772,7 +792,9 @@ fn run_command(
     junit: Option<std::path::PathBuf>,
     env_file: Option<std::path::PathBuf>,
     record: Option<std::path::PathBuf>,
+    record_raw: bool,
     replay: Option<std::path::PathBuf>,
+    update_snapshots: bool,
     spec: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
     discover_config: bool,
@@ -818,7 +840,9 @@ fn run_command(
     options.client_key_override = client_key;
     options.env_file_override = env_file;
     options.record = record;
+    options.record_raw = record_raw;
     options.replay = replay;
+    options.update_snapshots = update_snapshots;
     options.spec = spec;
     options.config = config;
     options.discover_config = discover_config;
@@ -831,6 +855,7 @@ fn run_command(
         oauth_login_timeout.unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
     options.session_override = session;
     options.var_overrides = vars.into_iter().collect();
+    options.data = data;
     if path == "-" {
         if watch {
             let error = SuziError::usage("--watch cannot read requests from stdin (`-`)")
@@ -865,6 +890,7 @@ fn run_command(
     watched.extend(options.config.clone());
     watched.extend(options.env_file_override.clone());
     watched.extend(options.spec.clone());
+    watched.extend(options.data.clone());
     loop {
         // Snapshot before running so an edit made during the run triggers another one.
         let before = watch_snapshot(&watched, no_ignore);
@@ -1015,14 +1041,20 @@ fn list_command(
     }
 }
 
-fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i32 {
+fn check_command(
+    path: &str,
+    no_ignore: bool,
+    data: Option<&std::path::Path>,
+    json: bool,
+    error_json: bool,
+) -> i32 {
     let root = match current_root(error_json, "check") {
         Ok(root) => root,
         Err(code) => return code,
     };
     let report = if path == "-" {
         match std::io::read_to_string(std::io::stdin().lock()) {
-            Ok(source) => crate::check::check_source(&source, &root, false),
+            Ok(source) => crate::check::check_source(&source, &root, false, data),
             Err(err) => {
                 let error =
                     SuziError::io(format!("failed to read stdin: {err}")).with_command("check");
@@ -1036,7 +1068,7 @@ fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i
                     .into_iter()
                     .map(|path| (run::normalize_display_path(&path), path))
                     .collect();
-                crate::check::check_files(&files, &root, false)
+                crate::check::check_files(&files, &root, false, data)
             }
             Err(err) => {
                 let mut error = SuziError::from_run_failure(err).with_command("check");
@@ -1549,6 +1581,7 @@ mod tests {
             Command::Run {
                 path,
                 vars,
+                data,
                 watch,
                 no_ignore,
                 dry_run,
@@ -1567,7 +1600,9 @@ mod tests {
                 junit,
                 env_file,
                 record,
+                record_raw,
                 replay,
+                update_snapshots,
                 spec,
                 config,
                 discover_config,
@@ -1582,6 +1617,7 @@ mod tests {
                 assert_eq!(path, ".");
                 assert!(vars.is_empty());
                 assert!(!watch);
+                assert_eq!(data, None);
                 assert!(!no_ignore);
                 assert!(!dry_run);
                 assert!(!json);
@@ -1599,7 +1635,9 @@ mod tests {
                 assert_eq!(junit, None);
                 assert_eq!(env_file, None);
                 assert_eq!(record, None);
+                assert!(!record_raw);
                 assert_eq!(replay, None);
+                assert!(!update_snapshots);
                 assert_eq!(spec, None);
                 assert_eq!(config, None);
                 assert!(!discover_config);
@@ -1644,6 +1682,7 @@ mod tests {
             "vars.env",
             "--record",
             "fixtures",
+            "--record-raw",
             "--config",
             "suzi.toml",
             "--discover-config",
@@ -1669,6 +1708,7 @@ mod tests {
             Command::Run {
                 path,
                 vars,
+                data,
                 watch,
                 no_ignore,
                 dry_run,
@@ -1687,7 +1727,9 @@ mod tests {
                 junit,
                 env_file,
                 record,
+                record_raw,
                 replay,
+                update_snapshots,
                 spec,
                 config,
                 discover_config,
@@ -1702,6 +1744,7 @@ mod tests {
                 assert_eq!(path, "dir");
                 assert!(vars.is_empty());
                 assert!(!watch);
+                assert_eq!(data, None);
                 assert!(!no_ignore);
                 assert!(dry_run);
                 assert!(json);
@@ -1715,10 +1758,12 @@ mod tests {
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
                 assert_eq!(client_cert, Some(std::path::PathBuf::from("client.pem")));
+                assert!(!update_snapshots);
                 assert_eq!(client_key, Some(std::path::PathBuf::from("key.pem")));
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));
                 assert_eq!(record, Some(std::path::PathBuf::from("fixtures")));
+                assert!(record_raw);
                 assert_eq!(replay, None);
                 assert_eq!(spec, Some(std::path::PathBuf::from("api.yaml")));
                 assert_eq!(config, Some(std::path::PathBuf::from("suzi.toml")));
@@ -1737,11 +1782,13 @@ mod tests {
         match cli.command {
             Command::Run {
                 record,
+                record_raw,
                 replay,
                 dry_run,
                 ..
             } => {
                 assert_eq!(record, None);
+                assert!(!record_raw);
                 assert_eq!(replay, Some(std::path::PathBuf::from("fixtures")));
                 assert!(!dry_run);
             }
@@ -1750,6 +1797,7 @@ mod tests {
         let err =
             Cli::try_parse_from(["suzi", "run", "--record", "a", "--replay", "b"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+        assert!(Cli::try_parse_from(["suzi", "run", "--record-raw"]).is_err());
         let err = Cli::try_parse_from(["suzi", "run", "--replay", "a", "--dry-run"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();

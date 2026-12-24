@@ -4,11 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::Serialize;
 
 use crate::errors::ErrorCode;
-use crate::parser::{ParseReport, RequestSpan, parse_all};
+use crate::parser::{Assertion, ParseReport, Request, RequestSpan, parse_all};
 use crate::redact::Redactor;
 use crate::run::{INLINE_FILE_NAME, confine_path_to_root, for_each_request_template};
 use crate::vars::required_plain_refs;
@@ -58,9 +60,16 @@ pub struct CheckReport {
 }
 
 /// Check `(display path, filesystem path)` files in the order `suzi run` would run them. With
-/// `confine`, config and env files outside `root` are not read.
-pub fn check_files(files: &[(String, PathBuf)], root: &Path, confine: bool) -> CheckReport {
+/// `confine`, config, env, and data files outside `root` are not read. The columns of a `data` file
+/// (`--data`) count as defined.
+pub fn check_files(
+    files: &[(String, PathBuf)],
+    root: &Path,
+    confine: bool,
+    data: Option<&Path>,
+) -> CheckReport {
     let mut checker = Checker::new(root, confine);
+    checker.define_columns(root, confine, data);
     for (display, path) in files {
         match fs::read_to_string(path) {
             Ok(content) => {
@@ -84,8 +93,9 @@ pub fn check_files(files: &[(String, PathBuf)], root: &Path, confine: bool) -> C
 }
 
 /// Check inline `.http` source; relative file directives resolve from `root`.
-pub fn check_source(content: &str, root: &Path, confine: bool) -> CheckReport {
+pub fn check_source(content: &str, root: &Path, confine: bool, data: Option<&Path>) -> CheckReport {
     let mut checker = Checker::new(root, confine);
+    checker.define_columns(root, confine, data);
     checker.check(INLINE_FILE_NAME, root, content);
     checker.finish(1)
 }
@@ -96,8 +106,8 @@ struct Checker {
     defined: BTreeSet<String>,
     /// Env files that could not be used, so variables may be defined there.
     unreadable: Vec<CheckWarning>,
-    /// `suzi.toml` itself is broken, so what it defines is unknown.
-    config_failed: bool,
+    /// `suzi.toml` or the data file is broken, so what it defines is unknown.
+    sources_failed: bool,
     /// Secret values already at hand from the environment and env files, for redaction only.
     known_values: BTreeSet<String>,
 }
@@ -114,13 +124,16 @@ impl Checker {
             },
             defined: BTreeSet::new(),
             unreadable: Vec::new(),
-            config_failed: false,
+            sources_failed: false,
             known_values: crate::hints::process_secret_values().collect(),
         };
         let sources = match crate::config::variable_sources(root, confine) {
             Ok(sources) => sources,
             Err(_) => {
-                checker.config_failed = true;
+                checker.sources_failed = true;
+                checker
+                    .known_values
+                    .extend(broken_config_secrets(root, confine));
                 let problems = crate::config::problems(root, confine);
                 checker
                     .report
@@ -147,16 +160,51 @@ impl Checker {
                         checker.defined.insert(name);
                     }
                 }
-                Err(reason) => checker.unreadable.push(CheckWarning {
-                    code: WarningCode::UnreadableEnvFile,
-                    file: display,
-                    line: None,
-                    request: None,
-                    message: format!("{reason}; undefined variables were not checked"),
-                }),
+                Err(reason) => {
+                    let confined = if confine {
+                        confine_path_to_root(root, &path, "env file")
+                    } else {
+                        Ok(path)
+                    };
+                    if let Ok(path) = confined {
+                        checker
+                            .known_values
+                            .extend(unusable_env_file_secrets(&path));
+                    }
+                    checker.unreadable.push(CheckWarning {
+                        code: WarningCode::UnreadableEnvFile,
+                        file: display,
+                        line: None,
+                        request: None,
+                        message: format!("{reason}; undefined variables were not checked"),
+                    });
+                }
             }
         }
         checker
+    }
+
+    fn define_columns(&mut self, root: &Path, confine: bool, data: Option<&Path>) {
+        let Some(path) = data else { return };
+        let confined = if confine {
+            confine_path_to_root(root, path, "--data")
+        } else {
+            Ok(path.to_path_buf())
+        };
+        match confined.and_then(|path| crate::run::data::load(&path)) {
+            Ok(data) => self.defined.extend(data.columns),
+            Err(message) => {
+                self.sources_failed = true;
+                self.report.errors.push(CheckError {
+                    code: ErrorCode::Config,
+                    file: crate::run::normalize_display_path(path),
+                    line: None,
+                    message,
+                    expected: None,
+                    hint: None,
+                });
+            }
+        }
     }
 
     fn check(&mut self, display: &str, base_dir: &Path, content: &str) {
@@ -208,7 +256,10 @@ impl Checker {
                     message,
                 });
             };
-            if request.directives.assertions.is_empty() && !span.broken_assert {
+            if request.directives.assertions.is_empty()
+                && request.directives.snapshot.is_none()
+                && !span.broken_assert
+            {
                 warn(
                     WarningCode::UnassertedRequest,
                     format!(
@@ -256,8 +307,8 @@ impl Checker {
                     }
                 }
             });
-            if !missing.is_empty() && !self.config_failed {
-                let used_on = reference_lines(lines, span);
+            if !missing.is_empty() && !self.sources_failed {
+                let used_on = reference_lines(lines, span, request);
                 for name in &missing {
                     let message = if captured_here.contains(name.as_str()) {
                         format!("variable `{name}` is used before a request captures it")
@@ -313,6 +364,60 @@ impl Checker {
     }
 }
 
+/// Secret values in an env file that a run would reject for a broken line, for redaction only: other
+/// files may quote them.
+pub(crate) fn unusable_env_file_secrets(path: &Path) -> Vec<String> {
+    let content = fs::read(path).unwrap_or_default();
+    let mut values = Vec::new();
+    for line in String::from_utf8_lossy(&content).lines() {
+        let Some((_, assignment)) = line.split_once(SECRET_ENV_PREFIX) else {
+            continue;
+        };
+        match crate::vars::parse_env_file("", line) {
+            Ok(vars) => values.extend(
+                vars.into_iter()
+                    .filter(|(name, _)| name.starts_with(SECRET_ENV_PREFIX))
+                    .map(|(_, value)| value),
+            ),
+            Err(_) => values.extend(assignment.split_once('=').map(|(_, value)| {
+                value
+                    .trim()
+                    .trim_matches(|ch| matches!(ch, '"' | '\''))
+                    .to_string()
+            })),
+        }
+    }
+    values
+}
+
+/// Like [`unusable_env_file_secrets`], for the env files named in a suzi.toml that does not load.
+pub(crate) fn broken_config_secrets(root: &Path, confine: bool) -> Vec<String> {
+    static ENV_FILE_SETTING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\benv_file["']?\s*=\s*["']([^"'\n]+)["']"#).unwrap());
+    let config = root.join(crate::config::CONFIG_FILE);
+    let config = if confine {
+        confine_path_to_root(root, &config, "config")
+    } else {
+        Ok(config)
+    };
+    let content = config
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    ENV_FILE_SETTING
+        .captures_iter(&content)
+        .map(|setting| root.join(&setting[1]))
+        .filter_map(|path| {
+            if confine {
+                confine_path_to_root(root, &path, "env file").ok()
+            } else {
+                Some(path)
+            }
+        })
+        .flat_map(|path| unusable_env_file_secrets(&path))
+        .collect()
+}
+
 fn read_env_file(
     root: &Path,
     path: &Path,
@@ -330,7 +435,11 @@ fn read_env_file(
 }
 
 /// First line in the request that needs each variable.
-fn reference_lines(lines: &[&str], span: &RequestSpan) -> BTreeMap<String, usize> {
+fn reference_lines(
+    lines: &[&str],
+    span: &RequestSpan,
+    request: &Request,
+) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
     for number in span.first..=span.last {
         let line = lines.get(number - 1).copied().unwrap_or("");
@@ -338,6 +447,15 @@ fn reference_lines(lines: &[&str], span: &RequestSpan) -> BTreeMap<String, usize
         if trimmed.starts_with('#') && !trimmed.starts_with("# @") {
             continue;
         }
+        // Only the value of an assertion has templates; a path or regular expression is literal.
+        let line = match trimmed.strip_prefix("# @assert ") {
+            Some(expr) => {
+                let assertions = &request.directives.assertions;
+                let written = assertions.iter().find(|item| item.expr == expr.trim());
+                written.and_then(Assertion::template).unwrap_or("")
+            }
+            None => line,
+        };
         for name in required_plain_refs(line) {
             found.entry(name).or_insert(number);
         }
