@@ -81,6 +81,7 @@ Turn every failure into a regression test in the normal test suite. Seeds hold f
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
 | `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
+| `src/update.rs` | `suzi update`: release download, binary replacement, update notice |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
 | `fuzz/` | Fuzz targets and seeds, a crate of its own |
 | `benches/` | Speed comparison of two suzi binaries |

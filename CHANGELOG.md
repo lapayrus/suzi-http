@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `suzi update` installs the latest release after verifying its checksum, and refreshes the agent skills suzi installed. It keeps skills you edited and leaves binaries from package managers alone. `--check` only reports, and `--skills` only refreshes skills.
+- `suzi run` on a terminal says when a newer release exists, at most once a day. `SUZI_NO_UPDATE_CHECK=1` turns it off, and it never runs in CI.
+- `suzi doctor` also checks skills installed in the home directory.
+
 ## [2.3.0] - 2026-12-25
 
 Read the entries marked **Behavior change** before upgrading. The [upgrade notes](https://lapayrus.github.io/suzi-http/versions.html#upgrading) say what to do about each.

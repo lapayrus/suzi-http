@@ -113,6 +113,7 @@ suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending
 suzi list api.http --detailed --json  # masked request metadata
 suzi doctor                           # every setup problem at once: config, secrets, gitignore, skill
+suzi update                           # latest release, plus the agent skills it installed
 suzi check api.http                   # every parse error and likely mistake at once
 suzi coverage --spec openapi.yaml     # operations that no request tests
 suzi run api.http --spec openapi.yaml # check responses against the OpenAPI document

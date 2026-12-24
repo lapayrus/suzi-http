@@ -208,6 +208,7 @@ suzi session list
 suzi session rm NAME
 suzi skill [--stdout [--reference <NAME>]] [--check] [--harness <NAME>]...
 suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
+suzi update [--check|--skills] [--json]
 suzi completions <SHELL>
 suzi mcp
 suzi ui [PATH] [--port <PORT>]
@@ -347,6 +348,21 @@ Every finding has a `fix`; `file` and `line` are `null` when they do not apply. 
 - `.gitignore` files, `.git/info/exclude`, and global excludes count for what git ignores. `doctor` does not notice files that are already committed.
 - The skill is checked for every harness that has it installed in the project, not in the home directory.
 - With `--error-json`, each error is also written to stderr as an error envelope.
+
+## Updating
+
+`suzi update [--check|--skills] [--json]` replaces the running binary with the latest GitHub Release and refreshes the skills suzi installed.
+
+- **Binary:** the archive is downloaded over HTTPS, must match the release's `SHA256SUMS`, and must run and report its version before it takes the old binary's place. On any error the old binary stays. The checksum comes from the same release, so it does not prove who built the archive; see the install guide to verify the attestation.
+- **Other installers:** a binary from Homebrew, Nix, a system package, `cargo install`, or a source build is not replaced. The command exits `2` and says how to update it.
+- **Skills:** every skill already installed in the current project or the home directory is brought to the new version; none is added. A skill you edited, or one installed by a later suzi, is left alone and reported. suzi records the version and file hashes in `.suzi-skill.json` next to `SKILL.md`; commit it with the skill.
+- `--check` only reports whether a newer release exists: exit `0` when up to date, `1` when there is one.
+- `--skills` only refreshes skills, with no network access. Run it after updating with a package manager.
+- `--json` prints `{version, previous, updated, skills}`; with `--check`, `{version, latest, update_available}`; with `--skills`, `{version, skills}`. Each skill has `harness`, `scope`, `path`, `status` (`up_to_date`, `updated`, `edited`, `newer`, or `error`), and sometimes `detail`.
+- Exit `0` on success, `2` on an error, including a skill that could not be refreshed.
+- Restart running agents afterwards: a running `suzi mcp` keeps the old version.
+
+**Update notice.** At most once a day, `suzi run` asks GitHub for the latest version number and prints one line on stderr when there is a newer one. It installs nothing and sends no data about you, your project, or your version. It runs only when stdout and stderr are terminals, and never with `CI` set, `--json`, `--error-json`, `--dry-run`, `--replay`, or `--watch`, or in `suzi mcp`. Set `SUZI_NO_UPDATE_CHECK=1` to turn it off.
 
 ## Checking files
 

@@ -34,6 +34,7 @@ suzi session rm NAME
 
 suzi skill [--stdout [--reference <NAME>]] [--check] [--harness <NAME>]...
 suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
+suzi update [--check|--skills] [--json]
 suzi completions <SHELL>
 suzi mcp
 suzi ui [PATH] [--port <PORT>]
@@ -251,6 +252,16 @@ suzi install --harness cursor --skill
 
 - Supported harnesses, path table, aliases, merge behavior, and defaults are in [Coding agents](agents.md).
 - OpenCode `.jsonc` configs accept `//` and `/* */` comments and trailing commas (rewritten as strict JSON on install). GitHub Copilot CLI global skill/MCP paths honor `$COPILOT_HOME` when set (empty ignored), otherwise `~/.copilot`.
+
+## suzi update
+
+```bash
+suzi update            # install the latest release, then refresh installed skills
+suzi update --check    # only report: exit 1 when there is a newer release
+suzi update --skills   # only refresh skills, offline (after brew, pacman, or cargo)
+```
+
+The download must match the release's `SHA256SUMS` and run before it replaces the old binary. Skills you edited are kept and reported. See [Updating](REFERENCE.md#updating) for package managers, JSON output, and the daily update notice.
 
 ## suzi mcp
 

@@ -73,6 +73,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 - `suzi skill --check` compares every installed file with this binary: exit `0` identical, `1` missing or stale (stderr names the file and the fix), `2` usage or read error.
 - `--check --harness <NAME>` (repeatable or comma-separated, aliases accepted) checks other harnesses' project paths. `--harness` requires `--check`.
 - Run `suzi skill --check` in CI, or before relying on an installed skill.
+- `suzi update` installs the latest suzi release and refreshes installed skills. It changes the user's machine: ask first. `suzi update --check [--json]` only reports (exit `1` when there is a newer release). `suzi update --skills` only refreshes skills, offline, and keeps edited ones.
 
 ## install
 

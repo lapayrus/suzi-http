@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const SKILL: &str = include_str!("skill/skill.md");
 pub const SKILL_REL_PATH: &str = ".claude/skills/suzi/SKILL.md";
@@ -64,6 +68,119 @@ pub(crate) fn files() -> impl DoubleEndedIterator<Item = (&'static str, &'static
             .map(|reference| (reference.path, reference.content)),
     )
 }
+
+/// Written next to `SKILL.md`: which suzi installed the skill, and what it wrote.
+pub(crate) const RECORD: &str = ".suzi-skill.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub(crate) version: String,
+    /// SHA-256 of each file, by path relative to the skill directory.
+    pub(crate) files: BTreeMap<String, String>,
+}
+
+impl Record {
+    /// Record of the skill in this binary.
+    pub(crate) fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            files: files()
+                .map(|(path, content)| (path.to_string(), hash(content)))
+                .collect(),
+        }
+    }
+
+    /// Record of a release from before records existed, found by its `SKILL.md`.
+    pub(crate) fn of_old_release(core: &str) -> Option<Self> {
+        let core = hash(core);
+        let (version, _, references) = OLD_RELEASES.iter().find(|(_, sum, _)| *sum == core)?;
+        let references = references
+            .iter()
+            .map(|(name, sum)| (format!("references/{name}.md"), sum.to_string()));
+        Some(Self {
+            version: version.to_string(),
+            files: std::iter::once(("SKILL.md".to_string(), core))
+                .chain(references)
+                .collect(),
+        })
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let text = serde_json::to_string_pretty(self).expect("a record is valid JSON");
+        format!("{text}\n")
+    }
+}
+
+pub(crate) fn hash(content: &str) -> String {
+    crate::update::hex(&Sha256::digest(content.as_bytes()))
+}
+
+type OldRelease = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+/// Version, `SKILL.md` hash, and reference hashes of the releases that wrote no record.
+const OLD_RELEASES: &[OldRelease] = &[
+    (
+        "2.0.0",
+        "79b20abc47c87ebe00b70ec7615d1800ca8f0b58af5e514f510735a6dae25037",
+        &[],
+    ),
+    (
+        "2.1.0",
+        "983a2a821a3aa794187eeb4dab0fbca7987f7032fa7e5cc8255488d207ee7c50",
+        &[],
+    ),
+    (
+        "2.2.0",
+        "d3396e35b5732d75a9dfb7c94c101cb8ec420e058fc06ed874451921a47c51fa",
+        &[],
+    ),
+    (
+        "2.3.0",
+        "fe3ba4bf2374f975e8d2b47bff9fde58d043b40e596903d69dabec074173b173",
+        &[
+            (
+                "assertions",
+                "23830a3ea857b2a58c1d601580b0c5f8fe4641ccf275cd24a9dab287fd226253",
+            ),
+            (
+                "auth",
+                "5d574cd1d600f548ecf81c25f5917c4948dc63570ceba11c8b8fec91845c1847",
+            ),
+            (
+                "commands",
+                "962dcd4aefa02b4b31586646c14be46f2176e0e6f619df8bf97ba3a99d580d4d",
+            ),
+            (
+                "config",
+                "72384d1c2a61fd6458c51dd64a71d6eb4979ba4d27fd30a39c6759c5c1c1170f",
+            ),
+            (
+                "fixtures",
+                "723992fa5a3edf1c86e97f670e6d7e19a001d6bd7223963d260656dccf765b9b",
+            ),
+            (
+                "mcp",
+                "96e7e23fb0f3fd96dea76179e382088b625b9d98a97a4ab24fed1e77b0c2a7f5",
+            ),
+            (
+                "redaction",
+                "58f16663e6c8bb0719f1be51e6ff88b968e44928a438ccefaff0d9e69c38385f",
+            ),
+            (
+                "run",
+                "31bf256a3e5a00f1843142db9aa6b00a7f0d29945058ad5119ff53cabee0c121",
+            ),
+            (
+                "syntax",
+                "7a1ae98712efb2b5c6876c80ad2fb5c20978c1dd8ca0c37a971dbf4e841d8fbc",
+            ),
+        ],
+    ),
+];
 
 /// Compare the installed skill under `root` with the embedded content.
 pub fn check_skill(root: &Path) -> Result<SkillStatus, String> {

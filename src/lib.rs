@@ -24,4 +24,5 @@ pub mod secrets;
 pub mod session;
 pub mod skill;
 pub mod ui;
+pub mod update;
 pub mod vars;

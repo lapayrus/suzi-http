@@ -195,7 +195,8 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 <p>PowerShell and Elvish users can write the output of <code>suzi completions powershell</code> or <code>suzi completions elvish</code> to their shell&#39;s completion location.</p>
 <h2 id="update-or-remove">Update or remove</h2>
 <ul>
-<li><strong>Update:</strong> run the <a href="#install-script">install script</a> again, or download the newer archive and <code>SHA256SUMS</code>, verify, and replace the binary on your <code>PATH</code>. Project data (<code>.suzi/</code> secret stores and sessions) stays in your projects; check <a href="versions.html">Versions</a> and <code>CHANGELOG.md</code> for user-visible changes.</li>
+<li><strong>Update:</strong> run <code>suzi update</code>. It installs the latest release after checking its checksum, and refreshes the agent skills suzi installed. suzi v2.3.0 and earlier do not have this command: run the <a href="#install-script">install script</a> again, or download the newer archive and <code>SHA256SUMS</code>, verify, and replace the binary on your <code>PATH</code>. Project data (<code>.suzi/</code> secret stores and sessions) stays in your projects; check <a href="versions.html">Versions</a> and <code>CHANGELOG.md</code> for user-visible changes.</li>
+<li><strong>Update notice:</strong> <code>suzi run</code> on a terminal checks for a newer release at most once a day and prints one line. Set <code>SUZI_NO_UPDATE_CHECK=1</code> to turn it off; it never runs in CI. <a href="reference.html#updating">Details</a>.</li>
 <li><strong>Uninstall:</strong> remove the <code>suzi</code> binary and any completion script you installed. Remove <code>.suzi/</code> directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.</li>
 </ul>
 <h2 id="next-steps">Next steps</h2>

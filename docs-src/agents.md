@@ -107,7 +107,7 @@ suzi skill --check --harness codex  # check Codex's .agents/skills/suzi/SKILL.md
 - `--stdout` prints the core Markdown, which is useful for piping into custom agents or prompts. Add `--reference <NAME>` to print a reference; the core tells agents to use this command when the files are not installed.
 - `--check` defaults to Claude Code's `.claude/skills/suzi/SKILL.md`: exit `0` when `SKILL.md` and every reference match the embedded skill, `1` when any is missing or stale (stderr names the first such file and says to run `suzi skill`), and `2` for usage errors such as `--stdout --check`, `--harness` without `--check`, or read/config errors. Pass repeatable or comma-separated `--harness <NAME>` (aliases accepted) to check each selected harness's project skill path instead; errors for non-Claude harnesses suggest `suzi install --harness <harness> --skill`.
 - The embedded skill carries portable frontmatter (`name: suzi`, `description: ...`), the agent workflow, and the safety rules. Its references hold the `.http` syntax, command details, and redaction limits.
-- The canonical source is [`src/skill/skill.md`](https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md) and `src/skill/references/`. `suzi skill --stdout` is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.
+- The canonical source is [`src/skill/skill.md`](https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md) and `src/skill/references/`. `suzi skill --stdout` is always the version compiled into your binary; `suzi update` refreshes installed copies when it upgrades suzi, and `suzi update --skills` does it alone. Both keep skills you edited.
 
 ## MCP server
 

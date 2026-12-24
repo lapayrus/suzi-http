@@ -93,7 +93,7 @@ fn every_harness_upgrades_from_the_old_single_file() {
 
             let core = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
             assert_eq!(core, text(&dir.suzi(&["skill", "--stdout"]).stdout));
-            let mut expected = vec!["SKILL.md".to_string()];
+            let mut expected = vec![".suzi-skill.json".to_string(), "SKILL.md".to_string()];
             for link in core.split("](references/").skip(1) {
                 let file = link.split(')').next().unwrap();
                 let name = file.strip_suffix(".md").unwrap();

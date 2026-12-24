@@ -290,11 +290,49 @@ pub(crate) fn skill_check_paths(
         .collect())
 }
 
-/// Harness id and project skill path of every supported harness.
-pub(crate) fn project_skill_paths() -> impl Iterator<Item = (&'static str, &'static str)> {
-    HARNESSES
-        .iter()
-        .map(|harness| (harness.id, harness.skill_project))
+/// State of one installed skill, for `suzi doctor`.
+pub(crate) struct InstalledSkill {
+    pub(crate) harness: &'static str,
+    /// Relative to the project, or absolute for a global skill.
+    pub(crate) path: String,
+    pub(crate) command: String,
+    pub(crate) status: Result<skill::SkillStatus, String>,
+}
+
+/// Every skill installed in `root` or, for all projects, in the home directory.
+pub(crate) fn installed_skills(root: &Path) -> Vec<InstalledSkill> {
+    let mut found = Vec::new();
+    let mut add = |harness: &Harness, base: &Path, path: String, command: String| {
+        let status = skill::check_skill_at(base, &path);
+        // No SKILL.md: not installed for this harness.
+        if !matches!(&status, Ok(skill::SkillStatus::Missing(missing)) if *missing == path) {
+            found.push(InstalledSkill {
+                harness: harness.id,
+                path,
+                command,
+                status,
+            });
+        }
+    };
+    for harness in HARNESSES {
+        let path = harness.skill_project.to_string();
+        add(harness, root, path, skill_command(harness.id));
+    }
+    if let Ok(home) = home_dir().and_then(|home| {
+        // The project can be the home directory.
+        if home == root {
+            Err(String::new())
+        } else {
+            Ok(home)
+        }
+    }) {
+        for harness in HARNESSES {
+            let path = global_harness_path(harness, &home, harness.skill_global);
+            let path = path.to_string_lossy().into_owned();
+            add(harness, &home, path, global_skill_command(harness.id));
+        }
+    }
+    found
 }
 
 /// Command that installs or updates the project skill of `harness`.
@@ -304,6 +342,11 @@ pub(crate) fn skill_command(harness: &str) -> String {
     } else {
         format!("suzi install --harness {harness} --skill")
     }
+}
+
+/// Command that installs or updates the global skill of `harness`.
+pub(crate) fn global_skill_command(harness: &str) -> String {
+    format!("suzi install --harness {harness} --global --skill")
 }
 
 fn parse_harness_args(args: &[String]) -> Result<Vec<&'static Harness>, String> {
@@ -495,10 +538,115 @@ pub(crate) fn write_skill_files(base: &Path, skill_path: &Path) -> Result<(), St
         target.existing_permissions()?;
         targets.push((target, content));
     }
+    let record = AtomicTarget::open(base, &skill_path.with_file_name(skill::RECORD), SKILL_WHAT)?;
+    record.existing_permissions()?;
     for (target, content) in targets {
         target.write_atomic(content.as_bytes())?;
     }
-    Ok(())
+    record.write_atomic(skill::Record::current().render().as_bytes())
+}
+
+/// What `suzi update` did with one installed skill.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refresh {
+    UpToDate,
+    Updated,
+    /// This file differs from what suzi installed, so nothing was written.
+    Edited(String),
+    /// A later suzi, with this version, installed it.
+    Newer(String),
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refreshed {
+    pub harness: &'static str,
+    pub scope: &'static str,
+    pub path: String,
+    /// Command that replaces the skill whatever its state.
+    pub command: String,
+    pub outcome: Refresh,
+}
+
+/// Bring every skill already installed in `root` or the home directory up to this version.
+pub fn refresh_skills(root: &Path) -> Vec<Refreshed> {
+    let home = home_dir().ok();
+    let mut seen = Vec::new();
+    let mut refreshed = Vec::new();
+    let project = HARNESSES
+        .iter()
+        .map(|harness| (harness, "project", root, root.join(harness.skill_project)));
+    let global = home.iter().flat_map(|home| {
+        HARNESSES.iter().map(move |harness| {
+            let path = global_harness_path(harness, home, harness.skill_global);
+            (harness, "global", home.as_path(), path)
+        })
+    });
+    for (harness, scope, base, path) in project.chain(global) {
+        // The project can be the home directory.
+        if seen.contains(&path) {
+            continue;
+        }
+        if let Some(outcome) = refresh_skill(base, &path).transpose() {
+            refreshed.push(Refreshed {
+                harness: harness.id,
+                scope,
+                path: crate::run::normalize_display_path(&path),
+                command: if scope == "global" {
+                    global_skill_command(harness.id)
+                } else {
+                    skill_command(harness.id)
+                },
+                outcome: outcome.unwrap_or_else(Refresh::Failed),
+            });
+        }
+        seen.push(path);
+    }
+    refreshed
+}
+
+/// `None` when no skill is installed at `skill_path`.
+fn refresh_skill(base: &Path, skill_path: &Path) -> Result<Option<Refresh>, String> {
+    let read = |file: &str| read_skill_file(base, &skill_path.with_file_name(file));
+    let Some(core) = read("SKILL.md")? else {
+        return Ok(None);
+    };
+    let recorded =
+        read(skill::RECORD)?.and_then(|text| serde_json::from_str::<skill::Record>(&text).ok());
+    let installed_by = recorded
+        .as_ref()
+        .and_then(|record| semver::Version::parse(&record.version).ok());
+    if let Some(version) = installed_by.filter(|v| *v > crate::update::current_version()) {
+        return Ok(Some(Refresh::Newer(version.to_string())));
+    }
+    let has_record = recorded.is_some();
+    let original = recorded.or_else(|| skill::Record::of_old_release(&core));
+    let mut current = true;
+    let mut edited = None;
+    for (file, content) in skill::files() {
+        match read(file)? {
+            Some(installed) if installed == content => {}
+            Some(installed) => {
+                current = false;
+                let expected = original.as_ref().and_then(|record| record.files.get(file));
+                if expected != Some(&skill::hash(&installed)) {
+                    edited.get_or_insert(file);
+                }
+            }
+            None => current = false,
+        }
+    }
+    if let Some(file) = edited {
+        return Ok(Some(Refresh::Edited(file.to_string())));
+    }
+    if !current || !has_record {
+        write_skill_files(base, skill_path)?;
+    }
+    Ok(Some(if current {
+        Refresh::UpToDate
+    } else {
+        Refresh::Updated
+    }))
 }
 
 /// Read an installed skill file without following symlinks or creating directories.

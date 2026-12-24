@@ -17,7 +17,7 @@ use crate::errors::{ErrorCode, SuziError};
 use crate::redact::Redactor;
 use crate::run::{find_http_files, for_each_request_template, normalize_display_path};
 use crate::secrets::{self, GITIGNORE_FILE, STORE_DIR, STORE_FILE};
-use crate::skill::{SkillStatus, check_skill_at};
+use crate::skill::SkillStatus;
 use crate::vars::{required_plain_refs, template_refs};
 
 const SECRET_ENV_PREFIX: &str = "SUZI_SECRET_";
@@ -704,15 +704,11 @@ fn check_gitignore(
 
 fn check_skills(findings: &mut Findings, root: &Path) {
     let mut installed = false;
-    for (harness, relative) in crate::install::project_skill_paths() {
-        let command = crate::install::skill_command(harness);
-        let (code, path, message, fix) = match check_skill_at(root, relative) {
-            // No SKILL.md: not installed for this harness.
-            Ok(SkillStatus::Missing(path)) if path == relative => continue,
-            Ok(SkillStatus::UpToDate) => {
-                installed = true;
-                continue;
-            }
+    for skill in crate::install::installed_skills(root) {
+        installed = true;
+        let (harness, command) = (skill.harness, skill.command);
+        let (code, path, message, fix) = match skill.status {
+            Ok(SkillStatus::UpToDate) => continue,
             Ok(SkillStatus::Missing(path)) => (
                 FindingCode::StaleSkill,
                 path,
@@ -727,12 +723,11 @@ fn check_skills(findings: &mut Findings, root: &Path) {
             ),
             Err(message) => (
                 FindingCode::UnreadableSkill,
-                relative.to_string(),
+                skill.path,
                 message,
                 format!("replace it with a regular file: remove it, then run `{command}`"),
             ),
         };
-        installed = true;
         findings.add(code, Some((&path, None)), message, fix);
     }
     if !installed {

@@ -151,7 +151,8 @@ PowerShell and Elvish users can write the output of `suzi completions powershell
 
 ## Update or remove
 
-- **Update:** run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.md) and `CHANGELOG.md` for user-visible changes.
+- **Update:** run `suzi update`. It installs the latest release after checking its checksum, and refreshes the agent skills suzi installed. suzi v2.3.0 and earlier do not have this command: run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.md) and `CHANGELOG.md` for user-visible changes.
+- **Update notice:** `suzi run` on a terminal checks for a newer release at most once a day and prints one line. Set `SUZI_NO_UPDATE_CHECK=1` to turn it off; it never runs in CI. [Details](REFERENCE.md#updating).
 - **Uninstall:** remove the `suzi` binary and any completion script you installed. Remove `.suzi/` directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.
 
 ## Next steps

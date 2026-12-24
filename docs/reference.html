@@ -256,6 +256,7 @@ suzi session list
 suzi session rm NAME
 suzi skill [--stdout [--reference &lt;NAME&gt;]] [--check] [--harness &lt;NAME&gt;]...
 suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]
+suzi update [--check|--skills] [--json]
 suzi completions &lt;SHELL&gt;
 suzi mcp
 suzi ui [PATH] [--port &lt;PORT&gt;]
@@ -437,6 +438,19 @@ suzi run example.http <span class="t-name">--replay</span> example-fixtures
 <li>The skill is checked for every harness that has it installed in the project, not in the home directory.</li>
 <li>With <code>--error-json</code>, each error is also written to stderr as an error envelope.</li>
 </ul>
+<h2 id="updating">Updating</h2>
+<p><code>suzi update [--check|--skills] [--json]</code> replaces the running binary with the latest GitHub Release and refreshes the skills suzi installed.</p>
+<ul>
+<li><strong>Binary:</strong> the archive is downloaded over HTTPS, must match the release&#39;s <code>SHA256SUMS</code>, and must run and report its version before it takes the old binary&#39;s place. On any error the old binary stays. The checksum comes from the same release, so it does not prove who built the archive; see the install guide to verify the attestation.</li>
+<li><strong>Other installers:</strong> a binary from Homebrew, Nix, a system package, <code>cargo install</code>, or a source build is not replaced. The command exits <code>2</code> and says how to update it.</li>
+<li><strong>Skills:</strong> every skill already installed in the current project or the home directory is brought to the new version; none is added. A skill you edited, or one installed by a later suzi, is left alone and reported. suzi records the version and file hashes in <code>.suzi-skill.json</code> next to <code>SKILL.md</code>; commit it with the skill.</li>
+<li><code>--check</code> only reports whether a newer release exists: exit <code>0</code> when up to date, <code>1</code> when there is one.</li>
+<li><code>--skills</code> only refreshes skills, with no network access. Run it after updating with a package manager.</li>
+<li><code>--json</code> prints <code>{version, previous, updated, skills}</code>; with <code>--check</code>, <code>{version, latest, update_available}</code>; with <code>--skills</code>, <code>{version, skills}</code>. Each skill has <code>harness</code>, <code>scope</code>, <code>path</code>, <code>status</code> (<code>up_to_date</code>, <code>updated</code>, <code>edited</code>, <code>newer</code>, or <code>error</code>), and sometimes <code>detail</code>.</li>
+<li>Exit <code>0</code> on success, <code>2</code> on an error, including a skill that could not be refreshed.</li>
+<li>Restart running agents afterwards: a running <code>suzi mcp</code> keeps the old version.</li>
+</ul>
+<p><strong>Update notice.</strong> At most once a day, <code>suzi run</code> asks GitHub for the latest version number and prints one line on stderr when there is a newer one. It installs nothing and sends no data about you, your project, or your version. It runs only when stdout and stderr are terminals, and never with <code>CI</code> set, <code>--json</code>, <code>--error-json</code>, <code>--dry-run</code>, <code>--replay</code>, or <code>--watch</code>, or in <code>suzi mcp</code>. Set <code>SUZI_NO_UPDATE_CHECK=1</code> to turn it off.</p>
 <h2 id="checking-files">Checking files</h2>
 <p><code>suzi check [PATH|-] [--json] [--no-ignore]</code> reports every problem in the matching <code>.http</code> files at once, where <code>run</code> and <code>list</code> stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or <code>###</code>. Exit <code>2</code> when there are errors, <code>0</code> when there are none; warnings do not change the exit code.</p>
 <p><code>--json</code> prints one document (MCP <code>validate</code> returns the same one):</p>
@@ -851,6 +865,7 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 <li class="depth-2"><a href="#cli">CLI</a></li>
 <li class="depth-2"><a href="#starting-a-project">Starting a project</a></li>
 <li class="depth-2"><a href="#checking-the-setup">Checking the setup</a></li>
+<li class="depth-2"><a href="#updating">Updating</a></li>
 <li class="depth-2"><a href="#checking-files">Checking files</a></li>
 <li class="depth-2"><a href="#coverage-and-response-checks">Coverage and response checks</a></li>
 <li class="depth-2"><a href="#data-driven-runs">Data-driven runs</a></li>
