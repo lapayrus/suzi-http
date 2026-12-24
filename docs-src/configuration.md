@@ -127,7 +127,7 @@ Set `[secrets] backend = "keyring"` in `suzi.toml`. `secret set`, `secret list`,
 
 - Each project stores its own name index in the keyring; `secret list` returns only that project's names sorted, and removing the last name clears the index entry.
 - Platforms: macOS Keychain, Windows Credential Manager, and Linux kernel keyutils session/persistent keyring via the `keyring` crate (no DBus/libsecret service required).
-- Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable. Use `SUZI_SECRET_<NAME>`, `--env-file`, or switch to `backend = "file"` there.
+- Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable (Docker and Podman block it by default). Use `SUZI_SECRET_<NAME>`, `--env-file`, or switch to `backend = "file"` there; suzi never falls back to the plaintext file store by itself.
 - Keyring failures are config errors (exit `2`) with redacted messages; secret values never print, including on `secret set` failure.
 
 ### What gets redacted

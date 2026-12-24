@@ -27,11 +27,14 @@ Compatibility surfaces include the CLI (`run`, `list`, `schema`, `secret`, `sess
 | Platform | Rust target | Archive (v2.2.0) |
 | --- | --- | --- |
 | Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | v2.3.0 and later |
+| Linux x86_64, static (Alpine) | `x86_64-unknown-linux-musl` | v2.3.0 and later |
+| Linux ARM64, static (Alpine) | `aarch64-unknown-linux-musl` | v2.3.0 and later |
 | macOS Intel | `x86_64-apple-darwin` | `suzi-2.2.0-x86_64-apple-darwin.tar.gz` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.2.0-aarch64-apple-darwin.tar.gz` |
 | Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.2.0-x86_64-pc-windows-msvc.zip` |
 
-Each release attaches all four archives plus `SHA256SUMS`. Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. The binary is built with `rustls`, so OpenSSL is not required. Installation and checksum verification commands are on the [Install](install.html#prebuilt-binaries) page.
+Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The `-musl` builds are static and run on any distribution, including Alpine and older glibc systems. Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. The binary is built with `rustls`, so OpenSSL is not required. Installation and checksum verification commands are on the [Install](install.html#prebuilt-binaries) page.
 
 ## Upgrading
 

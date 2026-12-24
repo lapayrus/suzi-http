@@ -23,6 +23,15 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-15-intel
             archive: tar.gz
@@ -61,26 +70,47 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Install musl toolchain
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Build release binary
         shell: bash
         run: cargo build --release --locked --bin suzi --target "${{ matrix.target }}"
 
-      - name: Verify binary version
+      # Every binary runs here before it can be uploaded, except aarch64-apple-darwin, which is
+      # cross-compiled on an Intel runner and gets an architecture check only.
+      - name: Smoke test binary
         shell: bash
         run: |
-          bin="target/${{ matrix.target }}/release/suzi"
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            bin="$bin.exe"
-          fi
-          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
-            file "$bin" | grep -q 'arm64' || { echo "unexpected binary architecture: $(file "$bin")" >&2; exit 1; }
-            echo "verified arm64 cross-compiled binary"
-            exit 0
-          fi
-          actual="$("$bin" --version)"
+          dir="target/${{ matrix.target }}/release"
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin)
+              file "$dir/suzi" | grep -q 'arm64' || { echo "unexpected binary architecture: $(file "$dir/suzi")" >&2; exit 1; }
+              echo "verified arm64 cross-compiled binary"
+              exit 0
+              ;;
+            *-linux-musl)
+              # Alpine has no glibc, so this also proves the binary is static.
+              suzi=(docker run --rm -i --network none -v "$PWD/$dir/suzi:/usr/local/bin/suzi:ro" alpine:3.22 suzi)
+              ;;
+            *-windows-*) suzi=("$dir/suzi.exe") ;;
+            *) suzi=("$dir/suzi") ;;
+          esac
+
+          actual="$("${suzi[@]}" --version)"
           expected="suzi ${{ steps.version.outputs.version }}"
           if [[ "$actual" != "$expected" ]]; then
             echo "version mismatch: expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+
+          output="$(printf 'GET http://127.0.0.1:9/smoke\n' | "${suzi[@]}" run - --dry-run)"
+          echo "$output"
+          if [[ "$output" != *"GET http://127.0.0.1:9/smoke"* ]]; then
+            echo "dry run did not print the request" >&2
             exit 1
           fi
 
@@ -117,7 +147,8 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A manual run builds and tests only, even when dispatched on a tag.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
