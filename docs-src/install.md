@@ -16,6 +16,23 @@
 
 Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. Download the archive and `SHA256SUMS` from the same release, verify the checksum, then put the binary on your `PATH`.
 
+### Verify who built it
+
+`SHA256SUMS` shows that a download matches the release, not who built it. From v2.3.0, every archive and `SHA256SUMS` also has a [GitHub build attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations). With the [GitHub CLI](https://cli.github.com/) signed in (`gh auth login`), check any downloaded file:
+
+```bash
+gh attestation verify <file> --repo lapayrus/suzi-http
+```
+
+A non-zero exit means the file could not be verified; do not install it. To also require that the release workflow built it, add `--signer-workflow lapayrus/suzi-http/.github/workflows/release.yml`. Releases before v2.3.0 have no attestations.
+
+### No Apple or Windows code signing
+
+The macOS binaries are not signed with an Apple Developer ID or notarized, and the Windows binary has no Authenticode signature. An attestation does not change what the operating system shows:
+
+- **macOS:** a binary from an archive downloaded with a browser may be blocked because Apple cannot check it or verify the developer. After verifying the file, try to run it once, then choose **Open Anyway** under System Settings > Privacy & Security ([Apple's instructions](https://support.apple.com/en-us/102445)). The `curl` commands below normally do not trigger this.
+- **Windows:** SmartScreen may show "Windows protected your PC" or an unknown publisher warning (**More info** > **Run anyway**). Smart App Control, antivirus software, or an organization policy may block the binary with no override.
+
 ### Linux
 
 The `-gnu` builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The `-musl` builds are static and run on any distribution, including Alpine and older glibc systems. ARM64 and static archives start with v2.3.0.
@@ -79,7 +96,7 @@ cargo build --release --locked
 
 Copy `target/release/suzi` to a directory on your `PATH`, or run it directly with `cargo run -- --help`. The test suite and release build work offline against loopback servers; see [Contributing](contributing.html) for the full check list.
 
-Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
+Package-manager publishing (Homebrew, AUR, crates.io) is not set up yet.
 
 ## Shell completions
 

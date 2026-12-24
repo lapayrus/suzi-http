@@ -152,6 +152,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write # sign the attestation with the workflow identity
+      attestations: write # store the attestation
     steps:
       - name: Download archives
         uses: actions/download-artifact@v8
@@ -162,6 +164,12 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist
         run: sha256sum suzi-* > SHA256SUMS
+
+      # Attest before publishing: if this fails, no release is created.
+      - name: Attest release assets
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
 
       - name: Create GitHub Release
         env:
