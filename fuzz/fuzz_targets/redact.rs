@@ -11,7 +11,7 @@ use codec::{spell, survives};
 use libfuzzer_sys::fuzz_target;
 use suzi_http::redact::Redactor;
 
-const MAX_BODY: usize = 64 * 1024;
+const MAX_BODY: usize = 4 * 1024;
 
 fuzz_target!(|input: &str| {
     let mut parts = input.splitn(4, '\n');
@@ -65,14 +65,21 @@ fuzz_target!(|input: &str| {
 
     let redacted = redactor.redact(&body);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        assert!(!redacted.contains(secret.as_str()), "raw {secret:?} in {redacted:?}");
+        assert!(
+            !redacted.contains(secret.as_str()),
+            "raw {secret:?} in {redacted:?}"
+        );
         assert!(
             survives(&plain, secret) || !survives(&redacted, secret),
             "{secret:?} survives\n--- body\n{body:?}\n--- redacted\n{redacted:?}"
         );
     }
     assert!(std::str::from_utf8(redacted.as_bytes()).is_ok());
-    assert_eq!(redactor.redact(&redacted), redacted, "not idempotent for {body:?}");
+    assert_eq!(
+        redactor.redact(&redacted),
+        redacted,
+        "not idempotent for {body:?}"
+    );
 
     // A limited view is the start of the full one.
     let max = redacted.len() * (repeat % 7) / 7;

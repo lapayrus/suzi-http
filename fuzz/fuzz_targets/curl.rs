@@ -81,7 +81,7 @@ fn build(before: &str, middle: &str, recipe: &[u8], noise: &[&str]) -> String {
     let mut args: Vec<String> = Vec::new();
     let mut option = |name: &str, value: String| args.extend([name.to_string(), value]);
     let mut url = "https://api.test/v1".to_string();
-    match pick(1) % 17 {
+    match pick(1) % 20 {
         0 => option("-u", format!("me:{secret}")),
         1 => option("-H", format!("Authorization: Bearer {one_line}")),
         2 => option("-H", format!("Proxy-Authorization: {one_line}")),
@@ -103,7 +103,10 @@ fn build(before: &str, middle: &str, recipe: &[u8], noise: &[&str]) -> String {
         14 => option("--json", json_body(key, &secret, pick(2), noise(1))),
         15 => {
             // As browsers copy a form with a file.
-            option("-H", "Content-Type: multipart/form-data; boundary=--B".to_string());
+            option(
+                "-H",
+                "Content-Type: multipart/form-data; boundary=--B".to_string(),
+            );
             let part = "Content-Disposition: form-data; name=";
             option(
                 "--data-raw",
@@ -113,6 +116,10 @@ fn build(before: &str, middle: &str, recipe: &[u8], noise: &[&str]) -> String {
                 ),
             );
         }
+        // Without a password, the user is the credential.
+        16 => option("-u", format!("{}:", secret.replace(':', ""))),
+        17 => option("--user", secret.replace(':', "")),
+        18 => url = format!("https://{encoded}@api.test/v1"),
         _ => option("--data-raw", json_body(key, &secret, pick(2), noise(1))),
     }
     for index in 3..recipe.len().min(8) {
@@ -120,13 +127,16 @@ fn build(before: &str, middle: &str, recipe: &[u8], noise: &[&str]) -> String {
         match pick(index) % 9 {
             0 => option("-X", value),
             1 => option("-H", value),
-            2 => option("-H", format!("Content-Type: {}", TYPES[value.len() % TYPES.len()])),
+            2 => option(
+                "-H",
+                format!("Content-Type: {}", TYPES[value.len() % TYPES.len()]),
+            ),
             3 => option("-A", value),
             4 => option("-F", format!("note={value}")),
             5 => option("-m", value),
             6 => option("-o", value),
             // Moves the data to the query, where only form pairs are recognized.
-            7 if pick(1) % 17 < 14 => option("-G", "-s".to_string()),
+            7 if pick(1) % 20 < 14 => option("-G", "-s".to_string()),
             _ => option("-k", "-s".to_string()),
         }
     }
@@ -147,7 +157,10 @@ fn json_body(key: &str, secret: &str, shape: usize, noise: &str) -> String {
     match shape % 5 {
         0 => format!("{{{noise}:1,\"{key}\":{secret}}}"),
         1 => format!("[{noise},{{\"a\":{{\"{key}\":[{secret}]}}}}]"),
-        2 => format!("{{\"url\":\"https://x.test/?{key}={}\"}}", percent_encode(&secret)),
+        2 => format!(
+            "{{\"url\":\"https://x.test/?{key}={}\"}}",
+            percent_encode(&secret)
+        ),
         // An unquoted shell variable, and one document per line.
         3 => format!("{{\"n\":{{{{COUNT}}}},\"{key}\":{secret}}}"),
         _ => format!("{{\"a\":{noise}}}\n{{\"{key}\":{secret}}}"),

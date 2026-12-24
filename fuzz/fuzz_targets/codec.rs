@@ -22,7 +22,11 @@ pub fn spell(secret: &str, kind: char) -> Option<String> {
         return None;
     }
     let inside = |before: &str, after: &str, alphabet| {
-        base64(format!("{before}{secret}{after}").as_bytes(), alphabet, true)
+        base64(
+            format!("{before}{secret}{after}").as_bytes(),
+            alphabet,
+            true,
+        )
     };
     Some(match kind {
         'r' => secret.to_string(),
@@ -48,8 +52,14 @@ pub fn spell(secret: &str, kind: char) -> Option<String> {
             .replace('>', "&gt;")
             .replace('"', "&quot;")
             .replace('\'', "&#39;"),
-        'N' => secret.chars().map(|ch| format!("&#{};", ch as u32)).collect(),
-        'X' => secret.chars().map(|ch| format!("&#x{:x};", ch as u32)).collect(),
+        'N' => secret
+            .chars()
+            .map(|ch| format!("&#{};", ch as u32))
+            .collect(),
+        'X' => secret
+            .chars()
+            .map(|ch| format!("&#x{:x};", ch as u32))
+            .collect(),
         'h' => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
         'H' => bytes.iter().map(|byte| format!("{byte:02X}")).collect(),
         'b' => base64(bytes, STANDARD, true),
@@ -93,7 +103,9 @@ pub fn survives(text: &str, secret: &str) -> bool {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn is_reserved(byte: u8) -> bool {
@@ -120,7 +132,9 @@ fn json(text: &str) -> String {
 }
 
 fn unicode(text: &str) -> String {
-    text.encode_utf16().map(|unit| format!("\\u{unit:04X}")).collect()
+    text.encode_utf16()
+        .map(|unit| format!("\\u{unit:04X}"))
+        .collect()
 }
 
 fn base64(bytes: &[u8], alphabet: &[u8; 64], padded: bool) -> String {
@@ -165,7 +179,11 @@ fn unpercent(text: &[u8], plus: bool) -> Vec<u8> {
             out.push(byte as u8);
             pos += 3;
         } else {
-            out.push(if plus && text[pos] == b'+' { b' ' } else { text[pos] });
+            out.push(if plus && text[pos] == b'+' {
+                b' '
+            } else {
+                text[pos]
+            });
             pos += 1;
         }
     }

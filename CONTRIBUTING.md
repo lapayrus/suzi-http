@@ -30,6 +30,19 @@ cargo run -- run api.http
 cargo run -- --help
 ```
 
+### Fuzzing
+
+`fuzz/` is a separate crate that the main build, package, and lockfile do not include. Its targets check the parser (`parser`), the curl importer (`curl`), and redaction (`redact`); the Fuzz workflow runs them weekly and uploads any failing input. To run one with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
+
+```bash
+cp Cargo.lock fuzz/Cargo.lock
+mkdir -p fuzz/corpus/redact
+cargo fuzz run -s none redact fuzz/corpus/redact fuzz/seeds/redact -- -max_total_time=300
+cargo fuzz run -s none redact fuzz/artifacts/redact/<file>    # replay a failure
+```
+
+Turn every failure into a regression test in the normal test suite. Seeds hold fake values only.
+
 ## Project layout
 
 | Path | Responsibility |
@@ -65,6 +78,7 @@ cargo run -- --help
 | `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
+| `fuzz/` | Fuzz targets and seeds, a crate of its own |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script, and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo media, and `.nojekyll` for GitHub Pages |
