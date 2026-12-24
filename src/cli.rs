@@ -54,7 +54,7 @@ pub enum Command {
         /// Fail requests that have no assertions when the response status is 4xx or 5xx
         #[arg(long)]
         fail_on_status: bool,
-        /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
+        /// Maximum concurrent requests (default 1; requests wait for the captures they use; >1 rejects OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
         /// Print indented response status, headers, and body (human output; ignored with --json)

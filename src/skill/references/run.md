@@ -30,9 +30,9 @@
 - `--var <NAME=VALUE>` (repeatable) overrides a plain variable for this run. The value is literal and beats everything except captures. It is not redacted, so never pass a secret.
 - `--fail-fast` stops after the first failure. `--fail-on-status` fails requests without assertions on a 4xx or 5xx status.
 - `--timeout <secs>` sets the request timeout; `# @timeout` overrides it.
-- `--jobs <N>` runs up to `N` independent requests at once (positive integer, default `1`). Output order stays deterministic and cookies are isolated per request.
+- `--jobs <N>` runs up to `N` requests at once (positive integer, default `1`) in stable output order. A request waits for the earlier requests whose captures it uses and gets only their cookies. A login that only sets a cookie therefore needs a `@capture` that later requests use, or a run without `--jobs`.
   - With `--fail-fast` it runs sequentially, and the rejections below do not apply.
-  - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, `@capture`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
+  - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
 - `--body-limit <BYTES|full>` caps bodies in JSON and `--verbose` output. Default `4096`, or `[defaults] body_limit`; the CLI wins. `full` disables truncation. Invalid values exit `2`.
 - `--verbose` adds redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
 - `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. **Agents should not use it.**
