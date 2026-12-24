@@ -13598,12 +13598,22 @@ content-type: text/plain\n"
         assert!(result.get("response").is_none(), "{doc}");
         assert!(result.get("dry_run_request").is_none(), "{doc}");
         assert!(result.get("body").is_none(), "{doc}");
+        assert_eq!(result["request"]["truncated"], false, "{doc}");
     }
+    assert_eq!(
+        results[0]["request"]["body"],
+        format!("@body-file payload.bin ({} bytes)", payload.len())
+    );
+    assert_eq!(
+        results[1]["request"]["body"],
+        format!(
+            "@form-field label=visible\n@form-field token=***\n\
+             @form-field fallback=fallback-val\n\
+             @form-file upload=files/upload.bin ({} bytes)",
+            upload.len()
+        )
+    );
     assert!(!json_text.contains(secret), "{json_text}");
-    assert!(!json_text.contains("payload.bin"), "{json_text}");
-    assert!(!json_text.contains("files/upload.bin"), "{json_text}");
-    assert!(!json_text.contains("label=visible"), "{json_text}");
-    assert!(!json_text.contains("fallback-val"), "{json_text}");
     assert!(!json_text.contains("dry-body-file-marker"), "{json_text}");
     assert!(!json_text.contains("dry-form-file-marker"), "{json_text}");
 
@@ -18443,13 +18453,24 @@ hello
     assert_no_leaks(&out, &leaks, "replay");
     assert_eq!(server.request_count(), 1);
 
+    // Dry runs skip `@auth`, so the literal username in `X-Custom` is ordinary text there.
+    let dry_leaks: Vec<&str> = leaks
+        .iter()
+        .copied()
+        .filter(|value| *value != "alice")
+        .collect();
     let out = suzi(dir.path(), &["run", "auth.http", "--dry-run", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(doc["results"][0]["status"], Value::Null);
     assert!(doc["results"][0].get("response").is_none(), "{doc}");
     assert!(doc["results"][0].get("dry_run_request").is_none(), "{doc}");
-    assert_no_leaks(&out, &leaks, "dry-run-json");
+    assert_eq!(
+        doc["results"][0]["request"]["headers"],
+        serde_json::json!({"x-custom": "alice", "content-type": "text/plain"}),
+        "{doc}"
+    );
+    assert_no_leaks(&out, &dry_leaks, "dry-run-json");
 
     let out = suzi(dir.path(), &["run", "auth.http", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -18458,11 +18479,6 @@ hello
         !text.to_ascii_lowercase().contains("authorization"),
         "{text}"
     );
-    let dry_leaks: Vec<&str> = leaks
-        .iter()
-        .copied()
-        .filter(|value| *value != "alice")
-        .collect();
     assert_no_leaks(&out, &dry_leaks, "dry-run-human");
     assert_eq!(server.request_count(), 1);
 }
