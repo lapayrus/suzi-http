@@ -26,7 +26,9 @@ use super::options::{INLINE_FILE_NAME, RunOptions};
 use super::queue::run_queue;
 use super::results::{DryRunRequest, RequestResult, RunFailure, RunOutput, StreamSink, Summary};
 use super::select::select_requests;
+use super::snapshot;
 use super::stream::StreamMode;
+use super::timing::HttpClient;
 use super::transport::run_live_resolved;
 use crate::coverage::Contract;
 use crate::parser::{FormPart, OAuthGrant, Request, RequestFile};
@@ -81,7 +83,7 @@ struct RequestState {
     known_values: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: BTreeMap<u8, reqwest::blocking::Client>,
+    clients: BTreeMap<u8, HttpClient>,
 }
 
 impl RequestState {
@@ -137,7 +139,7 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)]) -> Vec<BTreeSet<usiz
 }
 
 fn ensure_client(
-    clients: &mut BTreeMap<u8, reqwest::blocking::Client>,
+    clients: &mut BTreeMap<u8, HttpClient>,
     redirect_limit: u8,
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
@@ -160,12 +162,16 @@ fn ensure_client(
 type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
 
 /// Flag a response nobody asserted on, and fail it on 4xx/5xx when the caller opted in.
-fn mark_unasserted(result: &mut RequestResult, request: &Request, fail_on_status: bool) {
+fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunOptions) {
     let Some(response) = &result.response else {
         return;
     };
-    result.unasserted = request.directives.assertions.is_empty();
-    if fail_on_status && result.unasserted && result.error.is_none() && response.status >= 400 {
+    let no_assertions = request.directives.assertions.is_empty();
+    let snapshot = request.directives.snapshot.is_some();
+    result.unasserted = no_assertions && !snapshot;
+    // Updating a snapshot accepts any response, so it does not judge the status either.
+    let unjudged = no_assertions && (!snapshot || options.update_snapshots);
+    if options.fail_on_status && unjudged && result.error.is_none() && response.status >= 400 {
         result.error = Some(format!(
             "unexpected status {} (fail-on-status is set and the request has no assertions)",
             response.status
@@ -349,7 +355,7 @@ fn execute_request(
             Err((err, url)) => (failure_result(&file.path, request, url, err), None),
         }
     };
-    mark_unasserted(&mut result, request, options.fail_on_status);
+    mark_unasserted(&mut result, request, options);
     if let Some(contract) = ctx.contract {
         contract.check(file, request, &mut result);
     }
@@ -455,6 +461,19 @@ pub fn run_file_groups_with_cancel(
         return Err(RunFailure::Config(
             "--replay and --dry-run cannot be combined".to_string(),
         ));
+    }
+    if options.update_snapshots {
+        if options.dry_run {
+            return Err(RunFailure::Config(
+                "--update-snapshots and --dry-run cannot be combined".to_string(),
+            ));
+        }
+        if options.mutation_guard {
+            return Err(RunFailure::Config(
+                "update_snapshots writes files and is blocked; pass allow_mutating=true"
+                    .to_string(),
+            ));
+        }
     }
     if let Some(dir) = &replay {
         validate_replay_dir(dir)?;
@@ -717,7 +736,7 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let mut clients: BTreeMap<u8, reqwest::blocking::Client> = BTreeMap::new();
+    let mut clients: BTreeMap<u8, HttpClient> = BTreeMap::new();
     if options.dry_run || replay_dir.is_some() {
         if options.dry_run && client_identity.is_some() {
             build_client(
@@ -942,7 +961,8 @@ pub fn run_file_groups_with_cancel(
                     raw_body.as_deref(),
                     auth_values,
                 ));
-                let failed = !result.passed();
+                let failed = !result.passed()
+                    || (options.fail_fast && snapshot::fails(options, file, request, &result));
                 results.push(result);
                 if options.fail_fast && failed {
                     stopped = true;
@@ -991,6 +1011,12 @@ pub fn run_file_groups_with_cancel(
         write_fixtures(dir, &fixtures)?;
     }
 
+    warnings.extend(snapshot::finish(
+        options,
+        &parsed_files,
+        &state.known_values,
+        &mut results,
+    ));
     warnings.extend(contract.into_iter().flat_map(Contract::into_warnings));
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed()).count();
@@ -1023,6 +1049,7 @@ pub(super) fn failure_result(
         url,
         status: None,
         duration_ms: 0,
+        timing: None,
         assertions: Vec::new(),
         error: Some(error),
         response: None,
@@ -1052,6 +1079,7 @@ fn run_dry(
                 url: resolved.url,
                 status: None,
                 duration_ms: 0,
+                timing: None,
                 assertions: Vec::new(),
                 error: None,
                 response: None,

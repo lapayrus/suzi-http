@@ -7,7 +7,7 @@ suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-stat
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--record-raw] [--replay <dir>] [--spec <file>]
-         [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
+         [--update-snapshots] [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
          [--var <NAME=VALUE>]... [--watch] [--no-ignore]
@@ -113,11 +113,11 @@ suzi run api.http --tag smoke --request get-users
 | --- | --- |
 | `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. With `--json`, each result has a redacted [`request`](#json-output) object. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
-| `--compact` | With `--json`: passing results omit `response` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). The dry-run `request` object is kept whole. An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`). |
+| `--compact` | With `--json`: passing results omit `response` and `timing` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). The dry-run `request` object is kept whole. An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`). |
 | `--fail-fast` | Stop after the first failed request. |
-| `--fail-on-status` | Fail a request that has no `# @assert` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
+| `--fail-on-status` | Fail a request that has no `# @assert` or `# @snapshot` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
 | `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
-| `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead. |
+| `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): a `timing:` line with the measured phases, status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead. |
 | `--stream` | Auto-detect SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. `# @stream` requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with `--json`, so stdout stays one JSON document; with `--json --error-json`, incremental lines are omitted so stderr stays newline-delimited JSON; if any selected request in the run has `@capture`, incremental lines are suppressed for the whole run because captured values are only known after response bodies complete (final output still redacts them), and credentials first detected by a later response are redacted in final output but cannot retroactively redact already-emitted lines. `--dry-run` and `--replay` never stream. Cannot combine `@stream` with `@download`. See [Streaming](http-files.html#streaming). |
 | `--jobs <N>` | Maximum concurrent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Each of the N workers starts the next request that is ready as soon as it is free. A request that uses a captured value waits for every earlier request that captures that name, and gets the value a sequential run would give it; if the capture failed, it fails as in a sequential run. It starts with the cookies set by the requests it depends on, directly or through another request, applied in file order. A request that uses no capture starts with an empty cookie jar, so a login that only sets a cookie needs a `@capture` that later requests use, or a sequential run. Captured values are redacted in every result, including requests that finished before the capture. Workers reuse their connections, and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth`, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |
 | `--timeout <secs>` | Request timeout in seconds. Default `30`; overrides `[defaults] timeout_secs`. A request's `# @timeout` overrides both. |
@@ -136,6 +136,7 @@ suzi run api.http --tag smoke --request get-users
 | `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Known secrets and captured values become placeholders, and binary bodies are left out; see [What fixtures hide](configuration.html#what-fixtures-hide). Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
 | `--record-raw` | With `--record`, save exact responses, including secrets and binary bodies. Never commit or share the result. Without `--record` it exits `2`. |
 | `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
+| `--update-snapshots` | Save the responses of requests with `# @snapshot` as their new snapshots instead of comparing them. See [Snapshots](http-files.html#snapshots). Conflicts with `--dry-run` (exit `2`). |
 | `--spec <file>` | Check each live or replayed response against an OpenAPI 3.x document (YAML or JSON). See [response checks](#response-checks). An unusable document exits `2` before any request. |
 | `--tag <tag>` | Repeatable tag selection (see above). |
 | `--request <name>` | Repeatable exact-name selection (see above). |
@@ -159,6 +160,7 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
       "url": "http://localhost:3000/auth/login",
       "status": 200,
       "duration_ms": 42,
+      "timing": { "dns_ms": 1, "connect_ms": 12, "headers_ms": 38, "download_ms": 3 },
       "assertions": [
         { "expr": "status == 200", "passed": true, "actual": "200" }
       ],
@@ -175,10 +177,15 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
 }
 ```
 
-A request without assertions passes whatever status the server returns. Its result then has `"unasserted": true`, its human output line ends with `(unasserted)`, and its JUnit testcase carries a `<system-out>` note. Add an `# @assert`, or pass `--fail-on-status` to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.
+A request without assertions passes whatever status the server returns. Its result then has `"unasserted": true`, its human output line ends with `(unasserted)`, and its JUnit testcase carries a `<system-out>` note. Add an `# @assert` or `# @snapshot`, or pass `--fail-on-status` to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.
 
 - `status` and `error` are `null` when absent.
 - `response` is omitted unless the HTTP call completed.
+- `timing` shows where the time of the last send went. A phase that was not measured is `null`, never estimated. The field is omitted when no response headers arrived, and with `--replay` and `--dry-run`.
+  - `dns_ms` and `connect_ms` (TCP, proxy tunnel, and TLS) describe the connection that carried the response. Both are `null` when it was reused, and `dns_ms` is `null` for an IP address.
+  - `headers_ms` is the time to first byte: from the start of the send to the response headers, including DNS, connect, and redirects.
+  - `download_ms` runs from the headers to the end of the body, and is `null` when the body did not complete.
+  - `duration_ms` also includes `@retry` attempts and delays, so it can be longer than `headers_ms + download_ms`.
 - Response header names are lowercased; duplicate values are joined with `, `.
 - Bodies are redacted then truncated to the effective body limit; `truncated` is `true` iff bytes were removed.
 - With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded). Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).
@@ -332,7 +339,7 @@ Every finding has a `fix`; `file` and `line` are `null` when they do not apply. 
 - `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
 - Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`. `hint` suggests a fix, or is `null`.
 - Warning `code` is one of:
-  - `unasserted_request`: the request has no `# @assert`.
+  - `unasserted_request`: the request has no `# @assert` or `# @snapshot`.
   - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
   - `duplicate_name`: an earlier request in the same file has the same name.
   - `unreadable_env_file`: a configured env file could not be used, so undefined variables were not checked.
@@ -352,7 +359,7 @@ printf 'GET http://localhost:3000/health\n' | suzi check -
 `suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]` reports which operations of an OpenAPI document (YAML or JSON; 3.x or Swagger 2.0) the matching `.http` files test. It sends nothing, resolves no secrets, and never fetches a remote `$ref`.
 
 - An operation is `tested` when at least one request has its method and path. `untested` lists the others.
-- `unmatched` lists requests that belong to no operation, with the reason. `unasserted` lists requests that match an operation but have no `# @assert`; they still count as tested.
+- `unmatched` lists requests that belong to no operation, with the reason. `unasserted` lists requests that match an operation but have no `# @assert` or `# @snapshot`; they still count as tested.
 - Paths match with or without a base path from `servers` (or `basePath`), so `{{base}}/users`, `http://localhost:3000/users`, and `https://api.example.com/v1/users` can all be `/users`. The host, query, and fragment are ignored.
 - File variables are replaced by their values. A segment with any other variable, such as `/users/{{id}}`, matches a path parameter but not a fixed segment.
 - The most specific path wins, so `/users/me` is not counted for `/users/{id}`. As in OpenAPI, the path is chosen before the method.
@@ -427,7 +434,7 @@ The output is for POSIX `sh` (also bash and zsh), not PowerShell, `cmd`, or fish
 - **Plain variables:** values from the `.http` file, the `--env` environment in `suzi.toml`, or a `??` fallback are copied. Captured values and values from the process or an env file stay `${NAME}`. Precedence is that of `suzi run --request`.
 - **Literal credentials:** what `suzi import` would replace, such as an `Authorization` header or a JSON `password`, becomes a variable too, with a warning. So does a variable with a name such as `token`.
 - **Transforms and built-ins:** `base64`, `urlencode`, and `json` of a variable, `$uuid`, and the timestamps are computed in the shell with `base64`, `od`, `awk`, `tr`, and `date`. `$randomInt` is generated once, with a warning.
-- **Not exported:** `@oauth` (the command expects an access token in a variable), `@assert`, `@capture`, `@retry`, `@poll`, `@download`, and sessions. Each prints a `warning: ...` line on stderr.
+- **Not exported:** `@oauth` (the command expects an access token in a variable), `@assert`, `@snapshot`, `@capture`, `@retry`, `@poll`, `@download`, and sessions. Each prints a `warning: ...` line on stderr.
 - **Differences:** curl adds its own `User-Agent`, and a `Content-Type` to each `@form-file` part. It repeats methods such as `PUT` after a `303` redirect, where suzi switches to `GET`; the last two print a warning. It follows more than suzi's 10 redirects unless `# @redirects` is set, and has no 30-second default timeout.
 
 File paths are relative to the current directory. Exit `0` on success; `2` when no request or several requests have the name, or the request cannot be exported.

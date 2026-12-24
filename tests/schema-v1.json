@@ -100,6 +100,12 @@
         "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>"
       },
       {
+        "description": "Compare the response status and body with a redacted copy in <file>.http.snapshots/, written only by --update-snapshots; a missing copy fails; values at ignored paths may change but must exist; needs a unique request name and cannot combine with @download.",
+        "name": "snapshot",
+        "repeatable": false,
+        "syntax": "# @snapshot [ignore <jsonpath>...]"
+      },
+      {
         "description": "Capture a response value into a run-scoped variable for later requests.",
         "name": "capture",
         "repeatable": true,

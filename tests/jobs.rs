@@ -202,7 +202,7 @@ fn text(out: &Output) -> String {
 fn without_timings(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            map.retain(|key, _| key != "duration_ms" && key != "elapsed_ms");
+            map.retain(|key, _| !["duration_ms", "elapsed_ms", "timing"].contains(&key.as_str()));
             map.values_mut().for_each(without_timings);
         }
         Value::Array(items) => items.iter_mut().for_each(without_timings),

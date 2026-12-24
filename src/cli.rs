@@ -60,7 +60,7 @@ pub enum Command {
         /// Maximum concurrent requests (default 1; requests wait for the captures they use; >1 rejects OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
-        /// Print indented response status, headers, and body (human output; ignored with --json)
+        /// Print a timing breakdown and indented response status, headers, and body (human output; ignored with --json)
         #[arg(long)]
         verbose: bool,
         /// Stream SSE and NDJSON responses as redacted events as they arrive
@@ -96,6 +96,9 @@ pub enum Command {
         /// Replay saved response fixtures from DIR without network calls
         #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "dry_run"])]
         replay: Option<std::path::PathBuf>,
+        /// Save responses of requests with `# @snapshot` as their new snapshots instead of comparing
+        #[arg(long, conflicts_with = "dry_run")]
+        update_snapshots: bool,
         /// Check each response against this OpenAPI document (YAML or JSON)
         #[arg(long, value_name = "FILE")]
         spec: Option<std::path::PathBuf>,
@@ -439,6 +442,7 @@ pub fn execute(cli: Cli) -> i32 {
             record,
             record_raw,
             replay,
+            update_snapshots,
             spec,
             config,
             discover_config,
@@ -472,6 +476,7 @@ pub fn execute(cli: Cli) -> i32 {
             record,
             record_raw,
             replay,
+            update_snapshots,
             spec,
             config,
             discover_config,
@@ -779,6 +784,7 @@ fn run_command(
     record: Option<std::path::PathBuf>,
     record_raw: bool,
     replay: Option<std::path::PathBuf>,
+    update_snapshots: bool,
     spec: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
     discover_config: bool,
@@ -826,6 +832,7 @@ fn run_command(
     options.record = record;
     options.record_raw = record_raw;
     options.replay = replay;
+    options.update_snapshots = update_snapshots;
     options.spec = spec;
     options.config = config;
     options.discover_config = discover_config;
@@ -1576,6 +1583,7 @@ mod tests {
                 record,
                 record_raw,
                 replay,
+                update_snapshots,
                 spec,
                 config,
                 discover_config,
@@ -1609,6 +1617,7 @@ mod tests {
                 assert_eq!(record, None);
                 assert!(!record_raw);
                 assert_eq!(replay, None);
+                assert!(!update_snapshots);
                 assert_eq!(spec, None);
                 assert_eq!(config, None);
                 assert!(!discover_config);
@@ -1699,6 +1708,7 @@ mod tests {
                 record,
                 record_raw,
                 replay,
+                update_snapshots,
                 spec,
                 config,
                 discover_config,
@@ -1726,6 +1736,7 @@ mod tests {
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
                 assert_eq!(client_cert, Some(std::path::PathBuf::from("client.pem")));
+                assert!(!update_snapshots);
                 assert_eq!(client_key, Some(std::path::PathBuf::from("key.pem")));
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));

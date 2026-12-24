@@ -1223,6 +1223,7 @@ impl Exporter<'_> {
         let directives = &request.directives;
         let left_out: Vec<&str> = [
             (!directives.assertions.is_empty(), "@assert"),
+            (directives.snapshot.is_some(), "@snapshot"),
             (!directives.captures.is_empty(), "@capture"),
             (directives.retry.is_some(), "@retry"),
             (directives.poll.is_some(), "@poll"),

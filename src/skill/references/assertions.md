@@ -44,6 +44,18 @@ A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema`
 - Strings and numbers: length, `pattern`, numeric bounds, `multipleOf`.
 - Local `$ref` (`#` or `#/...`) works. A remote or unresolved `$ref`, or a malformed schema, is a parse error. Other keywords are ignored.
 
+## Snapshots
+
+`# @snapshot [ignore <jsonpath>...]` compares status and body with a redacted copy in `<file>.http.snapshots/<request>.json`. `actual` is `"match"` or up to 20 redacted differences by JSON path or line.
+
+- Only `suzi run ... --update-snapshots` writes the copy. A missing one fails the request. **Check that a changed response is intended before updating**, and update only the requests you mean with `--request`.
+- Without an `@assert`, an update saves any response; add `--fail-on-status`. A response that fails another check is never saved.
+- JSON key order does not matter; array order does. Headers are not compared.
+- Ignored values may change, but the fields must exist. Use this for ids and timestamps.
+- Secrets and captured values are saved as `***` or `<redacted number>`. They may change between runs, but not their type.
+- The request needs a unique name. It cannot combine with `@download` or inline source. Binary bodies and bodies over 1 MiB fail.
+- Snapshots are meant to be committed. Look for undetected secrets first: see [redaction](redaction.md#limits).
+
 ## Captures
 
 Captured values are available as `{{ident}}` to later requests in the run and are redacted in output.

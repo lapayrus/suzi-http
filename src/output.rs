@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::redact::Redactor;
 use crate::run::{
-    DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, ResponseResult, RunOutput,
+    DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, RequestTiming, ResponseResult,
+    RunOutput,
 };
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
@@ -141,6 +142,9 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             }
         } else {
             push_result_lines(&mut lines, result, &redactor);
+            if verbose && let Some(timing) = &result.timing {
+                lines.push(timing_line(timing));
+            }
             if verbose
                 && !output.dry_run
                 && let Some(response) = &result.response
@@ -256,6 +260,20 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     }
 }
 
+/// Measured phases only: a reused connection has no `dns` or `connect` part.
+fn timing_line(timing: &RequestTiming) -> String {
+    let phases: Vec<String> = [
+        ("dns", timing.dns_ms),
+        ("connect", timing.connect_ms),
+        ("headers", Some(timing.headers_ms)),
+        ("download", timing.download_ms),
+    ]
+    .into_iter()
+    .filter_map(|(phase, ms)| Some(format!("{phase} {}ms", ms?)))
+    .collect();
+    format!("  timing: {}", phases.join(", "))
+}
+
 fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (String, bool) {
     match limit {
         BodyLimit::Bytes(max) => redactor.redact_truncated(body, max),
@@ -336,7 +354,7 @@ pub fn to_json_value(output: &RunOutput) -> Value {
     json_document(output, false)
 }
 
-/// Like `to_json_value`, but passing results drop the response (keeping only download and stream
+/// Like `to_json_value`, but passing results drop `timing` and the response (keeping only download and stream
 /// summaries) and replace `assertions`, whose `actual` can hold most of a body, with an
 /// `assertions_passed` count. Failed results and the dry-run `request` are unchanged, and
 /// top-level `compact: true` marks the omission.
@@ -365,6 +383,17 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                 },
             );
             obj.insert("duration_ms".into(), json!(result.duration_ms));
+            if !brief && let Some(timing) = &result.timing {
+                obj.insert(
+                    "timing".into(),
+                    json!({
+                        "dns_ms": timing.dns_ms,
+                        "connect_ms": timing.connect_ms,
+                        "headers_ms": timing.headers_ms,
+                        "download_ms": timing.download_ms,
+                    }),
+                );
+            }
             if brief {
                 obj.insert("assertions_passed".into(), json!(result.assertions.len()));
             } else {
@@ -650,12 +679,29 @@ mod tests {
             url: "http://127.0.0.1/x".into(),
             status: Some(200),
             duration_ms: 5,
+            timing: None,
             assertions: Vec::new(),
             error: None,
             response: None,
             unasserted: false,
             dry_run_request: None,
         }
+    }
+
+    #[test]
+    fn timing_line_lists_only_measured_phases() {
+        let mut timing = RequestTiming {
+            dns_ms: Some(0),
+            connect_ms: Some(20),
+            headers_ms: 120,
+            download_ms: Some(3),
+        };
+        assert_eq!(
+            timing_line(&timing),
+            "  timing: dns 0ms, connect 20ms, headers 120ms, download 3ms"
+        );
+        (timing.dns_ms, timing.connect_ms, timing.download_ms) = (None, None, None);
+        assert_eq!(timing_line(&timing), "  timing: headers 120ms");
     }
 
     fn response(body: &str) -> ResponseResult {

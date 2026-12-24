@@ -475,6 +475,18 @@ fn assertions_on_real_values_warn_and_stay_hidden() {
 }
 
 #[test]
+fn snapshots_of_live_responses_match_on_replay() {
+    let dir = TestDir::new(
+        "# @name login\n# @snapshot\n# @capture account = jsonpath $.account\nPOST {{base}}/login?key={{secret:KEY}}&pin={{secret:PIN}}\n\n{}\n",
+    );
+    let base = login_api();
+    let (code, out) = dir.suzi(&base, &["--record", "fixtures", "--update-snapshots"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = dir.suzi(&base, &["--replay", "fixtures"]);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
 fn mcp_records_placeholders() {
     let dir = TestDir::new("# @name x\n# @assert status == 200\nGET {{base}}/?k={{secret:KEY}}\n");
     let base = serve(|_, _| text(format!("echo {SECRET}")));

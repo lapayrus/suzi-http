@@ -512,6 +512,7 @@ pub(super) fn replay_response(
         url: resolved.url,
         status: Some(fixture.status),
         duration_ms: 0,
+        timing: None,
         assertions,
         error: capture_error,
         response: Some(ResponseResult {

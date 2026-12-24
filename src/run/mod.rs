@@ -16,7 +16,9 @@ mod results;
 mod retry;
 mod scrub;
 mod select;
+mod snapshot;
 mod stream;
+mod timing;
 mod transport;
 
 pub use assertions::{evaluate_assertions, evaluate_response, render_json_value};
@@ -33,8 +35,8 @@ pub use options::{
 };
 pub use results::{
     AssertionResult, DownloadResult, DryRunRequest, EmittedStreamEvent, MAX_IN_MEMORY_BODY_BYTES,
-    RequestResult, ResponseResult, RunFailure, RunOutput, StreamEvent, StreamResult, StreamSink,
-    Summary,
+    RequestResult, RequestTiming, ResponseResult, RunFailure, RunOutput, StreamEvent, StreamResult,
+    StreamSink, Summary,
 };
 pub use select::{ListedRequest, RequestTarget, selection_matches};
 

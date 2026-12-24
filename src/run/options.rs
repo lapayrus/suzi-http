@@ -48,6 +48,8 @@ pub struct RunOptions {
     pub record_raw: bool,
     /// Replay saved response fixtures from this directory without network calls.
     pub replay: Option<PathBuf>,
+    /// Write `@snapshot` files instead of comparing with them.
+    pub update_snapshots: bool,
     /// OpenAPI document from `--spec` that responses are checked against.
     pub spec: Option<PathBuf>,
     /// Explicit project config path from `--config`; None loads `<root>/suzi.toml` if present.
@@ -115,6 +117,7 @@ impl RunOptions {
             record: None,
             record_raw: false,
             replay: None,
+            update_snapshots: false,
             spec: None,
             config: None,
             discover_config: false,

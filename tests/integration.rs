@@ -19572,8 +19572,10 @@ fn structured_errors_cli_envelope_context_redaction_and_compatibility() {
     let opt_value = json(&opt_json);
     let mut plain_compare = plain_value.clone();
     let mut opt_compare = opt_value.clone();
-    plain_compare["results"][0]["duration_ms"] = 0.into();
-    opt_compare["results"][0]["duration_ms"] = 0.into();
+    for key in ["duration_ms", "timing"] {
+        plain_compare["results"][0][key] = 0.into();
+        opt_compare["results"][0][key] = 0.into();
+    }
     assert_eq!(plain_compare, opt_compare);
     assert!(opt_value.get("error").is_none(), "{opt_value}");
     assert_eq!(stderr(&opt_json), "");
