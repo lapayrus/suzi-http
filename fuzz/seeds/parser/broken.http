@@ -1,0 +1,13 @@
+# @name one
+# @poll 5
+# @assert statuss == 200
+# @graphql-variables {"a":1}
+GTE http://127.0.0.1
+
+stray
+@late = 1
+### two
+# @capture token jsonpath
+# @oauth client-credentials
+GET http://127.0.0.1/a
+bad header
