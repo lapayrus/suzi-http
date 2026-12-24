@@ -116,8 +116,12 @@ fn argument_error(tool: &str, problem: ArgumentProblem) -> SuziError {
         Some(message) => message,
         None => replace_quoted_values(&problem.message),
     };
-    let error = SuziError::usage(format!("invalid arguments for tool `{tool}`: {sanitized}"))
-        .with_tool(tool);
+    let named = match &problem.argument {
+        Some(argument) if is_value_error(&problem.message) => format!("`{argument}`: {sanitized}"),
+        _ => sanitized,
+    };
+    let error =
+        SuziError::usage(format!("invalid arguments for tool `{tool}`: {named}")).with_tool(tool);
     match problem.argument {
         Some(argument) => error.with_argument(argument),
         None => error,
@@ -168,7 +172,18 @@ fn replace_quoted_values(message: &str) -> String {
     out
 }
 
-fn infer_argument(value: &serde_json::Value, message: &str) -> Option<String> {
+fn is_value_error(message: &str) -> bool {
+    ["invalid type", "invalid value", "invalid length"]
+        .iter()
+        .any(|start| message.starts_with(start))
+}
+
+/// The argument that `message` is about. A name the caller made up is never returned: it fails
+/// with "unknown field" instead, both here and in the whole call.
+fn infer_argument<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+    message: &str,
+) -> Option<String> {
     for marker in ["missing field `", "duplicate field `"] {
         if let Some(rest) = message.strip_prefix(marker)
             && let Some(end) = rest.find('`')
@@ -176,15 +191,15 @@ fn infer_argument(value: &serde_json::Value, message: &str) -> Option<String> {
             return Some(rest[..end].to_string());
         }
     }
-    if (message.starts_with("invalid type")
-        || message.starts_with("invalid value")
-        || message.starts_with("invalid length"))
-        && let Some(object) = value.as_object()
-        && object.len() == 1
-    {
-        return object.keys().next().cloned();
+    if !is_value_error(message) {
+        return None;
     }
-    None
+    // serde does not say which argument it was, but the same one fails the same way alone.
+    let (name, _) = value.as_object()?.iter().find(|(name, value)| {
+        let alone = serde_json::json!({ name.as_str(): value });
+        T::deserialize(&alone).is_err_and(|err| err.to_string() == message)
+    })?;
+    Some(name.clone())
 }
 
 /// Wraps tool arguments so schema/type errors become MCP tool errors instead of JSON-RPC protocol errors.
@@ -199,7 +214,7 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
         let value = serde_json::Value::deserialize(deserializer)?;
         Ok(Self(T::deserialize(&value).map_err(|e| {
             let message = e.to_string();
-            let argument = infer_argument(&value, &message);
+            let argument = infer_argument::<T>(&value, &message);
             ArgumentProblem { message, argument }
         })))
     }
