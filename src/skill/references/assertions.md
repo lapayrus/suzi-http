@@ -46,7 +46,7 @@ A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema`
 
 ## Snapshots
 
-`# @snapshot [ignore <jsonpath>...]` compares status and body with a redacted copy in `<file>.http.snapshots/<request>.json`. `actual` is `"match"` or up to 20 redacted differences by JSON path or line.
+`# @snapshot [ignore <jsonpath>...]` compares status and body with a redacted copy in `<file>.http.snapshots/<request>.json` (`<request>@row-<N>.json` with `--data`). `actual` is `"match"` or up to 20 redacted differences by JSON path or line.
 
 - Only `suzi run ... --update-snapshots` writes the copy. A missing one fails the request. **Check that a changed response is intended before updating**, and update only the requests you mean with `--request`.
 - Without an `@assert`, an update saves any response; add `--fail-on-status`. A response that fails another check is never saved.

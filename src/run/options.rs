@@ -95,6 +95,8 @@ pub struct RunOptions {
     /// Literal variable overrides from `--var`; they replace same-named file variables, and only
     /// captures take precedence over them.
     pub var_overrides: BTreeMap<String, String>,
+    /// CSV, JSON, or NDJSON file from `--data`; the selection runs once per row.
+    pub data: Option<PathBuf>,
     /// `.http` source used instead of reading the listed files from disk (stdin or inline MCP source).
     pub inline_source: Option<String>,
     /// Search hidden, dependency, and gitignored folders too when running a directory.
@@ -138,6 +140,7 @@ impl RunOptions {
             stream: false,
             stream_sink: None,
             var_overrides: BTreeMap::new(),
+            data: None,
             inline_source: None,
             no_ignore: false,
         }

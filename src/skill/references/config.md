@@ -40,7 +40,7 @@ base_url = "http://localhost:3000"
 
 ## Precedence
 
-- Plain variables: captures > `--var` > file `@name` variables > process environment > selected `suzi.toml` environment > env file.
+- Plain variables: captures > `--var` > `--data` columns > file `@name` variables > process environment > selected `suzi.toml` environment > env file.
 - Secrets: process `SUZI_SECRET_<NAME>` > env-file `SUZI_SECRET_<NAME>` > configured backend. `suzi.toml` is never a secret source.
 
 ## Secrets

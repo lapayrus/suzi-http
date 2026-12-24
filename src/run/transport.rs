@@ -343,6 +343,7 @@ pub(super) fn run_live_resolved(
     let base = |url: String| RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
+        row: None,
         method: request.method.clone(),
         url,
         status: None,
