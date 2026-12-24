@@ -93,6 +93,9 @@ pub enum Command {
         /// Replay saved response fixtures from DIR without network calls
         #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "dry_run"])]
         replay: Option<std::path::PathBuf>,
+        /// Save responses of requests with `# @snapshot` as their new snapshots instead of comparing
+        #[arg(long, conflicts_with = "dry_run")]
+        update_snapshots: bool,
         /// Check each response against this OpenAPI document (YAML or JSON)
         #[arg(long, value_name = "FILE")]
         spec: Option<std::path::PathBuf>,
@@ -435,6 +438,7 @@ pub fn execute(cli: Cli) -> i32 {
             env_file,
             record,
             replay,
+            update_snapshots,
             spec,
             config,
             discover_config,
@@ -467,6 +471,7 @@ pub fn execute(cli: Cli) -> i32 {
             env_file,
             record,
             replay,
+            update_snapshots,
             spec,
             config,
             discover_config,
@@ -773,6 +778,7 @@ fn run_command(
     env_file: Option<std::path::PathBuf>,
     record: Option<std::path::PathBuf>,
     replay: Option<std::path::PathBuf>,
+    update_snapshots: bool,
     spec: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
     discover_config: bool,
@@ -819,6 +825,7 @@ fn run_command(
     options.env_file_override = env_file;
     options.record = record;
     options.replay = replay;
+    options.update_snapshots = update_snapshots;
     options.spec = spec;
     options.config = config;
     options.discover_config = discover_config;
@@ -1568,6 +1575,7 @@ mod tests {
                 env_file,
                 record,
                 replay,
+                update_snapshots,
                 spec,
                 config,
                 discover_config,
@@ -1600,6 +1608,7 @@ mod tests {
                 assert_eq!(env_file, None);
                 assert_eq!(record, None);
                 assert_eq!(replay, None);
+                assert!(!update_snapshots);
                 assert_eq!(spec, None);
                 assert_eq!(config, None);
                 assert!(!discover_config);
@@ -1688,6 +1697,7 @@ mod tests {
                 env_file,
                 record,
                 replay,
+                update_snapshots,
                 spec,
                 config,
                 discover_config,
@@ -1715,6 +1725,7 @@ mod tests {
                 assert_eq!(timeout, Some(5));
                 assert_eq!(cacert, Some(std::path::PathBuf::from("ca.pem")));
                 assert_eq!(client_cert, Some(std::path::PathBuf::from("client.pem")));
+                assert!(!update_snapshots);
                 assert_eq!(client_key, Some(std::path::PathBuf::from("key.pem")));
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));

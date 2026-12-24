@@ -19,12 +19,12 @@
 
 - `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there.
 - Always set `fail_on_status: true`. Set `compact: true` unless you need a passing response.
-- `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `spec`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
+- `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `update_snapshots`, `spec`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
 - `with_deps: true` returns a tool error without running if a dependency is cyclic, produced only later, or in another file.
 
 ## Safety guard
 
-- By default (`allow_mutating: false`) these live requests are blocked, including ones added by `with_deps`: non-GET, GET with `@download`, and any that acquire an OAuth token.
+- By default (`allow_mutating: false`) these live requests are blocked, including ones added by `with_deps`: non-GET, GET with `@download`, and any that acquire an OAuth token. `update_snapshots: true` is blocked too.
 - Use `dry_run: true` to inspect them. Pass `allow_mutating: true` only when the mutation is intended.
 - Browser OAuth is non-interactive (`no_browser: true`) and fails instead of blocking. To allow it, pass both `no_browser: false` and `allow_mutating: true`.
 
