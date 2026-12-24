@@ -195,6 +195,14 @@ pub enum Command {
         /// Print the skill to stdout instead of writing a file
         #[arg(long)]
         stdout: bool,
+        /// With --stdout, print this reference file instead of the core skill
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "stdout",
+            value_parser = clap::builder::PossibleValuesParser::new(skill::reference_names())
+        )]
+        reference: Option<String>,
         /// Check whether the installed skill matches the embedded skill
         #[arg(long, conflicts_with = "stdout")]
         check: bool,
@@ -465,9 +473,10 @@ pub fn execute(cli: Cli) -> i32 {
         },
         Command::Skill {
             stdout,
+            reference,
             check,
             harness,
-        } => skill_command(stdout, check, &harness, error_json),
+        } => skill_command(stdout, reference.as_deref(), check, &harness, error_json),
         Command::Completions { shell } => completions_command(shell, error_json),
         Command::Mcp => crate::mcp::serve_with_error_json(error_json),
         Command::Install {
@@ -1168,9 +1177,18 @@ fn completions_command(shell: Shell, error_json: bool) -> i32 {
     0
 }
 
-fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bool) -> i32 {
+fn skill_command(
+    stdout: bool,
+    reference: Option<&str>,
+    check: bool,
+    harnesses: &[String],
+    error_json: bool,
+) -> i32 {
     if stdout {
-        return write_stdout_or_exit(skill::content(), error_json, "skill").unwrap_or_default();
+        let content = reference
+            .and_then(skill::reference)
+            .unwrap_or_else(skill::content);
+        return write_stdout_or_exit(content, error_json, "skill").unwrap_or_default();
     }
     let root = match current_root(error_json, "skill") {
         Ok(root) => root,
@@ -1191,23 +1209,23 @@ fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bo
             } else {
                 format!("suzi install --harness {harness} --skill")
             };
-            match skill::check_skill_at(&root.join(relative)) {
+            match skill::check_skill_at(&root, relative) {
                 Ok(skill::SkillStatus::UpToDate) => {}
-                Ok(skill::SkillStatus::Missing) => {
+                Ok(skill::SkillStatus::Missing(path)) => {
                     let error = SuziError::config(format!(
-                        "skill is missing at {relative} ({harness}); run `{hint}` to install it"
+                        "skill is missing at {path} ({harness}); run `{hint}` to install it"
                     ))
                     .with_command("skill")
-                    .with_file(relative);
+                    .with_file(path);
                     emit_error(error_json, &error);
                     failed = true;
                 }
-                Ok(skill::SkillStatus::Stale) => {
+                Ok(skill::SkillStatus::Stale(path)) => {
                     let error = SuziError::config(format!(
-                        "skill is stale at {relative} ({harness}); run `{hint}` to update it"
+                        "skill is stale at {path} ({harness}); run `{hint}` to update it"
                     ))
                     .with_command("skill")
-                    .with_file(relative);
+                    .with_file(path);
                     emit_error(error_json, &error);
                     failed = true;
                 }
@@ -1545,6 +1563,7 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: true,
+                reference: None,
                 check: false,
                 ref harness
             } if harness.is_empty()
@@ -1554,6 +1573,7 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: false,
+                reference: None,
                 check: true,
                 ref harness
             } if harness.is_empty()
@@ -1563,10 +1583,13 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: false,
+                reference: None,
                 check: true,
                 ref harness
             } if harness == &vec!["codex".to_string()]
         ));
+        let err = Cli::try_parse_from(["suzi", "skill", "--reference", "run"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "skill", "--harness", "codex"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "skill", "--stdout", "--check"]).unwrap_err();

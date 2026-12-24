@@ -1,0 +1,50 @@
+# Assertions and captures
+
+A failed assertion or capture fails the request (exit `1`) and appears in human, JSON, and JUnit output with redaction applied.
+
+## Assertions
+
+Each form is followed by the `actual` it reports.
+
+- `# @assert status == <int>` (or `!=`): the status.
+- `# @assert jsonpath <expr> == <literal>` (or `!=`, `contains`): the value.
+- `# @assert jsonpath <expr> matches <regex>`: `"match"` or `"no match"`.
+- `# @assert jsonpath <expr> exists`: `"present"`.
+- `# @assert jsonpath <expr> type <type>`: the type name.
+- `# @assert header <name> == <literal>` (or `!=`, `contains`): the value.
+- `# @assert header <name> matches <regex>`: `"match"` or `"no match"`, never the value.
+- `# @assert body contains <literal>`: `"match"` or `"no match"`, never the body.
+- `# @assert body matches <regex>`: `"match"` or `"no match"`, never the body.
+- `# @assert duration < <ms>` (or `<=`, `>`, `>=`): `<N>ms`, from `duration_ms`. The threshold is a non-negative integer.
+- `# @assert schema <file-or-inline-json>`: `"valid"` or the path errors.
+
+A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema` assertion on a non-JSON body gives `"not JSON"`.
+
+- A literal is the rest of the line, trimmed, with one surrounding pair of double quotes removed.
+- `exists` passes for any JSON value, including `null`. Types are `string`, `number`, `boolean`, `array`, `object`, `null`.
+- `matches` on jsonpath tests strings raw, numbers and booleans as JSON text, and arrays and objects as compact JSON.
+- Header names are case-insensitive; duplicate headers are joined with `, `.
+- Only `jsonpath` and `schema` need a JSON response.
+- Regexes compile at parse time. An invalid one is a parse error (`file:line`, exit `2`).
+
+## JSON Schema
+
+- The argument is inline JSON when it starts with `{` or `[`, or is exactly `true` or `false`. Otherwise it is a path.
+- A path is relative to the `.http` file's directory, cannot leave it, and must be a regular file of at most 1 MiB.
+- Failures list up to eight paths joined by `; `, such as `$.user.id`, `$["key"]`, or `$.items[0]`, never the values.
+- Supported: boolean schemas, `type` (including `integer` and arrays of types), `enum`, `const`, `allOf`/`anyOf`/`oneOf`/`not`, `if`/`then`/`else`.
+- Objects: `properties`, `patternProperties`, `required`, `additionalProperties`, `minProperties`/`maxProperties`.
+- Arrays: `items`/`prefixItems`/`additionalItems`, `minItems`/`maxItems`/`uniqueItems`/`contains`.
+- Strings and numbers: length, `pattern`, numeric bounds, `multipleOf`.
+- Local `$ref` (`#` or `#/...`) works. A remote or unresolved `$ref`, or a malformed schema, is a parse error. Other keywords are ignored.
+
+## Captures
+
+Captured values are available as `{{ident}}` to later requests in the run and are redacted in output.
+
+- `# @capture <ident> = status`: the status code as text. No JSON needed.
+- `# @capture <ident> = header <name>`: case-insensitive; duplicates joined with `, `.
+- `# @capture <ident> = jsonpath <expr>`: the first match. Strings are raw, numbers and booleans are JSON text, arrays and objects are compact JSON.
+- `# @capture <ident> = body regex <pattern>`: group 1 if the pattern has groups, otherwise the whole match. A group 1 that did not take part is an error.
+
+A capture with no match sets the request's `error` and stops its later captures; earlier ones are kept. The body is never echoed.
