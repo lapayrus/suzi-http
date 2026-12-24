@@ -715,9 +715,8 @@ fn describe_requests_impl(
     Ok(serde_json::Value::Array(out))
 }
 
-pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, String> {
-    let paths =
-        run::collect_http_files(path).map_err(|e| SuziError::from_run_failure(e).message)?;
+pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, SuziError> {
+    let paths = run::collect_http_files(path).map_err(SuziError::from_run_failure)?;
     let files = paths
         .into_iter()
         .map(|p| {
@@ -725,18 +724,24 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
             (display, p)
         })
         .collect();
-    let out = parsed_requests(files)
-        .map_err(|e| e.message)?
+    let out = parsed_requests(files)?
         .into_iter()
         .map(|(display, index, _, request)| {
-            json!({
+            let mut item = json!({
                 "file": display,
                 "index": index,
                 "name": request.name,
                 "method": request.method,
                 "url": vars::mask_secret_refs(&request.url_template),
                 "tags": request.tags,
-            })
+            });
+            if let Some(poll) = &request.directives.poll {
+                item["poll"] = json!({
+                    "attempts": poll.attempts,
+                    "interval_ms": poll.interval_ms,
+                });
+            }
+            item
         })
         .collect();
     Ok(serde_json::Value::Array(out))

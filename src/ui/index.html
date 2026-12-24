@@ -262,6 +262,61 @@
     min-height: 0;
     margin: 0;
   }
+  .toggles {
+    display: grid;
+    gap: 4px;
+  }
+  .options {
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+    gap: 18px 28px;
+    padding: 16px;
+  }
+  .options fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  legend {
+    margin-bottom: 6px;
+    padding: 0;
+    color: var(--muted);
+    font-size: 0.7rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .note {
+    margin: 0 0 10px;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+  .note code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+    overflow-wrap: anywhere;
+  }
+  .note.warn {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--post-bg);
+    color: var(--post-ink);
+  }
+  .var-row, .fixture-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .fixture-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: end;
+  }
+  input[aria-invalid="true"] {
+    border-color: var(--del-ink);
+  }
   .button {
     display: inline-flex;
     align-items: center;
@@ -446,6 +501,85 @@
   .none {
     color: var(--muted);
   }
+  .poll {
+    display: block;
+    color: var(--muted);
+    font-size: 0.74rem;
+    font-weight: 400;
+  }
+  .outcomes {
+    display: grid;
+    gap: 10px;
+    margin: 0 16px 16px;
+  }
+  .outcomes:empty {
+    display: none;
+  }
+  .outcome {
+    min-width: 0;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--bg);
+    font-size: 0.84rem;
+  }
+  .outcome-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .outcome-head h3 {
+    margin: 0;
+    font-size: 0.88rem;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+  }
+  .outcome p {
+    margin: 6px 0 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .outcome .detail {
+    color: var(--muted);
+  }
+  .outcome .problem {
+    color: var(--del-ink);
+  }
+  .outcome .request-text {
+    margin: 8px 0 0;
+    padding: 10px 12px;
+    border: 1px solid var(--code-line);
+    border-radius: 8px;
+    background: var(--code-bg);
+    color: var(--code-ink);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .badge {
+    padding: 2px 8px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 700;
+  }
+  .badge-pass {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .badge-fail {
+    background: var(--del-bg);
+    color: var(--del-ink);
+  }
+  .badge-warn {
+    background: var(--post-bg);
+    color: var(--post-ink);
+  }
   .col-actions {
     text-align: right;
   }
@@ -461,7 +595,7 @@
     font-size: 0.9rem;
     text-align: center;
   }
-  .result-card pre {
+  .result-card #result {
     min-height: 180px;
     max-height: 60vh;
     margin: 0 16px 16px;
@@ -478,7 +612,7 @@
     overflow-wrap: anywhere;
     tab-size: 2;
   }
-  .result-card pre.placeholder {
+  .result-card #result.placeholder {
     color: var(--code-muted);
   }
   .footer {
@@ -586,7 +720,13 @@
     .card-head {
       padding: 15px 16px 10px;
     }
-    .result-card pre {
+    .outcomes {
+      margin: 0 12px 12px;
+    }
+    .options {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .result-card #result {
       margin: 0 12px 12px;
       padding: 14px;
     }
@@ -611,7 +751,7 @@
     }
   }
   @media (forced-colors: active) {
-    .card, input, select, button, pre, .method, .tag, .count, .local-badge {
+    .card, input, select, button, pre, .method, .tag, .count, .local-badge, .outcome, .badge, .note.warn {
       border: 1px solid CanvasText;
     }
   }
@@ -651,16 +791,48 @@
         </select>
       </div>
       <div class="actions">
-        <label class="deps-toggle" title="Include earlier same-file capture dependencies of selected requests">
-          <input id="with-deps" type="checkbox">
-          With deps
-        </label>
+        <div class="toggles">
+          <label class="deps-toggle" title="Include earlier same-file capture dependencies of selected requests">
+            <input id="with-deps" type="checkbox">
+            With deps
+          </label>
+          <label class="deps-toggle" title="Fail 4xx and 5xx responses of requests that have no assertions">
+            <input id="fail-on-status" type="checkbox">
+            Fail on 4xx/5xx
+          </label>
+        </div>
         <button id="dry-run" class="button ghost" type="button" disabled>Dry-run</button>
         <button id="run" class="button primary" type="button" disabled>Run</button>
       </div>
       <div class="status-row">
         <span id="status" role="status" aria-live="polite"></span>
       </div>
+    </section>
+    <section class="card options" aria-label="Run options">
+      <fieldset aria-describedby="vars-note">
+        <legend>Variables</legend>
+        <p id="vars-note" class="note">Not for secrets: values are plain text and can appear in results. They replace file variables of the same name and are forgotten when you reload.</p>
+        <div id="var-rows"></div>
+        <button id="add-var" class="button ghost small" type="button">Add variable</button>
+      </fieldset>
+      <fieldset>
+        <legend>Fixtures</legend>
+        <div class="fixture-row">
+          <div>
+            <label for="fixture-mode">Mode</label>
+            <select id="fixture-mode" aria-describedby="fixture-note">
+              <option value="">Off</option>
+              <option value="record">Record</option>
+              <option value="replay">Replay</option>
+            </select>
+          </div>
+          <div>
+            <label for="fixture-dir">Folder</label>
+            <input id="fixture-dir" type="text" value="fixtures" autocomplete="off" spellcheck="false" aria-describedby="fixture-note" disabled>
+          </div>
+        </div>
+        <p id="fixture-note" class="note" aria-live="polite"></p>
+      </fieldset>
     </section>
     <section class="card list-card" aria-labelledby="requests-heading">
       <div class="card-head">
@@ -674,6 +846,7 @@
         <h2 id="result-heading">Result</h2>
         <span class="hint">JSON · redacted</span>
       </div>
+      <div id="outcomes" class="outcomes"></div>
       <pre id="result" class="placeholder" tabindex="0" aria-label="Run result">Run or dry-run requests to see JSON output here.</pre>
     </section>
   </main>
@@ -693,6 +866,13 @@
   var filterText = document.getElementById("filter-text");
   var filterTag = document.getElementById("filter-tag");
   var withDeps = document.getElementById("with-deps");
+  var failOnStatus = document.getElementById("fail-on-status");
+  var varRows = document.getElementById("var-rows");
+  var addVarButton = document.getElementById("add-var");
+  var fixtureMode = document.getElementById("fixture-mode");
+  var fixtureDir = document.getElementById("fixture-dir");
+  var fixtureNote = document.getElementById("fixture-note");
+  var outcomesEl = document.getElementById("outcomes");
   var environmentSelect = document.getElementById("environment");
   var countEl = document.getElementById("request-count");
   var allRequests = [];
@@ -734,6 +914,17 @@
     var node = document.createElement(tag);
     node.textContent = text == null ? "" : String(text);
     return node;
+  }
+
+  function errorText(data) {
+    if (!data || !data.error) {
+      return "";
+    }
+    return data.hint ? data.error + " (hint: " + data.hint + ")" : String(data.error);
+  }
+
+  function duration(ms) {
+    return ms >= 1000 && ms % 1000 === 0 ? ms / 1000 + " s" : ms + " ms";
   }
 
   function tagsOf(item) {
@@ -790,19 +981,132 @@
     }
   }
 
+  function runLabel() {
+    return fixtureMode.value === "record" ? "Record" : fixtureMode.value === "replay" ? "Replay" : "Run";
+  }
+
   function updateMainButtons() {
     var empty = visibleRequests().length === 0;
-    dryRunButton.disabled = busy || empty;
+    dryRunButton.disabled = busy || empty || fixtureMode.value === "replay";
     runButton.disabled = busy || empty;
+    runButton.textContent = runLabel();
+  }
+
+  function updateButtons() {
+    updateMainButtons();
+    var buttons = requestsEl.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+      if (button.dataset.action === "dry-run") {
+        button.disabled = busy || fixtureMode.value === "replay";
+      } else {
+        button.disabled = busy;
+        button.textContent = runLabel();
+        button.setAttribute("aria-label", runLabel() + " " + button.dataset.name);
+      }
+    }
   }
 
   function setBusy(value) {
     busy = value;
-    updateMainButtons();
-    var buttons = requestsEl.querySelectorAll("button");
-    for (var i = 0; i < buttons.length; i++) {
-      buttons[i].disabled = value;
+    updateButtons();
+  }
+
+  function updateFixtures() {
+    var mode = fixtureMode.value;
+    fixtureDir.disabled = mode === "";
+    fixtureDir.removeAttribute("aria-invalid");
+    fixtureNote.className = mode === "record" ? "note warn" : "note";
+    if (mode === "record") {
+      fixtureNote.textContent = "Record sends the requests and saves each response in this folder, overwriting earlier recordings of the same requests. The files can hold raw secrets: do not commit or share them.";
+    } else if (mode === "replay") {
+      fixtureNote.textContent = "Replay reads responses saved in this folder and sends nothing. Dry-run is off while replaying.";
+    } else {
+      fixtureNote.textContent = "Save responses to a folder in this project, or run against saved ones.";
     }
+    updateButtons();
+  }
+
+  function addVariable() {
+    var row = document.createElement("div");
+    row.className = "var-row";
+    var nameInput = document.createElement("input");
+    var valueInput = document.createElement("input");
+    [nameInput, valueInput].forEach(function (input) {
+      input.type = "text";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("aria-describedby", "vars-note");
+      input.addEventListener("input", function () {
+        nameInput.removeAttribute("aria-invalid");
+      });
+    });
+    nameInput.placeholder = "name";
+    valueInput.placeholder = "value";
+    nameInput.setAttribute("aria-label", "Variable name");
+    var remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "button ghost small";
+    remove.textContent = "Remove";
+    function label() {
+      var name = nameInput.value.trim() || "unnamed variable";
+      valueInput.setAttribute("aria-label", "Value of " + name);
+      remove.setAttribute("aria-label", "Remove " + name);
+    }
+    label();
+    nameInput.addEventListener("input", label);
+    remove.addEventListener("click", function () {
+      varRows.removeChild(row);
+      addVarButton.focus();
+    });
+    row.appendChild(nameInput);
+    row.appendChild(valueInput);
+    row.appendChild(remove);
+    varRows.appendChild(row);
+    nameInput.focus();
+  }
+
+  function rejectInput(input, message) {
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    setStatus(message);
+    return false;
+  }
+
+  // Add variables and fixture settings to the payload; false when an input needs fixing.
+  function addOptions(payload) {
+    var vars = Object.create(null);
+    var found = false;
+    for (var i = 0; i < varRows.children.length; i++) {
+      var inputs = varRows.children[i].querySelectorAll("input");
+      var name = inputs[0].value.trim();
+      if (name === "" && inputs[1].value === "") {
+        continue;
+      }
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        return rejectInput(inputs[0], "Variable names use letters, digits, and _, and do not start with a digit");
+      }
+      if (name in vars) {
+        return rejectInput(inputs[0], "Variable " + name + " is set twice");
+      }
+      vars[name] = inputs[1].value;
+      found = true;
+    }
+    if (found) {
+      payload.vars = vars;
+    }
+    if (fixtureMode.value !== "") {
+      var dir = fixtureDir.value.trim();
+      if (dir === "") {
+        return rejectInput(fixtureDir, "Enter a fixture folder");
+      }
+      if (fixtureMode.value === "record") {
+        payload.record = dir;
+      } else {
+        payload.replay = dir;
+      }
+    }
+    return true;
   }
 
   function setCount(shown, total) {
@@ -864,6 +1168,11 @@
       var nameCell = cell("td", item.name);
       nameCell.className = "name";
       nameCell.setAttribute("data-label", "Name");
+      if (item.poll) {
+        var poll = cell("span", "polls up to " + item.poll.attempts + " times, every " + duration(item.poll.interval_ms));
+        poll.className = "poll";
+        nameCell.appendChild(poll);
+      }
       row.appendChild(nameCell);
       var tagsCell = document.createElement("td");
       tagsCell.setAttribute("data-label", "Tags");
@@ -900,16 +1209,15 @@
       dryButton.className = "button ghost small";
       dryButton.textContent = "Dry-run";
       dryButton.setAttribute("aria-label", "Dry-run " + item.name);
-      dryButton.disabled = busy;
+      dryButton.dataset.action = "dry-run";
       dryButton.addEventListener("click", function () {
         runSingleRequest(item, true);
       });
       var runButtonForRow = document.createElement("button");
       runButtonForRow.type = "button";
       runButtonForRow.className = "button primary small";
-      runButtonForRow.textContent = "Run";
-      runButtonForRow.setAttribute("aria-label", "Run " + item.name);
-      runButtonForRow.disabled = busy;
+      runButtonForRow.dataset.action = "run";
+      runButtonForRow.dataset.name = item.name == null ? "" : String(item.name);
       runButtonForRow.addEventListener("click", function () {
         runSingleRequest(item, false);
       });
@@ -922,7 +1230,7 @@
     table.appendChild(body);
     requestsEl.appendChild(table);
     setCount(items.length, allRequests.length);
-    updateMainButtons();
+    updateButtons();
   }
 
   async function loadEnvironments() {
@@ -966,7 +1274,7 @@
         throw new Error(text || "invalid JSON response");
       }
       if (!response.ok) {
-        throw new Error(data && data.error ? data.error : "failed to load requests");
+        throw new Error(errorText(data) || "failed to load requests");
       }
       allRequests = Array.isArray(data) ? data : [];
       updateTagOptions();
@@ -986,7 +1294,11 @@
   }
 
   function basePayload(dryRun) {
-    var payload = { dry_run: dryRun, with_deps: withDeps.checked };
+    var payload = {
+      dry_run: dryRun,
+      with_deps: withDeps.checked,
+      fail_on_status: failOnStatus.checked
+    };
     if (environmentSelect.value !== "") {
       payload.env = environmentSelect.value;
     }
@@ -1023,7 +1335,135 @@
     resultEl.textContent = text;
   }
 
+  function addLine(parent, className, text) {
+    var line = cell("p", text);
+    line.className = className;
+    parent.appendChild(line);
+  }
+
+  function badge(kind, text) {
+    var node = cell("span", text);
+    node.className = "badge badge-" + kind;
+    return node;
+  }
+
+  function timingText(timing) {
+    var phases = [];
+    [["DNS", "dns_ms"], ["connect", "connect_ms"], ["headers", "headers_ms"], ["download", "download_ms"]].forEach(function (phase) {
+      if (timing[phase[1]] != null) {
+        phases.push(phase[0] + " " + timing[phase[1]] + " ms");
+      }
+    });
+    return "Timing: " + phases.join(", ");
+  }
+
+  function requestText(request) {
+    var headers = request.headers || {};
+    var lines = Object.keys(headers).map(function (name) {
+      return name + ": " + headers[name];
+    });
+    if (request.body != null) {
+      lines.push("", request.body + (request.truncated ? "\n[truncated]" : ""));
+    }
+    return lines.length === 0 ? "No headers or body" : lines.join("\n").replace(/^\n/, "");
+  }
+
+  function renderOutcome(result, dryRun) {
+    var assertions = Array.isArray(result.assertions) ? result.assertions : [];
+    var failed = assertions.filter(function (assertion) {
+      return !assertion.passed;
+    });
+    var passed = result.error == null && failed.length === 0;
+    var node = document.createElement("article");
+    node.className = "outcome";
+    var head = document.createElement("div");
+    head.className = "outcome-head";
+    if (!passed) {
+      head.appendChild(badge("fail", "FAIL"));
+    } else if (dryRun) {
+      head.appendChild(badge("dry", "DRY-RUN"));
+    } else {
+      head.appendChild(badge("pass", "PASS"));
+    }
+    if (result.unasserted) {
+      head.appendChild(badge("warn", "UNASSERTED"));
+    }
+    head.appendChild(cell("h3", result.name));
+    var facts = [];
+    if (result.status != null) {
+      facts.push(result.status);
+    }
+    if (!dryRun) {
+      facts.push(result.duration_ms + " ms");
+    }
+    var factsEl = cell("span", facts.join(" · "));
+    factsEl.className = "mono file";
+    head.appendChild(factsEl);
+    node.appendChild(head);
+    addLine(node, "mono detail", result.method + " " + result.url);
+    if (result.error != null) {
+      addLine(node, "problem", result.error);
+    }
+    failed.forEach(function (assertion) {
+      addLine(node, "problem", "Assertion failed: " + assertion.expr + " (actual: " + assertion.actual + ")");
+    });
+    if (result.unasserted && passed) {
+      addLine(node, "detail", "This request has no assertions, so nothing about the response was checked.");
+    }
+    if (result.timing) {
+      addLine(node, "detail", timingText(result.timing));
+    }
+    if (result.request) {
+      var request = cell("pre", requestText(result.request));
+      request.className = "request-text";
+      node.appendChild(request);
+    }
+    return node;
+  }
+
+  function renderOutcomes(data, dryRun) {
+    clear(outcomesEl);
+    if (!data) {
+      return;
+    }
+    if (data.error) {
+      var failure = document.createElement("div");
+      failure.className = "outcome";
+      addLine(failure, "problem", data.error);
+      if (data.hint) {
+        addLine(failure, "detail", "Hint: " + data.hint);
+      }
+      outcomesEl.appendChild(failure);
+      return;
+    }
+    (Array.isArray(data.warnings) ? data.warnings : []).forEach(function (warning) {
+      addLine(outcomesEl, "note warn", warning);
+    });
+    (Array.isArray(data.results) ? data.results : []).forEach(function (result) {
+      outcomesEl.appendChild(renderOutcome(result, dryRun));
+    });
+  }
+
+  function doneText(data, payload) {
+    if (!data || !data.summary) {
+      return "Done";
+    }
+    var text = "Done: " + data.summary.passed + " passed, " + data.summary.failed + " failed";
+    if (payload.record && !payload.dry_run) {
+      var saved = data.results.filter(function (result) {
+        return result.response;
+      }).length;
+      text += ", " + saved + " recorded in " + payload.record;
+    } else if (payload.replay) {
+      text += ", replayed from " + payload.replay;
+    }
+    return text;
+  }
+
   async function postRun(payload, pendingText) {
+    if (!addOptions(payload)) {
+      return;
+    }
     setBusy(true);
     setStatus(pendingText);
     try {
@@ -1033,14 +1473,17 @@
         body: JSON.stringify(payload)
       });
       var text = await response.text();
+      var data = null;
       try {
-        var data = JSON.parse(text);
+        data = JSON.parse(text);
         showResult(JSON.stringify(data, null, 2));
       } catch (err) {
         showResult(text);
       }
-      setStatus(response.ok ? "Done" : "Request failed");
+      renderOutcomes(data, payload.dry_run);
+      setStatus(response.ok ? doneText(data, payload) : "Request failed");
     } catch (err) {
+      clear(outcomesEl);
       showResult("Error: " + err.message);
       setStatus("Error");
     } finally {
@@ -1077,6 +1520,12 @@
   });
   filterText.addEventListener("input", renderRequests);
   filterTag.addEventListener("change", renderRequests);
+  addVarButton.addEventListener("click", addVariable);
+  fixtureMode.addEventListener("change", updateFixtures);
+  fixtureDir.addEventListener("input", function () {
+    fixtureDir.removeAttribute("aria-invalid");
+  });
+  updateFixtures();
   loadEnvironments();
   loadRequests();
 })();

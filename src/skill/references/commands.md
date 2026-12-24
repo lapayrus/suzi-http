@@ -91,11 +91,12 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 - **The UI has no mutation guard.** Dry-run before running mutating requests. Dependency warnings appear in the result.
 - Port `0` picks an ephemeral port. Port or bind errors exit `2`. Keep the startup URL: `/` needs the token on reload too.
-- The page filters by tag and text, runs or dry-runs one request or the filtered set, and has a With deps checkbox (off by default) and an environment selector.
+- The page filters by tag and text, runs or dry-runs one request or the filtered set, and has a With deps checkbox (off by default), an environment selector, plain variable overrides, record/replay, and a fail-on-4xx/5xx checkbox.
 - Every route needs the token as an `X-Suzi-Token` header or `token` query parameter, otherwise `401`.
-- `GET /api/requests` returns `[{file,index,name,method,url,tags}]` for the startup path only. `GET /api/environments` returns `{"environments":[...]}`.
+- `GET /api/requests` returns `[{file,index,name,method,url,tags}]` for the startup path only, plus `poll` for `@poll` requests. `GET /api/environments` returns `{"environments":[...]}`.
 - `POST /api/run` needs `Content-Type: application/json` (else `415`) and returns the `suzi run --json` document. All body fields are optional:
-  `{"dry_run":true,"with_deps":false,"tags":["smoke"],"request":["name"],"targets":[{"file":"api.http","index":1}],"env":"dev"}`
+  `{"dry_run":true,"with_deps":false,"tags":["smoke"],"request":["name"],"targets":[{"file":"api.http","index":1}],"env":"dev","fail_on_status":true,"vars":{"base":"http://localhost:4000"},"record":"fixtures"}`
+- `vars` are plain values like `--var`, never secrets. `record` (or `replay`) must be a relative folder without `..` or symlinks. Recording overwrites earlier fixtures of the same requests.
 - Each of `tags`, `request`, and `targets` matches any listed value; all groups present must match. Unknown fields are ignored.
 - Bad bodies, targets, config, dependencies, or empty selections return `400` JSON without running anything.
 - `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, and any `Origin` must be the same over `http://`; otherwise `403`, before the token check. No `Origin` is fine.
