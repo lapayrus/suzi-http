@@ -58,9 +58,16 @@ pub struct CheckReport {
 }
 
 /// Check `(display path, filesystem path)` files in the order `suzi run` would run them. With
-/// `confine`, config and env files outside `root` are not read.
-pub fn check_files(files: &[(String, PathBuf)], root: &Path, confine: bool) -> CheckReport {
+/// `confine`, config, env, and data files outside `root` are not read. The columns of a `data` file
+/// (`--data`) count as defined.
+pub fn check_files(
+    files: &[(String, PathBuf)],
+    root: &Path,
+    confine: bool,
+    data: Option<&Path>,
+) -> CheckReport {
     let mut checker = Checker::new(root, confine);
+    checker.define_columns(root, confine, data);
     for (display, path) in files {
         match fs::read_to_string(path) {
             Ok(content) => {
@@ -84,8 +91,9 @@ pub fn check_files(files: &[(String, PathBuf)], root: &Path, confine: bool) -> C
 }
 
 /// Check inline `.http` source; relative file directives resolve from `root`.
-pub fn check_source(content: &str, root: &Path, confine: bool) -> CheckReport {
+pub fn check_source(content: &str, root: &Path, confine: bool, data: Option<&Path>) -> CheckReport {
     let mut checker = Checker::new(root, confine);
+    checker.define_columns(root, confine, data);
     checker.check(INLINE_FILE_NAME, root, content);
     checker.finish(1)
 }
@@ -96,8 +104,8 @@ struct Checker {
     defined: BTreeSet<String>,
     /// Env files that could not be used, so variables may be defined there.
     unreadable: Vec<CheckWarning>,
-    /// `suzi.toml` itself is broken, so what it defines is unknown.
-    config_failed: bool,
+    /// `suzi.toml` or the data file is broken, so what it defines is unknown.
+    sources_failed: bool,
     /// Secret values already at hand from the environment and env files, for redaction only.
     known_values: BTreeSet<String>,
 }
@@ -114,13 +122,13 @@ impl Checker {
             },
             defined: BTreeSet::new(),
             unreadable: Vec::new(),
-            config_failed: false,
+            sources_failed: false,
             known_values: crate::hints::process_secret_values().collect(),
         };
         let sources = match crate::config::variable_sources(root, confine) {
             Ok(sources) => sources,
             Err(_) => {
-                checker.config_failed = true;
+                checker.sources_failed = true;
                 let problems = crate::config::problems(root, confine);
                 checker
                     .report
@@ -157,6 +165,29 @@ impl Checker {
             }
         }
         checker
+    }
+
+    fn define_columns(&mut self, root: &Path, confine: bool, data: Option<&Path>) {
+        let Some(path) = data else { return };
+        let confined = if confine {
+            confine_path_to_root(root, path, "--data")
+        } else {
+            Ok(path.to_path_buf())
+        };
+        match confined.and_then(|path| crate::run::data::load(&path)) {
+            Ok(data) => self.defined.extend(data.columns),
+            Err(message) => {
+                self.sources_failed = true;
+                self.report.errors.push(CheckError {
+                    code: ErrorCode::Config,
+                    file: crate::run::normalize_display_path(path),
+                    line: None,
+                    message,
+                    expected: None,
+                    hint: None,
+                });
+            }
+        }
     }
 
     fn check(&mut self, display: &str, base_dir: &Path, content: &str) {
@@ -259,7 +290,7 @@ impl Checker {
                     }
                 }
             });
-            if !missing.is_empty() && !self.config_failed {
+            if !missing.is_empty() && !self.sources_failed {
                 let used_on = reference_lines(lines, span);
                 for name in &missing {
                     let message = if captured_here.contains(name.as_str()) {

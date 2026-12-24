@@ -91,10 +91,11 @@ EMPTY=
 
 1. Captures from earlier requests in the current run
 2. `--var NAME=VALUE` (or MCP `vars`)
-3. File-level `@name = value` variables
-4. Process environment
-5. Selected `[environments.<name>]` variables in `suzi.toml`
-6. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
+3. Columns of the current [`--data`](cli.html#data-driven-runs) row
+4. File-level `@name = value` variables
+5. Process environment
+6. Selected `[environments.<name>]` variables in `suzi.toml`
+7. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
 
 Missing plain variables fail the request before any HTTP call.
 
@@ -210,7 +211,7 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
 - A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
-- Plain variables, `--var` values, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Use `{{secret:NAME}}`.
+- Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.
 

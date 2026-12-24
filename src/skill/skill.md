@@ -71,7 +71,7 @@ Open one only when the task needs it. If the file is not next to this skill, run
 
 | Name | Open it for |
 |---|---|
-| [run](references/run.md) | `suzi run` flags, selection, dependencies, parallel runs, JSON shape, JUnit, error codes |
+| [run](references/run.md) | `suzi run` flags, selection, `--data` rows, dependencies, parallel runs, JSON shape, JUnit, error codes |
 | [syntax](references/syntax.md) | File grammar, variables, retry/poll, GraphQL, file and form bodies, streaming, downloads |
 | [assertions](references/assertions.md) | Every `@assert` and `@capture` form and what its `actual` means, `@snapshot` |
 | [auth](references/auth.md) | `@auth basic`, all `@oauth` flows, token refresh, cookies |

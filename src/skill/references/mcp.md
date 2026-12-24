@@ -7,7 +7,7 @@
 | `list_requests(pattern?, tags?, request?)` | `[{file,name,method,url,tags}]` |
 | `describe_requests(pattern?, tags?, request?)` | the same objects as `suzi list --detailed --json` |
 | `run_requests(...)` | the same document as `suzi run --json` |
-| `validate(pattern?, source?)` | the same document as `suzi check --json`; call it before `run_requests` |
+| `validate(pattern?, source?, data?)` | the same document as `suzi check --json`; call it before `run_requests` |
 | `get_schema` | directive and config syntax |
 | `list_environments`, `list_secrets`, `list_sessions` | names only, never values or session contents |
 
@@ -17,7 +17,7 @@
 
 ## run_requests
 
-- `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there.
+- `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there. `data` is a CSV, JSON, or NDJSON file to run [once per row](run.md#data-driven-runs).
 - Always set `fail_on_status: true`. Set `compact: true` unless you need a passing response.
 - `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `update_snapshots`, `spec`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
 - `with_deps: true` returns a tool error without running if a dependency is cyclic, produced only later, or in another file.
@@ -31,7 +31,7 @@
 ## Path confinement
 
 - Matched files must be inside the server's working directory. `../`, outside absolute paths, and symlinks to outside files are excluded from every tool.
-- `config`, `env_file`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `spec`, and `@download` destinations are confined too, including paths that come from the config.
+- `config`, `env_file`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `spec`, `data`, and `@download` destinations are confined too, including paths that come from the config.
 - `discover_config` finds `suzi.toml` only at the server root, never in a parent.
 
 ## Errors and limits

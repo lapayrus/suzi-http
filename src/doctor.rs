@@ -177,7 +177,7 @@ pub fn diagnose(root: &Path) -> DoctorReport {
         .into_iter()
         .map(|path| (display(root, &path), path))
         .collect();
-    let checked = check_files(&files, root, false);
+    let checked = check_files(&files, root, false, None);
     add_check_findings(&mut findings, &checked);
     if files.is_empty() {
         findings.add(

@@ -42,9 +42,9 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 ## check
 
-`suzi check [PATH|-] [--json] [--no-ignore]` reports every parse error in one pass, with file, line, message, and expected syntax. It sends nothing and never resolves secrets.
+`suzi check [PATH|-] [--data <FILE>] [--json] [--no-ignore]` reports every parse error in one pass, with file, line, message, and expected syntax. It sends nothing and never resolves secrets.
 
-- Warnings cover requests without assertions, undefined variables, and duplicate names. A variable you only pass with `--var` or `--env-file` is reported too; ignore that one.
+- Warnings cover requests without assertions, undefined variables, and duplicate names. A variable you only pass with `--var` or `--env-file` is reported too; ignore that one. Pass the file you use with `suzi run --data` as `--data` so its columns count as defined.
 - Exit `2` with errors, `0` with only warnings.
 - `--json` prints `{ok, files, requests, errors: [{code, file, line, message, expected, hint}], warnings: [{code, file, line, request, message}]}`.
 

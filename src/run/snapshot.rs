@@ -42,7 +42,7 @@ pub(super) fn fails(
         return false;
     };
     !options.update_snapshots
-        && !load(options, file, request).is_ok_and(|(_, saved)| {
+        && !load(options, file, request, result.row).is_ok_and(|(_, saved)| {
             saved.is_some_and(|text| {
                 Saved::parse(&text)
                     .and_then(|saved| Ok(saved.matches(&Actual::new(response)?, directive)))
@@ -63,7 +63,9 @@ pub(super) fn finish(
     let mut hider = None;
     let requests = files
         .iter()
-        .flat_map(|file| file.requests.iter().map(move |request| (file, request)));
+        .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
+        // A `--data` run repeats the selection for every row.
+        .cycle();
     for ((file, request), result) in requests.zip(results) {
         let (Some(directive), Some(response)) = (&request.directives.snapshot, &result.response)
         else {
@@ -71,12 +73,15 @@ pub(super) fn finish(
         };
         let hider = hider.get_or_insert_with(|| Hider::new(known_values));
         let outcome = if !options.update_snapshots {
-            check(options, file, request, response, directive, hider)
+            check(
+                options, file, request, result.row, response, directive, hider,
+            )
         } else if result.passed() {
             update(
                 options,
                 file,
                 request,
+                result.row,
                 response,
                 directive,
                 hider,
@@ -98,11 +103,12 @@ fn check(
     options: &RunOptions,
     file: &RequestFile,
     request: &Request,
+    row: Option<usize>,
     response: &ResponseResult,
     directive: &SnapshotDirective,
     hider: &Hider<'_>,
 ) -> Result<String, String> {
-    let (place, saved) = load(options, file, request)?;
+    let (place, saved) = load(options, file, request, row)?;
     let actual = Actual::new(response)?;
     let Some(saved) = saved else {
         return Err(format!(
@@ -132,16 +138,18 @@ fn check(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update(
     options: &RunOptions,
     file: &RequestFile,
     request: &Request,
+    row: Option<usize>,
     response: &ResponseResult,
     directive: &SnapshotDirective,
     hider: &Hider<'_>,
     notices: &mut Vec<String>,
 ) -> Result<String, String> {
-    let (place, saved) = load(options, file, request)?;
+    let (place, saved) = load(options, file, request, row)?;
     let actual = Actual::new(response)?;
     hider.require_hideable(&actual, response)?;
     let text = render(&actual, directive, hider)?;
@@ -162,8 +170,13 @@ struct Place {
     display: String,
 }
 
-/// `<file>.http.snapshots/<request>.json`, next to the `.http` file.
-fn place(options: &RunOptions, file: &RequestFile, request: &Request) -> Result<Place, String> {
+/// `<file>.http.snapshots/<request>.json`, or `<request>@row-<N>.json` in a `--data` run, next to the `.http` file.
+fn place(
+    options: &RunOptions,
+    file: &RequestFile,
+    request: &Request,
+    row: Option<usize>,
+) -> Result<Place, String> {
     if options.inline_source.is_some() {
         return Err(
             "@snapshot needs a .http file to keep the snapshot next to; inline source has none"
@@ -175,7 +188,7 @@ fn place(options: &RunOptions, file: &RequestFile, request: &Request) -> Result<
         .file_name()
         .ok_or_else(|| "the .http file has no name".to_string())?;
     let dir_name = format!("{}.snapshots", file_name.to_string_lossy());
-    let snapshot_name = snapshot_file_name(&request.name);
+    let snapshot_name = snapshot_file_name(&request.name, row);
     let base = if options.confine_paths_to_root {
         confine_path_to_root(&options.root, &file.base_dir, "snapshot directory")?
     } else {
@@ -191,7 +204,9 @@ fn place(options: &RunOptions, file: &RequestFile, request: &Request) -> Result<
 
 /// The request name if it is a plain lowercase file name, else a readable form of it plus a hash,
 /// so that different names never share a file, also where file names ignore case.
-fn snapshot_file_name(name: &str) -> String {
+fn snapshot_file_name(name: &str, row: Option<usize>) -> String {
+    // A request name never puts `@` in the file name, so rows cannot collide with other requests.
+    let row = row.map_or_else(String::new, |row| format!("@row-{row}"));
     let mut slug = String::new();
     for ch in name.chars() {
         let ch = ch.to_ascii_lowercase();
@@ -210,7 +225,7 @@ fn snapshot_file_name(name: &str) -> String {
     let reserved = matches!(device, "con" | "prn" | "aux" | "nul")
         || (device.len() == 4 && (device.starts_with("com") || device.starts_with("lpt")));
     if slug == name && !slug.is_empty() && !reserved {
-        return format!("{slug}.json");
+        return format!("{slug}{row}.json");
     }
     let hash: String = Sha256::digest(name.as_bytes())
         .iter()
@@ -218,7 +233,7 @@ fn snapshot_file_name(name: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let slug = if slug.is_empty() { "request" } else { slug };
-    format!("{slug}-{hash}.json")
+    format!("{slug}-{hash}{row}.json")
 }
 
 /// Where the snapshot belongs and its text, if there is one. Symlinks are refused.
@@ -226,8 +241,9 @@ fn load(
     options: &RunOptions,
     file: &RequestFile,
     request: &Request,
+    row: Option<usize>,
 ) -> Result<(Place, Option<String>), String> {
-    let place = place(options, file, request)?;
+    let place = place(options, file, request, row)?;
     let text = read(&place)?;
     Ok((place, text))
 }
@@ -843,8 +859,15 @@ mod tests {
 
     #[test]
     fn file_names_are_readable_safe_and_distinct() {
-        assert_eq!(snapshot_file_name("get-user"), "get-user.json");
-        assert_eq!(snapshot_file_name("v1.users_list"), "v1.users_list.json");
+        assert_eq!(snapshot_file_name("get-user", None), "get-user.json");
+        assert_eq!(
+            snapshot_file_name("get-user", Some(3)),
+            "get-user@row-3.json"
+        );
+        assert_eq!(
+            snapshot_file_name("v1.users_list", None),
+            "v1.users_list.json"
+        );
         let long = "x".repeat(300);
         let names = [
             "Get user",
@@ -865,7 +888,10 @@ mod tests {
             "-x",
             &long,
         ];
-        let files: BTreeSet<String> = names.iter().map(|name| snapshot_file_name(name)).collect();
+        let files: BTreeSet<String> = names
+            .iter()
+            .map(|name| snapshot_file_name(name, None))
+            .collect();
         assert_eq!(files.len(), names.len(), "{files:?}");
         for file in &files {
             assert!(file.len() < 90 && file.is_ascii(), "{file}");

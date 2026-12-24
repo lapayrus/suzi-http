@@ -136,7 +136,7 @@ FAIL  get-user  200  12ms
     - $.role: "admin")
 ```
 
-- **Files:** `<file>.http.snapshots/<request>.json`, next to the `.http` file. A name that is not all lowercase letters, digits, `.`, `_`, and `-` gets a readable form plus a short hash. Two `@snapshot` requests with the same name in one file are a parse error. Give the request a `# @name`: default names change when requests move. Files of removed or renamed requests are not deleted.
+- **Files:** `<file>.http.snapshots/<request>.json`, next to the `.http` file. A name that is not all lowercase letters, digits, `.`, `_`, and `-` gets a readable form plus a short hash. A [`--data`](cli.html#data-driven-runs) run uses `<request>@row-<N>.json`. Two `@snapshot` requests with the same name in one file are a parse error. Give the request a `# @name`: default names change when requests move. Files of removed or renamed requests are not deleted.
 - **Updates:** only `--update-snapshots` (MCP `update_snapshots`, which needs `allow_mutating=true`) writes files; add `--request` to limit it. A missing or invalid snapshot fails a normal run. Each written file is listed as a warning. A response that fails another check is not saved. Without other assertions any response is saved, so add `--fail-on-status` to refuse 4xx and 5xx. It cannot combine with `--dry-run`, and works with `--replay`.
 - **Compared:** the status and the body, not headers or timing. JSON is compared by structure: key order and formatting do not matter, array order does. Other text is compared exactly and shown by line. Binary bodies and bodies or snapshots over 1 MiB fail the assertion.
 - **Ignored paths:** everything after `ignore` is a list of JSONPaths, applied to every match. The value and its type may change, but the field must still exist. They have no effect on a body that is not JSON.
@@ -165,10 +165,11 @@ Assertions still run when captures fail; failed assertions still allow captures 
 
 1. Earlier captures from the current run
 2. `--var NAME=VALUE` (or MCP `vars`)
-3. File-level `@name = value` variables
-4. Process environment
-5. Variables from the selected `suzi.toml` environment
-6. Values from the effective env file (`--env-file` overrides environment/config `env_file`)
+3. Columns of the current [`--data`](cli.html#data-driven-runs) row
+4. File-level `@name = value` variables
+5. Process environment
+6. Variables from the selected `suzi.toml` environment
+7. Values from the effective env file (`--env-file` overrides environment/config `env_file`)
 
 Missing plain variables fail the request before any HTTP call.
 

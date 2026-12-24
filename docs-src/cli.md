@@ -10,12 +10,12 @@ suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-stat
          [--update-snapshots] [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
-         [--var <NAME=VALUE>]... [--watch] [--no-ignore]
+         [--var <NAME=VALUE>]... [--data <FILE>] [--watch] [--no-ignore]
 
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
 suzi init [--json]
 suzi doctor [--json]
-suzi check [PATH|-] [--json] [--no-ignore]
+suzi check [PATH|-] [--data <FILE>] [--json] [--no-ignore]
 suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
@@ -78,7 +78,7 @@ Stable codes:
 | `missing_var` | Missing plain variable or secret during a request; context includes `request`, `file`, and `variable`. |
 | `transport` | HTTP send/response-read failure or invalid request method/headers; context includes `request` and `file`. |
 
-Additional coherent codes are `assertion` (failed assertions), `capture` (capture failure), `io` (local file download/fixture I/O), `cancelled` (run cancelled), and `internal`. Context fields are omitted when not applicable: `command`, `tool`, `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`. Messages and context are redacted with the run's known secret and captured values; resolved secrets and captures never appear in envelopes.
+Additional coherent codes are `assertion` (failed assertions), `capture` (capture failure), `io` (local file download/fixture I/O), `cancelled` (run cancelled), and `internal`. Context fields are omitted when not applicable: `command`, `tool`, `argument`, `file`, `line`, `column`, `request`, `row`, `variable`, `environment`. Messages and context are redacted with the run's known secret and captured values; resolved secrets and captures never appear in envelopes.
 
 Fatal usage/parse/config/no-match errors keep exit `2`, print no stdout, and emit one envelope line on stderr. For `run`, failed requests keep exit `1` and unchanged stdout (`PASS`/`FAIL` lines or the `--json` document); each failed result also emits one envelope line on stderr when `--error-json` is active.
 
@@ -131,7 +131,8 @@ suzi run api.http --tag smoke --request get-users
 | `--discover-config` | Opt in to searching the current directory and its parents for the closest `suzi.toml` (monorepo service runs). Discovery stops after checking the nearest ancestor containing `.git` or the filesystem root. Default off: only `./suzi.toml` is considered. |
 | `--env <name>` | Select `[environments.<name>]` from the project config. Unknown environment exits `2` before any request. |
 | `--var <NAME=VALUE>` | Overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, `suzi.toml`, and env files; only captures beat it. Values are not redacted, so never pass secrets this way. |
-| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, or `--spec` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
+| `--data <FILE>` | Runs the selection once per row of a CSV, JSON, or NDJSON file, with its columns as variables. See [Data-driven runs](#data-driven-runs). |
+| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, `--spec`, or `--data` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
 | `--session <NAME>` | Persist cookies and OAuth tokens across live runs under `.suzi/sessions/<NAME>/`. Name must match `[A-Za-z0-9_.-]+`; CLI overrides `[defaults] session`. State loads before any request; corrupt state exits `2`; updated state is saved even when requests fail or `--fail-fast` stops. Concurrent live runs sharing a session serialize load through save; distinct sessions remain concurrent. See [Sessions](configuration.html#sessions). |
 | `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
 | `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
@@ -180,6 +181,7 @@ A request without assertions passes whatever status the server returns. Its resu
 
 - `status` and `error` are `null` when absent.
 - `response` is omitted unless the HTTP call completed.
+- `row` is present only in a [`--data`](#data-driven-runs) run.
 - `timing` shows where the time of the last send went. A phase that was not measured is `null`, never estimated. The field is omitted when no response headers arrived, and with `--replay` and `--dry-run`.
   - `dns_ms` and `connect_ms` (TCP, proxy tunnel, and TLS) describe the connection that carried the response. Both are `null` when it was reused, and `dns_ms` is `null` for an IP address.
   - `headers_ms` is the time to first byte: from the start of the send to the response headers, including DNS, connect, and redirects.
@@ -201,6 +203,42 @@ suzi run api.http --tag smoke --junit report.xml
 suzi run api.http --replay fixtures --json
 ```
 
+### Data-driven runs
+
+`--data <FILE>` runs the whole selection once per row, with the columns as plain variables. The extension picks the format:
+
+| Extension | Content |
+| --- | --- |
+| `.csv` | Comma-separated with a header row. Cells may be quoted (RFC 4180), so they can hold commas, `""` quotes, and line breaks. |
+| `.json` | An array of objects. |
+| `.ndjson`, `.jsonl` | One object per line. |
+
+```bash
+suzi run api.http --request get-user --data users.csv
+suzi check api.http --data users.csv   # count the columns as defined variables
+```
+
+**Files**
+
+- Files are UTF-8; a UTF-8 byte-order mark is ignored and any other encoding is refused. The limits are 10,000 rows and 16 MiB. Blank lines are skipped.
+- Column names must be variable names (`[A-Za-z_][A-Za-z0-9_]*`). Spaces around CSV column names are dropped; spaces in cells are kept.
+- Every CSV row needs as many cells as the header. An empty cell is an empty string. A missing JSON key or `null` leaves the variable unset for that row, so a file variable or `??` default applies. Other JSON values are used exactly as written: `1.50`, `true`, `{"a": 1}`.
+- An unusable file, including one without rows, exits `2` before any request. Errors name the row, line, or column, never a cell value.
+
+**Variables**
+
+- Precedence is captures > `--var` > columns > file variables > the rest. For `--with-deps`, columns count like file variables.
+- Cells are literal text: `{{name}}` or `{{secret:NAME}}` in a cell is sent as written. Cells are not redacted, so keep secrets in the secret store and reference them from the `.http` file.
+
+**Rows**
+
+- Each row is a separate pass: captures, cookies, and OAuth tokens never reach another row, so a browser login is repeated for each row. Open connections are reused.
+- Rows run in order. With `--jobs <N>` rows also run in parallel, and output keeps row order. `--fail-fast` stops the whole run at the first failure in any row.
+- JSON results have a 1-based `row`, not counting the header. Human output, JUnit test cases, and streamed event lines show `get-user [row 2]`, and `--error-json` has `context.row`. Secrets and captures of every row are redacted in the whole output.
+- `# @snapshot` keeps one file per row, `<request>@row-<N>.json`. Files follow the row number, so add new rows at the end.
+- `--dry-run` prints every row, and `--watch` also re-runs when the data file changes.
+- Sessions (`--session` or `[defaults] session`), `--record`, `--replay`, and requests with `# @download` are refused (exit `2`), because rows would share cookies or files.
+
 ### Requests from stdin
 
 `suzi run -` (and `suzi list -`) reads `.http` source from stdin. Results use the file name `stdin.http`, and relative file directives resolve from the current directory.
@@ -220,6 +258,7 @@ suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
 suzi run api.http --stream --json
 suzi run api.http --var base=http://localhost:4000
+suzi run api.http --data users.csv          # once per row, columns as variables
 suzi run api.http --tag smoke --watch       # re-run on every save
 printf 'GET http://localhost:3000/health\n' | suzi run -  # one-off request, no file
 ```
@@ -336,10 +375,10 @@ Every finding has a `fix`; `file` and `line` are `null` when they do not apply. 
 ```
 
 - `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
-- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`. `hint` suggests a fix, or is `null`.
+- Error `code` is `parse`, `config` (a broken `suzi.toml` or `--data` file, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`. `hint` suggests a fix, or is `null`.
 - Warning `code` is one of:
   - `unasserted_request`: the request has no `# @assert` or `# @snapshot`.
-  - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
+  - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`; columns of a `--data` file are when you pass it to `check` too. Each variable is reported once per file.
   - `duplicate_name`: an earlier request in the same file has the same name.
   - `unreadable_env_file`: a configured env file could not be used, so undefined variables were not checked.
 - `line` is `null` when a problem is not tied to a line; `request` is `null` for `unreadable_env_file`.

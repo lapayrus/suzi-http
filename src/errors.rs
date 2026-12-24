@@ -62,6 +62,8 @@ pub struct ErrorContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
@@ -277,6 +279,7 @@ impl SuziError {
         let mut err = Self::new(code, message);
         err.context.file = file;
         err.context.request = Some(result.name.clone());
+        err.context.row = result.row;
         err.context.variable = variable;
         Some(err.redacted(redactor))
     }
