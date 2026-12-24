@@ -60,7 +60,7 @@ pub enum Command {
         /// Maximum concurrent requests (default 1; requests wait for the captures they use; >1 rejects OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
-        /// Print indented response status, headers, and body (human output; ignored with --json)
+        /// Print a timing breakdown and indented response status, headers, and body (human output; ignored with --json)
         #[arg(long)]
         verbose: bool,
         /// Stream SSE and NDJSON responses as redacted events as they arrive

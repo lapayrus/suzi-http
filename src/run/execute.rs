@@ -27,6 +27,7 @@ use super::queue::run_queue;
 use super::results::{DryRunRequest, RequestResult, RunFailure, RunOutput, StreamSink, Summary};
 use super::select::select_requests;
 use super::stream::StreamMode;
+use super::timing::HttpClient;
 use super::transport::run_live_resolved;
 use crate::coverage::Contract;
 use crate::parser::{FormPart, OAuthGrant, Request, RequestFile};
@@ -81,7 +82,7 @@ struct RequestState {
     known_values: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: BTreeMap<u8, reqwest::blocking::Client>,
+    clients: BTreeMap<u8, HttpClient>,
 }
 
 impl RequestState {
@@ -137,7 +138,7 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)]) -> Vec<BTreeSet<usiz
 }
 
 fn ensure_client(
-    clients: &mut BTreeMap<u8, reqwest::blocking::Client>,
+    clients: &mut BTreeMap<u8, HttpClient>,
     redirect_limit: u8,
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
@@ -717,7 +718,7 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let mut clients: BTreeMap<u8, reqwest::blocking::Client> = BTreeMap::new();
+    let mut clients: BTreeMap<u8, HttpClient> = BTreeMap::new();
     if options.dry_run || replay_dir.is_some() {
         if options.dry_run && client_identity.is_some() {
             build_client(
@@ -1018,6 +1019,7 @@ pub(super) fn failure_result(
         url,
         status: None,
         duration_ms: 0,
+        timing: None,
         assertions: Vec::new(),
         error: Some(error),
         response: None,
@@ -1047,6 +1049,7 @@ fn run_dry(
                 url: resolved.url,
                 status: None,
                 duration_ms: 0,
+                timing: None,
                 assertions: Vec::new(),
                 error: None,
                 response: None,
