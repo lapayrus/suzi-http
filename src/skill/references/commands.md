@@ -16,7 +16,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 `suzi export curl [PATH|-] --request <NAME> [--env <NAME>] [--config <path>] [--discover-config]` prints one request as a curl command for POSIX `sh`. It sends nothing and never resolves a secret.
 
 - `{{secret:NAME}}` becomes `${NAME}`. Captures, process variables, and env-file values also stay shell variables. Values from the file, `suzi.toml`, or a `??` fallback are copied, except ones that look like credentials.
-- Read the warnings on stderr and pass them on: they name variables to set and what curl does differently (`@oauth`, `@retry`, `@poll`, `@assert`, `@capture`, `@download`).
+- Read the warnings on stderr and pass them on: they name variables to set and what curl does differently (`@oauth`, `@retry`, `@poll`, `@assert`, `@snapshot`, `@capture`, `@download`).
 - To send a request yourself, use `suzi run`, not the exported command: its output is not redacted.
 
 ## list
@@ -52,7 +52,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 `suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]` lists which operations of an OpenAPI document the requests test. It sends nothing and resolves no secrets.
 
-- Groups: `tested`, `untested`, `unmatched` (requests that fit no operation, with a `reason`), and `unasserted` (matching requests without `# @assert`). `summary` has the counts and `percent`.
+- Groups: `tested`, `untested`, `unmatched` (requests that fit no operation, with a `reason`), and `unasserted` (matching requests without `# @assert` or `# @snapshot`). `summary` has the counts and `percent`.
 - `/users/{{id}}` matches a path parameter. File variables use their values, and base paths from `servers` are optional.
 - Exit `1` only below `--fail-under`; `2` for usage, spec, or parse errors.
 - To check responses against the document, use `suzi run --spec <FILE>`: see [run](run.md#flags).
@@ -91,11 +91,12 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 - **The UI has no mutation guard.** Dry-run before running mutating requests. Dependency warnings appear in the result.
 - Port `0` picks an ephemeral port. Port or bind errors exit `2`. Keep the startup URL: `/` needs the token on reload too.
-- The page filters by tag and text, runs or dry-runs one request or the filtered set, and has a With deps checkbox (off by default) and an environment selector.
+- The page filters by tag and text, runs or dry-runs one request or the filtered set, and has a With deps checkbox (off by default), an environment selector, plain variable overrides, record/replay, and a fail-on-4xx/5xx checkbox.
 - Every route needs the token as an `X-Suzi-Token` header or `token` query parameter, otherwise `401`.
-- `GET /api/requests` returns `[{file,index,name,method,url,tags}]` for the startup path only. `GET /api/environments` returns `{"environments":[...]}`.
+- `GET /api/requests` returns `[{file,index,name,method,url,tags}]` for the startup path only, plus `poll` for `@poll` requests. `GET /api/environments` returns `{"environments":[...]}`.
 - `POST /api/run` needs `Content-Type: application/json` (else `415`) and returns the `suzi run --json` document. All body fields are optional:
-  `{"dry_run":true,"with_deps":false,"tags":["smoke"],"request":["name"],"targets":[{"file":"api.http","index":1}],"env":"dev"}`
+  `{"dry_run":true,"with_deps":false,"tags":["smoke"],"request":["name"],"targets":[{"file":"api.http","index":1}],"env":"dev","fail_on_status":true,"vars":{"base":"http://localhost:4000"},"record":"fixtures"}`
+- `vars` are plain values like `--var`, never secrets. `record` (or `replay`) must be a relative folder without `..` or symlinks. Recording overwrites earlier fixtures of the same requests.
 - Each of `tags`, `request`, and `targets` matches any listed value; all groups present must match. Unknown fields are ignored.
 - Bad bodies, targets, config, dependencies, or empty selections return `400` JSON without running anything.
 - `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, and any `Origin` must be the same over `http://`; otherwise `403`, before the token check. No `Origin` is fine.

@@ -61,7 +61,7 @@ Authorization: Bearer {{token}}
 
 - `@name = value` file variables go at the very top. `###` separates requests. Directives (`# @...`) go before the request line; a blank line separates headers from the body.
 - `{{name}}` is a plain variable, `{{name ?? fallback}}` has a default, `{{secret:NAME}}` is a secret. Built-ins: `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt 1 10}}`.
-- Assert: `status`, `header <name>`, `jsonpath <expr>`, `body`, `duration`, `schema`. Capture: `status`, `header <name>`, `jsonpath <expr>`, `body regex <pattern>`.
+- Assert: `status`, `header <name>`, `jsonpath <expr>`, `body`, `duration`, `schema`, or `@snapshot` for the whole response. Capture: `status`, `header <name>`, `jsonpath <expr>`, `body regex <pattern>`.
 - Per request: `@name`, `@tag`, `@timeout`, `@redirects`, `@retry`, `@poll`, `@auth`, `@oauth`, `@graphql`, `@body-file`, `@form-field`, `@form-file`, `@stream`, `@download`.
 - Login cookies are kept for later requests in the same run. Do not add a `Cookie` header.
 
@@ -73,7 +73,7 @@ Open one only when the task needs it. If the file is not next to this skill, run
 |---|---|
 | [run](references/run.md) | `suzi run` flags, selection, dependencies, parallel runs, JSON shape, JUnit, error codes |
 | [syntax](references/syntax.md) | File grammar, variables, retry/poll, GraphQL, file and form bodies, streaming, downloads |
-| [assertions](references/assertions.md) | Every `@assert` and `@capture` form and what its `actual` means |
+| [assertions](references/assertions.md) | Every `@assert` and `@capture` form and what its `actual` means, `@snapshot` |
 | [auth](references/auth.md) | `@auth basic`, all `@oauth` flows, token refresh, cookies |
 | [config](references/config.md) | `suzi.toml`, environments, env files, precedence, secret backends, sessions, TLS certificates |
 | [fixtures](references/fixtures.md) | `--record`, `--replay`, `suzi mock` |

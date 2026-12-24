@@ -352,7 +352,7 @@ pub fn request_detail(
 
     let mutating = mutation_reason(request).is_some();
 
-    json!({
+    let mut detail = json!({
         "file": file,
         "index": index,
         "name": request.name,
@@ -400,5 +400,9 @@ pub fn request_detail(
             "interval_ms": poll.interval_ms,
         })),
         "mutating": mutating,
-    })
+    });
+    if let Some(snapshot) = &directives.snapshot {
+        detail["snapshot"] = json!({"ignore": snapshot.ignore});
+    }
+    detail
 }

@@ -56,6 +56,14 @@ pub struct Directives {
     pub download: Option<String>,
     /// Stream SSE/NDJSON responses live (`# @stream`).
     pub stream: bool,
+    /// Compare the response with a saved copy (`# @snapshot`).
+    pub snapshot: Option<SnapshotDirective>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SnapshotDirective {
+    /// JSONPaths whose values may change; the fields must still exist.
+    pub ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,7 +367,7 @@ pub struct RequestSpan {
     pub line: usize,
     /// Last line before the next `###` separator (or the end of the file).
     pub last: usize,
-    /// A rejected directive was, or may have been, an assertion.
+    /// A rejected directive was, or may have been, an `@assert` or `@snapshot`.
     pub broken_assert: bool,
 }
 
@@ -608,8 +616,8 @@ fn parse_segment(
                 &mut directive_lines,
             );
             if let Err((line_no, message)) = outcome {
-                broken_assert |=
-                    directive_keyword(rest) == "assert" || message.starts_with("unknown directive");
+                broken_assert |= matches!(directive_keyword(rest), "assert" | "snapshot")
+                    || message.starts_with("unknown directive");
                 sink.report(line_no, message)?;
             }
             idx += 1;
@@ -686,6 +694,12 @@ fn parse_segment(
         }
     }
 
+    if let Some(line_no) = directive_lines.snapshot
+        && directives.download.is_some()
+    {
+        sink.report(line_no, "@snapshot cannot be combined with @download")?;
+    }
+
     let (method, url) = match parse_request_line(req_line) {
         Some(parts) => parts,
         None => {
@@ -701,6 +715,17 @@ fn parse_segment(
     } else {
         format!("{}#{}", stem, requests.len() + 1)
     };
+
+    if let Some(line_no) = directive_lines.snapshot
+        && requests
+            .iter()
+            .any(|other| other.directives.snapshot.is_some() && other.name == name)
+    {
+        sink.report(
+            line_no,
+            "@snapshot needs a unique request name, and another request with @snapshot has the same one",
+        )?;
+    }
 
     // Headers until a blank line, then body until next separator/EOF.
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -719,7 +744,7 @@ fn parse_segment(
             continue;
         }
         if let Some(directive) = trimmed.strip_prefix("# @") {
-            broken_assert |= directive_keyword(directive) == "assert";
+            broken_assert |= matches!(directive_keyword(directive), "assert" | "snapshot");
             sink.report(line_no, "directive after request line")?;
             continue;
         }
@@ -930,6 +955,7 @@ struct DirectiveLines {
     graphql_operation: Option<usize>,
     body_file: Option<usize>,
     form: Option<usize>,
+    snapshot: Option<usize>,
 }
 
 fn parse_directive(
@@ -1114,6 +1140,13 @@ fn parse_directive(
                 ));
             }
             directives.stream = true;
+        }
+        "snapshot" => {
+            if directives.snapshot.is_some() {
+                return Err((line_no, "duplicate @snapshot directive".to_string()));
+            }
+            directive_lines.snapshot = Some(line_no);
+            directives.snapshot = Some(parse_snapshot(rest).map_err(|message| (line_no, message))?);
         }
         "form-field" => {
             if directives.body_file.is_some() {
@@ -1757,6 +1790,33 @@ fn parse_capture(rest: &str) -> Result<Capture, String> {
         name: name.to_string(),
         source,
     })
+}
+
+fn parse_snapshot(rest: &str) -> Result<SnapshotDirective, String> {
+    let malformed = || {
+        "malformed @snapshot directive: expected no arguments or `ignore` and JSONPaths".to_string()
+    };
+    if rest.is_empty() {
+        return Ok(SnapshotDirective::default());
+    }
+    // The space ends the last path, so that whitespace inside its brackets does not.
+    let paths = format!("{} ", rest.strip_prefix("ignore").ok_or_else(malformed)?);
+    if !paths.starts_with(char::is_whitespace) {
+        return Err(malformed());
+    }
+    let mut paths = paths.as_str();
+    let mut ignore = Vec::new();
+    while let Some((path, after)) = split_jsonpath(paths) {
+        if jsonpath_rust::parser::parse_json_path(path).is_err() {
+            return Err(format!("invalid JSONPath in @snapshot directive: `{path}`"));
+        }
+        ignore.push(path.to_string());
+        paths = after;
+    }
+    if ignore.is_empty() {
+        return Err(malformed());
+    }
+    Ok(SnapshotDirective { ignore })
 }
 
 fn parse_op(token: &str) -> Option<JsonOp> {

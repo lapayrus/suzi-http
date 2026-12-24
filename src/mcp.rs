@@ -214,6 +214,9 @@ struct RunRequestsArgs {
     /// Replay saved fixtures from this directory without network calls
     #[serde(default)]
     replay: Option<String>,
+    /// Save responses of requests with `# @snapshot` as their new snapshots instead of comparing (default false; needs allow_mutating)
+    #[serde(default)]
+    update_snapshots: Option<bool>,
     /// OpenAPI document (YAML or JSON) to check each response against: status, content type, and JSON body schema become ordinary assertions; anything not checked is listed in `warnings`
     #[serde(default)]
     spec: Option<String>,
@@ -526,7 +529,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay/spec paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, compact (recommended: passing requests omit headers, body, and assertion details, failures keep full detail; leave it off when you need a passing response), TLS (cacert/client_cert/client_key), record/replay, spec (check responses against an OpenAPI document), vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; with jobs greater than 1 a request waits for the earlier requests whose captures it uses and starts with only their cookies (none when it uses no capture), everything else runs in parallel, and results keep file order; jobs greater than 1 rejects sessions, @oauth, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything, and each result has the redacted request (headers, body), also with compact. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay/spec paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, compact (recommended: passing requests omit headers, body, and assertion details, failures keep full detail; leave it off when you need a passing response), TLS (cacert/client_cert/client_key), record/replay, update_snapshots (save responses of requests with @snapshot instead of comparing them; needs allow_mutating=true), spec (check responses against an OpenAPI document), vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; with jobs greater than 1 a request waits for the earlier requests whose captures it uses and starts with only their cookies (none when it uses no capture), everything else runs in parallel, and results keep file order; jobs greater than 1 rejects sessions, @oauth, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything, and each result has the redacted request (headers, body), also with compact. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -706,9 +709,8 @@ fn describe_requests_impl(
     Ok(serde_json::Value::Array(out))
 }
 
-pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, String> {
-    let paths =
-        run::collect_http_files(path).map_err(|e| SuziError::from_run_failure(e).message)?;
+pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, SuziError> {
+    let paths = run::collect_http_files(path).map_err(SuziError::from_run_failure)?;
     let files = paths
         .into_iter()
         .map(|p| {
@@ -716,18 +718,24 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
             (display, p)
         })
         .collect();
-    let out = parsed_requests(files)
-        .map_err(|e| e.message)?
+    let out = parsed_requests(files)?
         .into_iter()
         .map(|(display, index, _, request)| {
-            json!({
+            let mut item = json!({
                 "file": display,
                 "index": index,
                 "name": request.name,
                 "method": request.method,
                 "url": vars::mask_secret_refs(&request.url_template),
                 "tags": request.tags,
-            })
+            });
+            if let Some(poll) = &request.directives.poll {
+                item["poll"] = json!({
+                    "attempts": poll.attempts,
+                    "interval_ms": poll.interval_ms,
+                });
+            }
+            item
         })
         .collect();
     Ok(serde_json::Value::Array(out))
@@ -837,6 +845,7 @@ fn run_requests_impl_with_cancel(
     options.client_key_override = args.client_key.as_ref().map(PathBuf::from);
     options.record = args.record.as_ref().map(PathBuf::from);
     options.replay = args.replay.as_ref().map(PathBuf::from);
+    options.update_snapshots = args.update_snapshots.unwrap_or(false);
     options.spec = args.spec.as_ref().map(PathBuf::from);
     options.no_browser = no_browser;
     options.allow_interactive_oauth = !no_browser;

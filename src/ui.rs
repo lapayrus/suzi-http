@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -13,7 +13,7 @@ use crate::config;
 use crate::errors::SuziError;
 use crate::mcp;
 use crate::output;
-use crate::run::{self, RequestTarget, RunFailure, RunOptions};
+use crate::run::{self, RequestTarget, RunOptions};
 
 pub const INDEX_HTML: &str = include_str!("ui/index.html");
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
@@ -82,6 +82,14 @@ impl HttpResponse {
 
     fn error(status: u16, message: impl Into<String>) -> Self {
         Self::json(status, json!({ "error": message.into() }).to_string())
+    }
+
+    fn failure(status: u16, error: SuziError) -> Self {
+        let mut body = json!({ "error": error.message });
+        if let Some(hint) = &error.hint {
+            body["hint"] = json!(hint);
+        }
+        Self::json(status, body.to_string())
     }
 
     fn method_not_allowed(allow: &'static str) -> Self {
@@ -448,7 +456,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RunBody {
     dry_run: bool,
     tags: Vec<String>,
@@ -456,12 +464,97 @@ struct RunBody {
     request_targets: Vec<RequestTarget>,
     env: Option<String>,
     with_deps: bool,
+    fail_on_status: bool,
+    vars: BTreeMap<String, String>,
+    record: Option<String>,
+    replay: Option<String>,
 }
 
-fn parse_string_array(
-    object: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<Vec<String>, String> {
+type JsonObject = serde_json::Map<String, serde_json::Value>;
+
+fn parse_bool(object: &JsonObject, field: &str) -> Result<bool, String> {
+    match object.get(field) {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("`{field}` must be a boolean")),
+    }
+}
+
+fn parse_optional_string(object: &JsonObject, field: &str) -> Result<Option<String>, String> {
+    match object.get(field) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("`{field}` must be a string")),
+    }
+}
+
+/// Plain variable overrides, as `--var`. Errors never echo a name or value.
+fn parse_vars(object: &JsonObject) -> Result<BTreeMap<String, String>, String> {
+    let malformed = || "`vars` must be an object of string values".to_string();
+    let Some(value) = object.get("vars") else {
+        return Ok(BTreeMap::new());
+    };
+    let mut vars = BTreeMap::new();
+    for (name, value) in value.as_object().ok_or_else(malformed)? {
+        run::validate_var_name(name).map_err(|message| format!("`vars`: {message}"))?;
+        let value = value.as_str().ok_or_else(malformed)?;
+        vars.insert(name.clone(), value.to_string());
+    }
+    Ok(vars)
+}
+
+/// Resolve a fixture folder from the browser. Stricter than the CLI and MCP: only a relative path
+/// below `root`, without `..` or symlinks.
+fn fixture_dir(root: &Path, raw: &str, field: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("`{field}` must name a folder"));
+    }
+    let mut dir = std::fs::canonicalize(root)
+        .map_err(|err| format!("failed to resolve the project folder: {err}"))?;
+    let mut exists = true;
+    for component in Path::new(raw).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => dir.push(name),
+            _ => {
+                return Err(format!(
+                    "`{field}` must be a relative path inside the project, without `..`"
+                ));
+            }
+        }
+        if !exists {
+            continue;
+        }
+        match std::fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!("`{field}` must not go through a symlink"));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!("`{field}` must be a folder"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => exists = false,
+            Err(err) => return Err(format!("failed to check the `{field}` folder: {err}")),
+        }
+    }
+    Ok(dir)
+}
+
+/// Refuse to replay through symlinked fixtures, which could point outside the project.
+fn reject_symlinked_fixtures(dir: &Path) -> Result<(), String> {
+    // A missing or unreadable folder is reported by the run itself.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            return Err("the `replay` folder must not contain symlinks".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn parse_string_array(object: &JsonObject, field: &str) -> Result<Vec<String>, String> {
     match object.get(field) {
         None => Ok(Vec::new()),
         Some(serde_json::Value::Array(items)) => {
@@ -478,9 +571,7 @@ fn parse_string_array(
     }
 }
 
-fn parse_request_targets(
-    object: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Vec<RequestTarget>, String> {
+fn parse_request_targets(object: &JsonObject) -> Result<Vec<RequestTarget>, String> {
     let Some(value) = object.get("targets") else {
         return Ok(Vec::new());
     };
@@ -515,46 +606,46 @@ fn parse_run_body(body: &[u8]) -> Result<RunBody, String> {
     let text = std::str::from_utf8(body)
         .map_err(|_| "request body must be valid UTF-8 JSON".to_string())?;
     if text.trim().is_empty() {
-        return Ok(RunBody {
-            dry_run: false,
-            tags: Vec::new(),
-            request_names: Vec::new(),
-            request_targets: Vec::new(),
-            env: None,
-            with_deps: false,
-        });
+        return Ok(RunBody::default());
     }
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|err| format!("request body must be valid JSON: {err}"))?;
     let object = value
         .as_object()
         .ok_or_else(|| "request body must be a JSON object".to_string())?;
-    let dry_run = match object.get("dry_run") {
-        None => false,
-        Some(serde_json::Value::Bool(flag)) => *flag,
-        Some(_) => return Err("`dry_run` must be a boolean".to_string()),
-    };
-    let tags = parse_string_array(object, "tags")?;
-    let request_names = parse_string_array(object, "request")?;
-    let request_targets = parse_request_targets(object)?;
-    let env = match object.get("env") {
-        None => None,
-        Some(serde_json::Value::String(value)) => Some(value.clone()),
-        Some(_) => return Err("`env` must be a string".to_string()),
-    };
-    let with_deps = match object.get("with_deps") {
-        None => false,
-        Some(serde_json::Value::Bool(flag)) => *flag,
-        Some(_) => return Err("`with_deps` must be a boolean".to_string()),
-    };
     Ok(RunBody {
-        dry_run,
-        tags,
-        request_names,
-        request_targets,
-        env,
-        with_deps,
+        dry_run: parse_bool(object, "dry_run")?,
+        tags: parse_string_array(object, "tags")?,
+        request_names: parse_string_array(object, "request")?,
+        request_targets: parse_request_targets(object)?,
+        env: parse_optional_string(object, "env")?,
+        with_deps: parse_bool(object, "with_deps")?,
+        fail_on_status: parse_bool(object, "fail_on_status")?,
+        vars: parse_vars(object)?,
+        record: parse_optional_string(object, "record")?,
+        replay: parse_optional_string(object, "replay")?,
     })
+}
+
+fn run_options(body: RunBody, root: &Path) -> Result<RunOptions, String> {
+    let mut options = RunOptions::new(root.to_path_buf());
+    if let Some(record) = &body.record {
+        options.record = Some(fixture_dir(root, record, "record")?);
+    }
+    if let Some(replay) = &body.replay {
+        let dir = fixture_dir(root, replay, "replay")?;
+        reject_symlinked_fixtures(&dir)?;
+        options.replay = Some(dir);
+    }
+    options.dry_run = body.dry_run;
+    options.tags = body.tags;
+    options.request_names = body.request_names;
+    options.request_targets = body.request_targets;
+    options.env = body.env;
+    options.with_deps = body.with_deps;
+    options.fail_on_status = body.fail_on_status;
+    options.var_overrides = body.vars;
+    Ok(options)
 }
 
 fn route_request(
@@ -580,7 +671,7 @@ fn route_request(
             }
             match mcp::list_requests_for_path(path) {
                 Ok(value) => HttpResponse::json(200, value.to_string()),
-                Err(err) => HttpResponse::error(path_error_status(&err), err),
+                Err(err) => HttpResponse::failure(path_error_status(&err.message), err),
             }
         }
         "/api/environments" => {
@@ -605,22 +696,15 @@ fn route_request(
             if !is_json_content_type(content_type) {
                 return HttpResponse::error(415, "content type must be application/json");
             }
-            let body = match parse_run_body(body) {
-                Ok(body) => body,
+            let options = match parse_run_body(body).and_then(|body| run_options(body, root)) {
+                Ok(options) => options,
                 Err(err) => return HttpResponse::error(400, err),
             };
-            let mut options = RunOptions::new(root.to_path_buf());
-            options.dry_run = body.dry_run;
-            options.tags = body.tags;
-            options.request_names = body.request_names;
-            options.request_targets = body.request_targets;
-            options.env = body.env;
-            options.with_deps = body.with_deps;
             match run::run_path(path, &options) {
                 Ok(output) => HttpResponse::json(200, output::render_json(&output)),
-                Err(RunFailure::Parse(err)) => HttpResponse::error(400, err.to_string()),
-                Err(RunFailure::Config(err) | RunFailure::Hinted { message: err, .. }) => {
-                    HttpResponse::error(path_error_status(&err), err)
+                Err(err) => {
+                    let error = SuziError::from_run_failure(err);
+                    HttpResponse::failure(path_error_status(&error.message), error)
                 }
             }
         }
@@ -722,11 +806,7 @@ mod tests {
     fn parse_run_body_defaults_and_validates_fields() {
         let default = |dry_run| RunBody {
             dry_run,
-            tags: Vec::new(),
-            request_names: Vec::new(),
-            request_targets: Vec::new(),
-            env: None,
-            with_deps: false,
+            ..RunBody::default()
         };
         assert_eq!(parse_run_body(b"").unwrap(), default(false));
         assert_eq!(parse_run_body(b" \n\t").unwrap(), default(false));
@@ -742,7 +822,7 @@ mod tests {
         assert_eq!(parse_run_body(br#"{"tags": []}"#).unwrap(), default(false));
         assert_eq!(
             parse_run_body(
-                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "targets": [{"file": "a.http", "index": 2}], "env": "dev", "with_deps": true, "unknown": 1}"#
+                br#"{"dry_run": true, "tags": ["smoke", "auth"], "request": ["login"], "targets": [{"file": "a.http", "index": 2}], "env": "dev", "with_deps": true, "fail_on_status": true, "vars": {"base_url": "http://x"}, "record": "fixtures", "replay": "old", "unknown": 1}"#
             )
             .unwrap(),
             RunBody {
@@ -755,6 +835,10 @@ mod tests {
                 }],
                 env: Some("dev".to_string()),
                 with_deps: true,
+                fail_on_status: true,
+                vars: BTreeMap::from([("base_url".to_string(), "http://x".to_string())]),
+                record: Some("fixtures".to_string()),
+                replay: Some("old".to_string()),
             }
         );
         for bad in [
@@ -782,6 +866,15 @@ mod tests {
             r#"{"env": ["dev"]}"#,
             r#"{"with_deps": "true"}"#,
             r#"{"with_deps": null}"#,
+            r#"{"fail_on_status": 1}"#,
+            r#"{"vars": null}"#,
+            r#"{"vars": ["a=b"]}"#,
+            r#"{"vars": {"a": 1}}"#,
+            r#"{"vars": {"": "x"}}"#,
+            r#"{"vars": {"1a": "x"}}"#,
+            r#"{"vars": {"a-b": "x"}}"#,
+            r#"{"record": true}"#,
+            r#"{"replay": null}"#,
             "{bad",
         ] {
             assert!(
@@ -947,6 +1040,10 @@ mod tests {
             "sessionStorage",
             "payload.targets",
             "with_deps: withDeps.checked",
+            "fail_on_status: failOnStatus.checked",
+            "payload.vars",
+            "payload.record",
+            "payload.replay",
         ] {
             assert!(INDEX_HTML.contains(needle), "index.html missing `{needle}`");
         }
@@ -957,12 +1054,63 @@ mod tests {
             "<script src",
             "src=",
             "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "localStorage",
+            "history.",
         ] {
             assert!(
                 !INDEX_HTML.contains(forbidden),
                 "index.html contains external/unsafe `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn index_html_stores_only_the_token() {
+        let stored: Vec<&str> = INDEX_HTML
+            .match_indices("sessionStorage.setItem(")
+            .map(|(at, _)| INDEX_HTML[at..].split(')').next().unwrap())
+            .collect();
+        assert_eq!(stored, [r#"sessionStorage.setItem("suzi-ui-token", token"#]);
+    }
+
+    #[test]
+    fn fixture_dir_stays_inside_root() {
+        let dir = temp_dir("fixture-dir");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("fixtures")).unwrap();
+        std::fs::write(dir.join("file"), "x").unwrap();
+        for (raw, expected) in [
+            ("fixtures", "fixtures"),
+            ("./fixtures/new/deep", "fixtures/new/deep"),
+        ] {
+            assert_eq!(
+                fixture_dir(&dir, raw, "record").unwrap(),
+                root.join(expected)
+            );
+        }
+        let absolute = root.join("fixtures").display().to_string();
+        for raw in [
+            "",
+            "  ",
+            "..",
+            "../x",
+            "fixtures/../fixtures",
+            "missing/../../x",
+            "/tmp",
+            &absolute,
+            "file",
+            "file/x",
+            "a\0b",
+        ] {
+            assert!(
+                fixture_dir(&dir, raw, "record").is_err(),
+                "should reject {raw:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

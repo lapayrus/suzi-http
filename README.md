@@ -118,6 +118,7 @@ suzi doctor                           # every setup problem at once: config, sec
 suzi check api.http                   # every parse error and likely mistake at once
 suzi coverage --spec openapi.yaml     # operations that no request tests
 suzi run api.http --spec openapi.yaml # check responses against the OpenAPI document
+suzi run api.http --update-snapshots  # save responses that `# @snapshot` compares with
 suzi schema --json                    # deterministic directive/config schema
 suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR/curl
 suzi export curl api.http --request login  # share a request; secrets become shell variables
@@ -142,7 +143,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Export | `suzi export curl [PATH] --request NAME` prints a request as a `curl` command for POSIX shells; secrets become shell variables, never values |
 | Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi check` (all parse errors and lint warnings at once), `suzi init` and `suzi doctor` (project setup), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
-| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
+| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration, whole-response `# @snapshot` with redacted files and diffs; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries, `# @poll` until assertions pass |
 | Streaming | Opt-in SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) via `--stream` (auto-detect) or `# @stream` (required): incremental redacted events with timestamps and 1-based indexes, aggregated `response.stream` JSON, timeout/disconnect keeps completed events and fails the request |
@@ -151,7 +152,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls; `suzi mock` serves the same fixtures over loopback HTTP |
 | OpenAPI checks | `suzi coverage --spec <FILE>` lists tested and untested operations without sending anything; `suzi run --spec <FILE>` checks response status, content type, and JSON body, and reports what it could not check |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`, `validate`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (with opt-in With deps control) |
+| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`, `validate`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (variables, record/replay, opt-in With deps) |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 
