@@ -16,6 +16,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Large responses need far less memory and time: a run with 20 JSON responses of 3.6 MB peaks at 19 MB instead of 146 MB, and is about four times faster.
 - The demo video is a step-by-step walkthrough, from installing suzi to running it in CI.
 - GitHub release notes contain the changelog of the version.
 

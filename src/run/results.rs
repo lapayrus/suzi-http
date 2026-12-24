@@ -224,6 +224,8 @@ pub struct ResponseResult {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+    /// `body` is only a start that is longer than output shows.
+    pub body_cut: bool,
     pub download: Option<DownloadResult>,
     pub stream: Option<StreamResult>,
     pub websocket: Option<WebSocketResult>,
@@ -269,6 +271,24 @@ pub struct RequestResult {
     pub unasserted: bool,
     /// Request headers/body resolved by a dry run. Raw: renderers must redact them.
     pub dry_run_request: Option<DryRunRequest>,
+}
+
+/// How much more of a body is kept than the output limit: redaction shortens what is shown.
+const KEPT_BEYOND_LIMIT: usize = 64 * 1024;
+
+impl ResponseResult {
+    /// Free the part of a long body that output with `limit` cannot reach.
+    pub(crate) fn cut_body(&mut self, limit: crate::output::BodyLimit) {
+        let crate::output::BodyLimit::Bytes(limit) = limit else {
+            return;
+        };
+        let keep = limit.saturating_add(KEPT_BEYOND_LIMIT);
+        if self.body.len() > keep {
+            self.body.truncate(self.body.floor_char_boundary(keep));
+            self.body.shrink_to_fit();
+            self.body_cut = true;
+        }
+    }
 }
 
 impl RequestResult {

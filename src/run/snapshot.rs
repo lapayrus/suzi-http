@@ -832,6 +832,7 @@ mod tests {
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         }
     }
 

@@ -39,6 +39,7 @@ use super::timing::HttpClient;
 use super::transport::run_live_resolved;
 use super::websocket;
 use crate::coverage::Contract;
+use crate::output::BodyLimit;
 use crate::parser::{FormPart, GRPC, OAuthGrant, Request, RequestFile, Step};
 use crate::secrets;
 use crate::vars::Vars;
@@ -83,6 +84,7 @@ struct ExecutionContext<'a> {
     contract: Option<&'a Contract>,
     confine: bool,
     stream_sink: Option<&'a StreamSink>,
+    body_limit: BodyLimit,
     is_cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -503,6 +505,12 @@ fn execute_request(
     mark_unasserted(&mut result, request, options);
     if let Some(contract) = ctx.contract {
         contract.check(file, request, &mut result);
+    }
+    // A snapshot compares the whole body at the end of the run.
+    if request.directives.snapshot.is_none()
+        && let Some(response) = &mut result.response
+    {
+        response.cut_body(ctx.body_limit);
     }
     Ok((result, raw_body, recorded_auth_values))
 }
@@ -1075,6 +1083,7 @@ pub fn run_file_groups_with_cancel(
         contract: contract.as_ref(),
         confine,
         stream_sink,
+        body_limit,
         is_cancelled: &is_cancelled,
     };
     let mut results: Vec<RequestResult> = Vec::new();

@@ -30,6 +30,19 @@ pub(super) fn decode_body<'a>(
     }
 }
 
+/// Like [`decode_body`], reusing the memory of `raw` when it is plain UTF-8.
+pub(super) fn decode_body_owned<'a>(
+    raw: Vec<u8>,
+    headers: &BTreeMap<String, String>,
+    known: impl IntoIterator<Item = &'a String>,
+) -> String {
+    match transcode(&raw, headers, known) {
+        Some(transcoded) => transcoded.text,
+        None => String::from_utf8(raw)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
+}
+
 /// Redact `values` in a body whose text differs from its UTF-8 view, keeping its encoding.
 /// `None` means the body has no such encoding.
 pub(super) fn redact_encoded(

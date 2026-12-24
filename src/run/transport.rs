@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::assertions::{evaluate_assertions, evaluate_response};
 use super::body::{ResolvedRequest, set_authorization_header};
-use super::charset::decode_body;
+use super::charset::decode_body_owned;
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
@@ -27,7 +27,7 @@ use super::stream::{
     StreamMode, StreamRead, read_stream_body, stream_format, unsupported_stream_content_type,
 };
 use super::timing::{HttpClient, millis};
-use crate::parser::Request;
+use crate::parser::{Assertion, Request};
 use crate::redact::{
     Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
     collect_response_credentials, insert_cookie_value,
@@ -57,8 +57,9 @@ fn read_capped_body(
     response: &mut reqwest::blocking::Response,
     limit: usize,
 ) -> Result<Vec<u8>, BodyReadError> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let expected = response.content_length().unwrap_or(0);
+    let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(limit).min(limit));
+    let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = match response.read(&mut chunk) {
             Ok(0) => return Ok(bytes),
@@ -505,19 +506,24 @@ pub(super) fn run_live_resolved(
                 download: None,
                 stream: response.stream,
                 websocket: None,
+                body_cut: false,
             });
             return Ok((result, None));
         }
-        let body = decode_body(&response.bytes, &response.headers, &*known_values);
+        let record_body = record.then(|| response.bytes.clone());
+        let body = decode_body_owned(response.bytes, &response.headers, &*known_values);
         if polls_left > 0 {
-            let json: Option<Value> = serde_json::from_str(&body).ok();
+            let assertions = &request.directives.assertions;
+            let json: Option<Value> = (assertions.iter().any(Assertion::reads_json))
+                .then(|| serde_json::from_str(&body).ok())
+                .flatten();
             let ready = evaluate_assertions(
                 response.status,
                 &body,
                 json.as_ref(),
                 &response.headers,
                 duration_ms,
-                &request.directives.assertions,
+                assertions,
             )
             .iter()
             .all(|assertion| assertion.passed);
@@ -567,7 +573,6 @@ pub(super) fn run_live_resolved(
         };
 
         let stream_result = response.stream;
-        let record_body = record.then_some(response.bytes);
         let mut result = base(resolved.url);
         result.status = Some(response.status);
         result.duration_ms = duration_ms;
@@ -581,6 +586,7 @@ pub(super) fn run_live_resolved(
             download,
             stream: stream_result,
             websocket: None,
+            body_cut: false,
         });
         return Ok((result, record_body));
     }

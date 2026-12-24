@@ -132,7 +132,14 @@ pub fn evaluate_response(
     known_values: &mut BTreeSet<String>,
 ) -> (Vec<AssertionResult>, Option<String>) {
     collect_response_credentials(body, headers, known_values);
-    let json: Result<Value, _> = serde_json::from_str(body);
+    // A parsed body takes many times the memory of its text.
+    let reads_json = directives.assertions.iter().any(Assertion::reads_json)
+        || (directives.captures.iter()).any(|c| matches!(c.source, CaptureSource::Jsonpath(_)));
+    let json: Result<Value, _> = if reads_json {
+        serde_json::from_str(body)
+    } else {
+        Ok(Value::Null)
+    };
     let assertions = evaluate_assertions(
         status,
         body,

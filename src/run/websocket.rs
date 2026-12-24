@@ -557,6 +557,7 @@ pub(super) fn run_live(
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         return Ok((result, false));
     }
@@ -628,6 +629,7 @@ pub(super) fn run_live(
         download: None,
         stream: None,
         websocket: Some(exchange.result),
+        body_cut: false,
     });
     Ok((result, complete))
 }

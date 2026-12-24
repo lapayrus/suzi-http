@@ -325,6 +325,20 @@ fn timing_line(timing: &RequestTiming) -> String {
     format!("  timing: {}", phases.join(", "))
 }
 
+/// The redacted body of a response, and whether some of it is left out.
+fn render_response_body(
+    redactor: &Redactor,
+    response: &ResponseResult,
+    limit: BodyLimit,
+) -> (String, bool) {
+    if response.body_cut {
+        // The cut may have split a secret, which then no longer matches as a whole.
+        let body = redactor.redact_cut_tail(&response.body);
+        return (render_redacted_body(redactor, &body, limit).0, true);
+    }
+    render_redacted_body(redactor, &response.body, limit)
+}
+
 fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (String, bool) {
     match limit {
         BodyLimit::Bytes(max) => redactor.redact_truncated(body, max),
@@ -368,7 +382,7 @@ fn push_verbose_response_lines(
         }
         return;
     }
-    let (body, _) = render_redacted_body(redactor, &response.body, limit);
+    let (body, _) = render_response_body(redactor, response, limit);
     if !body.is_empty() {
         lines.push(String::new());
         for body_line in body.split('\n') {
@@ -528,7 +542,7 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                     )
                 } else {
                     let (body, truncated) =
-                        render_redacted_body(&redactor, &response.body, output.body_limit);
+                        render_response_body(&redactor, response, output.body_limit);
                     (body, truncated, None)
                 };
                 let mut response_obj = serde_json::Map::new();
@@ -916,7 +930,44 @@ mod tests {
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         }
+    }
+
+    #[test]
+    fn a_cut_body_shows_the_same_text_and_no_part_of_a_secret() {
+        let limit = BodyLimit::Bytes(100);
+        let shown = |body: &str, known: &[String]| {
+            let redactor = Redactor::new(known.iter().cloned());
+            let full = render_response_body(&redactor, &response(body), limit);
+            let mut cut = response(body);
+            cut.cut_body(limit);
+            assert!(cut.body_cut && cut.body.len() < body.len());
+            (full, render_response_body(&redactor, &cut, limit))
+        };
+        let filler = "lorem ipsum ".repeat(20_000);
+        let (full, cut) = shown(
+            &format!("a fake-secret-1 {filler}"),
+            &["fake-secret-1".into()],
+        );
+        assert_eq!(full, cut);
+        assert!(cut.1);
+
+        // A known value that reaches past the kept part, as `@capture x = body regex` can make.
+        let long: String = (0..40_000).map(|n| format!("{n:x}-")).collect();
+        for body in [long.clone(), format!("id={long} end")] {
+            let (full, cut) = shown(&body, std::slice::from_ref(&long));
+            assert!(!cut.0.contains("1-2-3"), "{}", cut.0);
+            assert!(
+                cut.0.contains("***") && full.0.starts_with(&cut.0),
+                "{cut:?}"
+            );
+        }
+
+        let mut full = response(&filler);
+        full.cut_body(BodyLimit::Full);
+        assert!(!full.body_cut);
+        assert_eq!(full.body, filler);
     }
 
     #[test]
@@ -947,6 +998,7 @@ mod tests {
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![ok, bad],
@@ -1114,6 +1166,7 @@ Summary: 1 passed, 1 failed, 2 total
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1167,6 +1220,7 @@ Summary: 1 passed, 1 failed, 2 total
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1212,6 +1266,7 @@ Summary: 1 passed, 1 failed, 2 total
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1505,6 +1560,7 @@ Summary: 1 passed, 1 failed, 2 total
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1597,6 +1653,7 @@ Summary: 1 passed, 1 failed, 2 total
             download: None,
             stream: None,
             websocket: None,
+            body_cut: false,
         });
         let known = BTreeSet::from([
             "s3cr3t".to_string(),

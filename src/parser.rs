@@ -343,6 +343,20 @@ impl AssertSubject {
 }
 
 impl Assertion {
+    /// Whether this needs the body as parsed JSON.
+    pub(crate) fn reads_json(&self) -> bool {
+        self.is_about_text()
+            && !matches!(
+                &self.target,
+                AssertTarget::BodyContains { .. }
+                    | AssertTarget::BodyMatches { .. }
+                    | AssertTarget::Template {
+                        subject: AssertSubject::BodyContains,
+                        ..
+                    }
+            )
+    }
+
     /// Whether this checks a body or message, not the status, headers, or duration.
     pub(crate) fn is_about_text(&self) -> bool {
         !matches!(

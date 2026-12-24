@@ -576,6 +576,7 @@ pub(super) fn replay_response(
             download,
             stream: None,
             websocket,
+            body_cut: false,
         }),
         unasserted: false,
         dry_run_request: None,
