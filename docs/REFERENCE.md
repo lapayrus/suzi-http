@@ -159,6 +159,7 @@ suzi check [PATH|-] [--json] [--no-ignore]
 suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
+suzi export curl [PATH|-] --request <NAME> [--env <NAME>] [--config <PATH>] [--discover-config]
 suzi mock <DIR> [--port <PORT>]
 suzi env list [--json] [--config <path>] [--discover-config]
 suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]
@@ -175,6 +176,15 @@ suzi ui [PATH] [--port <PORT>]
 ```
 
 - `import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]` bootstraps `.http` files from an OpenAPI JSON/YAML document, Postman v2.1 collection, HAR archive, or curl commands; `-` reads stdin. `curl` reads one or more pasted curl commands (terminal history, API docs, browser "Copy as cURL"). Shell `$NAME` references outside single quotes become `{{NAME}}`; `-u` becomes `# @auth basic`, `-F` becomes form directives, `-d @file` becomes `# @body-file`, and `-m` becomes `# @timeout`. Credentials become `{{secret:NAME}}` placeholders, and ignored options warn by name only. Without `--out` writes generated source to stdout; with `--out` creates `DIR` and writes `<sanitized-stem>.http` without overwriting an existing file (exit `2`). Generated requests include `# @name`, tags, headers, example bodies, status assertions, and file variables (`@base`); output is parser-validated before writing. Secret values are never copied: sensitive headers/auth, URL userinfo and sensitive query values, Postman variables, and sensitive JSON/form body fields become deterministic `{{secret:NAME}}` placeholders; unsupported constructs are skipped with `warning:` lines on stderr. Success exits `0`; malformed input, no importable requests, invalid output, or output errors exit `2` with `context.command = "import"` under `--error-json`.
+- `suzi export curl [PATH|-] --request <NAME>`: prints one request as a `curl` command for POSIX `sh`, without sending anything or resolving secrets.
+  - `{{secret:NAME}}` becomes `${NAME}` (`${SUZI_SECRET_NAME}` when the name is taken or belongs to the shell). A leading `: "${NAME:?}" &&` line stops the command when a variable is not set.
+  - Plain variables follow `suzi run --request` precedence. Values from the file header, the selected `suzi.toml` environment, or a `??` fallback are copied; captures and values from the process environment or env file stay `${NAME}`.
+  - Literal credentials that `suzi import` would replace, and file or config variables with credential-like names, become shell variables with a warning. A known secret value found anywhere else in the request is replaced with `***`, with a warning. Known values are those in the file secret store and `SUZI_SECRET_*`; keyring values are not read.
+  - Transforms of shell variables, `$uuid`, and timestamps are computed in the shell (`base64`, `od`, `awk`, `tr`, `date`). `$randomInt` is fixed at export, with a warning.
+  - A shell variable placed in the URL without `urlencode` is not percent-encoded, with a warning.
+  - `@oauth`, `@assert`, `@capture`, `@retry`, `@poll`, `@download`, and sessions are not exported; stderr says so. `cacert`, `client_cert`, and `client_key` from `suzi.toml` are.
+  - Remaining differences: curl sends its own `User-Agent`, adds a `Content-Type` to file parts (warning), repeats methods other than `GET` and `POST` with a body after redirects where suzi switches to `GET` (warning), has no 30-second default timeout, and follows up to 50 redirects unless `# @redirects` is set.
+  - Exit `0` on success, `2` when the name matches no request or several, or the request cannot be exported.
 
 - `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
 - Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. The same rules apply to `run`, `list`, `check`, `--watch`, `suzi ui`, and the MCP default pattern. `--no-ignore` on `run`, `list`, and `check` turns them off. They never apply to the path you name: `suzi run node_modules/pkg/api.http` and `suzi run .hidden` work as given. `.gitignore` files in parent folders count up to the repository root; outside a git repository, a global gitignore, `.git/info/exclude`, and `.ignore` files have no effect. Hidden files such as `.smoke.http` are not skipped.

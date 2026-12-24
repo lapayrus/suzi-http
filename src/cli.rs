@@ -188,6 +188,23 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         out: Option<std::path::PathBuf>,
     },
+    /// Print one request as a curl command for POSIX shells, with shell variables for secrets
+    Export {
+        /// Output format (curl)
+        #[arg(value_enum)]
+        format: crate::export::ExportFormat,
+        /// File or directory that has the request, or `-` to read .http source from stdin (default: current directory)
+        #[arg(default_value = ".")]
+        path: String,
+        /// Name of the request to export
+        #[arg(long, value_name = "NAME")]
+        request: String,
+        /// Select [environments.<NAME>] from the project config
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+        #[command(flatten)]
+        location: ConfigLocationArgs,
+    },
     /// Serve recorded fixtures as a mock API on 127.0.0.1
     Mock {
         /// Fixture directory written by `suzi run --record`
@@ -482,6 +499,20 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
         }
+        Command::Export {
+            format,
+            path,
+            request,
+            env,
+            location,
+        } => export_command(
+            format,
+            &path,
+            &request,
+            env.as_deref(),
+            &location,
+            error_json,
+        ),
         Command::Mock { dir, port } => match crate::mock::serve(&dir, port, error_json) {
             Ok(()) => 0,
             Err(err) => report_error(error_json, err.with_command("mock"), 2),
@@ -624,6 +655,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                     | "coverage"
                     | "schema"
                     | "import"
+                    | "export"
                     | "mock"
                     | "env"
                     | "config"
@@ -676,6 +708,37 @@ fn import_command(
             0
         }
         Err(err) => report_error(error_json, err.with_command("import"), 2),
+    }
+}
+
+fn export_command(
+    format: crate::export::ExportFormat,
+    path: &str,
+    request: &str,
+    env: Option<&str>,
+    location: &ConfigLocationArgs,
+    error_json: bool,
+) -> i32 {
+    let root = match current_root(error_json, "export") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match crate::export::export_request(
+        format,
+        std::path::Path::new(path),
+        request,
+        &root,
+        location.config.as_deref(),
+        location.discover_config,
+        env,
+    ) {
+        Ok(exported) => {
+            for warning in &exported.warnings {
+                eprintln!("warning: {warning}");
+            }
+            write_stdout_or_exit(&exported.content, error_json, "export").unwrap_or(0)
+        }
+        Err(err) => report_error(error_json, err.with_command("export"), 2),
     }
 }
 

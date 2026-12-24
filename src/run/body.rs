@@ -126,7 +126,7 @@ fn set_content_type(headers: &mut Vec<(String, String)>, value: String) {
     }
 }
 
-fn sanitize_form_filename(path: &str) -> String {
+pub(crate) fn sanitize_form_filename(path: &str) -> String {
     let base = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())

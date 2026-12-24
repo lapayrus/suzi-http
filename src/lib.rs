@@ -5,6 +5,7 @@ pub mod coverage;
 pub mod curl;
 pub mod doctor;
 pub mod errors;
+pub mod export;
 #[cfg(unix)]
 mod fs_secure;
 mod hints;

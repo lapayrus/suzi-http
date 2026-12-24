@@ -24,7 +24,7 @@ fn transform_parts(inner: &str) -> Option<(&str, &str)> {
     .then_some((name, operand.trim()))
 }
 
-fn transform_inner(inner: &str) -> Result<Option<(&str, &str)>, String> {
+pub(crate) fn transform_inner(inner: &str) -> Result<Option<(&str, &str)>, String> {
     if let Some((name, operand)) = transform_parts(inner) {
         if TRANSFORMS.contains(&name) {
             return Ok(Some((name, operand)));
@@ -431,7 +431,7 @@ fn template_expr(inner: &str) -> String {
     format!("{{{{{inner}}}}}")
 }
 
-fn apply_transform(name: &str, value: &str) -> String {
+pub(crate) fn apply_transform(name: &str, value: &str) -> String {
     match name {
         "base64" => STANDARD.encode(value.as_bytes()),
         "urlencode" => {
@@ -453,7 +453,7 @@ fn apply_transform(name: &str, value: &str) -> String {
     }
 }
 
-fn resolve_builtin(expr: &str) -> Result<String, String> {
+pub(crate) fn resolve_builtin(expr: &str) -> Result<String, String> {
     match expr {
         "$uuid" => generate_uuid_v4(expr),
         "$timestamp" => current_unix_secs(expr).map(|secs| secs.to_string()),

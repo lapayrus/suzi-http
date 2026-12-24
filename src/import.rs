@@ -505,7 +505,7 @@ fn sanitize_ident(raw: &str) -> String {
     out
 }
 
-fn sanitize_secret_name(raw: &str) -> String {
+pub(crate) fn sanitize_secret_name(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().to_ascii_uppercase().chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -562,7 +562,7 @@ fn compact_key(key: &str) -> String {
         .collect()
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let key = compact_key(key);
     if key.is_empty() {
         return false;

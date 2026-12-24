@@ -11,6 +11,14 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 - Hardcoded secrets in headers, auth, URLs, Postman variables, and JSON or form bodies become `{{secret:NAME}}` and are never copied. Curl credentials do too, and shell `$NAME` becomes `{{NAME}}`.
 - Unsupported constructs are skipped with warnings on stderr. `--error-json` errors use `context.command = "import"`.
 
+## export
+
+`suzi export curl [PATH|-] --request <NAME> [--env <NAME>] [--config <path>] [--discover-config]` prints one request as a curl command for POSIX `sh`. It sends nothing and never resolves a secret.
+
+- `{{secret:NAME}}` becomes `${NAME}`. Captures, process variables, and env-file values also stay shell variables. Values from the file, `suzi.toml`, or a `??` fallback are copied, except ones that look like credentials.
+- Read the warnings on stderr and pass them on: they name variables to set and what curl does differently (`@oauth`, `@retry`, `@poll`, `@assert`, `@capture`, `@download`).
+- To send a request yourself, use `suzi run`, not the exported command: its output is not redacted.
+
 ## list
 
 `suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]` prints matching requests. It resolves nothing and sends nothing.
