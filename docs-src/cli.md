@@ -142,7 +142,7 @@ suzi run example.http --replay example-fixtures
 ```json
 {
   "ok": false,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "files": 1,
   "requests": 2,
   "environments": ["dev"],

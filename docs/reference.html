@@ -31,7 +31,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <div class="header-inner">
 <button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
 <a class="brand" href="index.html">suzi</a>
-<a class="version" href="versions.html">v2.3.0</a>
+<a class="version" href="versions.html">v2.4.0</a>
 <nav class="header-nav" aria-label="Main">
 <a href="quickstart.html" class="wide">Developers</a>
 <a href="for-agents.html">Agents</a>
@@ -118,7 +118,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 </ul>
 <p>Each archive is named <code>suzi-&lt;version&gt;-&lt;target&gt;.tar.gz</code> (<code>.zip</code> for Windows) and contains the <code>suzi</code> binary, <code>README.md</code>, and <code>LICENSE</code>. The release also carries <code>SHA256SUMS</code>. Verify the archive before installing.</p>
 <pre><code class="language-bash"><span class="t-com"># Linux x86_64 (replace version as needed)</span>
-version=2.3.0
+version=2.4.0
 target=x86_64-unknown-linux-gnu
 curl -LO <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;</span>
 curl -LO <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;</span>
@@ -127,7 +127,7 @@ tar <span class="t-name">-xzf</span> <span class="t-str">&quot;suzi-${version}-$
 install <span class="t-name">-m</span> 755 <span class="t-str">&quot;suzi-${version}-${target}/suzi&quot;</span> ~/.local/bin/suzi
 </code></pre>
 <pre><code class="language-powershell"><span class="t-com"># Windows x86_64</span>
-<span class="t-var">$version</span> = <span class="t-str">&quot;2.3.0&quot;</span>
+<span class="t-var">$version</span> = <span class="t-str">&quot;2.4.0&quot;</span>
 <span class="t-var">$target</span> = <span class="t-str">&quot;x86_64-pc-windows-msvc&quot;</span>
 <span class="t-var">$zip</span> = <span class="t-str">&quot;suzi-$version-$target.zip&quot;</span>
 Invoke-WebRequest <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot;</span> -OutFile <span class="t-var">$zip</span>
@@ -146,12 +146,12 @@ Expand-Archive <span class="t-var">$zip</span> -DestinationPath .
 <span class="t-com"># binary at target/release/suzi (target\release\suzi.exe on Windows)</span>
 </code></pre>
 <h3 id="release-workflow">Release workflow</h3>
-<p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.3.0</code>), verifies that the tag and built <code>--version</code> match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates <code>SHA256SUMS</code>, generates the Homebrew and AUR files from <code>SHA256SUMS</code>, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (<code>suzi.rb</code>, <code>PKGBUILD</code>, <code>SRCINFO</code>) are left out for pre-release tags such as <code>v2.3.0-rc.1</code>. Running the workflow manually (<code>workflow_dispatch</code>) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.</p>
+<p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.4.0</code>), verifies that the tag and built <code>--version</code> match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates <code>SHA256SUMS</code>, generates the Homebrew and AUR files from <code>SHA256SUMS</code>, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (<code>suzi.rb</code>, <code>PKGBUILD</code>, <code>SRCINFO</code>) are left out for pre-release tags such as <code>v2.3.0-rc.1</code>. Running the workflow manually (<code>workflow_dispatch</code>) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.</p>
 <p>Manual tag workflow check:</p>
 <pre><code class="language-bash">gh workflow run release.yml <span class="t-name">--ref</span> master   <span class="t-com"># dry build: inspect the uploaded artifacts, no release</span>
-git tag v2.3.0
-git push origin v2.3.0                     <span class="t-com"># build and publish the GitHub Release</span>
-gh release view v2.3.0                     <span class="t-com"># confirm archives, LICENSE, README, SHA256SUMS</span>
+git tag v2.4.0
+git push origin v2.4.0                     <span class="t-com"># build and publish the GitHub Release</span>
+gh release view v2.4.0                     <span class="t-com"># confirm archives, LICENSE, README, SHA256SUMS</span>
 </code></pre>
 <p>CI (<code>.github/workflows/ci.yml</code>) runs <code>cargo fmt --all -- --check</code>, <code>cargo clippy --all-targets --locked -- -D warnings</code>, and <code>cargo test --locked</code> on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in <code>packaging/</code>, and builds the crate package.</p>
 <p>After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (<code>PUBLISH_CRATES_IO</code>, <code>PUBLISH_HOMEBREW</code>, <code>PUBLISH_AUR</code>) is <code>true</code>, and for pre-release tags. None is set up yet; see <a href="https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup">Publishing setup</a>. Apple and Windows code signing are not set up either.</p>
@@ -407,7 +407,7 @@ suzi run example.http <span class="t-name">--replay</span> example-fixtures
 <p><code>--json</code> prints one document:</p>
 <pre><code class="language-json">{
   <span class="t-name">&quot;ok&quot;</span>: <span class="t-num">false</span>,
-  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.3.0&quot;</span>,
+  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.4.0&quot;</span>,
   <span class="t-name">&quot;files&quot;</span>: <span class="t-num">1</span>,
   <span class="t-name">&quot;requests&quot;</span>: <span class="t-num">2</span>,
   <span class="t-name">&quot;environments&quot;</span>: [<span class="t-str">&quot;dev&quot;</span>],
@@ -934,7 +934,7 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 </nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p>suzi v2.4.0, MIT licensed, made by Suryapal Rao.</p>
 <p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="REFERENCE.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
 <dialog id="search" class="search" aria-label="Search the documentation">

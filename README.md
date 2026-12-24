@@ -11,7 +11,7 @@
 
 [![Watch the demo](docs/demo-poster.png)](docs/demo.mp4)
 
-_Watch the [product demo (MP4)](docs/demo.mp4): write, debug, agent MCP, and secret redaction in one 80-second run._
+_Watch the [demo (MP4)](docs/demo.mp4): from install to CI in eight steps and 96 seconds._
 
 ## Why suzi
 
@@ -228,7 +228,7 @@ cargo test --locked
 - [docs-src/](docs-src/): Markdown sources for the documentation site; build with `npm --prefix docs-src ci && npm --prefix docs-src run build`.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and project layout.
 - [CHANGELOG.md](CHANGELOG.md): release history.
-- [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
+- [docs/demo.mp4](docs/demo.mp4): 96-second step-by-step demo video, rendered from [docs-src/demo](docs-src/demo); poster at [docs/demo-poster.png](docs/demo-poster.png).
 - [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing workflow and safety rules, with topic files in [src/skill/references](src/skill/references) (`--reference <name>`). Install it into your harnesses with `suzi install`.
 - Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags. `packaging/` holds the Homebrew and AUR file generator and the install script tests.
 

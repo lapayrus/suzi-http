@@ -2,7 +2,7 @@
 
 > suzi is a command-line and MCP client for HTTP requests kept in .http files. It looks up secrets on the local machine and prints *** in their place.
 
-Welcome. Suryapal Rao makes suzi, and the source is at https://github.com/lapayrus/suzi-http under the MIT license. Start with [For agents](https://lapayrus.github.io/suzi-http/for-agents.md): setup, the common path, exit codes, JSON output, and safety rules. These pages describe v2.3.0; `suzi skill --stdout` prints the skill for the installed version.
+Welcome. Suryapal Rao makes suzi, and the source is at https://github.com/lapayrus/suzi-http under the MIT license. Start with [For agents](https://lapayrus.github.io/suzi-http/for-agents.md): setup, the common path, exit codes, JSON output, and safety rules. These pages describe v2.4.0; `suzi skill --stdout` prints the skill for the installed version.
 
 ## Agents
 

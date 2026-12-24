@@ -31,7 +31,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <div class="header-inner">
 <button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
 <a class="brand" href="index.html">suzi</a>
-<a class="version" href="versions.html">v2.3.0</a>
+<a class="version" href="versions.html">v2.4.0</a>
 <nav class="header-nav" aria-label="Main">
 <a href="quickstart.html" class="wide">Developers</a>
 <a href="for-agents.html">Agents</a>
@@ -159,18 +159,20 @@ Summary: 2 passed, 0 failed, 2 total
 <figure class="demo">
 <video controls preload="none" poster="assets/demo-poster.jpg" width="1280" height="720" playsinline aria-label="suzi product demo video">
 <source src="demo.mp4" type="video/mp4">
-<a href="demo.mp4">Download the 80-second demo (MP4)</a>
+<a href="demo.mp4">Download the 96-second demo (MP4)</a>
 </video>
-<figcaption>80 seconds, 21 MB. It loads when you press play.</figcaption>
+<figcaption>Eight steps in 96 seconds, 2 MB, no sound. It loads when you press play.</figcaption>
 </figure><details>
-<summary>Demo transcript</summary><ul>
-<li><strong>Write and run:</strong> author <code>api.http</code> with file variables, assertions, and captures, then run it in verbose mode.</li>
-<li><strong>Debug:</strong> a failed JSONPath assertion shows the expression and actual value; fix the assertion and rerun.</li>
-<li><strong>Agent:</strong> a coding agent calls <code>list_requests</code>, <code>describe_requests</code>, and <code>run_requests</code> over MCP and reports only redacted values.</li>
-<li><strong>Secrets:</strong> <code>{{secret:api_token}}</code> resolves locally from a project secret store; known values are redacted in raw, URL-encoded, JSON-escaped, and Base64 forms.</li>
-<li><strong>Every surface:</strong> the local browser UI and CI output (JUnit, JSON, record, and replay) share the same pipeline.</li>
-<li><strong>Outro:</strong> download suzi and start with <code>suzi install</code>.</li>
-</ul>
+<summary>Demo transcript</summary><ol>
+<li><strong>Install:</strong> run the install script. suzi is one small program.</li>
+<li><strong>Write a request:</strong> create <code>api.http</code> with a name, an <code>@assert status == 200</code> check, and <code>GET {{base}}/users</code>.</li>
+<li><strong>Run it:</strong> <code>suzi run api.http</code> sends the request and prints <code>PASS</code>.</li>
+<li><strong>Catch a mistake:</strong> a check for the wrong name fails and shows the actual value. Fix it and run again.</li>
+<li><strong>Use a secret:</strong> save a token with <code>suzi secret set api_token</code>, refer to it as <code>{{secret:api_token}}</code>, and see <code>***</code> in the output.</li>
+<li><strong>Chain requests:</strong> <code>@capture</code> takes the new user&#39;s ID, and the next request uses <code>{{id}}</code>.</li>
+<li><strong>Ask your agent:</strong> <code>suzi install --harness claude</code> connects a coding agent. It runs the same tests and never sees the token.</li>
+<li><strong>Run it in CI:</strong> the same command, with the token from the CI secrets.</li>
+</ol>
 </details><h2 id="project">Project</h2>
 <p>suzi is MIT licensed and made by Suryapal Rao. See the <a href="versions.html">versions</a>, how to <a href="contributing.html">contribute</a>, or the <a href="https://github.com/lapayrus/suzi-http">source</a>, <a href="https://github.com/lapayrus/suzi-http/releases">releases</a>, and <a href="https://github.com/lapayrus/suzi-http/issues">issues</a> on GitHub.</p>
 
@@ -178,7 +180,7 @@ Summary: 2 passed, 0 failed, 2 total
 
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p>suzi v2.4.0, MIT licensed, made by Suryapal Rao.</p>
 <p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="index.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
 <dialog id="search" class="search" aria-label="Search the documentation">
