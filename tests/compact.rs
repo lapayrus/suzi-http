@@ -100,10 +100,12 @@ fn serve() -> String {
     base
 }
 
-/// Durations differ between runs, so drop them before comparing documents.
+/// Durations and timings differ between runs, so drop them before comparing documents.
 fn without_durations(mut value: Value) -> Value {
     for result in value["results"].as_array_mut().unwrap() {
-        result.as_object_mut().unwrap().remove("duration_ms");
+        let result = result.as_object_mut().unwrap();
+        result.remove("duration_ms");
+        result.remove("timing");
     }
     value
 }
