@@ -119,7 +119,7 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for Lenient<T> {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct ListRequestsArgs {
-    /// Glob pattern for .http files (default `**/*.http` over the current directory)
+    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
     #[serde(default)]
     pattern: Option<String>,
     /// Only list requests matching any listed tag; empty or omitted means no tag filter
@@ -132,7 +132,7 @@ struct ListRequestsArgs {
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 struct RunRequestsArgs {
-    /// Glob pattern for .http files (default `**/*.http` over the current directory)
+    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
     #[serde(default)]
     pattern: Option<String>,
     /// Inline .http source to run instead of files; cannot combine with pattern, and relative file directives resolve from the server root
@@ -522,16 +522,24 @@ impl ServerHandler for SuziServer {
 fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, SuziError> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|e| SuziError::config(format!("failed to resolve server root: {e}")))?;
-    let entries = glob::glob(pattern).map_err(|e| {
-        SuziError::usage(format!("invalid glob pattern `***`: {e}")).with_argument("pattern")
-    })?;
+    // The default pattern searches like `suzi run .`; any other pattern matches as written.
+    let paths = if pattern == DEFAULT_PATTERN {
+        run::find_http_files(Path::new("."), false).map_err(SuziError::from_run_failure)?
+    } else {
+        glob::glob(pattern)
+            .map_err(|e| {
+                SuziError::usage(format!("invalid glob pattern `***`: {e}"))
+                    .with_argument("pattern")
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                SuziError::io(format!("failed to scan paths matching `***`: {e}"))
+                    .with_argument("pattern")
+            })?
+    };
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| {
-            SuziError::io(format!("failed to scan paths matching `***`: {e}"))
-                .with_argument("pattern")
-        })?;
+    for path in paths {
         if path.extension().and_then(|e| e.to_str()) != Some("http") {
             continue;
         }
@@ -695,7 +703,12 @@ fn run_requests_impl_with_cancel(
         let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
         let files = matching_files(pattern, &root)?;
         if files.is_empty() {
-            return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
+            let message = if pattern == DEFAULT_PATTERN {
+                "no .http files match `***`; hidden, node_modules, target, and gitignored paths are skipped unless another pattern names them"
+            } else {
+                "no .http files match `***`"
+            };
+            return Err(SuziError::no_match(message).with_argument("pattern"));
         }
         files
     };

@@ -1,6 +1,6 @@
 # Local UI
 
-`suzi ui [PATH] [--port <PORT>]` serves a local browser UI for the `.http` files under `PATH` (default `.`). It binds only to `127.0.0.1`; there is no daemon and nothing listens beyond the loopback interface. The port defaults to `0`, which selects an ephemeral port.
+`suzi ui [PATH] [--port <PORT>]` serves a local browser UI for the `.http` files under `PATH` (default `.`). It binds only to `127.0.0.1`; there is no daemon and nothing listens beyond the loopback interface. Folders skipped by `suzi run` (hidden, `node_modules`, `target`, `.gitignore` matches) are skipped here too unless `PATH` names one. The port defaults to `0`, which selects an ephemeral port.
 
 ```bash
 suzi ui

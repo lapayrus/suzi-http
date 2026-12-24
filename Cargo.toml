@@ -20,6 +20,7 @@ clap_complete = "4.6.12"
 cookie_store = "0.22"
 getrandom = "0.4"
 glob = "0.3"
+ignore = "0.4"
 jsonpath-rust = "1.0"
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
 regex = "1"

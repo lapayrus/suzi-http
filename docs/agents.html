@@ -270,7 +270,7 @@ suzi skill --check --harness codex  # check Codex&#39;s .agents/skills/suzi/SKIL
 </thead>
 <tbody><tr>
 <td><code>list_requests(pattern?, tags?, request?)</code></td>
-<td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>. Matched files must resolve inside the server&#39;s working-directory root; <code>../</code>, outside absolute paths, and symlinks to outside files are excluded. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td>
+<td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>, which skips hidden folders, <code>node_modules</code>, <code>target</code>, and <code>.gitignore</code> matches like <code>suzi run .</code>; any other pattern matches as written. Matched files must resolve inside the server&#39;s working-directory root; <code>../</code>, outside absolute paths, and symlinks to outside files are excluded. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td>
 <td>Read-only, non-destructive, idempotent, closed-world</td>
 </tr>
 <tr>

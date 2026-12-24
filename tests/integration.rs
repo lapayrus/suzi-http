@@ -20606,3 +20606,204 @@ fn mcp_fail_on_status_fails_unasserted_errors() {
         assert_eq!(doc["summary"]["failed"], failed, "{doc}");
     }
 }
+
+/// Listed file paths, for checking which files directory discovery found.
+fn listed_files(dir: &Path, args: &[&str]) -> Vec<String> {
+    let mut full = vec!["list", "--json"];
+    full.extend(args);
+    let out = suzi(dir, &full);
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+    json(&out)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["file"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn write_ignored_tree(dir: &TestDir) {
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    dir.write(".gitignore", "/generated/\nscratch.http\n");
+    dir.write("api/.gitignore", "local/\n");
+    for path in [
+        "a.http",
+        "api/b.http",
+        "api/local/ignored.http",
+        "api/node_modules/dep/nested.http",
+        "generated/sub/gen.http",
+        "node_modules/pkg/dep.http",
+        "scratch.http",
+        "target/debug/built.http",
+        ".hidden/h.http",
+        ".visible-file.http",
+    ] {
+        dir.write(path, "GET http://127.0.0.1:1/\n");
+    }
+}
+
+#[test]
+fn directory_discovery_skips_dependency_hidden_and_gitignored_paths() {
+    let dir = TestDir::new("discovery");
+    write_ignored_tree(&dir);
+    let found = [".visible-file.http", "a.http", "api/b.http"];
+    let all = [
+        ".hidden/h.http",
+        ".visible-file.http",
+        "a.http",
+        "api/b.http",
+        "api/local/ignored.http",
+        "api/node_modules/dep/nested.http",
+        "generated/sub/gen.http",
+        "node_modules/pkg/dep.http",
+        "scratch.http",
+        "target/debug/built.http",
+    ];
+    assert_eq!(listed_files(dir.path(), &[]), found);
+    assert_eq!(listed_files(dir.path(), &["--no-ignore"]), all);
+    let run_count = |args: &[&str]| {
+        let mut full = vec!["run", ".", "--dry-run", "--json"];
+        full.extend(args);
+        json(&suzi(dir.path(), &full))["summary"]["total"].clone()
+    };
+    assert_eq!(run_count(&[]), found.len());
+    assert_eq!(run_count(&["--no-ignore"]), all.len());
+
+    // Naming a file or starting folder always works, including below an ignored folder.
+    for (path, expected) in [
+        ("scratch.http", "scratch.http"),
+        ("node_modules/pkg/dep.http", "node_modules/pkg/dep.http"),
+        ("node_modules", "node_modules/pkg/dep.http"),
+        ("target", "target/debug/built.http"),
+        (".hidden", ".hidden/h.http"),
+        ("generated", "generated/sub/gen.http"),
+        ("generated/sub", "generated/sub/gen.http"),
+    ] {
+        assert_eq!(listed_files(dir.path(), &[path]), [expected], "{path}");
+    }
+    // Rules from parent folders still apply when starting in a subfolder.
+    dir.write("api/scratch.http", "GET http://127.0.0.1:1/\n");
+    assert_eq!(listed_files(&dir.path().join("api"), &[]), ["b.http"]);
+}
+
+#[test]
+fn gitignore_applies_only_inside_a_git_repository() {
+    let dir = TestDir::new("discovery-nogit");
+    write_ignored_tree(&dir);
+    fs::remove_dir_all(dir.path().join(".git")).unwrap();
+    assert_eq!(
+        listed_files(dir.path(), &[]),
+        [
+            ".visible-file.http",
+            "a.http",
+            "api/b.http",
+            "api/local/ignored.http",
+            "generated/sub/gen.http",
+            "scratch.http",
+        ]
+    );
+}
+
+#[test]
+fn empty_directory_error_mentions_no_ignore_only_when_files_were_skipped() {
+    let dir = TestDir::new("discovery-empty");
+    dir.write("node_modules/pkg/dep.http", "GET http://127.0.0.1:1/\n");
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    for command in ["run", "list"] {
+        let out = suzi(dir.path(), &[command, "."]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stderr(&out).contains("no .http files found in directory `.`; "),
+            "{}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("--no-ignore"), "{}", stderr(&out));
+        let empty = suzi(dir.path(), &[command, "empty"]);
+        assert_eq!(empty.status.code(), Some(2));
+        assert!(
+            !stderr(&empty).contains("--no-ignore"),
+            "{}",
+            stderr(&empty)
+        );
+    }
+}
+
+#[test]
+fn mcp_default_pattern_skips_ignored_folders_but_named_ones_match() {
+    let dir = TestDir::new("mcp-discovery");
+    write_ignored_tree(&dir);
+    #[cfg(unix)]
+    let outside = TestDir::new("mcp-discovery-outside");
+    #[cfg(unix)]
+    symlink(
+        outside.write("out.http", "GET http://127.0.0.1:1/\n"),
+        dir.path().join("out.http"),
+    )
+    .unwrap();
+    let call = |id: i64, name: &str, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, "describe_requests", serde_json::json!({})),
+        call(3, "run_requests", serde_json::json!({"dry_run": true})),
+        call(4, "describe_requests", serde_json::json!({"pattern": "node_modules/**/*.http"})),
+        call(5, "run_requests", serde_json::json!({"dry_run": true, "pattern": ".hidden/*.http"})),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect::<String>();
+    let (_, out, err) = run_mcp_session(&dir, &[], &input);
+    let responses = parse_mcp_responses(&out, &err);
+    let files = |id: i64| -> Vec<String> {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let doc: Value = serde_json::from_str(text).unwrap();
+        let items = doc.get("results").unwrap_or(&doc);
+        items
+            .as_array()
+            .unwrap_or_else(|| panic!("no items: {doc}"))
+            .iter()
+            .map(|item| item["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for id in [2, 3] {
+        assert_eq!(files(id), [".visible-file.http", "a.http", "api/b.http"]);
+    }
+    assert_eq!(files(4), ["node_modules/pkg/dep.http"]);
+    assert_eq!(files(5), [".hidden/h.http"]);
+}
+
+#[test]
+fn watch_and_ui_use_the_same_discovery_rules() {
+    let dir = TestDir::new("watch-discovery");
+    write_ignored_tree(&dir);
+    let ui = UiChild::start(dir.path(), &["ui"], &[]);
+    let (_, _, listed) = http_get(&ui, "/api/requests");
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+    let (_, _, ran) = http_post(&ui, "/api/run", r#"{"dry_run": true}"#);
+    let ran: Value = serde_json::from_str(&ran).unwrap();
+    assert_eq!(ran["summary"]["total"], 3, "{ran}");
+
+    let mut child = KillOnDrop(spawn_suzi_with_env(
+        dir.path(),
+        &["run", ".", "--dry-run", "--json", "--watch"],
+        &[],
+    ));
+    let (tx, rx) = mpsc::channel();
+    let reader = BufReader::new(child.0.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    dir.write("node_modules/new.http", "GET http://127.0.0.1:1/\n");
+    assert!(
+        rx.recv_timeout(Duration::from_secs(1)).is_err(),
+        "a skipped file triggered a re-run"
+    );
+    dir.write("new.http", "# @name second\nGET http://127.0.0.1:1/\n");
+    let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(second.contains("second"), "{second}");
+}

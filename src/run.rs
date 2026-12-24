@@ -282,6 +282,8 @@ pub struct RunOptions {
     pub var_overrides: BTreeMap<String, String>,
     /// `.http` source used instead of reading the listed files from disk (stdin or inline MCP source).
     pub inline_source: Option<String>,
+    /// Search hidden, dependency, and gitignored folders too when running a directory.
+    pub no_ignore: bool,
 }
 
 impl RunOptions {
@@ -320,6 +322,7 @@ impl RunOptions {
             stream_sink: None,
             var_overrides: BTreeMap::new(),
             inline_source: None,
+            no_ignore: false,
         }
     }
 }
@@ -541,12 +544,13 @@ fn visit_selected(
     path: &Path,
     tags: &[String],
     request_names: &[String],
+    no_ignore: bool,
     mut visit: impl FnMut(&str, usize, &BTreeMap<String, String>, &Request),
 ) -> Result<(), RunFailure> {
     let sources = if path == Path::new("-") {
         vec![(INLINE_FILE_NAME.to_string(), None)]
     } else {
-        collect_http_files(path)?
+        collect_http_files_with(path, no_ignore)?
             .into_iter()
             .map(|path| (normalize_display_path(&path), Some(path)))
             .collect()
@@ -572,17 +576,24 @@ pub fn list_path(
     path: &Path,
     tags: &[String],
     request_names: &[String],
+    no_ignore: bool,
 ) -> Result<Vec<ListedRequest>, RunFailure> {
     let mut out = Vec::new();
-    visit_selected(path, tags, request_names, |display, _, _, request| {
-        out.push(ListedRequest {
-            file: display.to_string(),
-            name: request.name.clone(),
-            method: request.method.clone(),
-            url: crate::vars::mask_secret_refs(&request.url_template),
-            tags: request.tags.clone(),
-        });
-    })?;
+    visit_selected(
+        path,
+        tags,
+        request_names,
+        no_ignore,
+        |display, _, _, request| {
+            out.push(ListedRequest {
+                file: display.to_string(),
+                name: request.name.clone(),
+                method: request.method.clone(),
+                url: crate::vars::mask_secret_refs(&request.url_template),
+                tags: request.tags.clone(),
+            });
+        },
+    )?;
     Ok(out)
 }
 
@@ -591,12 +602,14 @@ pub fn list_detailed_path(
     path: &Path,
     tags: &[String],
     request_names: &[String],
+    no_ignore: bool,
 ) -> Result<Value, RunFailure> {
     let mut out = Vec::new();
     visit_selected(
         path,
         tags,
         request_names,
+        no_ignore,
         |display, index, file_vars, request| {
             out.push(request_detail(display, index, file_vars, request));
         },
@@ -957,56 +970,89 @@ pub fn normalize_display_path(path: &Path) -> String {
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
-/// Resolve the `<path>` argument into the list of `.http` files to run, sorted.
+/// Resolve the `<path>` argument into the list of `.http` files to run, sorted. Directories are
+/// searched with the default skip rules (see [`find_http_files`]).
 pub fn collect_http_files(path: &Path) -> Result<Vec<PathBuf>, RunFailure> {
+    collect_http_files_with(path, false)
+}
+
+/// Like [`collect_http_files`]; `no_ignore` also searches hidden, dependency, and ignored folders.
+pub fn collect_http_files_with(path: &Path, no_ignore: bool) -> Result<Vec<PathBuf>, RunFailure> {
+    let files = find_http_files(path, no_ignore)?;
+    if files.is_empty() {
+        let mut message = format!(
+            "no .http files found in directory `{}`",
+            normalize_display_path(path)
+        );
+        if !no_ignore && find_http_files(path, true).is_ok_and(|skipped| !skipped.is_empty()) {
+            message.push_str(
+                "; files in hidden, node_modules, target, or gitignored paths were skipped (name one directly, or pass --no-ignore to `run` or `list`)",
+            );
+        }
+        return Err(RunFailure::Config(message));
+    }
+    Ok(files)
+}
+
+/// `.http` files at or under `path`, sorted and without symlink duplicates; may be empty.
+///
+/// Below a directory, hidden folders, `node_modules`, `target`, and (inside a git repository)
+/// `.gitignore` matches are skipped unless `no_ignore`. The rules never apply to `path` itself, so
+/// an explicitly named file or folder is always used. Only `.gitignore` files count, not a user's
+/// global or `.git/info/exclude` rules, so every checkout finds the same files.
+pub fn find_http_files(path: &Path, no_ignore: bool) -> Result<Vec<PathBuf>, RunFailure> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
-    if path.is_dir() {
-        let mut files = Vec::new();
-        visit_dir(path, &mut files).map_err(|e| {
+    if !path.is_dir() {
+        return Err(RunFailure::Config(format!(
+            "path not found: `{}`",
+            normalize_display_path(path)
+        )));
+    }
+    let mut walk = ignore::WalkBuilder::new(path);
+    walk.standard_filters(false)
+        .follow_links(false)
+        .git_ignore(!no_ignore)
+        .parents(!no_ignore);
+    if !no_ignore {
+        walk.filter_entry(|entry| {
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            entry.depth() == 0 || !is_dir || !is_skipped_dir_name(entry.file_name())
+        });
+    }
+    let mut files = Vec::new();
+    for entry in walk.build() {
+        let entry = entry.map_err(|e| {
+            let reason = e
+                .io_error()
+                .map_or_else(|| e.to_string(), |io| io.to_string());
             RunFailure::Config(format!(
-                "failed to read directory `{}`: {e}",
+                "failed to read directory `{}`: {reason}",
                 normalize_display_path(path)
             ))
         })?;
-        files.sort_by_key(|p| normalize_display_path(p));
-        let mut seen = std::collections::HashSet::new();
-        files.retain(|p| {
-            let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            seen.insert(key)
-        });
-        if files.is_empty() {
-            return Err(RunFailure::Config(format!(
-                "no .http files found in directory `{}`",
-                normalize_display_path(path)
-            )));
+        let candidate = entry.path();
+        if candidate.extension().and_then(|e| e.to_str()) == Some("http") && candidate.is_file() {
+            files.push(entry.into_path());
         }
-        return Ok(files);
     }
-    Err(RunFailure::Config(format!(
-        "path not found: `{}`",
-        normalize_display_path(path)
-    )))
+    files.sort_by_key(|p| normalize_display_path(p));
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|p| {
+        let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        seen.insert(key)
+    });
+    Ok(files)
 }
 
-fn visit_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            visit_dir(&path, out)?;
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("http") {
-            out.push(path);
-        }
-    }
-    Ok(())
+fn is_skipped_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".") || name == "node_modules" || name == "target"
 }
 
 /// Run a file or directory path.
 pub fn run_path(path: &Path, options: &RunOptions) -> Result<RunOutput, RunFailure> {
-    let paths = collect_http_files(path)?;
+    let paths = collect_http_files_with(path, options.no_ignore)?;
     let files: Vec<(String, PathBuf)> = paths
         .into_iter()
         .map(|p| {

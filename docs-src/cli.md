@@ -10,9 +10,9 @@ suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs 
          [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
-         [--var <NAME=VALUE>]... [--watch]
+         [--var <NAME=VALUE>]... [--watch] [--no-ignore]
 
-suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
+suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
 suzi mock <DIR> [--port <PORT>]
@@ -73,6 +73,8 @@ Fatal usage/parse/config/no-match errors keep exit `2`, print no stdout, and emi
 
 `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
 
+Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. `suzi list`, `--watch`, the UI, and the MCP default pattern follow the same rules. Pass `--no-ignore` to `run` or `list` to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository `.gitignore` files have no effect.
+
 ### Selection
 
 - `--tag <tag>` (repeatable) selects requests having **any** listed tag (OR).
@@ -100,6 +102,7 @@ suzi run api.http --tag smoke --request get-users
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
 | `--fail-fast` | Stop after the first failed request. |
 | `--fail-on-status` | Fail a request that has no `# @assert` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
+| `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
 | `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead. |
 | `--stream` | Auto-detect SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. `# @stream` requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with `--json`, so stdout stays one JSON document; with `--json --error-json`, incremental lines are omitted so stderr stays newline-delimited JSON; if any selected request in the run has `@capture`, incremental lines are suppressed for the whole run because captured values are only known after response bodies complete (final output still redacts them), and credentials first detected by a later response are redacted in final output but cannot retroactively redact already-emitted lines. `--dry-run` and `--replay` never stream. Cannot combine `@stream` with `@download`. See [Streaming](http-files.html#streaming). |
 | `--jobs <N>` | Maximum concurrent independent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth` or has `@capture` directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |

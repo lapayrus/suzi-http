@@ -64,9 +64,9 @@
          [--config &lt;path&gt;] [--discover-config] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
          [--no-browser] [--oauth-login-timeout &lt;secs&gt;]
          [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--with-deps]
-         [--var &lt;NAME=VALUE&gt;]... [--watch]
+         [--var &lt;NAME=VALUE&gt;]... [--watch] [--no-ignore]
 
-suzi list [PATH|-] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json] [--detailed]
+suzi list [PATH|-] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json] [--detailed] [--no-ignore]
 suzi schema [--json]
 suzi import &lt;openapi|postman|har|curl&gt; &lt;FILE|-&gt; [--out &lt;DIR&gt;]
 suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]
@@ -151,6 +151,7 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 <p>Fatal usage/parse/config/no-match errors keep exit <code>2</code>, print no stdout, and emit one envelope line on stderr. For <code>run</code>, failed requests keep exit <code>1</code> and unchanged stdout (<code>PASS</code>/<code>FAIL</code> lines or the <code>--json</code> document); each failed result also emits one envelope line on stderr when <code>--error-json</code> is active.</p>
 <h2 id="suzi-run">suzi run</h2>
 <p><code>PATH</code> is a single <code>.http</code> file or a directory (default <code>.</code>). A directory runs all <code>**/*.http</code> recursively in sorted order.</p>
+<p>Searching a directory skips hidden folders (names starting with <code>.</code>), <code>node_modules</code>, <code>target</code>, and, inside a git repository, anything matched by a <code>.gitignore</code> file, so requests shipped in dependencies never run by accident. <code>suzi list</code>, <code>--watch</code>, the UI, and the MCP default pattern follow the same rules. Pass <code>--no-ignore</code> to <code>run</code> or <code>list</code> to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository <code>.gitignore</code> files have no effect.</p>
 <h3 id="selection">Selection</h3>
 <ul>
 <li><code>--tag &lt;tag&gt;</code> (repeatable) selects requests having <strong>any</strong> listed tag (OR).</li>
@@ -191,6 +192,10 @@ suzi run api.http --tag smoke --request get-users
 <tr>
 <td><code>--fail-on-status</code></td>
 <td>Fail a request that has no <code># @assert</code> when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and <code>--replay</code> runs.</td>
+</tr>
+<tr>
+<td><code>--no-ignore</code></td>
+<td>Also run <code>.http</code> files in hidden folders, <code>node_modules</code>, <code>target</code>, and <code>.gitignore</code> matches.</td>
 </tr>
 <tr>
 <td><code>--verbose</code></td>
