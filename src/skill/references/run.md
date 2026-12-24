@@ -37,6 +37,7 @@
 - `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`.
   - Failed results, `warnings`, `summary`, and `"unasserted": true` are unchanged. `--body-limit` still caps failure bodies.
   - A passing download or stream keeps only `response.download` or `response.stream` (`content_type`, `event_count`).
+  - With `--dry-run`, results keep their full `request` object (`headers`, `body`, `truncated`).
   - An unasserted 4xx/5xx passes, so its body is omitted too unless you add `--fail-on-status`.
 - `--verbose` adds redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
 - `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. **Agents should not use it.**

@@ -84,7 +84,7 @@ query GetUser($id: ID!) { user(id: $id) { name } }
 - Paths are relative to the `.http` file's directory and cannot leave it. Empty, absolute, or escaping paths are parse errors.
 - Use only one body kind: literal, `@body-file`, or form.
 - Missing, unreadable, or non-regular files, or ones that escape through a link, fail the request before HTTP (exit `1`) and name the path.
-- File contents are never printed. `--dry-run` shows placeholders such as `@body-file <path> (<N> bytes)`, checking the path and size but not reading the file. JSON output never includes request bodies.
+- File contents are never printed. `--dry-run` shows placeholders such as `@body-file <path> (<N> bytes)`, checking the path and size but not reading the file. `--dry-run --json` has the same text in `request.body`.
 - `--replay` does not read these files, but still resolves URLs, headers, and form fields so secrets stay redacted.
 
 ## Streaming
