@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::results::RunFailure;
 use super::select::{ListedRequest, visit_selected};
 use crate::parser::{
-    AuthDirective, Capture, CaptureSource, FormPart, OAuthDirective, OAuthGrant, Request,
+    Assertion, AuthDirective, Capture, CaptureSource, FormPart, OAuthDirective, OAuthGrant, Request,
 };
 
 /// List matching requests without resolving variables or sending HTTP.
@@ -234,6 +234,14 @@ pub(crate) fn for_each_request_template<'a>(request: &'a Request, mut visit: imp
         if let FormPart::Field { value, .. } = part {
             visit(value);
         }
+    }
+    for value in request
+        .directives
+        .assertions
+        .iter()
+        .filter_map(Assertion::template)
+    {
+        visit(value);
     }
 }
 

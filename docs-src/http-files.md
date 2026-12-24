@@ -108,6 +108,22 @@ A JSONPath may contain spaces and operators inside `[...]`, such as `# @assert j
 
 An invalid regex in `body`, `jsonpath`, or `header` `matches` is a parse error (`file:line`, exit `2`).
 
+### Variables in assertions
+
+The value on the right of an `@assert` can use `{{...}}` templates, with the same [precedence](#plain-variable-precedence), defaults, and built-ins as the request:
+
+```http
+# @assert status == {{expected}}
+# @assert jsonpath $.id == {{user_id}}
+# @assert jsonpath $.items length >= {{min ?? 1}}
+```
+
+- This works for `status`, `duration`, `body contains`, `header` and `jsonpath` with `==`, `!=`, or `contains`, and `jsonpath` with `<`, `<=`, `>`, `>=`, or `length`. JSONPaths, header names, `matches`, `type`, `schema`, and `@snapshot` stay literal.
+- Values are resolved once, before the request is sent, so they cannot use what the same request captures. An undefined variable fails the request without sending it. So does a value that is not a number, status, or class (such as `2xx`) where one is needed; the error does not show the value.
+- Results show the expression as written. Secrets and captures used in it are redacted everywhere.
+- Text is compared exactly as resolved: quotes in a variable are part of its value, and `contains` with an empty value always passes.
+- To compare with literal `{{name}}` text, put it in a file variable, which is never expanded: `@raw = {{name}}`, then `== {{raw}}`.
+
 ### JSON Schema assertions
 
 `# @assert schema <spec>` accepts inline JSON when `<spec>` starts with `{` or `[` or is exactly `true`/`false`; otherwise `<spec>` is a file path relative to the `.http` file's directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit `2` before any request is sent). Validation error paths use `$.key`, `$["special-key"]`, and `$.items[0]` notation and never include response values; the run's known-value redaction applies to the paths shown in assertion results.
@@ -159,7 +175,7 @@ Assertions still run when captures fail; failed assertions still allow captures 
 
 ## Variables and templates
 
-`{{name}}` (plain variable) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, and form field values.
+`{{name}}` (plain variable) and `{{secret:NAME}}` (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, form field values, and [assertion values](#variables-in-assertions).
 
 ### Plain variable precedence
 

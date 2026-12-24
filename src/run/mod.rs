@@ -40,6 +40,7 @@ pub use results::{
 };
 pub use select::{ListedRequest, RequestTarget, selection_matches};
 
+pub(crate) use assertions::INVALID_ASSERT_VALUE;
 pub(crate) use body::sanitize_form_filename;
 pub(crate) use client::resolve_client_identity_paths;
 pub(crate) use describe::for_each_request_template;

@@ -15,7 +15,7 @@
 
 ## Variables
 
-`{{name}}` and `{{secret:NAME}}` work in URLs, header values, bodies, and most directive values.
+`{{name}}` and `{{secret:NAME}}` work in URLs, header values, bodies, `@assert` values, and most other directive values.
 
 - Plain names resolve from: captures, `--var`, `--data` columns, file variables, process environment, the selected `suzi.toml` environment, then the env file.
 - Secrets resolve from: process `SUZI_SECRET_<NAME>`, env-file `SUZI_SECRET_<NAME>`, then the configured backend. See [config](config.md#secrets).

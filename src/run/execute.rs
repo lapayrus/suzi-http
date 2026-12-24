@@ -238,10 +238,10 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match resolved {
-            Ok(resolved) => (
+            Ok((resolved, request)) => (
                 replay_response(
                     file,
-                    request,
+                    &request,
                     resolved,
                     replay_dir,
                     &mut state.captures,
@@ -283,7 +283,7 @@ fn execute_request(
                 &mut state.known_values,
                 BodyMode::Live,
             ) {
-                Ok(mut resolved) => {
+                Ok((mut resolved, request)) => {
                     let oauth_result = match request.directives.oauth.as_ref() {
                         Some(oauth) => {
                             ensure_client(
@@ -313,7 +313,7 @@ fn execute_request(
                         None => Ok(None),
                     };
                     match oauth_result {
-                        Ok(oauth) => Ok((resolved, oauth)),
+                        Ok(oauth) => Ok((resolved, oauth, request)),
                         Err(err) => Err((err, resolved.url)),
                     }
                 }
@@ -325,7 +325,7 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match prepared {
-            Ok((resolved, oauth)) => {
+            Ok((resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                 ensure_client(
@@ -363,7 +363,7 @@ fn execute_request(
                 };
                 run_live_resolved(
                     file,
-                    request,
+                    &request,
                     resolved,
                     target_client,
                     oauth_client,
@@ -1147,7 +1147,7 @@ fn run_dry(
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
-        Ok(resolved) => {
+        Ok((resolved, _)) => {
             crate::redact::collect_request_credentials(
                 &resolved.url,
                 &resolved.headers,

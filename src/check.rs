@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::errors::ErrorCode;
-use crate::parser::{ParseReport, RequestSpan, parse_all};
+use crate::parser::{Assertion, ParseReport, Request, RequestSpan, parse_all};
 use crate::redact::Redactor;
 use crate::run::{INLINE_FILE_NAME, confine_path_to_root, for_each_request_template};
 use crate::vars::required_plain_refs;
@@ -291,7 +291,7 @@ impl Checker {
                 }
             });
             if !missing.is_empty() && !self.sources_failed {
-                let used_on = reference_lines(lines, span);
+                let used_on = reference_lines(lines, span, request);
                 for name in &missing {
                     let message = if captured_here.contains(name.as_str()) {
                         format!("variable `{name}` is used before a request captures it")
@@ -364,7 +364,11 @@ fn read_env_file(
 }
 
 /// First line in the request that needs each variable.
-fn reference_lines(lines: &[&str], span: &RequestSpan) -> BTreeMap<String, usize> {
+fn reference_lines(
+    lines: &[&str],
+    span: &RequestSpan,
+    request: &Request,
+) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
     for number in span.first..=span.last {
         let line = lines.get(number - 1).copied().unwrap_or("");
@@ -372,6 +376,15 @@ fn reference_lines(lines: &[&str], span: &RequestSpan) -> BTreeMap<String, usize
         if trimmed.starts_with('#') && !trimmed.starts_with("# @") {
             continue;
         }
+        // Only the value of an assertion has templates; a path or regular expression is literal.
+        let line = match trimmed.strip_prefix("# @assert ") {
+            Some(expr) => {
+                let assertions = &request.directives.assertions;
+                let written = assertions.iter().find(|item| item.expr == expr.trim());
+                written.and_then(Assertion::template).unwrap_or("")
+            }
+            None => line,
+        };
         for name in required_plain_refs(line) {
             found.entry(name).or_insert(number);
         }

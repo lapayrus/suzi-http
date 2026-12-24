@@ -230,6 +230,23 @@ suzi check api.http --data users.csv   # count the columns as defined variables
 - Precedence is captures > `--var` > columns > file variables > the rest. For `--with-deps`, columns count like file variables.
 - Cells are literal text: `{{name}}` or `{{secret:NAME}}` in a cell is sent as written. Cells are not redacted, so keep secrets in the secret store and reference them from the `.http` file.
 
+**Expected values**
+
+A column can also hold what to expect, because [assertion values take variables](http-files.html#variables-in-assertions):
+
+```csv
+id,expected
+1,200
+999,404
+abc,4xx
+```
+
+```http
+# @name get-user
+# @assert status == {{expected}}
+GET {{base}}/users/{{id}}
+```
+
 **Rows**
 
 - Each row is a separate pass: captures, cookies, and OAuth tokens never reach another row, so a browser login is repeated for each row. Open connections are reused.
@@ -275,7 +292,7 @@ Human output is one line per request:
 
 `--json` prints an array of `{file, name, method, url, tags}`. `{{secret:NAME}}` in URLs prints as `***`; plain placeholders stay literal; untagged requests have `tags: []`.
 
-`--detailed` requires `--json` and prints one masked metadata object per request: `file`, 1-based `index` (matching `suzi run` targeting and the UI API), `name`, `method`, redacted `url`, `tags`, `headers` (`[{name, value}]`), `body_type` (`none`, `json`, `text`, `graphql`, `form`, or `body_file`), `body_template`, `required_variables` (`[{name, secret}]` from URL, headers, body, auth, OAuth, GraphQL, and form templates), `provided_variables` (`[{name, source}]` from file variables and declared captures), `requires` (sorted unique plain dependency names from request templates, excluding file variables, built-ins, and secrets), `provides` (sorted unique declared capture names), `assertions` (`[{expr}]`), `captures` (`[{name, kind, expr}]` where `kind` is `status`, `jsonpath`, `header`, or `body_regex`), masked `auth` (scheme, user, and `***` password; `null` when absent), masked `oauth` (flow, token URL, client ID, client secret, scope, and flow-specific fields), `graphql` (`variables`/`operation` or `null`), `form` (`[{kind, name, value|path}]`), `download`, `body_file`, `stream`, `timeout`, `redirects`, `retry` (`{attempts, delay_ms, backoff}`), and `mutating`. `mutating` is `true` for non-GET requests, `@download`, or `@oauth` without an explicit `Authorization` header. Secret placeholders become `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No secret is resolved. Plain `list --json` output is unchanged.
+`--detailed` requires `--json` and prints one masked metadata object per request: `file`, 1-based `index` (matching `suzi run` targeting and the UI API), `name`, `method`, redacted `url`, `tags`, `headers` (`[{name, value}]`), `body_type` (`none`, `json`, `text`, `graphql`, `form`, or `body_file`), `body_template`, `required_variables` (`[{name, secret}]` from URL, headers, body, auth, OAuth, GraphQL, form, and assertion value templates), `provided_variables` (`[{name, source}]` from file variables and declared captures), `requires` (sorted unique plain dependency names from request templates, excluding file variables, built-ins, and secrets), `provides` (sorted unique declared capture names), `assertions` (`[{expr}]`), `captures` (`[{name, kind, expr}]` where `kind` is `status`, `jsonpath`, `header`, or `body_regex`), masked `auth` (scheme, user, and `***` password; `null` when absent), masked `oauth` (flow, token URL, client ID, client secret, scope, and flow-specific fields), `graphql` (`variables`/`operation` or `null`), `form` (`[{kind, name, value|path}]`), `download`, `body_file`, `stream`, `timeout`, `redirects`, `retry` (`{attempts, delay_ms, backoff}`), and `mutating`. `mutating` is `true` for non-GET requests, `@download`, or `@oauth` without an explicit `Authorization` header. Secret placeholders become `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No secret is resolved. Plain `list --json` output is unchanged.
 
 ```bash
 suzi list api.http --detailed --json

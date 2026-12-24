@@ -62,6 +62,7 @@
 - `.csv` needs a header row, `.json` is an array of objects, and `.ndjson`/`.jsonl` has one object per line. UTF-8 only, at most 10,000 rows and 16 MiB. Column names must be variable names.
 - Precedence: captures > `--var` > columns > file variables. A missing JSON key or `null` is unset; an empty CSV cell is an empty string. Other JSON values are used as written.
 - Cells are literal and not redacted. **Never put secrets in a data file**; `{{secret:NAME}}` in a cell is plain text.
+- A column can hold the expected result: `# @assert status == {{expected}}`, with cells such as `200` or `4xx`.
 - Each row starts without captures, cookies, or OAuth tokens from other rows. Rows can run in parallel with `--jobs`. `--fail-fast` stops all rows.
 - JSON results add a 1-based `row`; names in human and JUnit output end with `[row N]`. Snapshots are kept per row number.
 - Refused (exit `2`): sessions, `--record`, `--replay`, and requests with `@download`.
