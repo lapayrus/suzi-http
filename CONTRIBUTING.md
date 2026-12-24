@@ -43,6 +43,10 @@ cargo fuzz run -s none redact fuzz/artifacts/redact/<file>    # replay a failure
 
 Turn every failure into a regression test in the normal test suite. Seeds hold fake values only.
 
+### Benchmarks
+
+`benches/compare.py` times two release binaries in turns and fails when a case takes over 1.5 times as long. The Benchmarks workflow runs it on pull requests against the base branch and puts the table in the job summary. To run it yourself: `benches/compare.py <old suzi> <new suzi>`.
+
 ## Project layout
 
 | Path | Responsibility |
@@ -79,6 +83,7 @@ Turn every failure into a regression test in the normal test suite. Seeds hold f
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
 | `fuzz/` | Fuzz targets and seeds, a crate of its own |
+| `benches/` | Speed comparison of two suzi binaries |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script, and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo media, and `.nojekyll` for GitHub Pages |
