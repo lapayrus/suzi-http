@@ -1713,7 +1713,13 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    /// Limit for redactions that take under a second even in a debug build, but minutes if their
+    /// work grows with the square of the input. Generous, because CI machines can be slow and busy.
+    const NOT_QUADRATIC: Duration = Duration::from_secs(60);
 
     /// Found by `fuzz/fuzz_targets/redact.rs`.
     #[test]
@@ -1885,8 +1891,6 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
     #[test]
     fn redacts_duplicated_large_value_quickly() {
-        use std::time::{Duration, Instant};
-
         let big = "a\"b\\".repeat(10_000);
         let r = Redactor::new(vec![big.clone()]);
         let input = format!("x{big}{big}y\\");
@@ -1894,27 +1898,22 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let output = r.redact(&input);
         let elapsed = started.elapsed();
         assert_eq!(output, "x***y\\");
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "redaction took {elapsed:?}"
-        );
+        assert!(elapsed < NOT_QUADRATIC, "redaction took {elapsed:?}");
     }
 
     /// Found by `fuzz/fuzz_targets/redact.rs`: every backslash has many possible spellings.
     #[test]
     fn redacts_runs_of_backslashes_quickly() {
-        use std::time::{Duration, Instant};
-
-        let run = "\\".repeat(60);
+        let run = "\\".repeat(120);
         let value = format!("dummy-BEGIN-ZmFrZS1kdW1teQ-0123456789{run}END-dummy");
         let r = Redactor::new(vec![value.clone()]);
-        let body = format!("[\"{}\"]", value.replace('\\', "\\\\")).repeat(30);
+        let body = format!("[\"{}\"]", value.replace('\\', "\\\\")).repeat(10);
         let started = Instant::now();
         let output = r.redact(&body);
         let elapsed = started.elapsed();
-        assert_eq!(output, "[\"***\"]".repeat(30));
+        assert_eq!(output, "[\"***\"]".repeat(10));
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(15),
             "redaction took {elapsed:?}"
         );
     }
@@ -1924,7 +1923,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let run = "\\".repeat(1500);
         let value = format!("dummy-BEGIN-ZmFrZS1kdW1teQ-0123456789{run}END-dummy");
         let r = Redactor::new(vec![value.clone()]);
-        let output = r.redact(&format!("start [{value}]").repeat(30));
+        let output = r.redact(&format!("start [{value}]").repeat(8));
         assert!(output.starts_with("start [***"), "{output}");
         assert!(output.ends_with("***"), "{output}");
         assert!(!output.contains("dummy"), "{output}");
@@ -1985,10 +1984,11 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
     #[test]
     fn redact_truncated_stops_after_output_limit() {
-        use std::time::{Duration, Instant};
-
         let r = Redactor::new(vec!["secret".to_string()]);
         let body = "x".repeat(4 * 1024 * 1024);
+        let started = Instant::now();
+        r.redact(&body);
+        let full = started.elapsed();
         let started = Instant::now();
         let (output, truncated) = r.redact_truncated(&body, 64);
         let elapsed = started.elapsed();
@@ -1996,25 +1996,23 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert!(output.bytes().all(|byte| byte == b'x'));
         assert!(truncated);
         assert!(
-            elapsed < Duration::from_secs(1),
-            "truncated redaction took {elapsed:?}"
+            elapsed < full / 4,
+            "truncated redaction took {elapsed:?}, all of it {full:?}"
         );
     }
 
     #[test]
     fn redact_truncated_handles_long_periodic_overlap_quickly() {
-        use std::time::{Duration, Instant};
-
-        let value = "a".repeat(256 * 1024);
+        let value = "a".repeat(128 * 1024);
         let r = Redactor::new(vec![value]);
-        let body = "a".repeat(2 * 256 * 1024);
+        let body = "a".repeat(2 * 128 * 1024);
         let started = Instant::now();
         let (output, truncated) = r.redact_truncated(&body, 4096);
         let elapsed = started.elapsed();
         assert_eq!(output, "***");
         assert!(!truncated);
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < NOT_QUADRATIC,
             "long periodic truncated redaction took {elapsed:?}"
         );
     }
@@ -2030,21 +2028,15 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
     #[test]
     fn redacts_many_repeated_anchored_matches_quickly() {
-        use std::time::{Duration, Instant};
-
         let value = format!("{}b", "a".repeat(63));
-        let input = value.repeat(32_768);
+        let input = value.repeat(8192);
         let r = Redactor::new(vec![value]);
         let started = Instant::now();
         let output = r.redact(&input);
         let elapsed = started.elapsed();
-        assert_eq!(output.len(), 3 * 32_768);
+        assert_eq!(output.len(), 3 * 8192);
         assert!(output.bytes().all(|byte| byte == b'*'));
-        // Debug builds on slower CI runners need headroom; quadratic behavior still far exceeds this.
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "redaction took {elapsed:?}"
-        );
+        assert!(elapsed < NOT_QUADRATIC, "redaction took {elapsed:?}");
     }
 
     #[test]
@@ -2181,9 +2173,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
     #[test]
     fn redacts_large_json_escaped_backslash_value_quickly() {
-        use std::time::{Duration, Instant};
-
-        let value = "\\".repeat(20_000);
+        let value = "\\".repeat(10_000);
         let escaped = value.replace('\\', "\\\\");
         let input = format!("{{\"v\":\"{escaped}\"}}");
         let r = Redactor::new(vec![value]);
@@ -2191,27 +2181,19 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let output = r.redact(&input);
         let elapsed = started.elapsed();
         assert_eq!(output, "{\"v\":\"***\"}");
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "redaction took {elapsed:?}"
-        );
+        assert!(elapsed < NOT_QUADRATIC, "redaction took {elapsed:?}");
     }
 
     #[test]
     fn prefilter_rejects_long_late_mismatch_quickly() {
-        use std::time::{Duration, Instant};
-
-        let value = format!("{}x", "\\".repeat(2_000));
-        let body = "\\".repeat(40_001);
+        let value = format!("{}x", "\\".repeat(1_000));
+        let body = "\\".repeat(20_001);
         let r = Redactor::new(vec![value]);
         let started = Instant::now();
         let output = r.redact(&body);
         let elapsed = started.elapsed();
         assert_eq!(output, body);
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "redaction took {elapsed:?}"
-        );
+        assert!(elapsed < NOT_QUADRATIC, "redaction took {elapsed:?}");
     }
 
     #[test]

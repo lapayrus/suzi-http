@@ -80,13 +80,15 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
+        let routes = Arc::new(routes);
         let handle = thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopping.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    let _ = serve(stream, &routes);
+                    let routes = Arc::clone(&routes);
+                    thread::spawn(move || serve(stream, &routes));
                 }
             }
         });
@@ -287,44 +289,61 @@ fn ui_run(dir: &Path, secrets: &[(&str, &str)]) -> String {
     raw
 }
 
-/// Run `api.http` on every surface; each entry is what a reader of that surface sees.
+/// Run `api.http` on every surface, all at once because they mostly wait for the server; each
+/// entry is what a reader of that surface sees.
 fn all_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str, String)> {
     let run = |args: &[&str]| text(&command(&dir.0, args, secrets).output().unwrap());
-    let mut surfaces = vec![
-        ("human", run(&["run", "api.http"])),
-        (
-            "verbose",
-            run(&["run", "api.http", "--verbose", "--body-limit", "full"]),
-        ),
-        ("dry-run", run(&["run", "api.http", "--dry-run"])),
-        ("stream", run(&["run", "api.http", "--stream", "--verbose"])),
-    ];
-    let json = run(&[
-        "run",
-        "api.http",
-        "--json",
-        "--error-json",
-        "--body-limit",
-        "full",
-        "--junit",
-        "out.xml",
-    ]);
-    surfaces.push(("json", json_strings(&json)));
-    surfaces.push(("json raw", json));
-    let xml = fs::read_to_string(dir.0.join("out.xml")).unwrap();
-    surfaces.push(("junit", unescape_xml(&xml)));
-    surfaces.push(("junit raw", xml));
-    let mcp = mcp_run(
-        &dir.0,
-        secrets,
-        json!({"pattern": "api.http", "allow_mutating": true, "stream": true, "body_limit": "full"}),
-    );
-    surfaces.push(("mcp", json_strings(&mcp)));
-    surfaces.push(("mcp raw", mcp));
-    let ui = ui_run(&dir.0, secrets);
-    surfaces.push(("ui", json_strings(&ui)));
-    surfaces.push(("ui raw", ui));
-    surfaces
+    let plain = |name, args: &[&str]| vec![(name, run(args))];
+    let json = || {
+        let json = run(&[
+            "run",
+            "api.http",
+            "--json",
+            "--error-json",
+            "--body-limit",
+            "full",
+            "--junit",
+            "out.xml",
+        ]);
+        let xml = fs::read_to_string(dir.0.join("out.xml")).unwrap();
+        vec![
+            ("json", json_strings(&json)),
+            ("json raw", json),
+            ("junit", unescape_xml(&xml)),
+            ("junit raw", xml),
+        ]
+    };
+    let mcp = || {
+        let mcp = mcp_run(
+            &dir.0,
+            secrets,
+            json!({"pattern": "api.http", "allow_mutating": true, "stream": true, "body_limit": "full"}),
+        );
+        vec![("mcp", json_strings(&mcp)), ("mcp raw", mcp)]
+    };
+    let ui = || {
+        let ui = ui_run(&dir.0, secrets);
+        vec![("ui", json_strings(&ui)), ("ui raw", ui)]
+    };
+    thread::scope(|scope| {
+        [
+            scope.spawn(|| plain("human", &["run", "api.http"])),
+            scope.spawn(|| {
+                plain(
+                    "verbose",
+                    &["run", "api.http", "--verbose", "--body-limit", "full"],
+                )
+            }),
+            scope.spawn(|| plain("dry-run", &["run", "api.http", "--dry-run"])),
+            scope.spawn(|| plain("stream", &["run", "api.http", "--stream", "--verbose"])),
+            scope.spawn(json),
+            scope.spawn(mcp),
+            scope.spawn(ui),
+        ]
+        .into_iter()
+        .flat_map(|surface| surface.join().unwrap())
+        .collect()
+    })
 }
 
 // ---- encodings, written independently of src/redact.rs ----

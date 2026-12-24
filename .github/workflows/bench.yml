@@ -1,0 +1,50 @@
+name: Benchmarks
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'benches/**'
+      - '.github/workflows/bench.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: Compare with the base branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The merge commit of the pull request; its first parent is the base branch.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Both builds use one target folder, so unchanged dependencies compile once.
+      - name: Build both versions
+        run: |
+          git worktree add "$RUNNER_TEMP/base" HEAD^1
+          cargo build --release --locked --bin suzi --target-dir target \
+            --manifest-path "$RUNNER_TEMP/base/Cargo.toml"
+          cp target/release/suzi "$RUNNER_TEMP/suzi-base"
+          cargo build --release --locked --bin suzi
+
+      - name: Compare
+        timeout-minutes: 10
+        run: python3 benches/compare.py "$RUNNER_TEMP/suzi-base" target/release/suzi
