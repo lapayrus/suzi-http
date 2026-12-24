@@ -6,8 +6,11 @@ A failed assertion or capture fails the request (exit `1`) and appears in human,
 
 Each form is followed by the `actual` it reports.
 
-- `# @assert status == <int>` (or `!=`): the status.
+- `# @assert status == <int>` (or `!=`, `<`, `<=`, `>`, `>=`): the status.
+- `# @assert status == 2xx` (or `!=`; `1xx` to `5xx`): the status.
 - `# @assert jsonpath <expr> == <literal>` (or `!=`, `contains`): the value.
+- `# @assert jsonpath <expr> > <number>` (or `>=`, `<`, `<=`): the number, or `not a number (<type>)`.
+- `# @assert jsonpath <expr> length == <int>` (or `!=`, `<`, `<=`, `>`, `>=`): the length, or `no length (<type>)`.
 - `# @assert jsonpath <expr> matches <regex>`: `"match"` or `"no match"`.
 - `# @assert jsonpath <expr> exists`: `"present"`.
 - `# @assert jsonpath <expr> type <type>`: the type name.
@@ -21,6 +24,9 @@ Each form is followed by the `actual` it reports.
 A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema` assertion on a non-JSON body gives `"not JSON"`.
 
 - A literal is the rest of the line, trimmed, with one surrounding pair of double quotes removed.
+- `<`, `<=`, `>`, `>=` compare numerically and need a JSON number: the string `"10"` fails. `==` and `!=` compare text, so `1.0` is not `1`.
+- `length` counts array items, string characters, or object keys. Its operand is a non-negative integer.
+- A JSONPath may contain spaces and operators inside `[...]`: `jsonpath $.items[?(@.price > 10)].qty >= 1`. Only the first match is checked.
 - `exists` passes for any JSON value, including `null`. Types are `string`, `number`, `boolean`, `array`, `object`, `null`.
 - `matches` on jsonpath tests strings raw, numbers and booleans as JSON text, and arrays and objects as compact JSON.
 - Header names are case-insensitive; duplicate headers are joined with `, `.
