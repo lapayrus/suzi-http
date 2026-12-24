@@ -405,6 +405,7 @@ With `--session <NAME>` or `[defaults] session`, accepted cookies and OAuth toke
 `--record <dir>` runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. Known secrets and captured values are saved as placeholders that still replay, and binary bodies are left out; `--record-raw` keeps both. `--replay <dir>` evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition and `@auth` resolution/injection (explicit headers are kept; missing auth secrets do not fail replay). Missing/malformed fixtures are per-request failures naming the path; other requests still run unless `--fail-fast`.
 
 - **Fixtures can still hold personal data and unknown credentials**, so review them before you commit them. Never commit fixtures recorded with `--record-raw` or before v2.3.0. See [What fixtures hide](configuration.html#what-fixtures-hide) for the rules.
+- **Replay still resolves `{{secret:NAME}}`** in URLs, headers, and bodies. Where the real secret is not available, such as in CI, a dummy value works: `SUZI_SECRET_NAME=dummy`.
 
 ```bash
 suzi run api.http --record fixtures

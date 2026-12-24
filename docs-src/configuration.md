@@ -4,7 +4,7 @@
 
 ## suzi.toml
 
-`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#configuration) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` always overrides it, `--discover-config` opts into searching parent directories for the closest `suzi.toml` (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing `.git` or the filesystem root), and `--env <name>` selects a `[environments.<name>]` table. `suzi env list [--json]` and `suzi config show [--json]` use the same config selection rules; `config show` always redacts every `env_vars` value as `***`. In MCP `run_requests`, `discover_config`/`--discover-config` is confined to the server root, so it never reads a parent outside the workspace. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
+`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#project-config) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` always overrides it, `--discover-config` opts into searching parent directories for the closest `suzi.toml` (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing `.git` or the filesystem root), and `--env <name>` selects a `[environments.<name>]` table. `suzi env list [--json]` and `suzi config show [--json]` use the same config selection rules; `config show` always redacts every `env_vars` value as `***`. In MCP `run_requests`, `discover_config`/`--discover-config` is confined to the server root, so it never reads a parent outside the workspace. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
 
 A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit `2`) before any request or network call.
 
@@ -78,7 +78,7 @@ Malformed lines report `path:line: message`; missing/unreadable files report `fa
 ```dotenv
 # .env.local
 export base_url=http://localhost:3000
-SUZI_SECRET_api_token=demo-token-value
+SUZI_SECRET_API_TOKEN=demo-token-value
 PLAIN_NOTE="hello\nworld"
 EMPTY=
 ```

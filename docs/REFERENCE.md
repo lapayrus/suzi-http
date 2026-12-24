@@ -43,7 +43,7 @@ Each archive is named `suzi-<version>-<target>.tar.gz` (`.zip` for Windows) and 
 
 ```bash
 # Linux x86_64 (replace version as needed)
-version=2.2.0
+version=2.3.0
 target=x86_64-unknown-linux-gnu
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
@@ -54,7 +54,7 @@ install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
 
 ```powershell
 # Windows x86_64
-$version = "2.2.0"
+$version = "2.3.0"
 $target = "x86_64-pc-windows-msvc"
 $zip = "suzi-$version-$target.zip"
 Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
@@ -83,15 +83,15 @@ cargo build --release
 
 ### Release workflow
 
-`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.2.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, generates the Homebrew and AUR files from `SHA256SUMS`, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (`suzi.rb`, `PKGBUILD`, `SRCINFO`) are left out for pre-release tags such as `v2.3.0-rc.1`. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.3.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, generates the Homebrew and AUR files from `SHA256SUMS`, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (`suzi.rb`, `PKGBUILD`, `SRCINFO`) are left out for pre-release tags such as `v2.3.0-rc.1`. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
 
 Manual tag workflow check:
 
 ```bash
 gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
-git tag v2.2.0
-git push origin v2.2.0                     # build and publish the GitHub Release
-gh release view v2.2.0                     # confirm archives, LICENSE, README, SHA256SUMS
+git tag v2.3.0
+git push origin v2.3.0                     # build and publish the GitHub Release
+gh release view v2.3.0                     # confirm archives, LICENSE, README, SHA256SUMS
 ```
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in `packaging/`, and builds the crate package.

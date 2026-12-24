@@ -4,7 +4,7 @@
 
 ## suzi.toml
 
-`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#configuration) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` always overrides it, `--discover-config` opts into searching parent directories for the closest `suzi.toml` (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing `.git` or the filesystem root), and `--env <name>` selects a `[environments.<name>]` table. `suzi env list [--json]` and `suzi config show [--json]` use the same config selection rules; `config show` always redacts every `env_vars` value as `***`. In MCP `run_requests`, `discover_config`/`--discover-config` is confined to the server root, so it never reads a parent outside the workspace. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
+`suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#project-config) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` always overrides it, `--discover-config` opts into searching parent directories for the closest `suzi.toml` (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing `.git` or the filesystem root), and `--env <name>` selects a `[environments.<name>]` table. `suzi env list [--json]` and `suzi config show [--json]` use the same config selection rules; `config show` always redacts every `env_vars` value as `***`. In MCP `run_requests`, `discover_config`/`--discover-config` is confined to the server root, so it never reads a parent outside the workspace. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
 
 A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit `2`) before any request or network call.
 
@@ -78,7 +78,7 @@ Malformed lines report `path:line: message`; missing/unreadable files report `fa
 ```dotenv
 # .env.local
 export base_url=http://localhost:3000
-SUZI_SECRET_api_token=demo-token-value
+SUZI_SECRET_API_TOKEN=demo-token-value
 PLAIN_NOTE="hello\nworld"
 EMPTY=
 ```
@@ -91,10 +91,11 @@ EMPTY=
 
 1. Captures from earlier requests in the current run
 2. `--var NAME=VALUE` (or MCP `vars`)
-3. File-level `@name = value` variables
-4. Process environment
-5. Selected `[environments.<name>]` variables in `suzi.toml`
-6. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
+3. Columns of the current [`--data`](cli.html#data-driven-runs) row
+4. File-level `@name = value` variables
+5. Process environment
+6. Selected `[environments.<name>]` variables in `suzi.toml`
+7. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
 
 Missing plain variables fail the request before any HTTP call.
 
@@ -127,7 +128,7 @@ Set `[secrets] backend = "keyring"` in `suzi.toml`. `secret set`, `secret list`,
 
 - Each project stores its own name index in the keyring; `secret list` returns only that project's names sorted, and removing the last name clears the index entry.
 - Platforms: macOS Keychain, Windows Credential Manager, and Linux kernel keyutils session/persistent keyring via the `keyring` crate (no DBus/libsecret service required).
-- Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable. Use `SUZI_SECRET_<NAME>`, `--env-file`, or switch to `backend = "file"` there.
+- Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable (Docker and Podman block it by default). Use `SUZI_SECRET_<NAME>`, `--env-file`, or switch to `backend = "file"` there; suzi never falls back to the plaintext file store by itself.
 - Keyring failures are config errors (exit `2`) with redacted messages; secret values never print, including on `secret set` failure.
 
 ### What gets redacted
@@ -140,7 +141,20 @@ Known values are replaced with `***` in every string suzi renders: URLs, request
 - OAuth sensitive inputs (`client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, generated verifier/state), acquired and refreshed access tokens, and returned or rotated refresh tokens.
 - Credentials discovered by response scanning.
 
-Known values are matched in **raw**, **URL-percent-encoded**, **JSON-string-escaped**, and **standard/URL-safe Base64 (padded and unpadded)** forms.
+- Credentials written literally in a request: `Authorization`, `Proxy-Authorization`, `X-Api-Key` and similar headers, sensitive keys in the body, and recognizable tokens. Dry runs and echoed responses hide them.
+
+A known value is replaced in these forms:
+
+- raw, including each line of 8 or more bytes of a multi-line value, and the value without surrounding whitespace
+- percent-encoded once or twice, with `+` for a space, in any hex case
+- JSON-escaped once or twice (`\"`, `\/`, `\u0041`), and as `\x41`
+- HTML character references (`&amp;`, `&#38;`, `&#x26;`)
+- hex in any case, for values of at least 4 bytes
+- standard and URL-safe Base64, padded or not, also wrapped over lines, and inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes
+
+The search for a value with hundreds of backslashes in a row is limited: past a fixed amount of work, suzi replaces the rest of the text with one `***`.
+
+There is **no minimum length for a value suzi resolved, captured, or received as a cookie**: a one-character secret is replaced everywhere it occurs, which can hide unrelated text. Use real-length secrets.
 
 ```text
 $ suzi run api.http --dry-run --request login
@@ -155,22 +169,21 @@ After every HTTP response, suzi scans the response body and sensitive response h
 
 Sensitive headers (case-insensitive):
 
-- `authorization` and `proxy-authorization` — the credential after the scheme
-- `set-cookie` — cookie values
-- `x-api-key`
-- `x-auth-token`
+- `authorization` and `proxy-authorization`: the credential after the scheme
+- `set-cookie`: cookie values, also unquoted and percent-decoded
+- `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `x-refresh-token`, `x-session-token`, `x-csrf-token`, `x-xsrf-token`, `x-amz-security-token`
 
-Body patterns:
+Patterns, in the body and in every response header except authentication challenges:
 
-- `Bearer <token>` values of at least 8 characters
-- GitHub tokens: `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`
-- AWS access key IDs: `AKIA`/`ASIA` plus 16 uppercase alphanumerics
-- Slack tokens: `xox[baprs]-...`
+- `Bearer <token>` values of at least 8 characters, and `Basic <token>` that decodes to `user:password`
+- Tokens with the prefix of a known issuer: GitHub, GitLab, AWS access key ID, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, SendGrid, Shopify, DigitalOcean, and Hugging Face
 - JWTs: `eyJ...` with three dot-separated segments
-- JSON string values under sensitive keys (case-insensitive): `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, `token`
-- Form `key=value` pairs for those same keys, including percent-decoded values
+- Private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+- Passwords in URLs (`scheme://user:password@host`) and URL signatures of 16 or more characters (`X-Amz-Signature`, `X-Goog-Signature`, `sig`, `signature`)
+- JSON strings, and arrays of strings, under sensitive keys, ignoring case, `_`, and `-`: `password`, `passwd`, `passphrase`, `secret`, `client_secret`, `secret_key`, `secret_access_key`, `access_token`, `refresh_token`, `id_token`, `session_token`, `auth_token`, `bearer_token`, `api_key`, `authorization`, `private_key`, `token`. JSON inside a JSON string is read up to three levels deep. In text that is not one JSON document, such as NDJSON or a script, quoted `"key": "value"` pairs are used.
+- Form and URL `key=value` pairs, including in redirect targets and URL fragments, for `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, `token`, with their percent-decoded values
 
-JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of `[A-Za-z0-9+/=_-]`, with at least one ASCII letter and one digit and Shannon entropy of at least 4.0 bits/char. Skipped by this rule: pure ASCII hex, canonical UUIDs, `***`, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes.
+JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of `[A-Za-z0-9+/=_-]`, with at least one ASCII letter and one digit and Shannon entropy of at least 4.0 bits/char. Skipped by this rule: pure ASCII hex, canonical UUIDs, ULIDs, `***`, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes.
 
 Base64/Base64url-decoded credentials: JSON string values of 24–512 bytes in that token charset (including low-entropy ones) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with the existing heuristics above only (token patterns, sensitive form pairs + percent-decoded values, JSON string values under sensitive keys; **no** recursive entropy or Base64 scanning). If anything matches, the original Base64 string and every decoded matched value are added as known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path.
 
@@ -178,13 +191,45 @@ Small or ordinary values are not added: empty values, values shorter than 6 char
 
 ### Limits and raw artifacts
 
-JSON key, entropy, and Base64 scanning requires a valid JSON body (trimmed starts with `{` or `[` and parses). Non-JSON bodies receive only token patterns and form pairs. Unknown low-entropy tokens, pure hex hashes, UUIDs, Base64 of non-sensitive payloads, and other sensitive content are not added; an arbitrary-key value can still match the entropy rule. Base64 of larger payloads that embed a known value, hashing, and double encoding are not detected unless a template transform (`base64`, `urlencode`, `json`) produced the known value, in which case its output is redacted.
+The [threat model](#threat-model) lists what redaction does not cover.
 
 **Sensitive raw artifacts:**
 
 - `# @download` writes exact raw response bytes with no redaction or scrubbing; files are written to a random temp file with mode `0600` on Unix (preserving a restrictive existing mode), but the saved file may contain sensitive data.
-- `--record` fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or sensitive response content. Fixtures recorded for requests using `@auth` redact the resolved user/password and generated Basic token from saved URL, headers, and body (including binary bodies), but other fixture content remains raw. Fixtures use a random temp file with mode `0600` on Unix (preserving a restrictive existing mode). Do not commit, publish, or paste them.
+- `--record` fixtures have placeholders for known values, but can hold personal data and other values suzi does not know. With `--record-raw`, or when recorded before v2.3.0, they hold raw secrets. See [Record and replay](#record-and-replay). Fixtures use a random temp file with mode `0600` on Unix (preserving a restrictive existing mode).
 - `--session` directories contain raw tokens and cookies. Never commit, copy, or print them.
+
+### Threat model
+
+**Goal:** someone who reads suzi's output (a coding agent, a CI log, a pasted report) should not learn a credential from it. The server may echo, re-encode, or transform what it receives.
+
+**Trusted:** the machine, the user running suzi, the `.http` files, and the configuration. A process that runs as you can read the secret store or send a secret to a server of its choice. Redaction does not prevent that.
+
+**Tested:** `tests/redaction.rs` runs the real binary against loopback servers and checks each form above in human, verbose, JSON, `--error-json`, JUnit, stream, MCP, and UI output. Dry runs, transport errors, redirects, OAuth responses, cookies, curl import, and parse errors have their own cases, and ordinary JSON with ids, hashes, UUIDs, and dates must come through unchanged.
+
+**Not covered:**
+
+- A known value whose letter case the server changed, such as an uppercased token, or that it reversed.
+- Other transformations of a known value: hashes, encryption, compression, Base64 of Base64, hex with separators, three or more levels of escaping.
+- Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
+- A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
+- Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
+- Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Use `{{secret:NAME}}`.
+- Side channels: the length of a body, whether an assertion passed, and timing.
+- The raw artifacts listed above.
+
+### How other tools document this
+
+Checked in December 2026 against each project's own documentation. "Not documented" means we did not find a statement, not that the tool lacks the behavior.
+
+| Tool | Documented behavior |
+| --- | --- |
+| Hurl | Redacts `--secret` values and captures marked `redact` from standard error logs and reports, by exact match; a transformed value must be added as another secret. Responses on standard output, `--json` output, and response files of the JSON report are not redacted. [Templates](https://hurl.dev/docs/templates.html), [captures](https://hurl.dev/docs/capturing-response.html) |
+| hen | Masks authorization, cookie, and API-key headers and values from `secret.env` and `secret.file`; `redact_header` and `redact_capture` add rules. Encoded forms are not documented. [Syntax reference](https://docs.rs/crate/hen/0.23.0/source/syntax-reference.md) |
+| httpYac | No secret-masking option is documented on the configuration page; its example shows a custom logging hook that removes the authorization header. [Configuration](https://httpyac.github.io/config/) |
+| Bruno | Masks secret variables as `****` in reports; CLI options omit headers or bodies from reports. Encoded forms are not documented. [Secret variables](https://docs.usebruno.com/secrets-management/secret-variables), [CLI options](https://docs.usebruno.com/bru-cli/commandOptions) |
+| Postman | Masks local vault secrets in the Postman Console by default; this can be turned off. Masking inside responses is not documented there. [Vault secrets](https://learning.postman.com/docs/use/postman-vault/use-vault-secrets) |
+| suzi | Redacts known values in the forms listed above, and credentials found by scanning, in all rendered output including response bodies, and in recorded fixtures. Raw artifacts are not redacted. |
 
 ## Sessions
 
@@ -218,15 +263,16 @@ suzi session rm dev
   "url": "http://localhost:3000/auth/login",
   "status": 200,
   "headers": {"content-type": "application/json"},
-  "body": "{\"token\":\"...\"}",
-  "body_base64": "<optional: base64 of exact raw response bytes>"
+  "body": "{\"token\":\"REDACTED1xxxxxxxxxxxx\"}",
+  "body_base64": "<optional: base64 of the body when it is not plain UTF-8 text>",
+  "redacted": ["REDACTED1xxxxxxxxxxxx"]
 }
 ```
 
 - **Key:** `(file, name)`, where `file` is the request file display path passed to `run` and `name` is `# @name` or the default `<file-stem>#<n>`. Duplicate keys in selected requests are a config error (exit `2`) for both record and replay before any request runs.
 - **Filenames:** deterministic and safe, derived from the request key with no path separators or `..`.
-- **Recording:** fixtures are written after the live run via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing mode), sync, and rename. Responses over the 4 MiB in-memory cap fail that request and produce no fixture. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit `2`. For requests using `@auth`, resolved user/password and the generated Basic token are redacted from the saved URL, headers, and body (including binary bodies) before writing the fixture.
-- **Binary/download responses:** `@download` responses and any non-UTF-8/binary response store exact raw bytes base64-encoded in `body_base64` with `body: ""` (responses over the 4 MiB in-memory cap fail that request). Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid. Replay decodes `body_base64` when present and asserts/captures against a lossy UTF-8 view.
+- **Recording:** fixtures are written after the live run via a random `create_new(true)` temp file (mode `0600` on Unix, preserving a restrictive existing mode), sync, and rename. Responses over the 4 MiB in-memory cap fail that request and produce no fixture. Requests failing before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Directory creation, write, and rename errors exit `2`.
+- **Download and non-UTF-8 responses:** `@download` responses and any response that is not plain UTF-8 text store the bytes base64-encoded in `body_base64` with `body: ""` (responses over the 4 MiB in-memory cap fail that request). Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid. Replay decodes `body_base64` when present and reads it with the saved `Content-Type` charset, as a live run does; a `body` string is used as is.
 - **Replay behavior:** resolves variables/secrets, evaluates assertions, captures, cookie handling, response credential scanning, and known-value redaction against saved status/headers/body. It sends no HTTP, skips OAuth token acquisition and `@auth` resolution/injection (explicit headers are kept, and missing auth secrets do not fail replay), and never reads body or form files (saved fixtures still replay after files are deleted; resolved form field secrets remain known and redacted). For `@download`, replay reports `download: {path, bytes}` from the saved raw bytes but never writes a file.
 - **Errors:** missing or malformed fixtures (including invalid `body_base64`) are per-request failures naming the fixture path (exit `1`); other requests still run unless `--fail-fast`. Conflicting flags (`--record` + `--replay`, or `--replay` + `--dry-run`) are config errors (exit `2`).
 
@@ -239,14 +285,22 @@ suzi run api.http --tag smoke --replay fixtures/smoke --json
 
 To serve the same fixtures to an app or another tool, use [`suzi mock`](cli.html#suzi-mock).
 
-> **Warning:** Fixtures contain raw responses and resolved request metadata that may include secrets, captured tokens, cookies, or sensitive response content. Do not commit, publish, or paste fixtures from production or authenticated runs. Normal suzi output still redacts known values while replaying.
+### What fixtures hide
+
+- **Fixtures hold placeholders instead of secrets.** Before anything is written, every value that suzi hides in its output is replaced in the saved URL, headers, and body: resolved secrets, `@auth` and OAuth credentials, cookies, captured values, and credentials found by scanning. Replacement waits until the run has ended, so a value captured by the last request is also removed from the first fixture, with `--jobs` and `--fail-fast` too. It finds the same [encodings](#secrets-and-redaction) as output redaction.
+- **Placeholders** look like `REDACTED1xxxxxxxx`. Within a run, the same value gets the same placeholder in every fixture, so captures and later requests still fit together. A placeholder keeps the length of longer values, and numbers, UUIDs, URLs, and JWTs keep their kind. It is numbered by first appearance and not computed from the value. The optional `redacted` field lists the placeholders of a fixture.
+- **Short values:** captured, cookie, and scanned values under 6 characters stay, because replacing every `1` or `true` would break the response. Secrets and `@auth` values are replaced at any length. A captured JSON object or array keeps its structure; the values in it are replaced.
+- **Binary bodies are not saved.** Suzi cannot see a secret inside a compressed or binary format, so the fixture gets `body_omitted` with the size instead, and the run prints a warning. Replay then sees an empty body but reports the original download size, and `suzi mock` sends an empty body. Text in any supported charset is saved, also for `@download`. The downloaded file itself is never changed.
+- **Warnings:** if an assertion or capture gives another result on the placeholders than on the live response, such as `jsonpath $.token == <real value>`, the run prints a warning that names it.
+- **`--record-raw`** (with `--record`) saves the exact response instead, as versions before 2.3 did; only `@auth` values are replaced, with `***`. Treat such fixtures, and those recorded by older versions, as secret material. They replay as before. MCP has no such option.
+- **Still not covered:** names, email addresses, and other personal data that suzi does not know about, unknown credentials that match no [scanning rule](#secrets-and-redaction), hashes, and compressed or doubly encoded values inside text. Request names, file paths, and header names are saved as they are. Review fixtures before you commit them, and record against test accounts.
 
 ## Transport and TLS
 
 - **HTTP/2:** negotiated via ALPN over TLS when the server supports it; otherwise HTTP/1.1.
 - **Compression:** `Content-Encoding: gzip`, `deflate`, and `brotli` responses are decoded automatically.
 - **Proxies:** standard `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` environment variables are honored; `ALL_PROXY` is also supported by reqwest's system proxy support.
-- **Bodies:** decoded as lossy UTF-8; no charset transcoding is performed.
+- **Bodies:** decoded to text with the `Content-Type` charset (for example ISO-8859-1, Shift_JIS, or UTF-16), and a byte-order mark overrides it and is removed. A missing, unknown, or clearly wrong charset means lossy UTF-8. SSE and NDJSON are always UTF-8. Assertions, captures, redaction, and output all use the decoded text; the 4 MiB cap counts received bytes.
 - **Redirects:** default limit `10`; override per request with `# @redirects <N>` (`0..=100`). OAuth token acquisition/refresh always uses the default limit of `10`.
 - **Timeouts:** default `30` seconds, configurable via `--timeout <secs>` or `[defaults] timeout_secs`; a per-request `# @timeout <secs>` overrides both for that request (and its OAuth acquisition/refresh).
 - **Retries:** per-request `# @retry`; semantics and retryable statuses are in [`.http` files](http-files.html#retries).

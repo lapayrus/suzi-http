@@ -3,7 +3,7 @@
 `suzi` gives coding agents two ways to work with your `.http` files:
 
 - **The embedded skill** teaches an agent the `.http` syntax, directives, and workflow. It is procedural knowledge, not an executable.
-- **The stdio MCP server** (`suzi mcp`) exposes `list_requests`, `describe_requests`, `run_requests`, `validate`, `list_environments`, `list_secrets`, and `list_sessions` as tools the agent can call directly.
+- **The stdio MCP server** (`suzi mcp`) exposes `list_requests`, `describe_requests`, `run_requests`, `validate`, `get_schema`, `list_environments`, `list_secrets`, and `list_sessions` as tools the agent can call directly.
 
 Both paths use the same parser, runner, output, and redaction code as the CLI. An agent sees redacted results with known secret values replaced by `***`, not the values themselves.
 

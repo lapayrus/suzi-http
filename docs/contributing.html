@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.2.0</a>
+<a class="version-pill" href="versions.html">v2.3.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -101,8 +101,44 @@ cargo run -- --help
 <td>Known-value redaction and response credential scanning</td>
 </tr>
 <tr>
-<td><code>src/run.rs</code></td>
-<td>Execution pipeline: HTTP, OAuth, retries, cookies, assertions, captures, sessions, replay</td>
+<td><code>src/run/mod.rs</code></td>
+<td>Module list and public <code>run::</code> re-exports</td>
+</tr>
+<tr>
+<td><code>src/run/execute.rs</code>, <code>src/run/queue.rs</code></td>
+<td>Run entry points, per-request execution, dry runs, parallel queue</td>
+</tr>
+<tr>
+<td><code>src/run/options.rs</code>, <code>src/run/results.rs</code></td>
+<td>Run options, result and failure types</td>
+</tr>
+<tr>
+<td><code>src/run/discovery.rs</code>, <code>src/run/select.rs</code>, <code>src/run/describe.rs</code></td>
+<td>File discovery, tag/name selection with dependencies, request listing and details</td>
+</tr>
+<tr>
+<td><code>src/run/body.rs</code>, <code>src/run/client.rs</code></td>
+<td>Request, body, and multipart resolution; HTTP client and TLS setup</td>
+</tr>
+<tr>
+<td><code>src/run/transport.rs</code>, <code>src/run/stream.rs</code>, <code>src/run/download.rs</code></td>
+<td>Live sends, SSE/NDJSON streaming, <code>@download</code></td>
+</tr>
+<tr>
+<td><code>src/run/oauth.rs</code>, <code>src/run/retry.rs</code></td>
+<td>OAuth grants and token cache; retries, backoff, and poll waits</td>
+</tr>
+<tr>
+<td><code>src/run/assertions.rs</code>, <code>src/run/fixtures.rs</code>, <code>src/run/scrub.rs</code></td>
+<td>Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures</td>
+</tr>
+<tr>
+<td><code>src/run/data.rs</code>, <code>src/run/charset.rs</code>, <code>src/run/timing.rs</code></td>
+<td><code>--data</code> rows; response charset decoding; request phase timing</td>
+</tr>
+<tr>
+<td><code>src/run/snapshot.rs</code></td>
+<td><code>@snapshot</code> files, comparison, and diffs</td>
 </tr>
 <tr>
 <td><code>src/output.rs</code></td>
@@ -113,6 +149,14 @@ cargo run -- --help
 <td><code>suzi.toml</code> loading and environment merge</td>
 </tr>
 <tr>
+<td><code>src/check.rs</code>, <code>src/hints.rs</code>, <code>src/schema.rs</code></td>
+<td><code>suzi check</code> report; &quot;did you mean&quot; hints; directive and settings schema</td>
+</tr>
+<tr>
+<td><code>src/coverage.rs</code>, <code>src/jsonschema.rs</code></td>
+<td>OpenAPI coverage and response checks; JSON Schema validation</td>
+</tr>
+<tr>
 <td><code>src/session.rs</code></td>
 <td>Persisted cookie/OAuth session storage</td>
 </tr>
@@ -121,8 +165,12 @@ cargo run -- --help
 <td>CLI commands, exit codes, and report wiring</td>
 </tr>
 <tr>
-<td><code>src/skill.rs</code>, <code>src/skill/skill.md</code></td>
-<td>Embedded agent skill</td>
+<td><code>src/skill.rs</code>, <code>src/skill/skill.md</code>, <code>src/skill/references/</code></td>
+<td>Embedded agent skill: core and on-demand references</td>
+</tr>
+<tr>
+<td><code>src/export.rs</code></td>
+<td><code>suzi export curl</code> command generation and shell quoting</td>
 </tr>
 <tr>
 <td><code>src/install.rs</code></td>
@@ -131,6 +179,10 @@ cargo run -- --help
 <tr>
 <td><code>src/mcp.rs</code></td>
 <td>Stdio MCP server</td>
+</tr>
+<tr>
+<td><code>src/init.rs</code>, <code>src/doctor.rs</code></td>
+<td><code>suzi init</code> example files; <code>suzi doctor</code> setup report</td>
 </tr>
 <tr>
 <td><code>src/mock.rs</code></td>
@@ -149,6 +201,10 @@ cargo run -- --help
 <td>End-to-end tests against in-process loopback servers</td>
 </tr>
 <tr>
+<td><code>fuzz/</code>, <code>evals/</code></td>
+<td>Fuzz targets; on-demand agent evals</td>
+</tr>
+<tr>
 <td><code>docs/REFERENCE.md</code></td>
 <td>Full CLI, config, format, redaction, and integration reference</td>
 </tr>
@@ -159,6 +215,14 @@ cargo run -- --help
 <tr>
 <td><code>docs/</code></td>
 <td>Built documentation site, assets, demo video/poster, <code>REFERENCE.md</code>, and <code>.nojekyll</code> for GitHub Pages</td>
+</tr>
+<tr>
+<td><code>docs/install.sh</code>, <code>docs/install.ps1</code></td>
+<td>Install scripts, served by GitHub Pages</td>
+</tr>
+<tr>
+<td><code>packaging/</code></td>
+<td>Homebrew and AUR file generator; tests for it and for the install scripts</td>
 </tr>
 </tbody></table>
 <p>Module-level unit tests live next to their implementations under <code>#[cfg(test)]</code>.</p>
@@ -176,6 +240,48 @@ npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
 <li><strong>Never commit</strong> <code>docs-src/node_modules/</code> or local build output outside the expected <code>docs/</code> files.</li>
 </ul>
 <p>See <a href="https://github.com/lapayrus/suzi-http/blob/master/docs-src/README.md"><code>docs-src/README.md</code></a> for the full docs-source workflow and page-addition steps.</p>
+<h2 id="install-scripts-and-packages">Install scripts and packages</h2>
+<pre><code class="language-bash">packaging/test-install.sh    # docs/install.sh against a loopback server; needs curl and python3
+packaging/test-generate.sh   # Homebrew and AUR files
+packaging/test-install.ps1   # docs/install.ps1; runs on Windows in CI
+</code></pre>
+<h2 id="publishing-setup">Publishing setup</h2>
+<p>For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. All three are off, and none has been run yet. For each one, add the account and the secret first, then the variable, under <strong>Settings &gt; Secrets and variables &gt; Actions</strong>. Remove the variable to turn it off again.</p>
+<table>
+<thead>
+<tr>
+<th>Route</th>
+<th>Account</th>
+<th>Secret</th>
+<th>Variable</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>crates.io (<code>suzi-http</code>)</td>
+<td>A <a href="https://crates.io">crates.io</a> account with a verified email address</td>
+<td><code>CARGO_REGISTRY_TOKEN</code>: an API token with the <code>publish-new</code> and <code>publish-update</code> scopes, limited to the crate <code>suzi-http</code></td>
+<td><code>PUBLISH_CRATES_IO</code> = <code>true</code></td>
+</tr>
+<tr>
+<td>Homebrew (<code>lapayrus/tap/suzi</code>)</td>
+<td>A public GitHub repository <code>lapayrus/homebrew-tap</code> with at least one commit</td>
+<td><code>HOMEBREW_TAP_TOKEN</code>: a fine-grained personal access token for that repository only, with <strong>Contents: Read and write</strong></td>
+<td><code>PUBLISH_HOMEBREW</code> = <code>true</code></td>
+</tr>
+<tr>
+<td>AUR (<code>suzi-http-bin</code>)</td>
+<td>An <a href="https://aur.archlinux.org">AUR</a> account with the public half of a new SSH key</td>
+<td><code>AUR_SSH_KEY</code>: the private half, without a passphrase</td>
+<td><code>PUBLISH_AUR</code> = <code>true</code></td>
+</tr>
+</tbody></table>
+<ul>
+<li>The jobs run only for a pushed <code>vX.Y.Z</code> tag, not for a pre-release tag or a manual run.</li>
+<li>A crates.io version is permanent: it can be yanked, but not replaced.</li>
+<li>If a job fails, the GitHub Release stays as it is. Fix the cause and rerun the failed job.</li>
+<li>Tokens expire. Note the date, or the next release will not reach that package manager.</li>
+<li>After the first successful run, install from that route once, then add it to <code>docs-src/install.md</code>, <code>docs/REFERENCE.md</code>, and <code>README.md</code>. crates.io also enables <code>cargo binstall suzi-http</code>, which downloads the release archives.</li>
+</ul>
 <h2 id="change-checklist">Change checklist</h2>
 <ol>
 <li>Keep the shared pipeline shared. The CLI, MCP server, installer, and UI should call the same parser/run/output code rather than duplicating behavior.</li>
@@ -184,7 +290,7 @@ npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
 <li>Update documentation when user-visible behavior changes:<ul>
 <li><code>docs/REFERENCE.md</code> for CLI flags, config, directives, transport, output, and redaction details.</li>
 <li><code>docs-src/</code> pages for guides, examples, agent integration, UI, and version notes; rebuild with <code>npm --prefix docs-src run build</code>.</li>
-<li><code>src/skill/skill.md</code> for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by <code>suzi skill</code> / <code>suzi install</code> and checked with <code>suzi skill --check</code>.</li>
+<li><code>src/skill/references/*.md</code> for grammar, directives, flags, and limits; <code>src/skill/skill.md</code> (under 8 KB) only for the common path and safety rules. The embedded skill is installed by <code>suzi skill</code> / <code>suzi install</code> and checked with <code>suzi skill --check</code>.</li>
 <li><code>README.md</code> for high-level positioning and examples.</li>
 <li><code>CHANGELOG.md</code> when preparing a release.</li>
 </ul>
@@ -207,7 +313,7 @@ npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

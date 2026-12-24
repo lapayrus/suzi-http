@@ -4,24 +4,82 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-25
+
+Read the entries marked **Behavior change** before upgrading. The [upgrade notes](https://lapayrus.github.io/suzi-http/versions.html#upgrading) say what to do about each.
+
+### Security
+
+- Redaction also covers hex, HTML-escaped, doubly escaped, twice form-encoded, and embedded Base64 forms, multi-line secrets, credentials written directly in requests, and many more vendor token formats. It is much faster on large bodies.
+- **Behavior change:** `--record` saves placeholders instead of known secrets and captured values, and leaves out binary bodies. Fixtures still replay and work with `suzi mock`. `--record-raw` saves exact responses, as before.
+- Parse errors no longer quote `@auth`, `@oauth`, or `@form-field` text.
+- `suzi import` no longer copies credentials from malformed JSON or multipart bodies.
+- Release archives and `SHA256SUMS` carry GitHub build attestations; verify them with `gh attestation verify <file> --repo lapayrus/suzi-http`.
+
 ### Added
 
-- `# @poll <attempts> [interval=<N>ms|<N>s]` re-sends a request until every assertion passes, for async jobs and waiting for a server to start. `list --detailed --json` and `describe_requests` gain an additive `poll` field.
+**Running requests**
+
 - `suzi run -` and `suzi list -` read `.http` source from stdin.
 - `suzi run --var NAME=VALUE` overrides plain variables; only captures take precedence.
 - `suzi run --watch` re-runs when `.http` files, `suzi.toml`, or the env file change.
-- `suzi import curl <FILE|->` converts pasted curl commands, replacing credentials with `{{secret:NAME}}` placeholders. All import formats accept `-` for stdin.
+- `suzi run --data <FILE>` runs requests once per row of a CSV, JSON, or NDJSON file, with columns as variables.
+- `# @poll <attempts> [interval=<N>ms|<N>s]` re-sends a request until every assertion passes.
+- `suzi run --fail-on-status` (MCP `fail_on_status`) fails 4xx/5xx responses from requests that have no assertions.
 - `suzi mock <DIR>` serves recorded fixtures on `127.0.0.1`.
-- `suzi run --fail-on-status` and MCP `fail_on_status` fail 4xx/5xx responses from requests that have no assertions. Off by default.
-- Responses that nothing was asserted about are marked: `"unasserted": true` in JSON, `(unasserted)` in human output, and a `<system-out>` note in JUnit. Verdicts and exit codes are unchanged.
-- MCP: `run_requests` accepts inline `source` and `vars`, and the read-only `get_schema` tool returns the directive and config schema.
+
+**Checking responses**
+
+- Assertions support `<`, `<=`, `>`, and `>=` on `status` and JSONPath numbers, status classes (`status == 2xx`), and `jsonpath <expr> length <op> <N>`.
+- `# @assert` values can use `{{name}}` and `{{secret:NAME}}`, so a `--data` column or an earlier capture can supply the expected value. **Behavior change:** literal `{{name}}` text in a value now needs a file variable.
+- `# @snapshot` compares a response with a redacted saved copy. Only `--update-snapshots` writes snapshots.
+- `suzi coverage --spec` lists tested and untested OpenAPI operations, and `suzi run --spec` (MCP `spec`) checks responses against the document.
+
+**Setup and authoring**
+
+- `suzi init` adds a working offline example, and `suzi doctor` reports every setup problem with a fix.
+- `suzi check` and the MCP `validate` tool report every parse error at once, and warn about requests without assertions, undefined variables, and duplicate names.
+- `suzi import curl <FILE|->` converts pasted curl commands, with credentials replaced by `{{secret:NAME}}` placeholders. All import formats accept `-` for stdin.
+- `suzi export curl [PATH] --request NAME` prints a request as a `curl` command with shell variables in place of secrets.
+- `suzi schema` accepts directive names to print only those, and `suzi secret list` accepts `--json`.
+
+**Output**
+
+- Errors suggest a fix, such as the closest request, tag, environment, or directive name, as a `hint:` line and a `hint` JSON field.
+- `--json` results have a `timing` object, and `--verbose` a `timing:` line, with DNS, connect, first-byte, and download times.
+- `suzi run --json --compact` (MCP `compact`) shortens passing requests; failures keep full detail.
+- Responses that nothing was asserted about are marked `unasserted` in JSON, human, and JUnit output. Default verdicts and exit codes are unchanged.
+- Dry-run JSON includes a redacted `request` object. A failed assertion with variables shows the expected value (JSON field `expected`).
+
+**Agents and UI**
+
+- MCP: `run_requests` accepts inline `source`, `vars`, and `data`; the read-only `get_schema` tool returns the directive and config schema; tools that return run, validation, or name lists declare output schemas.
+- `suzi ui` can set variables, record and replay fixtures, and fail on 4xx/5xx, and shows hints, timing, and dry-run requests.
+- The docs site publishes `llms.txt` and Markdown copies of each guide.
+
+**Installing**
+
+- Linux ARM64 and static musl (x86_64, ARM64) binaries.
+- Install scripts for Linux, macOS, and Windows that verify `SHA256SUMS`. Releases also attach Homebrew and AUR files.
 
 ### Changed
 
-- Directory discovery skips hidden folders, `node_modules`, `target`, and, inside a git repository, `.gitignore` matches. This applies to `run`, `list`, `--watch`, `suzi ui`, and the MCP default pattern. Naming a file or folder directly still works, and `--no-ignore` on `run` and `list` restores the old search.
-- `--jobs N` no longer runs in batches: each worker starts the next request as soon as it is free, so one slow request no longer holds up the others.
-- `--jobs N` reuses connections: each worker keeps its connections open between requests instead of opening a new one every time. Cookies are still isolated per request.
+- **Behavior change:** directory discovery skips hidden folders, `node_modules`, `target`, and, inside a git repository, `.gitignore` matches. This applies to `run`, `list`, `--watch`, `suzi ui`, and the MCP default pattern. Naming a file or folder directly still works, and `--no-ignore` restores the old search.
+- **Behavior change:** MCP tools reject unknown argument names and list the accepted ones. Before, a misspelled filter was ignored and every request ran.
+- MCP tool definitions are 61% smaller, and errors for broken argument rules include a `hint`.
+- The agent skill is a short core plus on-demand references, installed and checked as a set. `suzi skill --stdout --reference <name>` prints one.
+- `--jobs N` accepts `@capture`: requests wait for the captures they use, and the rest run in parallel. Workers no longer wait for a whole batch, and they reuse connections. Cookies stay isolated between unrelated requests.
 - Release builds use thin LTO, one codegen unit, and stripped symbols.
+
+### Fixed
+
+- Responses in ISO-8859-1, Shift_JIS, UTF-16, and other charsets are decoded, so assertions, captures, output, and redaction see the real text.
+- JSONPath filters that contain spaces work in assertions.
+- `suzi.toml` problems are reported all at once, and keyring errors suggest alternatives when no keyring is available.
+
+### Internal
+
+- `src/run.rs` is split into modules under `src/run/`. CI checks dependencies with cargo-deny, a weekly job fuzzes the parser, curl importer, and redaction, and `evals/` measures how well agents use suzi.
 
 ## [2.2.0] - 2026-12-24
 
@@ -76,7 +134,8 @@ Initial public release.
 - Embedded agent skill (`suzi skill`), stdio MCP server (`suzi mcp`), and loopback-only browser UI (`suzi ui`).
 - Cross-platform CI (Linux, macOS, Windows) and tag-driven release workflow producing prebuilt archives and `SHA256SUMS`.
 
-[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.2.0...master
+[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.3.0...master
+[2.3.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.3.0
 [2.2.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.2.0
 [2.1.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.1.0
 [2.0.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.0.0
