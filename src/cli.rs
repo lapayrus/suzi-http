@@ -139,6 +139,18 @@ pub enum Command {
         #[arg(long, requires = "json")]
         detailed: bool,
     },
+    /// Report every parse error and likely mistake at once, without sending HTTP
+    Check {
+        /// File or directory to check, or `-` to read .http source from stdin (default: current directory)
+        #[arg(default_value = ".")]
+        path: String,
+        /// Also check .http files in hidden folders, node_modules, target, and .gitignore matches
+        #[arg(long)]
+        no_ignore: bool,
+        /// Print the report as a single JSON document
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the supported .http directive and suzi.toml setting schema
     Schema {
         /// Print the schema as a single JSON document
@@ -425,6 +437,11 @@ pub fn execute(cli: Cli) -> i32 {
             json,
             detailed,
         } => list_command(&path, no_ignore, &tag, &request, json, detailed, error_json),
+        Command::Check {
+            path,
+            no_ignore,
+            json,
+        } => check_command(&path, no_ignore, json, error_json),
         Command::Schema { json } => schema_command(json, error_json),
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
@@ -563,6 +580,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                 arg.as_str(),
                 "run"
                     | "list"
+                    | "check"
                     | "schema"
                     | "import"
                     | "mock"
@@ -868,6 +886,56 @@ fn list_command(
             report_error(error_json, error, 2)
         }
     }
+}
+
+fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i32 {
+    let root = match current_root(error_json, "check") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let report = if path == "-" {
+        match std::io::read_to_string(std::io::stdin().lock()) {
+            Ok(source) => crate::check::check_source(&source, &root, false),
+            Err(err) => {
+                let error =
+                    SuziError::io(format!("failed to read stdin: {err}")).with_command("check");
+                return report_error(error_json, error, 2);
+            }
+        }
+    } else {
+        match run::collect_http_files_with(std::path::Path::new(path), no_ignore) {
+            Ok(paths) => {
+                let files: Vec<_> = paths
+                    .into_iter()
+                    .map(|path| (run::normalize_display_path(&path), path))
+                    .collect();
+                crate::check::check_files(&files, &root, false)
+            }
+            Err(err) => {
+                let mut error = SuziError::from_run_failure(err).with_command("check");
+                error.message = error.message.replace("`run` or `list`", "`check`");
+                return report_error(error_json, error, 2);
+            }
+        }
+    };
+    let text = if json {
+        format!("{}\n", serde_json::json!(report))
+    } else {
+        crate::check::render_human(&report)
+    };
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "check") {
+        return code;
+    }
+    if error_json {
+        for problem in &report.errors {
+            let mut error = SuziError::new(problem.code, problem.message.clone())
+                .with_command("check")
+                .with_file(problem.file.clone());
+            error.context.line = problem.line;
+            emit_error(true, &error);
+        }
+    }
+    if report.ok { 0 } else { 2 }
 }
 
 fn schema_command(json: bool, error_json: bool) -> i32 {

@@ -13,6 +13,7 @@ suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs 
          [--var <NAME=VALUE>]... [--watch] [--no-ignore]
 
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
+suzi check [PATH|-] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
 suzi mock <DIR> [--port <PORT>]
@@ -38,7 +39,7 @@ suzi ui [PATH] [--port <PORT>]
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter. |
+| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter, and `check` when it finds only warnings. |
 | `1` | Any request, assertion, capture, or variable/secret lookup failed; a fixture is missing/malformed during replay; or `suzi skill --check` found a missing/stale skill. |
 | `2` | Usage, parse, or config error — unknown flags, invalid values, malformed `.http`/`suzi.toml`/env file/fixtures, unknown environment, bind error, or no requests matched selection. |
 
@@ -73,7 +74,7 @@ Fatal usage/parse/config/no-match errors keep exit `2`, print no stdout, and emi
 
 `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
 
-Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. `suzi list`, `--watch`, the UI, and the MCP default pattern follow the same rules. Pass `--no-ignore` to `run` or `list` to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository `.gitignore` files have no effect.
+Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. `suzi list`, `suzi check`, `--watch`, the UI, and the MCP default pattern follow the same rules. Pass `--no-ignore` to `run`, `list`, or `check` to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository `.gitignore` files have no effect.
 
 ### Selection
 
@@ -225,6 +226,56 @@ suzi list . --tag smoke --json
 suzi list . --detailed --json | jq '.[0]'
 ```
 
+## suzi check
+
+`suzi check [PATH|-] [--json] [--no-ignore]` reports every problem in the matching `.http` files at once, where `run` and `list` stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or `###`. Exit `2` when there are errors, `0` when there are none; warnings do not change the exit code.
+
+`--json` prints one document (MCP `validate` returns the same one):
+
+```json
+{
+  "ok": false,
+  "files": 1,
+  "requests": 2,
+  "errors": [
+    {
+      "code": "parse",
+      "file": "api.http",
+      "line": 3,
+      "message": "malformed @timeout directive: `soon`",
+      "expected": "# @timeout <secs>"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "undefined_variable",
+      "file": "api.http",
+      "line": 9,
+      "request": "get-user",
+      "message": "variable `usr_id` is not defined by ..."
+    }
+  ]
+}
+```
+
+- `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
+- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`.
+- Warning `code` is one of:
+  - `unasserted_request`: the request has no `# @assert`.
+  - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
+  - `duplicate_name`: an earlier request in the same file has the same name.
+  - `unreadable_env_file`: a configured env file could not be used, so undefined variables were not checked.
+- `line` is `null` when a problem is not tied to a line; `request` is `null` for `unreadable_env_file`.
+- Messages for malformed `@auth`, `@oauth`, and `@form-field` lines leave out the rejected text, which may hold credentials. `SUZI_SECRET_*` values from the process environment and configured env files are redacted.
+
+With `--error-json`, each error is also written to stderr as an error envelope.
+
+```bash
+suzi check .
+suzi check api.http --json | jq '.errors'
+printf 'GET http://localhost:3000/health\n' | suzi check -
+```
+
 ## suzi schema
 
 `suzi schema [--json]` prints the supported `.http` directives and `suzi.toml` settings. `--json` emits one deterministic JSON document (`schema_version: 1`) with `http` directive entries (`name`, `syntax`, `repeatable`, `description`) and `config.tables`/settings (`name`, `type`, `default`, `description`). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without `--json`, the same schema prints as human-readable text.
@@ -315,7 +366,7 @@ suzi install --harness cursor --skill
 
 ## suzi mcp
 
-`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, `validate` (the `suzi check --json` document), and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
 
 ### MCP structured errors
 

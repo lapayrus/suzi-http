@@ -36,4 +36,6 @@ pub use results::{
 };
 pub use select::{ListedRequest, RequestTarget, selection_matches};
 
+pub(crate) use describe::for_each_request_template;
+pub(crate) use discovery::confine_path_to_root;
 pub(crate) use fixtures::{Fixture, load_fixtures};

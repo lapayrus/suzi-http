@@ -130,6 +130,16 @@ struct ListRequestsArgs {
     request: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct ValidateArgs {
+    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
+    #[serde(default)]
+    pattern: Option<String>,
+    /// Inline .http source to check instead of files; cannot combine with pattern, and relative file directives resolve from the server root
+    #[serde(default)]
+    source: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 struct RunRequestsArgs {
     /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
@@ -471,6 +481,44 @@ impl SuziServer {
     }
 
     #[tool(
+        name = "validate",
+        description = "Check .http files matching a glob pattern, or inline .http text passed as source, and report every problem at once: the same document as `suzi check --json`. `errors` lists each parse error with file, line, message, and expected syntax; `warnings` lists requests without assertions, undefined variables, and duplicate request names; `ok` is true when there are no errors. Sends no requests and never resolves secrets. Call this after writing .http source and before run_requests.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn validate(
+        &self,
+        Parameters(args): Parameters<Lenient<ValidateArgs>>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        let args = match args.0 {
+            Ok(args) => args,
+            Err(problem) => {
+                return Ok(tool_error("validate", argument_error("validate", problem)));
+            }
+        };
+        let cancelled = context.ct.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if cancelled.is_cancelled() {
+                return Err(SuziError::cancelled("request cancelled"));
+            }
+            let root = current_root()?;
+            validate_impl(&args, &root)
+        })
+        .await
+        .map_err(|e| SuziError::internal(format!("validate task failed: {e}")))
+        .and_then(|result| result);
+        match result {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(tool_error("validate", error)),
+        }
+    }
+
+    #[tool(
         name = "run_requests",
         description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
@@ -514,7 +562,7 @@ impl SuziServer {
 impl ServerHandler for SuziServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "suzi-http: list, describe, and run requests from .http files, and discover environment, secret, and session names. Secrets are resolved locally and redacted from all output.",
+            "suzi-http: list, describe, validate, and run requests from .http files, and discover environment, secret, and session names. Secrets are resolved locally and redacted from all output.",
         )
     }
 }
@@ -679,6 +727,42 @@ pub(crate) fn list_requests_for_path(path: &Path) -> Result<serde_json::Value, S
     Ok(serde_json::Value::Array(out))
 }
 
+/// Files for a tool that takes either `pattern` or inline `source`; empty when source is given.
+fn requested_files(
+    pattern: Option<&str>,
+    has_source: bool,
+    root: &Path,
+) -> Result<Vec<(String, PathBuf)>, SuziError> {
+    if has_source {
+        if pattern.is_some() {
+            return Err(
+                SuziError::usage("source cannot be combined with pattern").with_argument("source")
+            );
+        }
+        return Ok(Vec::new());
+    }
+    let pattern = pattern.unwrap_or(DEFAULT_PATTERN);
+    let files = matching_files(pattern, root)?;
+    if files.is_empty() {
+        let message = if pattern == DEFAULT_PATTERN {
+            "no .http files match `***`; hidden, node_modules, target, and gitignored paths are skipped unless another pattern names them"
+        } else {
+            "no .http files match `***`"
+        };
+        return Err(SuziError::no_match(message).with_argument("pattern"));
+    }
+    Ok(files)
+}
+
+fn validate_impl(args: &ValidateArgs, root: &Path) -> Result<serde_json::Value, SuziError> {
+    let files = requested_files(args.pattern.as_deref(), args.source.is_some(), root)?;
+    let report = match &args.source {
+        Some(source) => crate::check::check_source(source, root, true),
+        None => crate::check::check_files(&files, root, true),
+    };
+    Ok(json!(report))
+}
+
 #[cfg(test)]
 fn run_requests_impl(
     args: &RunRequestsArgs,
@@ -692,26 +776,7 @@ fn run_requests_impl_with_cancel(
     root: PathBuf,
     is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<serde_json::Value, SuziError> {
-    let files = if args.source.is_some() {
-        if args.pattern.is_some() {
-            return Err(
-                SuziError::usage("source cannot be combined with pattern").with_argument("source")
-            );
-        }
-        Vec::new()
-    } else {
-        let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
-        let files = matching_files(pattern, &root)?;
-        if files.is_empty() {
-            let message = if pattern == DEFAULT_PATTERN {
-                "no .http files match `***`; hidden, node_modules, target, and gitignored paths are skipped unless another pattern names them"
-            } else {
-                "no .http files match `***`"
-            };
-            return Err(SuziError::no_match(message).with_argument("pattern"));
-        }
-        files
-    };
+    let files = requested_files(args.pattern.as_deref(), args.source.is_some(), &root)?;
     let var_overrides = args.vars.clone().unwrap_or_default();
     for name in var_overrides.keys() {
         run::validate_var_name(name)
