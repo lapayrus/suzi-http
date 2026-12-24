@@ -1,0 +1,2 @@
+$ curl -sSL -X POST 'https://me:dummy-password@api.test/a?token=dummy-token&b=1' -H "Authorization: Bearer dummy-token" \
+  --data-raw $'{"password":"dummy\u0021","n":1}' > out.json 2>/dev/null; curl -F 'f=@up.png' -F password=dummy --next -G -d "q=$NAME" x.test

@@ -20397,6 +20397,23 @@ fn import_curl_strips_credentials_and_runs() {
     assert!(sent[0].body.contains("k-value-4"));
     assert!(sent[1].headers["content-type"].starts_with("multipart/form-data"));
 
+    // A user with an empty password is commonly an API key.
+    let command = format!("curl -u key-leak-6: {}/me", server.base());
+    let out = suzi_piped(dir.path(), &["import", "curl", "-"], &command);
+    let source = stdout(&out);
+    assert!(!format!("{source}{}", stderr(&out)).contains("-leak-"));
+    dir.write("key.http", &source);
+    suzi_with_env(
+        dir.path(),
+        &["run", "key.http"],
+        &[("SUZI_SECRET_BASIC_AUTH_USER", "k-value-6")],
+    );
+    let sent = server.requests();
+    assert_eq!(
+        sent.last().unwrap().headers["authorization"],
+        format!("Basic {}", STANDARD.encode("k-value-6:"))
+    );
+
     let empty = suzi_piped(dir.path(), &["import", "curl", "-"], "echo hi\n");
     assert_eq!(empty.status.code(), Some(2));
 }

@@ -1,0 +1,27 @@
+@base = http://127.0.0.1:8080
+@id = 7
+
+# @name login
+# @tag smoke, auth
+# @assert status == 2xx
+# @assert jsonpath $.items length >= 1
+# @capture token jsonpath $.token
+# @retry 3 delay=200ms backoff=2
+POST {{base}}/login
+Content-Type: application/json
+X-Api-Key: {{secret:API_KEY}}
+
+{"user": "{{user ?? me}}", "id": {{id}}}
+
+### upload
+# @form-field a=b
+# @form-file f=up.png
+# @timeout 5
+# @auth basic user=me password={{secret:PW}}
+PUT {{base}}/up
+
+### poll
+# @poll 5 every 1s
+# @assert body matches ^ok$
+# @assert schema {"type":"object","required":["a"]}
+GET {{base}}/state

@@ -1,0 +1,6 @@
+/artifacts/
+/corpus/
+/coverage/
+/target/
+# Copied from the root before a run, so that the fuzzers use the dependencies suzi ships with.
+/Cargo.lock

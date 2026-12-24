@@ -3,7 +3,9 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::errors::SuziError;
@@ -151,7 +153,9 @@ pub(crate) fn parse_openapi(text: &str, input: &Path) -> Result<Map<String, Valu
     Ok(root)
 }
 
-fn generate(
+/// Convert `text` to `.http` source and warnings, without touching the filesystem.
+/// `input` and `source` only name the document.
+pub fn generate(
     format: ImportFormat,
     text: &str,
     input: &Path,
@@ -313,12 +317,25 @@ fn build_curl(commands: &[crate::curl::CurlCommand]) -> (Vec<String>, Vec<String
             } else {
                 "{{secret:BASIC_AUTH_USER}}".to_string()
             };
-            directives.push(format!(
-                "auth basic user={user} password={{{{secret:BASIC_AUTH_PASSWORD}}}}"
-            ));
+            if !command.empty_password {
+                directives.push(format!(
+                    "auth basic user={user} password={{{{secret:BASIC_AUTH_PASSWORD}}}}"
+                ));
+            } else if !has_header(&headers, "Authorization") {
+                // `@auth` needs a password, and there is none to store.
+                headers.push((
+                    "Authorization".to_string(),
+                    "Basic {{base64:{{secret:BASIC_AUTH_USER}}:}}".to_string(),
+                ));
+            }
+            let what = if command.user.as_deref() == Some("") {
+                "credentials"
+            } else {
+                "password"
+            };
             push_warning(
                 &mut warnings,
-                format!("replaced basic auth password with a secret placeholder for {label}"),
+                format!("replaced basic auth {what} with a secret placeholder for {label}"),
             );
         }
         for part in &command.form {
@@ -3723,6 +3740,13 @@ fn redact_form_body_with_keys(
     warnings: &mut Vec<String>,
     label: &str,
 ) -> String {
+    if has_quoted_sensitive_key(text) {
+        push_warning(
+            warnings,
+            format!("skipped malformed JSON body with sensitive fields for {label}"),
+        );
+        return String::new();
+    }
     let (redacted, changed) = redact_sensitive_pairs(text, key_values);
     if changed {
         push_warning(
@@ -3741,12 +3765,79 @@ fn redact_body_text(mime: &str, text: &str, warnings: &mut Vec<String>, label: &
             redact_json_secrets(&mut parsed);
             return serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| text.to_string());
         }
+        // Unquoted templates, such as `{"count": {{N}}}`.
+        if let Some((normalized, replacements)) = normalize_json_template_text(text)
+            && let Ok(mut parsed) = serde_json::from_str::<Value>(&normalized)
+        {
+            redact_json_secrets(&mut parsed);
+            if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
+                return restore_json_template_placeholders(&pretty, &replacements);
+            }
+        }
         if mime_lower.contains("json") {
             push_warning(warnings, format!("skipped malformed JSON body for {label}"));
             return String::new();
         }
     }
+    if mime_lower.starts_with("multipart/") {
+        return redact_multipart_text(text, warnings, label);
+    }
     redact_form_body(text, warnings, label)
+}
+
+/// Whether text that is not one JSON document has a `"password":`-like key.
+fn has_quoted_sensitive_key(text: &str) -> bool {
+    static QUOTED_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)"\s*:"#).unwrap());
+    QUOTED_KEY.captures_iter(text).any(|captures| {
+        let key = serde_json::from_str::<String>(&format!("\"{}\"", &captures[1]));
+        is_sensitive_key(key.as_deref().unwrap_or(&captures[1]))
+    })
+}
+
+/// Replace the content of sensitive fields in a raw multipart body, as browsers copy it.
+fn redact_multipart_text(text: &str, warnings: &mut Vec<String>, label: &str) -> String {
+    static FIELD_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^content-disposition:.*?[;\s]name="?([^";]*)"#).unwrap()
+    });
+    // The first delimiter line names the boundary. A value can have lines like `-----BEGIN` too.
+    let delimiter = text
+        .lines()
+        .map(str::trim_end)
+        .find(|line| line.starts_with("--"));
+    let mut out: Vec<String> = Vec::new();
+    let mut key: Option<String> = None;
+    let mut in_content = false;
+    for line in text.split('\n') {
+        let end = line.trim_end();
+        if delimiter.is_some_and(|mark| {
+            end.strip_prefix(mark)
+                .is_some_and(|rest| matches!(rest, "" | "--"))
+        }) {
+            key = None;
+            in_content = false;
+        } else if in_content {
+            if let Some(key) = &key {
+                // The placeholder stands for every line of the value.
+                let placeholder = secret_ref_for_key(key);
+                if !out.last().is_some_and(|last| last.trim() == placeholder) {
+                    out.push(placeholder + if line.ends_with('\r') { "\r" } else { "" });
+                }
+                continue;
+            }
+        } else if line.trim().is_empty() {
+            in_content = true;
+        } else if let Some(captures) = FIELD_NAME.captures(line) {
+            key = Some(captures[1].to_string()).filter(|name| is_sensitive_key(name));
+            if key.is_some() {
+                push_warning(
+                    warnings,
+                    format!("replaced sensitive form fields with secret placeholders for {label}"),
+                );
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
 }
 
 fn har_request_name(method: &str, raw_url: &str) -> String {
@@ -3958,6 +4049,97 @@ mod tests {
 
     fn parse_imported(content: &str) -> crate::parser::RequestFile {
         crate::parser::parse_str("imported.http", content).unwrap()
+    }
+
+    /// A user without a password is commonly an API key.
+    #[test]
+    fn basic_auth_users_without_a_password_do_not_leak() {
+        let import = |format, text: &str| {
+            let (content, warnings) = generate(format, text, Path::new("in"), "in").unwrap();
+            parse_imported(&content);
+            let all = format!("{content}{}", warnings.join("\n"));
+            assert!(!all.contains("dummy"), "{all}");
+            assert!(!all.contains("ZHVtbXl"), "{all}");
+            content
+        };
+        for user in ["'dummy-key:'", "'dummy-key: '", "$'dummy-key:'"] {
+            let content = import(
+                ImportFormat::Curl,
+                &format!("curl -u {user} https://a.test/x"),
+            );
+            let header = "Authorization: Basic {{base64:{{secret:BASIC_AUTH_USER}}:}}";
+            assert!(content.contains(header), "{content}");
+            assert!(!content.contains("@auth"), "{content}");
+        }
+        let content = import(ImportFormat::Curl, "curl --user dummy-key https://a.test/x");
+        assert!(content.contains(
+            "# @auth basic user={{secret:BASIC_AUTH_USER}} password={{secret:BASIC_AUTH_PASSWORD}}"
+        ));
+
+        for url in ["https://dummy-key@a.test/x", "https://dummy-key:@a.test/x"] {
+            let content = import(ImportFormat::Curl, &format!("curl '{url}'"));
+            assert!(content.contains("GET https://a.test/x"), "{content}");
+            let har = serde_json::json!({"log": {"entries": [{
+                "request": {"method": "GET", "url": url, "headers": [
+                    {"name": "Authorization", "value": "Basic ZHVtbXkta2V5Og=="}
+                ]},
+                "response": {"status": 200}
+            }]}});
+            let content = import(ImportFormat::Har, &har.to_string());
+            assert!(
+                content.contains("Basic {{secret:AUTHORIZATION}}"),
+                "{content}"
+            );
+            for password in [Value::Null, Value::from("")] {
+                let postman = serde_json::json!({"item": [{"name": "p", "request": {
+                    "method": "GET", "url": url,
+                    "auth": {"type": "basic", "basic": [
+                        {"key": "username", "value": "dummy-key"},
+                        {"key": "password", "value": password}
+                    ]}
+                }}]});
+                let content = import(ImportFormat::Postman, &postman.to_string());
+                assert!(
+                    content.contains("{{secret:POSTMAN_BASIC_AUTH}}"),
+                    "{content}"
+                );
+            }
+        }
+    }
+
+    /// Found by `fuzz/fuzz_targets/curl.rs`.
+    #[test]
+    fn curl_bodies_that_are_not_one_json_document_do_not_leak() {
+        let import = |body: &str| {
+            let command = format!("curl https://api.test/a {body}");
+            let (content, warnings) =
+                generate(ImportFormat::Curl, &command, Path::new("c.sh"), "c.sh").unwrap();
+            parse_imported(&content);
+            assert!(!content.contains("dummy"), "{content}");
+            (content, warnings.join("\n"))
+        };
+
+        let (content, _) =
+            import(r#"-d "{\"n\": $COUNT, \"password\": \"dummy-1\", \"user\": \"me\"}""#);
+        assert!(content.contains(r#""n": {{COUNT}}"#), "{content}");
+        assert!(content.contains(r#""password": "{{secret:PASSWORD}}""#));
+        assert!(content.contains(r#""user": "me""#));
+
+        for body in [
+            r#"-d '{"password":"dummy-1",}'"#,
+            r#"-d '{"a":1}
+{"\u0070assword" : ["dummy-1"]}'"#,
+        ] {
+            let (content, warnings) = import(body);
+            assert!(!content.contains("assword"), "{content}");
+            assert!(warnings.contains("skipped malformed JSON body"));
+        }
+
+        let (content, _) = import(
+            "-H 'Content-Type: multipart/form-data; boundary=--B' --data-raw $'----B\\r\\nContent-Disposition: form-data; name=\"note\"\\r\\n\\r\\nhello\\r\\n----B\\r\\nContent-Disposition: form-data; name=\"private_key\"\\r\\n\\r\\n-----BEGIN dummy-1-----\\r\\ndummy-2\\r\\n----B--\\r\\n'",
+        );
+        assert!(content.contains("hello"), "{content}");
+        assert!(content.contains("\n{{secret:PRIVATE_KEY}}"), "{content}");
     }
 
     #[test]

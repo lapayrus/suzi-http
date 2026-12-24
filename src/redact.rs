@@ -21,6 +21,10 @@ const MIN_EMBEDDED_BASE64_LEN: usize = 5;
 const MIN_LINE_LEN: usize = 8;
 /// A value cut off by the end of a broken body is redacted from this many characters on.
 const MIN_PARTIAL_CHARS: usize = 4;
+/// Steps to spend on overlapping long values, plus some for each byte of input. Only values with
+/// hundreds of backslashes in a row need more; the text from there on is then hidden unread.
+const BACKWARD_STEPS: usize = 5_000_000;
+const BACKWARD_STEPS_PER_BYTE: usize = 256;
 
 fn truncate_utf8(input: &str, max: usize) -> (String, bool) {
     if input.len() <= max {
@@ -155,6 +159,7 @@ impl Redactor {
             anchors: None,
             inner_starts: starts,
             work: 0,
+            steps_left: BACKWARD_STEPS + BACKWARD_STEPS_PER_BYTE * bytes.len(),
         };
         let mut pos = 0;
         let mut replaced_to = 0;
@@ -181,6 +186,9 @@ impl Redactor {
             } else {
                 let start = pos;
                 pos = self.extend_span(&mut scan, input, start, start + found.len);
+                if scan.steps_left == 0 {
+                    pos = bytes.len();
+                }
                 let mut len = pos - start;
                 if found.lead
                     && out.len() > replaced_to
@@ -293,7 +301,7 @@ impl Redactor {
             }
             let mut best = end;
             if let Some(anchors) = &scan.anchors {
-                self.extend_anchored(anchors, input, start, end, &mut best);
+                self.extend_anchored(anchors, input, start, end, &mut best, &mut scan.steps_left);
             }
             if best == end {
                 return end;
@@ -302,6 +310,7 @@ impl Redactor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extend_anchored(
         &self,
         anchors: &[Option<Anchor>],
@@ -309,6 +318,7 @@ impl Redactor {
         span_start: usize,
         span_end: usize,
         best: &mut usize,
+        steps_left: &mut usize,
     ) {
         let bytes = input.as_bytes();
         for (index, matcher) in self.matchers.iter().enumerate() {
@@ -327,6 +337,7 @@ impl Redactor {
             if candidate_start >= upper {
                 continue;
             }
+            let mut known_lengths = HashMap::new();
             for &anchor_end in anchor.ends[candidate_start..upper].iter().rev() {
                 if anchor_end.saturating_add(anchor.suffix_max_after) <= *best {
                     break;
@@ -349,7 +360,12 @@ impl Redactor {
                         anchor_start,
                         span_start,
                         span_end,
+                        &mut known_lengths,
+                        steps_left,
                     );
+                    if *steps_left == 0 {
+                        return;
+                    }
                     for start in starts {
                         if input.is_char_boundary(start) {
                             *best = (*best).max(start + matcher.match_at(&bytes[start..], &mut 0));
@@ -434,6 +450,8 @@ struct Scan<'a> {
     inner_starts: [bool; 256],
     /// Characters compared so far.
     work: usize,
+    /// What remains of the budget for `backward_prefix_starts`.
+    steps_left: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -831,6 +849,9 @@ impl ValueMatcher {
         0
     }
 
+    /// `known_lengths` keeps results between calls for the same matcher: a run of one character
+    /// that has many spellings, such as a backslash, asks for the same ones again and again.
+    #[allow(clippy::too_many_arguments)]
     fn backward_prefix_starts(
         &self,
         bytes: &[u8],
@@ -838,6 +859,8 @@ impl ValueMatcher {
         anchor_start: usize,
         span_start: usize,
         span_end: usize,
+        known_lengths: &mut HashMap<(usize, char), Lengths>,
+        steps_left: &mut usize,
     ) -> Vec<usize> {
         let mut positions = vec![anchor_start];
         let mut next = Vec::new();
@@ -846,11 +869,19 @@ impl ValueMatcher {
             let remaining_min = self.suffix_min[0] - self.suffix_min[index];
             let remaining_max = self.suffix_max[0] - self.suffix_max[index];
             next.clear();
+            *steps_left = steps_left.saturating_sub(positions.len());
+            if *steps_left == 0 {
+                return Vec::new();
+            }
             for &end in &positions {
-                for &len in self
-                    .lengths_ending(bytes, end, ch, anchor.escapes)
-                    .as_slice()
-                {
+                let lengths = if anchor.escapes {
+                    *known_lengths
+                        .entry((end, ch))
+                        .or_insert_with(|| self.lengths_ending(bytes, end, ch, true))
+                } else {
+                    self.lengths_ending(bytes, end, ch, false)
+                };
+                for &len in lengths.as_slice() {
                     let Some(start) = end.checked_sub(len) else {
                         continue;
                     };
@@ -925,6 +956,9 @@ fn may_spell(bytes: &[u8], ch: char) -> bool {
             let low = bytes.get(2).copied().and_then(hex_value);
             let first = ch.encode_utf8(&mut [0u8; 4]).as_bytes()[0];
             ch == '%'
+                || (ch == ' '
+                    && bytes.starts_with(b"%2")
+                    && matches!(bytes.get(2), Some(b'B' | b'b')))
                 || high.zip(low).is_some_and(|(high, low)| {
                     let byte = high * 16 + low;
                     matches!(byte, b'%' | b'\\' | b'/') || byte.eq_ignore_ascii_case(&first)
@@ -959,13 +993,6 @@ impl Lengths {
         if self.count < self.items.len() && !self.as_slice().contains(&len) {
             self.items[self.count] = len;
             self.count += 1;
-        }
-    }
-
-    /// Add a length unless it is 0, which means no match.
-    fn push_match(&mut self, len: usize) {
-        if len > 0 {
-            self.push(len);
         }
     }
 
@@ -1038,48 +1065,42 @@ fn short_escape_byte(ch: char) -> Option<u8> {
     }
 }
 
-/// Length of an HTML character reference for `ch` at the start of `bytes`, or 0.
-fn html_entity_len(bytes: &[u8], ch: char) -> usize {
-    let lead = ["&amp;", "&", "\\u0026"]
-        .iter()
-        .find(|lead| bytes.starts_with(lead.as_bytes()))
-        .map_or(0, |lead| lead.len());
-    let rest = &bytes[lead..];
-    if lead == 0 {
-        return 0;
-    }
-    let named: &[&str] = match ch {
-        '&' => &["amp;"],
-        '<' => &["lt;"],
-        '>' => &["gt;"],
-        '"' => &["quot;"],
-        '\'' => &["apos;"],
-        _ => &[],
+/// Collect the length of every HTML character reference for `ch` at the start of `bytes`. The
+/// `&` of a reference may itself be escaped, so `&amp;amp;` is both `&` and `&` plus `amp;`.
+fn add_html_entities(lengths: &mut Lengths, bytes: &[u8], ch: char) {
+    let named: &[u8] = match ch {
+        '&' => b"amp;",
+        '<' => b"lt;",
+        '>' => b"gt;",
+        '"' => b"quot;",
+        '\'' => b"apos;",
+        _ => b"",
     };
-    if let Some(name) = named.iter().find(|name| rest.starts_with(name.as_bytes())) {
-        return lead + name.len();
-    }
-    if bytes.starts_with(b"&amp;") && ch == '&' {
-        return b"&amp;".len();
-    }
-    let (radix, skip) = match rest {
-        [b'#', b'x' | b'X', ..] => (16, 2),
-        [b'#', ..] => (10, 1),
-        _ => return 0,
-    };
-    let digits = rest[skip..]
-        .iter()
-        .take(MAX_ESCAPED_LEN - lead.max(6) - 3)
-        .take_while(|byte| (**byte as char).is_digit(radix))
-        .count();
-    let end = skip + digits;
-    let code = std::str::from_utf8(&rest[skip..end])
-        .ok()
-        .and_then(|text| u32::from_str_radix(text, radix).ok());
-    if code == Some(ch as u32) && rest.get(end) == Some(&b';') {
-        lead + end + 1
-    } else {
-        0
+    for lead in [b"&".as_slice(), b"&amp;", b"\\u0026"] {
+        let Some(rest) = bytes.strip_prefix(lead) else {
+            continue;
+        };
+        if !named.is_empty() && rest.starts_with(named) {
+            lengths.push(lead.len() + named.len());
+            continue;
+        }
+        let (radix, skip) = match rest {
+            [b'#', b'x' | b'X', ..] => (16, 2),
+            [b'#', ..] => (10, 1),
+            _ => continue,
+        };
+        let digits = rest[skip..]
+            .iter()
+            .take(MAX_ESCAPED_LEN - lead.len().max(6) - 3)
+            .take_while(|byte| (**byte as char).is_digit(radix))
+            .count();
+        let end = skip + digits;
+        let code = std::str::from_utf8(&rest[skip..end])
+            .ok()
+            .and_then(|text| u32::from_str_radix(text, radix).ok());
+        if code == Some(ch as u32) && rest.get(end) == Some(&b';') {
+            lengths.push(lead.len() + end + 1);
+        }
     }
 }
 
@@ -1130,9 +1151,9 @@ fn add_encodings(lengths: &mut Lengths, bytes: &[u8], pos: usize, ch: char) {
                     lengths.push((byte.len() + 2) * raw.len());
                 }
             }
-            lengths.push_match(html_entity_len(rest, ch));
+            add_html_entities(lengths, rest, ch);
         }
-        Some(b'&') => lengths.push_match(html_entity_len(rest, ch)),
+        Some(b'&') => add_html_entities(lengths, rest, ch),
         _ => {}
     }
 }
@@ -1144,6 +1165,8 @@ fn matching_lengths(bytes: &[u8], pos: usize, ch: char, either_case: bool) -> Le
         // URL parsing turns a backslash in a path into a slash.
         '\\' => add_encodings(&mut lengths, bytes, pos, '/'),
         ' ' if bytes.get(pos) == Some(&b'+') => lengths.push(1),
+        // A form value that was percent-encoded again.
+        ' ' if matches_hex_bytes(&bytes[pos..], b"%", b"+") => lengths.push(3),
         'a'..='z' if either_case => {
             add_encodings(&mut lengths, bytes, pos, ch.to_ascii_uppercase());
         }
@@ -1692,6 +1715,24 @@ fn hex_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// Found by `fuzz/fuzz_targets/redact.rs`.
+    #[test]
+    fn form_encoded_twice_is_redacted() {
+        let redactor = Redactor::new(["dummy pass word".to_string()]);
+        for spelling in ["dummy%2Bpass%2bword", "dummy+pass%2520word"] {
+            assert_eq!(redactor.redact(&format!("a={spelling}&b")), "a=***&b");
+        }
+    }
+
+    /// Found by `fuzz/fuzz_targets/redact.rs`.
+    #[test]
+    fn value_that_looks_like_a_character_reference_is_redacted() {
+        let redactor = Redactor::new(["dummy&amp;word".to_string()]);
+        for spelling in ["dummy&amp;word", "dummy&amp;amp;word", "dummy&#38;amp;word"] {
+            assert_eq!(redactor.redact(&format!("<b>{spelling}</b>")), "<b>***</b>");
+        }
+    }
+
     #[test]
     fn response_scanner_detects_body_patterns() {
         let body = "\
@@ -1857,6 +1898,47 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             elapsed < Duration::from_secs(5),
             "redaction took {elapsed:?}"
         );
+    }
+
+    /// Found by `fuzz/fuzz_targets/redact.rs`: every backslash has many possible spellings.
+    #[test]
+    fn redacts_runs_of_backslashes_quickly() {
+        use std::time::{Duration, Instant};
+
+        let run = "\\".repeat(60);
+        let value = format!("dummy-BEGIN-ZmFrZS1kdW1teQ-0123456789{run}END-dummy");
+        let r = Redactor::new(vec![value.clone()]);
+        let body = format!("[\"{}\"]", value.replace('\\', "\\\\")).repeat(30);
+        let started = Instant::now();
+        let output = r.redact(&body);
+        let elapsed = started.elapsed();
+        assert_eq!(output, "[\"***\"]".repeat(30));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "redaction took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn values_too_expensive_to_search_hide_the_rest() {
+        let run = "\\".repeat(1500);
+        let value = format!("dummy-BEGIN-ZmFrZS1kdW1teQ-0123456789{run}END-dummy");
+        let r = Redactor::new(vec![value.clone()]);
+        let output = r.redact(&format!("start [{value}]").repeat(30));
+        assert!(output.starts_with("start [***"), "{output}");
+        assert!(output.ends_with("***"), "{output}");
+        assert!(!output.contains("dummy"), "{output}");
+    }
+
+    #[test]
+    fn many_copies_of_an_escaped_key_leave_the_other_text() {
+        let lines: Vec<String> = (0..26)
+            .map(|line| format!("{line:02}").repeat(32))
+            .collect();
+        let value = format!("dummy key\n{}\nend", lines.join("\n"));
+        let r = Redactor::new(vec![value.clone(), format!("{value}\n")]);
+        let body = format!("[{}]", value.replace('\n', "\\n"));
+        assert_eq!(r.redact(&body.repeat(40)), "[***]".repeat(40));
     }
 
     #[test]
