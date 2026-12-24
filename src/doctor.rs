@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use regex::Regex;
 use serde::Serialize;
 
 use crate::check::{CheckReport, WarningCode, check_files};
@@ -19,6 +21,10 @@ use crate::skill::{SkillStatus, check_skill_at};
 use crate::vars::{required_plain_refs, template_refs};
 
 const SECRET_ENV_PREFIX: &str = "SUZI_SECRET_";
+
+/// `env_file` settings of a suzi.toml that does not load.
+static ENV_FILE_SETTING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\benv_file["']?\s*=\s*["']([^"'\n]+)["']"#).unwrap());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +221,11 @@ pub fn diagnose(root: &Path) -> DoctorReport {
     let redactor = Redactor::new(
         crate::hints::process_secret_values()
             .chain(env_files.values().flatten().flat_map(secret_values))
+            .chain(unusable_env_file_secrets(
+                root,
+                environments.is_none(),
+                &env_files,
+            ))
             .chain(stored.into_values()),
     );
     let mut findings = findings.0;
@@ -249,6 +260,46 @@ fn secret_values(vars: &BTreeMap<String, String>) -> impl Iterator<Item = String
     vars.iter()
         .filter(|(name, _)| name.starts_with(SECRET_ENV_PREFIX))
         .map(|(_, value)| value.clone())
+}
+
+/// Secret values of env files that a run would reject: those with a broken line, and those named in
+/// a suzi.toml that is itself broken. Findings may quote the same values from other files.
+fn unusable_env_file_secrets(
+    root: &Path,
+    broken_config: bool,
+    env_files: &BTreeMap<PathBuf, Option<BTreeMap<String, String>>>,
+) -> Vec<String> {
+    let mut paths: BTreeSet<PathBuf> = env_files
+        .iter()
+        .filter(|(_, vars)| vars.is_none())
+        .map(|(path, _)| path.clone())
+        .collect();
+    if broken_config && let Ok(config) = fs::read_to_string(root.join(CONFIG_FILE)) {
+        paths.extend(
+            ENV_FILE_SETTING
+                .captures_iter(&config)
+                .map(|setting| root.join(&setting[1])),
+        );
+    }
+    let mut values = Vec::new();
+    for path in paths {
+        let content = fs::read(path).unwrap_or_default();
+        for line in String::from_utf8_lossy(&content).lines() {
+            let Some((_, assignment)) = line.split_once(SECRET_ENV_PREFIX) else {
+                continue;
+            };
+            match crate::vars::parse_env_file("", line) {
+                Ok(vars) => values.extend(secret_values(&vars)),
+                Err(_) => values.extend(assignment.split_once('=').map(|(_, value)| {
+                    value
+                        .trim()
+                        .trim_matches(|ch| matches!(ch, '"' | '\''))
+                        .to_string()
+                })),
+            }
+        }
+    }
+    values
 }
 
 fn add_check_findings(findings: &mut Findings, report: &CheckReport) {
