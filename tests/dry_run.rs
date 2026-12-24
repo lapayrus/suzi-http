@@ -333,3 +333,86 @@ fn mcp_dry_run_returns_the_same_redacted_request() {
     drop(stdin);
     child.wait().unwrap();
 }
+
+/// `login` captures `token`; `use` needs it, the capture of `use` feeds `last`, and `typo` is nobody's.
+fn chain(producer: &str) -> String {
+    format!(
+        "# @name {producer}\n# @capture token = jsonpath $.t\nPOST http://127.0.0.1:9/login\n\n\
+         ###\n# @name use\n# @capture id = jsonpath $.id\nGET http://127.0.0.1:9/use\nX-T: {{{{token}}}}\n\n\
+         ###\n# @name last\nPOST http://127.0.0.1:9/last\n\n{{{{id}}}}\n\n\
+         ###\n# @name typo\nGET http://127.0.0.1:9/{{{{tokn}}}}\n"
+    )
+}
+
+#[test]
+fn a_variable_an_earlier_request_captures_is_explained() {
+    let dir = TestDir::new("captures");
+    dir.write("a.http", chain("login"));
+    dir.write("rows.csv", "n\n1\n2\n");
+    let expect = |error: &Value, name: &str, producer: &str| {
+        let error = error.as_str().unwrap();
+        assert!(
+            error.starts_with(&format!(
+                "missing variable `{name}` in this dry run: request `{producer}` captures it"
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("environment variable"), "{error}");
+    };
+    let run = |args: &[&str]| {
+        let out = dir
+            .command(&[&["run", "a.http", "--dry-run", "--json"], args].concat())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        (
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            stderr,
+        )
+    };
+    for args in [
+        &["--error-json"][..],
+        &["--error-json", "--jobs", "4"],
+        &["--error-json", "--data", "rows.csv"],
+    ] {
+        let (document, stderr) = run(args);
+        for row in document["results"].as_array().unwrap().chunks(4) {
+            assert_eq!(row[0]["error"], Value::Null);
+            expect(&row[1]["error"], "token", "login");
+            expect(&row[2]["error"], "id", "use");
+            let typo = row[3]["error"].as_str().unwrap();
+            assert!(typo.contains("set environment variable `tokn`"), "{typo}");
+        }
+        let envelope: Value = serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
+        assert_eq!(envelope["error"]["code"], "missing_var");
+        assert_eq!(envelope["error"]["context"]["variable"], "token");
+    }
+    // Without the producer in the run, a live run fails in the same way.
+    let (document, _) = run(&["--request", "use"]);
+    let error = document["results"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("set environment variable `token`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_named_producer_is_redacted() {
+    let dir = TestDir::new("captures-secret");
+    let secret = "dry-dummy-producer-7731";
+    let mut source = chain(secret);
+    source.push_str("\n###\nGET http://127.0.0.1:9/key\nX-Key: {{secret:IT_PRODUCER}}\n");
+    dir.write("a.http", source);
+    for args in [&["--json", "--error-json"][..], &["--error-json"]] {
+        let out = dir
+            .command(&[&["run", "a.http", "--dry-run"], args].concat())
+            .env("SUZI_SECRET_IT_PRODUCER", secret)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
+        let text = text.concat();
+        assert!(text.contains("request `***` captures it"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    }
+}

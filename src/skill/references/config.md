@@ -46,7 +46,7 @@ base_url = "http://localhost:3000"
 ## Secrets
 
 - `backend = "file"` (default) uses plaintext `.suzi/secrets.local.toml`. `backend = "keyring"` uses the OS credential store, isolated per project directory, and never touches `.suzi/`. **Never read either.**
-- `suzi secret set NAME` stores a value from a hidden prompt, or one line of piped stdin. `suzi secret list` prints sorted names. `suzi secret rm NAME` removes one; a missing name succeeds.
+- `suzi secret set NAME` stores a value from a hidden prompt, or one line of piped stdin. `suzi secret list [--json]` prints sorted names; JSON is `{"secrets":[...]}`. `suzi secret rm NAME` removes one; a missing name succeeds.
 - These commands use `./suzi.toml` and have no `--config` flag. They print only names, never values. Failures and invalid names exit `2`.
 - In keyring mode `list` reads only this project's index and never scans other credentials.
 - The keyring is used only when the environment and env file lack the value. If it is unavailable then, the run exits `2` with a redacted message.

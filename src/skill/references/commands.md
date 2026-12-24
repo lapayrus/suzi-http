@@ -23,7 +23,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 `suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]` prints matching requests. It resolves nothing and sends nothing.
 
-- Selection works as in `suzi run`. No match still exits `0`. Usage, parse, and config errors exit `2`, including an empty directory or missing path.
+- Selection works as in `suzi run`. No match still exits `0`. Usage, parse, and config errors exit `2`, including a missing path or a directory without `.http` files (the hint says how to start).
 - Human output is `<file>  <name>  <METHOD>  <url>`, plus `  tags=<list>` when tagged.
 - `--json` prints `[{file,name,method,url,tags}]`. Secrets show as `***`; other placeholders stay literal.
 - `--detailed` requires `--json` and describes each request:
@@ -59,7 +59,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 ## schema
 
-`suzi schema [--json]` prints the supported directives and `suzi.toml` settings. `--json` gives one deterministic document with `schema_version`, `http.directives`, and `config.tables`. Use it as the contract for authoring and validation.
+`suzi schema [DIRECTIVE]... [--json]` prints the supported directives and `suzi.toml` settings. `--json` gives one deterministic document with `schema_version`, `http.directives`, and `config.tables`. Use it as the contract for authoring and validation. Name directives, as in `suzi schema assert capture --json`, to get only those without `config`; an unknown name exits `2`.
 
 ## env and config
 

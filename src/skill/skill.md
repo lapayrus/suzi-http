@@ -9,15 +9,19 @@ description: Run, author, and debug .http API requests with suzi, keeping secret
 
 ## Common path
 
-1. **Find what exists:** `suzi list --json` (add `--detailed` for variables, captures, and `mutating`). It sends nothing.
-2. **Check syntax before writing it:** `suzi schema --json` is the exact directive and `suzi.toml` contract for this binary. Do not guess directives. After writing or editing a file, run `suzi check <path> --json` and fix everything it lists.
+1. **Find what exists:** `suzi list --json` (add `--detailed` for variables, captures, and `mutating`). It sends nothing. Exit `2` with `no .http files found` means the project has none yet: use step 3, or `suzi init` for an example file.
+2. **Check syntax before writing it:** `suzi schema --json` is the exact directive and `suzi.toml` contract for this binary; `suzi schema assert capture --json` prints only the directives you name. Do not guess directives. After writing or editing a file, run `suzi check <path> --json` and fix everything it lists.
 3. **One-off request:** pipe source to `suzi run -` instead of creating a throwaway file:
    ```bash
    printf '# @assert status == 200\nGET http://localhost:3000/health\n' | suzi run - --json --fail-on-status
    ```
-4. **Dry-run first when it mutates:** `suzi run api.http --request create-user --dry-run --json`.
-5. **Run it:** `suzi run api.http --request create-user --json --compact --fail-on-status`. Use `--tag smoke` for a group, and `--with-deps` to also run the requests whose captures it needs.
-6. **Read the result:** exit `0` all passed, `1` a request failed, `2` usage, parse, or config error (read stderr before retrying; `suzi doctor --json` lists every setup problem and its fix). In the JSON, check `summary`, then each result's `error` and `assertions`. `--compact` (MCP `compact: true`) shortens passing results and keeps failures whole; drop it when you need a passing response.
+4. **Dry-run first when it mutates:** `suzi run api.http --request create-user --dry-run --json`. A variable that an earlier request captures is reported as missing, naming that request: only a live run has its value.
+5. **Run it:** `suzi run api.http --request create-user --json --fail-on-status`. Use `--tag smoke` for a group, and `--with-deps` to also run the requests whose captures it needs.
+6. **Read the result:** exit `0` all passed, `1` a request failed, `2` usage, parse, or config error (read stderr before retrying; `suzi doctor --json` lists every setup problem and its fix). In the JSON, check `summary`, then each result's `error` and `assertions`. Read values you need from `response.body`.
+
+**`--compact`** (MCP `compact: true`) omits passing responses and keeps failures whole. Add it only when pass or fail is all you need, such as for a whole suite. If you may need a value from a response, leave it off the first time: getting the value later means sending the request again, which repeats its effects.
+
+**Capture only what a later request needs.** suzi replaces a captured value with `***` everywhere in the output, including the response it came from. To report a value to the human, do not capture it: read it from the response.
 
 With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `validate`, and `run_requests` (the last two take one-off `.http` text as `source`).
 

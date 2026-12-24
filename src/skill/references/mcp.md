@@ -8,7 +8,7 @@
 | `describe_requests(pattern?, tags?, request?)` | the same objects as `suzi list --detailed --json` |
 | `run_requests(...)` | the same document as `suzi run --json` |
 | `validate(pattern?, source?, data?)` | the same document as `suzi check --json`; call it before `run_requests` |
-| `get_schema` | directive and config syntax |
+| `get_schema(directives?)` | the same document as `suzi schema --json`; `directives: ["assert"]` returns only those, without config settings |
 | `list_environments`, `list_secrets`, `list_sessions` | names only, never values or session contents |
 
 - Everything except `run_requests` is read-only and sends nothing. `run_requests` is marked destructive and open-world.
@@ -20,7 +20,7 @@
 ## run_requests
 
 - `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there. `data` is a CSV, JSON, or NDJSON file to run [once per row](run.md#data-driven-runs).
-- Always set `fail_on_status: true`. Set `compact: true` unless you need a passing response.
+- Always set `fail_on_status: true`. Set `compact: true` only when pass or fail is enough: it omits passing responses, and reading one later means sending the request again.
 - `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `update_snapshots`, `spec`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
 - These cannot be combined: `source` with `pattern`; `record` with `replay`; `dry_run` with `replay` or `update_snapshots`; `data` with `session`, `record`, `replay`, or `@download`. `client_cert` and `client_key` need each other.
 - `jobs` (default 1) above 1 rejects sessions, `@oauth`, and `@download` paths that overlap each other or a `@body-file`/`@form-file` input. `fail_fast` runs sequentially, so it skips these checks.

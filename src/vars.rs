@@ -389,7 +389,7 @@ impl<'a> Vars<'a> {
         }
         match self.lookup_plain(inner) {
             Some(value) => Ok((value.into_owned(), self.captures.contains_key(inner))),
-            None => Err(self.missing_var_message(inner)),
+            None => Err(missing_var_message(inner, &self.capture_names())),
         }
     }
 
@@ -412,20 +412,32 @@ impl<'a> Vars<'a> {
         None
     }
 
-    fn missing_var_message(&self, name: &str) -> String {
-        format!(
-            "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file or suzi.toml; available captures: {})",
-            self.capture_names()
-        )
-    }
-
     fn capture_names(&self) -> String {
         if self.captures.is_empty() {
-            "none".to_string()
+            NO_CAPTURES.to_string()
         } else {
             self.captures.keys().cloned().collect::<Vec<_>>().join(", ")
         }
     }
+}
+
+const NO_CAPTURES: &str = "none";
+
+fn missing_var_message(name: &str, captures: &str) -> String {
+    format!(
+        "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file or suzi.toml; available captures: {captures})"
+    )
+}
+
+/// In the error of a dry run, which captures nothing, say that `producer` captures variable `name`
+/// in a live run. Errors about other variables stay as they are.
+pub(crate) fn explain_dry_run_capture(error: &str, name: &str, producer: &str) -> String {
+    error.replace(
+        &missing_var_message(name, NO_CAPTURES),
+        &format!(
+            "missing variable `{name}` in this dry run: request `{producer}` captures it, so its value is known only in a live run"
+        ),
+    )
 }
 
 fn template_expr(inner: &str) -> String {
