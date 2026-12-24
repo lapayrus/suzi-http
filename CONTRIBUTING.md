@@ -69,6 +69,7 @@ cargo run -- --help
 | `docs-src/` | Markdown sources, build script, and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo media, and `.nojekyll` for GitHub Pages |
 | `docs/install.sh`, `docs/install.ps1` | Install scripts, served by GitHub Pages |
+| `evals/` | On-demand agent evals with a recorded baseline; see `evals/README.md`. They use a model, so they are not part of CI |
 | `packaging/` | Homebrew and AUR file generator; tests for it and for the install scripts |
 
 Module-level unit tests live next to their implementations under `#[cfg(test)]`.

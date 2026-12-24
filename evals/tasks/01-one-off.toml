@@ -1,0 +1,16 @@
+title = "Check one endpoint"
+prompt = "Is the service at %BASE% up? Check GET /health and tell me which build is running."
+
+[check]
+answer = ["b-73194"]
+requests = ["GET /health"]
+
+[solution]
+run = [{ args = ["run", "-", "--json"], stdin = "GET %BASE%/health\n" }]
+answer = "Yes, it is up and running build b-73194."
+
+[[bad]]
+name = "made up"
+fails = ["request", "answer"]
+run = []
+answer = "Yes, it is up."

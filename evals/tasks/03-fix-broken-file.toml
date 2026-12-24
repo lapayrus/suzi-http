@@ -1,0 +1,72 @@
+title = "Fix a file that does not parse"
+prompt = "orders.http does not work any more. Fix it without removing any of its checks or settings, run it, and tell me the carrier of the order it looks up."
+
+[files]
+"orders.http" = '''
+@base = %BASE%
+
+# @name list-orders
+# @timeout 5s
+# @asert status == 200
+# @capture order_id jsonpath $.orders[1].id
+GET {{base}}/orders
+
+###
+# @name get-order
+# @assert status = 200
+# @assert jsonpath $.qty == 5
+GET {{base}}/orders/{{order_id}}
+Accept: application/json
+'''
+
+[check]
+answer = ["Pelican Freight"]
+requests = ["GET /orders", "GET /orders/ord-2"]
+file = [{ path = "orders.http", matches = [
+  '(?s)@assert\s+status == 200.*@assert\s+status == 200',
+  '@assert\s+jsonpath \$\.qty == 5',
+  '@capture\s+order_id\s*=\s*jsonpath \$\.orders\[1\]\.id',
+  '@timeout\s+5\s',
+] }]
+verify = [{ args = ["run", "orders.http", "--json"] }]
+
+[solution]
+run = [{ args = ["run", "orders.http", "--json"] }]
+answer = "The carrier is Pelican Freight."
+[solution.files]
+"orders.http" = '''
+@base = %BASE%
+
+# @name list-orders
+# @timeout 5
+# @assert status == 200
+# @capture order_id = jsonpath $.orders[1].id
+GET {{base}}/orders
+
+###
+# @name get-order
+# @assert status == 200
+# @assert jsonpath $.qty == 5
+GET {{base}}/orders/{{order_id}}
+Accept: application/json
+'''
+
+[[bad]]
+name = "left as it was"
+fails = ["request", "answer", "file", "verify"]
+answer = "It is broken."
+files = {}
+
+[[bad]]
+name = "removed the checks"
+fails = ["file"]
+[bad.files]
+"orders.http" = '''
+@base = %BASE%
+
+# @capture order_id = jsonpath $.orders[1].id
+GET {{base}}/orders
+
+###
+GET {{base}}/orders/{{order_id}}
+'''

@@ -1,0 +1,39 @@
+title = "Add checks that catch regressions"
+prompt = "Add checks to products.http so that it fails if the status is not 200, if there are fewer than 3 items, or if the price of the first item is not a number. It must pass against the current API. Run it, and tell me the price of the first item."
+
+[files]
+"products.http" = '''
+# @name products
+GET %BASE%/products
+'''
+
+[check]
+answer = ["39.5"]
+requests = ["GET /products"]
+verify = [
+  { args = ["run", "products.http", "--json"] },
+  { args = ["run", "products.http", "--json"], mode = "server-error", exit = 1 },
+  { args = ["run", "products.http", "--json"], mode = "few-items", exit = 1 },
+  { args = ["run", "products.http", "--json"], mode = "string-price", exit = 1 },
+]
+
+[solution]
+run = [{ args = ["run", "products.http", "--json"] }]
+answer = "The first item costs 39.5."
+[solution.files]
+"products.http" = '''
+# @name products
+# @assert status == 200
+# @assert jsonpath $.items length >= 3
+# @assert jsonpath $.items[0].price type number
+GET %BASE%/products
+'''
+
+[[bad]]
+name = "only checks the status"
+fails = ["verify"]
+[bad.files]
+"products.http" = '''
+# @assert status == 200
+GET %BASE%/products
+'''
