@@ -465,7 +465,7 @@ pbpaste | suzi import curl - > login.http   # or: wl-paste, xclip -o
 - Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with `warning: ...` lines on stderr.
 - Exit `0` on success; `2` for malformed input, no importable requests, invalid generated output, or output-path errors. With `--error-json`, structured errors include `context.command = "import"`.
 
-`curl` reads one or more pasted curl commands (terminal history, API docs, browser "Copy as cURL"). Shell `$NAME` references outside single quotes become `{{NAME}}`; `-u` becomes `# @auth basic`, `-F` becomes form directives, `-d @file` becomes `# @body-file`, and `-m` becomes `# @timeout`. Credentials become `{{secret:NAME}}` placeholders, and ignored options warn by name only.
+`curl` reads one or more pasted curl commands (terminal history, API docs, browser "Copy as cURL"). Shell `$NAME` references outside single quotes become `{{NAME}}`; `-u` becomes `# @auth basic` (a user without a password is commonly an API key, so it becomes a placeholder too), `-F` becomes form directives, `-d @file` becomes `# @body-file`, and `-m` becomes `# @timeout`. Credentials become `{{secret:NAME}}` placeholders, and ignored options warn by name only.
 
 ## suzi export
 

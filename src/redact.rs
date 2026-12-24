@@ -21,6 +21,10 @@ const MIN_EMBEDDED_BASE64_LEN: usize = 5;
 const MIN_LINE_LEN: usize = 8;
 /// A value cut off by the end of a broken body is redacted from this many characters on.
 const MIN_PARTIAL_CHARS: usize = 4;
+/// Steps to spend on overlapping long values, plus some for each byte of input. Only values with
+/// hundreds of backslashes in a row need more; the text from there on is then hidden unread.
+const BACKWARD_STEPS: usize = 5_000_000;
+const BACKWARD_STEPS_PER_BYTE: usize = 256;
 
 fn truncate_utf8(input: &str, max: usize) -> (String, bool) {
     if input.len() <= max {
@@ -155,6 +159,7 @@ impl Redactor {
             anchors: None,
             inner_starts: starts,
             work: 0,
+            steps_left: BACKWARD_STEPS + BACKWARD_STEPS_PER_BYTE * bytes.len(),
         };
         let mut pos = 0;
         let mut replaced_to = 0;
@@ -181,6 +186,9 @@ impl Redactor {
             } else {
                 let start = pos;
                 pos = self.extend_span(&mut scan, input, start, start + found.len);
+                if scan.steps_left == 0 {
+                    pos = bytes.len();
+                }
                 let mut len = pos - start;
                 if found.lead
                     && out.len() > replaced_to
@@ -293,7 +301,7 @@ impl Redactor {
             }
             let mut best = end;
             if let Some(anchors) = &scan.anchors {
-                self.extend_anchored(anchors, input, start, end, &mut best);
+                self.extend_anchored(anchors, input, start, end, &mut best, &mut scan.steps_left);
             }
             if best == end {
                 return end;
@@ -302,6 +310,7 @@ impl Redactor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extend_anchored(
         &self,
         anchors: &[Option<Anchor>],
@@ -309,6 +318,7 @@ impl Redactor {
         span_start: usize,
         span_end: usize,
         best: &mut usize,
+        steps_left: &mut usize,
     ) {
         let bytes = input.as_bytes();
         for (index, matcher) in self.matchers.iter().enumerate() {
@@ -351,7 +361,11 @@ impl Redactor {
                         span_start,
                         span_end,
                         &mut known_lengths,
+                        steps_left,
                     );
+                    if *steps_left == 0 {
+                        return;
+                    }
                     for start in starts {
                         if input.is_char_boundary(start) {
                             *best = (*best).max(start + matcher.match_at(&bytes[start..], &mut 0));
@@ -436,6 +450,8 @@ struct Scan<'a> {
     inner_starts: [bool; 256],
     /// Characters compared so far.
     work: usize,
+    /// What remains of the budget for `backward_prefix_starts`.
+    steps_left: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -844,6 +860,7 @@ impl ValueMatcher {
         span_start: usize,
         span_end: usize,
         known_lengths: &mut HashMap<(usize, char), Lengths>,
+        steps_left: &mut usize,
     ) -> Vec<usize> {
         let mut positions = vec![anchor_start];
         let mut next = Vec::new();
@@ -852,6 +869,10 @@ impl ValueMatcher {
             let remaining_min = self.suffix_min[0] - self.suffix_min[index];
             let remaining_max = self.suffix_max[0] - self.suffix_max[index];
             next.clear();
+            *steps_left = steps_left.saturating_sub(positions.len());
+            if *steps_left == 0 {
+                return Vec::new();
+            }
             for &end in &positions {
                 let lengths = if anchor.escapes {
                     *known_lengths
@@ -1896,6 +1917,28 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             elapsed < Duration::from_secs(10),
             "redaction took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn values_too_expensive_to_search_hide_the_rest() {
+        let run = "\\".repeat(1500);
+        let value = format!("dummy-BEGIN-ZmFrZS1kdW1teQ-0123456789{run}END-dummy");
+        let r = Redactor::new(vec![value.clone()]);
+        let output = r.redact(&format!("start [{value}]").repeat(30));
+        assert!(output.starts_with("start [***"), "{output}");
+        assert!(output.ends_with("***"), "{output}");
+        assert!(!output.contains("dummy"), "{output}");
+    }
+
+    #[test]
+    fn many_copies_of_an_escaped_key_leave_the_other_text() {
+        let lines: Vec<String> = (0..26)
+            .map(|line| format!("{line:02}").repeat(32))
+            .collect();
+        let value = format!("dummy key\n{}\nend", lines.join("\n"));
+        let r = Redactor::new(vec![value.clone(), format!("{value}\n")]);
+        let body = format!("[{}]", value.replace('\n', "\\n"));
+        assert_eq!(r.redact(&body.repeat(40)), "[***]".repeat(40));
     }
 
     #[test]

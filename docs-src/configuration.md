@@ -152,6 +152,8 @@ A known value is replaced in these forms:
 - hex in any case, for values of at least 4 bytes
 - standard and URL-safe Base64, padded or not, also wrapped over lines, and inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes
 
+The search for a value with hundreds of backslashes in a row is limited: past a fixed amount of work, suzi replaces the rest of the text with one `***`.
+
 There is **no minimum length for a value suzi resolved, captured, or received as a cookie**: a one-character secret is replaced everywhere it occurs, which can hide unrelated text. Use real-length secrets.
 
 ```text

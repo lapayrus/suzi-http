@@ -317,12 +317,25 @@ fn build_curl(commands: &[crate::curl::CurlCommand]) -> (Vec<String>, Vec<String
             } else {
                 "{{secret:BASIC_AUTH_USER}}".to_string()
             };
-            directives.push(format!(
-                "auth basic user={user} password={{{{secret:BASIC_AUTH_PASSWORD}}}}"
-            ));
+            if !command.empty_password {
+                directives.push(format!(
+                    "auth basic user={user} password={{{{secret:BASIC_AUTH_PASSWORD}}}}"
+                ));
+            } else if !has_header(&headers, "Authorization") {
+                // `@auth` needs a password, and there is none to store.
+                headers.push((
+                    "Authorization".to_string(),
+                    "Basic {{base64:{{secret:BASIC_AUTH_USER}}:}}".to_string(),
+                ));
+            }
+            let what = if command.user.as_deref() == Some("") {
+                "credentials"
+            } else {
+                "password"
+            };
             push_warning(
                 &mut warnings,
-                format!("replaced basic auth password with a secret placeholder for {label}"),
+                format!("replaced basic auth {what} with a secret placeholder for {label}"),
             );
         }
         for part in &command.form {
@@ -4036,6 +4049,62 @@ mod tests {
 
     fn parse_imported(content: &str) -> crate::parser::RequestFile {
         crate::parser::parse_str("imported.http", content).unwrap()
+    }
+
+    /// A user without a password is commonly an API key.
+    #[test]
+    fn basic_auth_users_without_a_password_do_not_leak() {
+        let import = |format, text: &str| {
+            let (content, warnings) = generate(format, text, Path::new("in"), "in").unwrap();
+            parse_imported(&content);
+            let all = format!("{content}{}", warnings.join("\n"));
+            assert!(!all.contains("dummy"), "{all}");
+            assert!(!all.contains("ZHVtbXl"), "{all}");
+            content
+        };
+        for user in ["'dummy-key:'", "'dummy-key: '", "$'dummy-key:'"] {
+            let content = import(
+                ImportFormat::Curl,
+                &format!("curl -u {user} https://a.test/x"),
+            );
+            let header = "Authorization: Basic {{base64:{{secret:BASIC_AUTH_USER}}:}}";
+            assert!(content.contains(header), "{content}");
+            assert!(!content.contains("@auth"), "{content}");
+        }
+        let content = import(ImportFormat::Curl, "curl --user dummy-key https://a.test/x");
+        assert!(content.contains(
+            "# @auth basic user={{secret:BASIC_AUTH_USER}} password={{secret:BASIC_AUTH_PASSWORD}}"
+        ));
+
+        for url in ["https://dummy-key@a.test/x", "https://dummy-key:@a.test/x"] {
+            let content = import(ImportFormat::Curl, &format!("curl '{url}'"));
+            assert!(content.contains("GET https://a.test/x"), "{content}");
+            let har = serde_json::json!({"log": {"entries": [{
+                "request": {"method": "GET", "url": url, "headers": [
+                    {"name": "Authorization", "value": "Basic ZHVtbXkta2V5Og=="}
+                ]},
+                "response": {"status": 200}
+            }]}});
+            let content = import(ImportFormat::Har, &har.to_string());
+            assert!(
+                content.contains("Basic {{secret:AUTHORIZATION}}"),
+                "{content}"
+            );
+            for password in [Value::Null, Value::from("")] {
+                let postman = serde_json::json!({"item": [{"name": "p", "request": {
+                    "method": "GET", "url": url,
+                    "auth": {"type": "basic", "basic": [
+                        {"key": "username", "value": "dummy-key"},
+                        {"key": "password", "value": password}
+                    ]}
+                }}]});
+                let content = import(ImportFormat::Postman, &postman.to_string());
+                assert!(
+                    content.contains("{{secret:POSTMAN_BASIC_AUTH}}"),
+                    "{content}"
+                );
+            }
+        }
     }
 
     /// Found by `fuzz/fuzz_targets/curl.rs`.
