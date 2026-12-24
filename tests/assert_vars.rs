@@ -301,10 +301,41 @@ fn a_capture_used_only_in_an_assertion_is_a_dependency() {
 #[test]
 fn recorded_responses_replay_against_resolved_values() {
     let (dir, server) = login();
-    dir.run(&["run", "a.http", "--record", "fx"], 0);
+    let recorded = dir.run(&["run", "a.http", "--record", "fx"], 0);
+    assert!(!recorded.contains("WARN"), "{recorded}");
     server.sent();
     dir.run(&["run", "a.http", "--replay", "fx"], 0);
     assert!(server.sent().is_empty());
+}
+
+#[test]
+fn recording_warns_when_an_assertion_needs_a_secret_the_fixture_lacks() {
+    let dir = TestDir::new("record-secret");
+    let server = serve(|_, _| (200, format!(r#"{{"word":"{SECRET}"}}"#)));
+    let base = &server.base;
+    dir.write(
+        "a.http",
+        &format!(
+            "@want = {SECRET}\n\n# @name same\n# @assert jsonpath $.word == {{{{secret:IT_WORD}}}}\nGET {base}/\n\n\
+             ###\n# @name other\n# @assert jsonpath $.word != x{{{{secret:IT_WORD}}}}\nGET {base}/\n\n\
+             ###\n# @name plain\n# @capture WORD = jsonpath $.word\n\
+             # @assert jsonpath $.word == {{{{want}}}}\nGET {base}/\n\n\
+             ###\n# @name captured\n# @assert jsonpath $.word == {{{{WORD}}}}\nGET {base}/\n"
+        ),
+    );
+    let out = dir.run(&["run", "a.http", "--record", "fx"], 0);
+    assert!(out.contains("fixture for `plain` will replay"), "{out}");
+    assert!(!out.contains("fixture for `captured`"), "{out}");
+    assert!(out.contains("fixture for `same` will replay"), "{out}");
+    assert!(!out.contains("fixture for `other`"), "{out}");
+    assert!(!out.contains(SECRET), "{out}");
+    let replayed = dir.run(&["run", "a.http", "--replay", "fx"], 1);
+    assert!(replayed.contains("FAIL  same") && replayed.contains("PASS  other"));
+    assert!(replayed.contains("FAIL  plain") && replayed.contains("PASS  captured"));
+    // Exact fixtures replay as recorded, without a warning.
+    let raw = dir.run(&["run", "a.http", "--record", "raw", "--record-raw"], 0);
+    assert!(!raw.contains("WARN"), "{raw}");
+    dir.run(&["run", "a.http", "--replay", "raw"], 0);
 }
 
 #[test]
