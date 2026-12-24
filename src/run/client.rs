@@ -137,10 +137,32 @@ pub(super) fn async_client(
     identity: Option<&ClientIdentity>,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<reqwest::Client, RunFailure> {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .http1_only()
-        .cookie_provider(Arc::clone(cookie_jar))
-        .redirect(reqwest::redirect::Policy::none());
+        .cookie_provider(Arc::clone(cookie_jar));
+    finish_async_client(builder, cacerts, identity)
+}
+
+/// The client for gRPC calls, which need HTTP/2 without negotiation and response trailers. gRPC
+/// has its own compression, and no cookies.
+pub(super) fn grpc_client(
+    cacerts: &[reqwest::Certificate],
+    identity: Option<&ClientIdentity>,
+) -> Result<reqwest::Client, RunFailure> {
+    let builder = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate();
+    finish_async_client(builder, cacerts, identity)
+}
+
+fn finish_async_client(
+    builder: reqwest::ClientBuilder,
+    cacerts: &[reqwest::Certificate],
+    identity: Option<&ClientIdentity>,
+) -> Result<reqwest::Client, RunFailure> {
+    let mut builder = builder.redirect(reqwest::redirect::Policy::none());
     for cert in cacerts {
         builder = builder.add_root_certificate(cert.clone());
     }

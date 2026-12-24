@@ -361,6 +361,8 @@ pub fn request_detail(
     });
     let body_type = if request.steps.is_some() {
         "websocket"
+    } else if request.method == crate::parser::GRPC {
+        "grpc"
     } else if directives.body_file.is_some() {
         "body_file"
     } else if !directives.form.is_empty() {
@@ -434,6 +436,9 @@ pub fn request_detail(
             .map(|step| ShownStep::new(step).map(masked))
             .collect();
         detail["steps"] = json!(steps);
+    }
+    if let Some(proto) = &directives.proto {
+        detail["proto"] = json!({"path": proto.path, "imports": proto.imports});
     }
     if let Some(snapshot) = &directives.snapshot {
         detail["snapshot"] = json!({"ignore": snapshot.ignore});

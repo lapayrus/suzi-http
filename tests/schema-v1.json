@@ -97,7 +97,7 @@
         "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema; message checks the WebSocket message that an expect step named.",
         "name": "assert",
         "repeatable": true,
-        "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms> | message <name> (jsonpath|body|schema) ..."
+        "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | status (==|!=) <gRPC status name> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms> | message <name> (jsonpath|body|schema) ..."
       },
       {
         "description": "Compare the response status and body with a redacted copy in <file>.http.snapshots/, written only by --update-snapshots; a missing copy fails; values at ignored paths may change but must exist; needs a unique request name and cannot combine with @download.",
@@ -166,6 +166,12 @@
         "syntax": "# @graphql-operation <name>"
       },
       {
+        "description": "The .proto file that defines the service of a GRPC request, relative to the .http file and inside its directory. Imports are found in the directories of the file and above it, then in the import directories; google/protobuf files are built in.",
+        "name": "proto",
+        "repeatable": false,
+        "syntax": "# @proto <file.proto> [<import-dir>...]"
+      },
+      {
         "description": "Send the exact raw bytes of a file relative to the .http file directory; cannot combine with a literal body or form directives.",
         "name": "body-file",
         "repeatable": false,
@@ -202,6 +208,10 @@
       "location": "before the first request and any ### separator",
       "name_pattern": "[A-Za-z_][A-Za-z0-9_]*",
       "syntax": "@name = value"
+    },
+    "grpc": {
+      "description": "A unary gRPC call. Needs # @proto. The body is the request message as JSON, headers are metadata, the response body is the response message as JSON, trailers count as headers, and status is the gRPC code, 0 for OK.",
+      "syntax": "GRPC (http|https)://host[:port]/package.Service/Method"
     },
     "request_line": {
       "description": "Uppercase RFC token method followed by the request URL.",

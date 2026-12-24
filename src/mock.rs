@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::errors::SuziError;
 use crate::output;
+use crate::parser::GRPC;
 use crate::run::{self, Fixture, RunFailure};
 use crate::ui::{self, ConnectionGuard, MAX_CONCURRENT_CONNECTIONS};
 
@@ -149,18 +150,18 @@ fn route_from_fixture(fixture: Fixture, display: &str) -> Result<Route, RunFailu
     })
 }
 
-/// The routes, and how many fixtures were left out because they are WebSocket exchanges.
+/// The routes, and how many fixtures were left out because they are not plain HTTP.
 fn load_routes(dir: &Path) -> Result<(Vec<Route>, usize), RunFailure> {
     let (exchanges, fixtures): (Vec<_>, Vec<_>) = run::load_fixtures(dir)?
         .into_iter()
-        .partition(|(_, fixture)| fixture.websocket.is_some());
+        .partition(|(_, fixture)| fixture.websocket.is_some() || fixture.method == GRPC);
     let routes = fixtures
         .into_iter()
         .map(|(display, fixture)| route_from_fixture(fixture, &display))
         .collect::<Result<Vec<_>, _>>()?;
     if routes.is_empty() && !exchanges.is_empty() {
         return Err(RunFailure::Config(format!(
-            "every fixture in `{}` is a WebSocket exchange, which `suzi mock` cannot serve; use `suzi run --replay`",
+            "every fixture in `{}` is a WebSocket exchange or gRPC call, which `suzi mock` cannot serve; use `suzi run --replay`",
             run::normalize_display_path(dir)
         )));
     }
@@ -281,7 +282,7 @@ pub fn serve(dir: &Path, port: u16, quiet: bool) -> Result<(), SuziError> {
     if !quiet {
         if skipped > 0 {
             eprintln!(
-                "skipped {skipped} WebSocket fixture(s); replay them with `suzi run --replay`"
+                "skipped {skipped} WebSocket or gRPC fixture(s); replay them with `suzi run --replay`"
             );
         }
         eprintln!("serving {} fixture(s); press Ctrl-C to stop", routes.len());

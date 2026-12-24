@@ -58,7 +58,7 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
 | `--with-deps` | Opt-in dependency-aware selection: transitively prepend earlier same-file capture producers needed by selected requests, preserving order and deduplicating. Fails closed (exit `2`) on cycles, later-only producers, and cross-file producers; warns for added potentially mutating requests. Only applies with `--tag`/`--request`. Default off. |
 | `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
 | `--data <FILE>` | Runs the selection once per row of a CSV, JSON, or NDJSON file, with its columns as variables. See [Data-driven runs](#data-driven-runs). |
-| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, `--spec`, or `--data` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
+| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, `--spec`, or `--data` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, `@proto`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
 
 ### Output
 

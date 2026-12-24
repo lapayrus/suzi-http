@@ -48,6 +48,9 @@ impl Request {
 /// The method of a request that is a WebSocket exchange.
 pub const WEBSOCKET: &str = "WEBSOCKET";
 
+/// The method of a request that is a gRPC call.
+pub const GRPC: &str = "GRPC";
+
 /// One step of a WebSocket exchange. Steps run in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -86,8 +89,18 @@ pub struct Directives {
     pub download: Option<String>,
     /// Stream SSE/NDJSON responses live (`# @stream`).
     pub stream: bool,
+    /// Where the messages of a `GRPC` request are defined (`# @proto`).
+    pub proto: Option<ProtoDirective>,
     /// Compare the response with a saved copy (`# @snapshot`).
     pub snapshot: Option<SnapshotDirective>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtoDirective {
+    /// The `.proto` file, relative to the `.http` file.
+    pub path: String,
+    /// More directories to find its imports in, relative to the `.http` file.
+    pub imports: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -282,7 +295,10 @@ impl AssertSubject {
                 }
                 _ => AssertTarget::Status {
                     op,
-                    code: value.parse().ok()?,
+                    code: match value.parse() {
+                        Ok(code) => code,
+                        Err(_) => crate::grpc::status_code(value)?,
+                    },
                 },
             },
             Self::Jsonpath { expr, op } => AssertTarget::Jsonpath {
@@ -945,6 +961,9 @@ fn parse_segment(
     if let Some(message) = websocket_problem(method, url, &headers, steps.as_deref(), &directives) {
         sink.report(req_line_no, message)?;
     }
+    if let Some(message) = grpc_problem(method, url, &headers, &directives) {
+        sink.report(req_line_no, message)?;
+    }
     let body = if steps.is_some() {
         None
     } else {
@@ -1257,6 +1276,23 @@ fn parse_directive(
             directives.graphql_operation = Some(rest.to_string());
             directive_lines.graphql_operation = Some(line_no);
         }
+        "proto" => {
+            if directives.proto.is_some() {
+                return Err((line_no, "duplicate @proto directive".to_string()));
+            }
+            let mut paths = rest.split_whitespace().map(str::to_string);
+            let Some(path) = paths.next().filter(|path| path.ends_with(".proto")) else {
+                return Err((
+                    line_no,
+                    "malformed @proto directive: expected a .proto file".to_string(),
+                ));
+            };
+            let imports: Vec<String> = paths.collect();
+            for path in imports.iter().chain([&path]) {
+                validate_relative_path(path, "@proto").map_err(|message| (line_no, message))?;
+            }
+            directives.proto = Some(ProtoDirective { path, imports });
+        }
         "body-file" => {
             if directives.body_file.is_some() {
                 return Err((line_no, "duplicate @body-file directive".to_string()));
@@ -1372,7 +1408,7 @@ fn parse_directive(
     Ok(())
 }
 
-fn validate_relative_path(path: &str, directive: &str) -> Result<(), String> {
+pub(crate) fn validate_relative_path(path: &str, directive: &str) -> Result<(), String> {
     if path.contains('\0') {
         return Err(format!("invalid {directive} path `{path}`"));
     }
@@ -2109,6 +2145,74 @@ fn websocket_problem(
         });
     (about_body && !steps.is_empty()).then(|| {
         "a WebSocket exchange has no body: use `message <name>` before `jsonpath`, `body`, or `schema`"
+            .to_string()
+    })
+}
+
+/// Why a request with these parts cannot be a gRPC call, or needs one.
+fn grpc_problem(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    directives: &Directives,
+) -> Option<String> {
+    if method != GRPC {
+        if directives.proto.is_some() {
+            return Some("@proto needs a GRPC request".to_string());
+        }
+        let named = |assertion: &Assertion| {
+            matches!(assertion.target, AssertTarget::Status { .. })
+                && assertion.expr.ends_with(|c: char| !c.is_ascii_digit())
+        };
+        return directives
+            .assertions
+            .iter()
+            .any(named)
+            .then(|| "status names such as NOT_FOUND need a GRPC request".to_string());
+    }
+    if directives.proto.is_none() {
+        return Some("a GRPC request needs `# @proto <file.proto>`".to_string());
+    }
+    let unsupported = [
+        ("@body-file", directives.body_file.is_some()),
+        ("form directives", !directives.form.is_empty()),
+        ("@download", directives.download.is_some()),
+        ("@graphql", directives.graphql),
+        ("@stream", directives.stream),
+        ("@redirects", directives.redirects.is_some()),
+    ];
+    if let Some((directive, _)) = unsupported.iter().find(|(_, used)| *used) {
+        return Some(format!("{directive} cannot be used with {GRPC}"));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !["http://", "https://", "{{"]
+        .iter()
+        .any(|start| lower.starts_with(start))
+    {
+        return Some(
+            "a GRPC URL must start with http:// (plaintext) or https:// (TLS)".to_string(),
+        );
+    }
+    const OWN_HEADERS: [&str; 5] = [
+        "content-type",
+        "te",
+        "grpc-timeout",
+        "grpc-encoding",
+        "grpc-accept-encoding",
+    ];
+    if let Some((name, _)) = headers
+        .iter()
+        .find(|(name, _)| OWN_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+    {
+        return Some(format!("suzi sets the `{name}` header of a {GRPC} request"));
+    }
+    let http_status = |assertion: &Assertion| match assertion.target {
+        AssertTarget::Status { code, .. } => code > crate::grpc::UNAUTHENTICATED,
+        AssertTarget::StatusClass { .. } => true,
+        _ => false,
+    };
+    directives.assertions.iter().any(http_status).then(|| {
+        "the status of a GRPC request is a gRPC code: 0 to 16, or a name such as OK or NOT_FOUND"
             .to_string()
     })
 }
@@ -3969,6 +4073,95 @@ again
         let file = parse_str("a.http", "POST http://h/\n\na\n=== expect\nb\n").unwrap();
         assert_eq!(file.requests[0].body.as_deref(), Some("a\n=== expect\nb"));
         assert_eq!(file.requests[0].steps, None);
+    }
+
+    #[test]
+    fn grpc_requests() {
+        let source = "# @proto a/b.proto third_party vendor\n# @assert status == NOT_FOUND\n# @assert status != 0\nGRPC {{host}}/p.S/M\n\n{\"a\": 1}\n";
+        let file = parse_str("a.http", source).unwrap();
+        let directives = &file.requests[0].directives;
+        let proto = directives.proto.as_ref().unwrap();
+        assert_eq!(proto.path, "a/b.proto");
+        assert_eq!(proto.imports, ["third_party", "vendor"]);
+        assert_eq!(
+            directives.assertions[0].target,
+            AssertTarget::Status {
+                op: CmpOp::Eq,
+                code: 5
+            }
+        );
+        assert_eq!(file.requests[0].body.as_deref(), Some("{\"a\": 1}"));
+
+        const URL: &str = "GRPC http://h/p.S/M\n";
+        for (source, line, expected) in [
+            (URL.to_string(), 1, "needs `# @proto"),
+            (
+                "# @proto a.proto\nGET http://h/\n".to_string(),
+                2,
+                "needs a GRPC request",
+            ),
+            (
+                "# @assert status == OK\nGET http://h/\n".to_string(),
+                2,
+                "need a GRPC request",
+            ),
+            (
+                format!("# @proto notes.env\n{URL}"),
+                1,
+                "expected a .proto file",
+            ),
+            (format!("# @proto\n{URL}"), 1, "expected a .proto file"),
+            (
+                format!("# @proto ../a.proto\n{URL}"),
+                1,
+                "escapes the request directory",
+            ),
+            (
+                format!("# @proto a.proto /usr\n{URL}"),
+                1,
+                "must be relative",
+            ),
+            (
+                format!("# @proto a.proto\n# @proto b.proto\n{URL}"),
+                2,
+                "duplicate @proto",
+            ),
+            (
+                format!("# @proto a.proto\n# @stream\n{URL}"),
+                3,
+                "@stream cannot be used",
+            ),
+            (
+                format!("# @proto a.proto\n# @assert status == 200\n{URL}"),
+                3,
+                "0 to 16",
+            ),
+            (
+                format!("# @proto a.proto\n# @assert status == 2xx\n{URL}"),
+                3,
+                "0 to 16",
+            ),
+            (
+                "# @proto a.proto\nGRPC h:1/p.S/M\n".to_string(),
+                2,
+                "must start with http://",
+            ),
+            (
+                format!("# @proto a.proto\n{URL}TE: x\n"),
+                2,
+                "suzi sets the `TE` header",
+            ),
+        ] {
+            let report = parse_all("a.http", Path::new("."), &source);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|error| error.line == line && error.message.contains(expected)),
+                "{source}{:?}",
+                report.errors
+            );
+        }
     }
 
     #[test]

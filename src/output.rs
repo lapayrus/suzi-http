@@ -3,6 +3,7 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 
+use crate::parser::GRPC;
 use crate::redact::Redactor;
 use crate::run::{
     Direction, DryRunRequest, EmittedStreamEvent, ListedRequest, MessageData, RequestResult,
@@ -228,6 +229,7 @@ fn shown_name(result: &RequestResult, redactor: &Redactor) -> String {
 fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: &Redactor) {
     let label = if result.passed() { "PASS" } else { "FAIL" };
     let status_or_error = match (&result.status, &result.error) {
+        (Some(status), _) if result.method == GRPC => crate::grpc::shown_status(*status),
         (Some(status), _) => status.to_string(),
         (None, Some(error)) => redactor.redact(error),
         (None, None) => String::new(),

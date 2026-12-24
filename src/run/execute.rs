@@ -22,6 +22,7 @@ use super::fixtures::{
     Fixture, Recording, ensure_fixture_dir, raw_fixtures, recording_from_result, replay_response,
     scrubbed_fixtures, validate_fixture_keys, validate_replay_dir, write_fixtures,
 };
+use super::grpc::Channel;
 use super::oauth::{
     CachedOAuthGrant, CachedOAuthToken, apply_oauth, cached_grant_from_session,
     session_grant_from_cached,
@@ -38,7 +39,7 @@ use super::timing::HttpClient;
 use super::transport::run_live_resolved;
 use super::websocket;
 use crate::coverage::Contract;
-use crate::parser::{FormPart, OAuthGrant, Request, RequestFile, Step};
+use crate::parser::{FormPart, GRPC, OAuthGrant, Request, RequestFile, Step};
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -274,10 +275,15 @@ fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunO
     result.unasserted = no_assertions && !snapshot;
     // Updating a snapshot accepts any response, so it does not judge the status either.
     let unjudged = no_assertions && (!snapshot || options.update_snapshots);
-    if options.fail_on_status && unjudged && result.error.is_none() && response.status >= 400 {
+    let (failed, status) = if request.method == GRPC {
+        let shown = crate::grpc::shown_status(response.status);
+        (response.status != crate::grpc::OK, shown)
+    } else {
+        (response.status >= 400, response.status.to_string())
+    };
+    if options.fail_on_status && unjudged && result.error.is_none() && failed {
         result.error = Some(format!(
-            "unexpected status {} (fail-on-status is set and the request has no assertions)",
-            response.status
+            "unexpected status {status} (fail-on-status is set and the request has no assertions)"
         ));
     }
 }
@@ -460,6 +466,16 @@ fn execute_request(
                 } else {
                     StreamMode::Off
                 };
+                let channel = if request.method == GRPC {
+                    Some(Channel::new(
+                        ctx.timeout_secs,
+                        ctx.cacerts,
+                        ctx.client_identity,
+                        ctx.is_cancelled,
+                    )?)
+                } else {
+                    None
+                };
                 run_live_resolved(
                     file,
                     &request,
@@ -474,6 +490,7 @@ fn execute_request(
                     &options.root,
                     ctx.record_fixtures,
                     ctx.confine,
+                    channel.as_ref(),
                     stream_mode,
                     row_sink.as_ref().or(ctx.stream_sink),
                     ctx.is_cancelled,

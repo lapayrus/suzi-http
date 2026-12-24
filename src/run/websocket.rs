@@ -46,7 +46,7 @@ enum Incoming {
     Closed(WebSocketClose),
 }
 
-enum Interrupted {
+pub(super) enum Interrupted {
     TimedOut,
     Cancelled,
     Failed(String),
@@ -284,6 +284,30 @@ impl Exchange {
     }
 }
 
+/// Drive `work` until it is done, the deadline passes, or the run is cancelled.
+pub(super) fn wait<T>(
+    runtime: &Runtime,
+    deadline: Instant,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    work: impl Future<Output = T>,
+) -> Result<T, Interrupted> {
+    runtime.block_on(async {
+        tokio::pin!(work);
+        loop {
+            if is_cancelled() {
+                return Err(Interrupted::Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Interrupted::TimedOut);
+            }
+            if let Ok(done) = tokio::time::timeout(left.min(CANCEL_CHECK), &mut work).await {
+                return Ok(done);
+            }
+        }
+    })
+}
+
 struct LivePeer<'a> {
     runtime: &'a Runtime,
     socket: WebSocketStream<reqwest::Upgraded>,
@@ -292,30 +316,6 @@ struct LivePeer<'a> {
 }
 
 impl LivePeer<'_> {
-    /// Drive `work` until it is done, the deadline passes, or the run is cancelled.
-    fn wait<T>(
-        runtime: &Runtime,
-        deadline: Instant,
-        is_cancelled: &(dyn Fn() -> bool + Sync),
-        work: impl Future<Output = T>,
-    ) -> Result<T, Interrupted> {
-        runtime.block_on(async {
-            tokio::pin!(work);
-            loop {
-                if is_cancelled() {
-                    return Err(Interrupted::Cancelled);
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(Interrupted::TimedOut);
-                }
-                if let Ok(done) = tokio::time::timeout(left.min(CANCEL_CHECK), &mut work).await {
-                    return Ok(done);
-                }
-            }
-        })
-    }
-
     fn close(mut self) {
         let normal = CloseFrame {
             code: 1000.into(),
@@ -323,7 +323,7 @@ impl LivePeer<'_> {
         };
         let deadline = Instant::now() + CLOSE_WAIT;
         // A server that is slow to say goodbye is not a failure.
-        let _ = Self::wait(self.runtime, deadline, self.is_cancelled, async {
+        let _ = wait(self.runtime, deadline, self.is_cancelled, async {
             if self.socket.close(Some(normal)).await.is_ok() {
                 while let Some(Ok(_)) = self.socket.next().await {}
             }
@@ -335,14 +335,14 @@ impl Peer for LivePeer<'_> {
     fn send(&mut self, text: &str) -> Result<(), Interrupted> {
         let message = Message::text(text);
         let sent = self.socket.send(message);
-        Self::wait(self.runtime, self.deadline, self.is_cancelled, sent)?
+        wait(self.runtime, self.deadline, self.is_cancelled, sent)?
             .map_err(|err| Interrupted::Failed(format!("could not send a message: {err}")))
     }
 
     fn receive(&mut self) -> Result<Incoming, Interrupted> {
         loop {
             let next = self.socket.next();
-            let next = Self::wait(self.runtime, self.deadline, self.is_cancelled, next)?;
+            let next = wait(self.runtime, self.deadline, self.is_cancelled, next)?;
             let lost = WebSocketClose {
                 code: CLOSED_ABNORMALLY,
                 reason: String::new(),
@@ -359,7 +359,7 @@ impl Peer for LivePeer<'_> {
                     // Reading on sends the reply.
                     let deadline = Instant::now() + CLOSE_WAIT;
                     let rest = self.socket.next();
-                    let _ = Self::wait(self.runtime, deadline, self.is_cancelled, rest);
+                    let _ = wait(self.runtime, deadline, self.is_cancelled, rest);
                     Incoming::Closed(match frame {
                         Some(frame) => WebSocketClose {
                             code: frame.code.into(),
@@ -439,7 +439,7 @@ fn connect(
         for (name, value) in &resolved.headers {
             builder = builder.header(name, value);
         }
-        let sent = LivePeer::wait(runtime, deadline, options.is_cancelled, builder.send())?;
+        let sent = wait(runtime, deadline, options.is_cancelled, builder.send())?;
         let retryable = match &sent {
             Ok(response) => is_retryable_status(response.status().as_u16()),
             Err(err) => !err.is_builder(),
@@ -459,7 +459,7 @@ fn connect(
             retry_delay_with_jitter(retry.delay_ms, retry.backoff, attempt, retry_jitter_seed())
         });
         let pause = async { tokio::time::sleep(Duration::from_millis(delay)).await };
-        LivePeer::wait(runtime, deadline, options.is_cancelled, pause)?;
+        wait(runtime, deadline, options.is_cancelled, pause)?;
     }
 }
 
@@ -564,7 +564,7 @@ pub(super) fn run_live(
     let accepted = headers
         .get("sec-websocket-accept")
         .is_some_and(|accept| *accept == derive_accept_key(key.as_bytes()));
-    let upgraded = LivePeer::wait(&runtime, deadline, options.is_cancelled, response.upgrade());
+    let upgraded = wait(&runtime, deadline, options.is_cancelled, response.upgrade());
     let exchange = match upgraded {
         _ if !accepted => Exchange {
             error: Some("WebSocket upgrade failed: wrong Sec-WebSocket-Accept".to_string()),
@@ -640,7 +640,7 @@ fn read_body(
 ) -> Result<Vec<u8>, Interrupted> {
     let mut bytes = Vec::new();
     loop {
-        match LivePeer::wait(runtime, deadline, is_cancelled, response.chunk())? {
+        match wait(runtime, deadline, is_cancelled, response.chunk())? {
             Ok(Some(chunk)) if bytes.len() + chunk.len() > MAX_IN_MEMORY_BODY_BYTES => {
                 return Err(Interrupted::Failed(body_too_large_message()));
             }

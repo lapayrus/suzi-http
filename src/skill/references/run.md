@@ -43,7 +43,7 @@
 - `--verbose` adds a `timing:` line and redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
 - `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, `--spec`, or `--data` changes, until interrupted. **Agents should not use it.**
   - With `--json`, each run prints one line. Live mutating requests are sent again on every change.
-  - Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. It cannot combine with `-`.
+  - Files named by `@body-file`, `@form-file`, `@proto`, or `@assert schema` are not watched. It cannot combine with `-`.
 - `--junit <path>` writes a JUnit XML report to a file, never stdout.
   - One `<testcase>` per request, `tests`/`failures` counts, seconds, and `<failure>` details with the error and failed assertions. Known values are redacted and text is escaped.
   - Stdout and exit codes do not change. A write failure exits `2` with no normal output. Parse and config errors write no report.

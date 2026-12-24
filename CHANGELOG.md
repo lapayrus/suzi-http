@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `WEBSOCKET` requests test WebSocket servers: send messages, wait for the expected ones with `=== expect <name> <condition>`, and assert on or capture from them with `message <name>`. They work with `--dry-run`, `--record`, `--replay`, `--jobs`, and MCP.
+- `GRPC` requests call unary gRPC methods. `# @proto <file.proto>` names the schema, the body and response are JSON, and `status` is the gRPC code, as in `# @assert status == NOT_FOUND`. `suzi check` finds unknown methods and fields without a server. Streaming methods and server reflection are not supported.
 - `suzi update` installs the latest release after verifying its checksum, and refreshes the agent skills suzi installed. It keeps skills you edited and leaves binaries from package managers alone. `--check` only reports, and `--skills` only refreshes skills.
 - `suzi run` on a terminal says when a newer release exists, at most once a day. `SUZI_NO_UPDATE_CHECK=1` turns it off, and it never runs in CI.
 - `suzi doctor` also checks skills installed in the home directory.

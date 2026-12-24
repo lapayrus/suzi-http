@@ -79,6 +79,26 @@ WEBSOCKET {{base}}/feed
 - A refused upgrade is an ordinary response: check it with `# @assert status == 401` and no steps.
 - Over MCP it always needs `allow_mutating=true`. Results are in `response.websocket.messages`.
 
+## gRPC
+
+```http
+# @name get-user
+# @proto protos/users.proto
+# @assert status == OK
+# @capture id = jsonpath $.userId
+GRPC {{base}}/acme.users.Users/Get
+Authorization: Bearer {{secret:TOKEN}}
+
+{"userId": "u1"}
+```
+
+- Unary methods only. The URL is `http://` (plaintext) or `https://`, the host, and `/package.Service/Method`.
+- `# @proto <file.proto> [<import-dir>...]`: relative to the `.http` file and inside its directory. Add import directories for imports not found next to or above the file.
+- `status` is the gRPC code: `OK`, `NOT_FOUND`, or `0` to `16`. Never `200`.
+- Body and response are JSON: lowerCamelCase names, 64-bit integers as strings, `bytes` as Base64. Default values are included.
+- Trailers count as headers: `# @assert header grpc-message contains missing`.
+- `suzi check` validates the method and body without a server. Over MCP it always needs `allow_mutating=true`.
+
 ## GraphQL
 
 ```http

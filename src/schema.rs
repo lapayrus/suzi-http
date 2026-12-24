@@ -47,6 +47,10 @@ pub fn schema_value() -> Value {
                     },
                 ],
             },
+            "grpc": {
+                "syntax": "GRPC (http|https)://host[:port]/package.Service/Method",
+                "description": "A unary gRPC call. Needs # @proto. The body is the request message as JSON, headers are metadata, the response body is the response message as JSON, trailers count as headers, and status is the gRPC code, 0 for OK.",
+            },
             "directives": [
                 {
                     "name": "name",
@@ -62,7 +66,7 @@ pub fn schema_value() -> Value {
                 },
                 {
                     "name": "assert",
-                    "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms> | message <name> (jsonpath|body|schema) ...",
+                    "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | status (==|!=) <gRPC status name> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms> | message <name> (jsonpath|body|schema) ...",
                     "repeatable": true,
                     "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema; message checks the WebSocket message that an expect step named.",
                 },
@@ -131,6 +135,12 @@ pub fn schema_value() -> Value {
                     "syntax": "# @graphql-operation <name>",
                     "repeatable": false,
                     "description": "GraphQL operationName; requires @graphql and supports templates.",
+                },
+                {
+                    "name": "proto",
+                    "syntax": "# @proto <file.proto> [<import-dir>...]",
+                    "repeatable": false,
+                    "description": "The .proto file that defines the service of a GRPC request, relative to the .http file and inside its directory. Imports are found in the directories of the file and above it, then in the import directories; google/protobuf files are built in.",
                 },
                 {
                     "name": "body-file",
@@ -247,7 +257,7 @@ pub fn schema_value() -> Value {
     })
 }
 
-/// The schema with only the named directives and without the WebSocket steps and
+/// The schema with only the named directives and without the WebSocket and gRPC parts and
 /// `suzi.toml` settings; all of it when
 /// `names` is empty. A name may start with `@`.
 pub fn schema_for(names: &[String]) -> Result<Value, SuziError> {
@@ -276,6 +286,7 @@ pub fn schema_for(names: &[String]) -> Result<Value, SuziError> {
     });
     schema.as_object_mut().unwrap().remove("config");
     schema["http"].as_object_mut().unwrap().remove("websocket");
+    schema["http"].as_object_mut().unwrap().remove("grpc");
     Ok(schema)
 }
 

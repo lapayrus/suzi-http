@@ -25,10 +25,13 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 getrandom = "0.4"
 glob = "0.3"
 http = "1"
+http-body-util = "0.1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "tokio"] }
 ignore = "0.4"
 jsonpath-rust = "1.0"
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
+prost-reflect = { version = "0.16", features = ["serde"] }
+protox = "0.10"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "json", "rustls", "http2", "system-proxy", "gzip", "deflate", "brotli"] }
 rmcp = { version = "3.16", features = ["macros", "server", "transport-io"] }

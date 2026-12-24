@@ -310,6 +310,28 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 <li>A message cannot use a value received earlier in the same exchange, and only text can be sent.</li>
 </ul>
 <p>See the <a href="reference.html#websocket">reference</a> for limits, output, and fixtures.</p>
+<h2 id="grpc">gRPC</h2>
+<p>A <code>GRPC</code> request calls a unary method. You write the message as JSON, and suzi converts it with your <code>.proto</code> file.</p>
+<pre><code class="language-http"><span class="t-key">### get-user</span>
+<span class="t-key"># @proto</span> protos/acme/users.proto
+<span class="t-key"># @assert</span> status == OK
+<span class="t-key"># @assert</span> jsonpath $.kind == KIND_ADMIN
+<span class="t-key"># @capture</span> user_id = jsonpath $.userId
+<span class="t-key">GRPC</span> <span class="t-var">{{base}}</span>/acme.users.Users/Get
+<span class="t-name">Authorization</span>: Bearer <span class="t-var">{{token}}</span>
+
+{<span class="t-name">&quot;userId&quot;</span>: <span class="t-str">&quot;u1&quot;</span>}
+</code></pre>
+<ul>
+<li>The URL is <code>http://</code> (plaintext) or <code>https://</code> (TLS), the host, and <code>/package.Service/Method</code>.</li>
+<li><code># @proto &lt;file.proto&gt; [&lt;import-dir&gt;...]</code> is relative to the <code>.http</code> file and must stay inside its directory. suzi looks for imports next to the <code>.proto</code> file, in the directories above it, and then in the import directories. <code>google/protobuf</code> files are built in.</li>
+<li><code>status</code> is the gRPC code, not the HTTP one: <code>status == OK</code>, <code>status == NOT_FOUND</code>, or <code>status == 5</code>.</li>
+<li>Headers are metadata. <code>header</code> assertions and captures also read trailers, such as <code>grpc-message</code>.</li>
+<li>The response is JSON, so <code>jsonpath</code>, <code>schema</code>, <code>body</code>, and <code>@snapshot</code> work as usual. Field names are lowerCamelCase, 64-bit integers are strings, <code>bytes</code> are Base64, and fields with their default value are included.</li>
+<li><code>suzi check</code> finds a missing <code>.proto</code> file, an unknown method, and a wrong field name without a server.</li>
+<li>Streaming methods and server reflection are not supported.</li>
+</ul>
+<p>See the <a href="reference.html#grpc">reference</a> for limits and fixtures.</p>
 <h2 id="downloads">Downloads</h2>
 <pre><code class="language-http"><span class="t-key"># @download</span> artifacts/report.pdf
 <span class="t-key">GET</span> <span class="t-var">{{base}}</span>/reports/latest
@@ -350,6 +372,7 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 <li class="depth-2"><a href="#body-files-and-multipart-forms">Body files and multipart forms</a></li>
 <li class="depth-2"><a href="#streaming">Streaming</a></li>
 <li class="depth-2"><a href="#websocket">WebSocket</a></li>
+<li class="depth-2"><a href="#grpc">gRPC</a></li>
 <li class="depth-2"><a href="#downloads">Downloads</a></li>
 <li class="depth-2"><a href="#cookies-and-sessions">Cookies and sessions</a></li>
 <li class="depth-2"><a href="#fixtures-and-replay">Fixtures and replay</a></li>

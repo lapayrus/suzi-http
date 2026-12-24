@@ -13,6 +13,7 @@ use super::charset::decode_body;
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
+use super::grpc::Channel;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
 use super::results::{
     DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
@@ -341,6 +342,7 @@ pub(super) fn run_live_resolved(
     root: &Path,
     record: bool,
     confine_download: bool,
+    grpc: Option<&Channel<'_>>,
     stream_mode: StreamMode,
     stream_sink: Option<&StreamSink>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
@@ -368,6 +370,11 @@ pub(super) fn run_live_resolved(
     let request_timeout = request.directives.timeout.map(Duration::from_secs);
     let mut elapsed = Duration::ZERO;
     let mut retried_after_401 = false;
+    let unauthorized = if grpc.is_some() {
+        crate::grpc::UNAUTHENTICATED
+    } else {
+        401
+    };
     let poll = request.directives.poll.as_ref();
     let mut polls_left = poll.map_or(0, |poll| poll.attempts - 1);
     let poll_interval = Duration::from_millis(poll.map_or(0, |poll| poll.interval_ms));
@@ -390,7 +397,20 @@ pub(super) fn run_live_resolved(
                 raw_path,
                 confine: confine_download,
             });
-        let sent = {
+        let sent = if let Some(channel) = grpc {
+            channel
+                .send(request, &resolved)
+                .map(|reply| TargetResponse {
+                    status: reply.status,
+                    headers: reply.headers,
+                    set_cookies: Vec::new(),
+                    body_len: reply.body.len(),
+                    bytes: reply.body,
+                    download: None,
+                    stream: None,
+                    read_error: None,
+                })
+        } else {
             let mut stream_ctx = (stream_mode != StreamMode::Off).then_some(StreamRead {
                 mode: stream_mode,
                 sink: stream_sink,
@@ -438,7 +458,7 @@ pub(super) fn run_live_resolved(
             }
         };
 
-        if response.status == 401
+        if response.status == unauthorized
             && !retried_after_401
             && let Some(session) = oauth.as_ref()
         {

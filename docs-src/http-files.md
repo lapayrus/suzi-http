@@ -284,6 +284,32 @@ After the headers and a blank line come the steps. Text is sent as one message, 
 
 See the [reference](reference.html#websocket) for limits, output, and fixtures.
 
+## gRPC
+
+A `GRPC` request calls a unary method. You write the message as JSON, and suzi converts it with your `.proto` file.
+
+```http
+### get-user
+# @proto protos/acme/users.proto
+# @assert status == OK
+# @assert jsonpath $.kind == KIND_ADMIN
+# @capture user_id = jsonpath $.userId
+GRPC {{base}}/acme.users.Users/Get
+Authorization: Bearer {{token}}
+
+{"userId": "u1"}
+```
+
+- The URL is `http://` (plaintext) or `https://` (TLS), the host, and `/package.Service/Method`.
+- `# @proto <file.proto> [<import-dir>...]` is relative to the `.http` file and must stay inside its directory. suzi looks for imports next to the `.proto` file, in the directories above it, and then in the import directories. `google/protobuf` files are built in.
+- `status` is the gRPC code, not the HTTP one: `status == OK`, `status == NOT_FOUND`, or `status == 5`.
+- Headers are metadata. `header` assertions and captures also read trailers, such as `grpc-message`.
+- The response is JSON, so `jsonpath`, `schema`, `body`, and `@snapshot` work as usual. Field names are lowerCamelCase, 64-bit integers are strings, `bytes` are Base64, and fields with their default value are included.
+- `suzi check` finds a missing `.proto` file, an unknown method, and a wrong field name without a server.
+- Streaming methods and server reflection are not supported.
+
+See the [reference](reference.html#grpc) for limits and fixtures.
+
 ## Downloads
 
 ```http

@@ -10,6 +10,7 @@ mod discovery;
 mod download;
 mod execute;
 mod fixtures;
+mod grpc;
 mod oauth;
 mod options;
 mod queue;
