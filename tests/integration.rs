@@ -20807,3 +20807,52 @@ fn watch_and_ui_use_the_same_discovery_rules() {
     let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(second.contains("second"), "{second}");
 }
+
+#[test]
+fn parallel_jobs_start_the_next_request_as_soon_as_a_worker_is_free() {
+    let dir = TestDir::new("parallel-queue");
+    let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+    let arrived_tx = Mutex::new(arrived_tx);
+    let arrived_rx = Mutex::new(arrived_rx);
+    let released = Arc::new(AtomicBool::new(false));
+    let released_handler = Arc::clone(&released);
+    // The first request only completes once all the others have arrived, which cannot happen if
+    // the others wait for it.
+    let server = ThreadedServer::start(move |req| {
+        if req.target == "/r/0" {
+            let arrived = arrived_rx.lock().unwrap();
+            let all = (1..8).all(|_| arrived.recv_timeout(Duration::from_secs(10)).is_ok());
+            released_handler.store(all, Ordering::SeqCst);
+        } else {
+            let _ = arrived_tx.lock().unwrap().send(());
+        }
+        json_response(200, "{}")
+    });
+    let requests: Vec<String> = (0..8)
+        .map(|n| format!("# @name r{n}\nGET {}/r/{n}\n", server.base()))
+        .collect();
+    dir.write("a.http", &requests.join("###\n"));
+    let out = suzi(
+        dir.path(),
+        &[
+            "run", "a.http", "--jobs", "2", "--json", "--record", "fixtures",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        released.load(Ordering::SeqCst),
+        "requests waited for a slow one instead of using the free worker"
+    );
+    let doc = json(&out);
+    let names: Vec<&str> = doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
+    assert_eq!(
+        fs::read_dir(dir.path().join("fixtures")).unwrap().count(),
+        8
+    );
+}
