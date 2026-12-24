@@ -26,6 +26,12 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
   - Checks: `assertions` (`[{expr}]`) and `captures` (`[{name,kind,expr}]`).
   - Settings: `auth`, `oauth`, `graphql`, `form`, `download`, `body_file`, `stream`, `timeout`, `redirects`, `retry`. OAuth secrets, tokens, and codes always show as `***`.
 
+## init and doctor
+
+- `suzi init [--json]` adds `suzi.toml`, `example.http`, a saved response, and a `.suzi/` gitignore entry. It never overwrites files or follows symlinks. Then `suzi run example.http --replay example-fixtures` passes offline.
+- `suzi doctor [--json]` lists every setup problem at once: config, env files, missing secret names (never values), gitignore, stale skill. It is read-only and sends nothing. Exit `2` with errors, else `0`.
+- `doctor --json` prints `{ok, version, files, requests, environments, findings: [{code, severity, file, line, message, fix}]}`. `secrets_not_checked` means it could not tell, for example with the keyring backend. Leave setting secrets to the human.
+
 ## check
 
 `suzi check [PATH|-] [--json] [--no-ignore]` reports every parse error in one pass, with file, line, message, and expected syntax. It sends nothing and never resolves secrets.

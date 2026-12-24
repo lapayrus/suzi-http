@@ -71,7 +71,7 @@
 ## Transport
 
 - HTTP/2 is used when the server negotiates it over TLS (ALPN), otherwise HTTP/1.1.
-- `gzip`, `deflate`, and `brotli` responses are decoded. Bodies are read as lossy UTF-8 with no charset transcoding.
+- `gzip`, `deflate`, and `brotli` responses are decoded. Bodies are decoded with the `Content-Type` charset or a byte-order mark; without a usable one they are read as lossy UTF-8.
 - `HTTP_PROXY`, `HTTPS_PROXY` (via `CONNECT`), and `NO_PROXY` are honored.
 
 ## Exit codes and structured errors

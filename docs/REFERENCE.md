@@ -153,6 +153,8 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ```
 suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose] [--stream] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--spec <file>] [--config <path>] [--discover-config] [--env <name>] [--session <NAME>] [--no-browser] [--oauth-login-timeout <secs>] [--tag <tag>]... [--request <name>]... [--with-deps] [--var <NAME=VALUE>]... [--watch] [--no-ignore]
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
+suzi init [--json]
+suzi doctor [--json]
 suzi check [PATH|-] [--json] [--no-ignore]
 suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]
 suzi schema [--json]
@@ -233,6 +235,60 @@ suzi ui [PATH] [--port <PORT>]
   With `--dry-run`, each result that resolved has `request: {headers, body, truncated}`: the redacted headers and body that human dry-run output shows. Header names are lowercased with duplicates joined by `, `; `body` is `null` when there is none, and follows the body limit and `truncated` marker like a response. `@body-file` and form requests show the same placeholder lines as human output (never file contents), and `@graphql` shows the JSON body that would be sent. Automatic `@auth`/`@oauth` headers are not resolved, so they are absent. Results with an `error` have no `request`.
 - `--compact` (with `--json`): short output for agents; passing results omit `response` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). The dry-run `request` object is kept whole. An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`).
 - `--junit <path>`: writes a JUnit XML report to `<path>` after the run (never to stdout), with one `<testcase>` per request, testsuite pass/fail counts (`tests`, `failures`), request names/files, and durations in seconds. Failed testcases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped like all other output. Unasserted testcases carry `<system-out>unasserted: ...</system-out>`, and run warnings go in a `<system-out>` of the suite. Works with or without `--json`; existing stdout and exit codes are unchanged. If the file cannot be written, suzi prints a config error to stderr and exits `2` without printing normal output; parse/config errors from the run itself exit `2` and write no report.
+
+## Starting a project
+
+`suzi init [--json]` adds a small working example to the current directory, so a new project reaches a passing request in two commands, offline:
+
+```bash
+suzi init
+suzi run example.http --replay example-fixtures
+```
+
+- It creates `suzi.toml`, `example.http`, and a saved response in `example-fixtures/`, and makes `.gitignore` cover `.suzi/`: it appends that one line when no project `.gitignore` rule covers it yet, and changes nothing else in the file.
+- Existing files are never overwritten and symlinks are never followed; both are listed as skipped, with the reason. If you already have a different `example.http`, the saved response is skipped too.
+- To send the example over HTTP, run `suzi mock example-fixtures --port 4000`, then `suzi run example.http --env local`.
+- `--json` prints `{ok, created: [path], updated: [path], skipped: [{path, reason}], errors: [{path, message}], next}`. `next` is the command to run next: the replay above, or `suzi doctor` when the example cannot run as it is.
+- Exit `0`, also when files were skipped; `2` when a file could not be written. The other files are still written.
+
+## Checking the setup
+
+`suzi doctor [--json]` reports every setup problem of the project in the current directory at once. It is read-only: it writes nothing, sends no HTTP, prints secret names but never values, and does not open the OS keyring. Exit `2` when a finding is an error, `0` otherwise.
+
+`--json` prints one document:
+
+```json
+{
+  "ok": false,
+  "version": "2.3.0",
+  "files": 1,
+  "requests": 2,
+  "environments": ["dev"],
+  "findings": [
+    {
+      "code": "missing_secret",
+      "severity": "error",
+      "file": "api.http",
+      "line": 4,
+      "message": "secret `api_token` is not set",
+      "fix": "run `suzi secret set api_token`, or set `SUZI_SECRET_API_TOKEN` in the environment or an env file"
+    }
+  ]
+}
+```
+
+Every finding has a `fix`; `file` and `line` are `null` when they do not apply. A code always has the same severity:
+
+| Severity | Codes |
+| --- | --- |
+| `error` | `invalid_config`, `parse_error`, `invalid_request` (`@stream` with `@download`), `unreadable_file`, `unreadable_default_env_file`, `missing_tls_file`, `missing_secret`, `invalid_secret_name`, `unreadable_secret_store`, `secret_store_not_ignored` |
+| `warning` | `unasserted_request`, `undefined_variable`, `duplicate_name` (as in `suzi check`), `unreadable_env_file` (of one environment), `environment_missing_variable` (requests use it and another environment defines it), `env_file_not_ignored` (an env file with `SUZI_SECRET_*` values), `gitignore_entry_missing`, `stale_skill`, `unreadable_skill`, `no_requests` |
+| `info` | `secrets_not_checked`, `not_a_git_repository`, `skill_not_installed` |
+
+- A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring backend or a broken `suzi.toml`, the remaining names are listed under `secrets_not_checked` instead of being called missing.
+- `.gitignore` files, `.git/info/exclude`, and global excludes count for what git ignores. `doctor` does not notice files that are already committed.
+- The skill is checked for every harness that has it installed in the project, not in the home directory.
+- With `--error-json`, each error is also written to stderr as an error envelope.
 
 ## Checking files
 
@@ -368,7 +424,7 @@ base_url = "https://api.example.com"
 - HTTP/2 is negotiated via ALPN over TLS when the server supports it (reqwest `http2` feature); HTTP/1.1 is used otherwise.
 - Compressed responses (`Content-Encoding: gzip`, `deflate`, `brotli`) are decoded automatically.
 - Standard proxy environment variables are honored: `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` (with `ALL_PROXY` also supported by reqwest's system proxy support).
-- Response bodies are decoded as lossy UTF-8; no charset transcoding is performed.
+- Response bodies are decoded to text with the `Content-Type` charset (for example ISO-8859-1, Shift_JIS, or UTF-16), and a byte-order mark overrides it and is removed. A missing, unknown, or clearly wrong charset means lossy UTF-8. SSE and NDJSON are always UTF-8. Assertions, captures, redaction, and output all use the decoded text; the 4 MiB cap counts received bytes.
 - Mutual TLS: a configured client certificate/key identity (`--client-cert`/`--client-key` or `[defaults] client_cert`/`client_key`) is presented on every live request, including `@oauth` token acquisition and refresh. Validation happens before any request; `--dry-run` validates the files, while `--replay` does not read them.
 - Client identity PEM constraints: the certificate file holds one or more PEM `CERTIFICATE` blocks (leaf first, then any chain certificates); the private key file holds one unencrypted private key block accepted by reqwest/rustls `Identity::from_pem` — PKCS#1 RSA (`RSA PRIVATE KEY`), SEC1 EC (`EC PRIVATE KEY`), or PKCS#8 (`PRIVATE KEY`; algorithm supported by the rustls provider). Other PEM section kinds are rejected, and the key must match the leaf certificate. Key file contents are never printed in errors or output.
 - No `--insecure` / certificate-verification-disabling option is provided; TLS verification cannot be disabled. For self-signed or local servers, pass the CA bundle with `--cacert` (and a client identity when the server requires mutual TLS).
@@ -486,9 +542,9 @@ GET {{base}}/reports/latest
 
 - `<path>` is a literal path (no `{{...}}` templates). Relative paths resolve from the working directory (the `run` root); absolute paths are allowed. The display path in output strips a leading `./`. Empty paths and duplicate `@download` directives are parse errors (`file:line`, exit `2`).
 - After a completed HTTP response, suzi creates missing parent directories and streams the exact raw bytes to a random `create_new(true)` temp file in the destination directory (mode `0600` on Unix, preserving a restrictive existing destination mode), syncs, and renames over the destination (overwriting an existing file). Downloads may exceed the 4 MiB in-memory response cap. Write, rename, or parent-directory errors are per-request failures (exit `1`) naming the path; the HTTP request has already been sent.
-- Assertions and captures still run against status, headers, and up to the first 4 MiB of the lossy UTF-8 response body. Normal human and JSON output do not embed the raw response body: JSON response has `status`, `headers`, `body: ""`, `truncated: false`, and `download: {path, bytes}`, and human output shows `  download: <path> (<N> bytes)` under the result line. A download failure also shows an indented `  error:` detail line. JUnit remains pass/fail based.
+- Assertions and captures still run against status, headers, and up to the first 4 MiB of the decoded response body. The file always holds the raw bytes. Normal human and JSON output do not embed the raw response body: JSON response has `status`, `headers`, `body: ""`, `truncated: false`, and `download: {path, bytes}`, and human output shows `  download: <path> (<N> bytes)` under the result line. A download failure also shows an indented `  error:` detail line. JUnit remains pass/fail based.
 - Download paths and metadata are rendered through normal known-value redaction, but **the downloaded file itself contains exact raw response bytes and is not redacted or scrubbed**; it may contain sensitive data even when output is redacted. Raw bytes are never printed or embedded in normal output.
-- `--dry-run` sends no HTTP and writes no download file. `--replay` never writes downloaded files; when the request has `@download`, replay still reports `download: {path, bytes}` from the saved raw bytes (body empty, `truncated: false`) and evaluates assertions/captures from the decoded lossy response view.
+- `--dry-run` sends no HTTP and writes no download file. `--replay` never writes downloaded files; when the request has `@download`, replay still reports `download: {path, bytes}` from the saved raw bytes (body empty, `truncated: false`) and evaluates assertions/captures from the decoded response text.
 
 ## OAuth
 
@@ -537,7 +593,7 @@ GET {{base}}/oauth/protected
 
 - The fixture key is `(file, name)` where `file` is the request file display path passed to `run` and `name` is the request name (`# @name` or default `<file-stem>#<n>`). Duplicate keys in the selected requests are a config error (exit `2`) for both record and replay before any request runs.
 - Record writes fixtures only after the live run finishes. Responses over the 4 MiB in-memory cap fail that request and produce no fixture. Requests that fail before a completed HTTP response (missing variables/secrets, OAuth failures, transport or body-read errors) produce no fixture; responses with failed assertions or captures are still saved. Record directory creation, write, and rename errors are config errors (exit `2`). For `@auth` requests, resolved user/password and generated Basic token values are redacted from the saved URL, headers, and body (including binary bodies).
-- For `@download` responses and any non-UTF-8/binary response, record stores the exact raw bytes base64-encoded in the optional `body_base64` field (with `body` empty); responses over the 4 MiB in-memory cap fail that request. Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid, and replay decodes `body_base64` when present and asserts/captures against a lossy UTF-8 view of the decoded bytes.
+- For `@download` responses and any response that is not plain UTF-8 text, record stores the exact raw bytes base64-encoded in the optional `body_base64` field (with `body` empty); responses over the 4 MiB in-memory cap fail that request. Text responses recorded without `@download` keep the legacy `body` string; legacy fixtures without `body_base64` remain valid, and replay decodes `body_base64` when present and reads the bytes with the saved `Content-Type` charset, as a live run does. A `body` string is used as is.
 - Replay resolves variables/secrets and runs assertions, captures, cookie handling, and response credential scanning against the saved status, headers, and body. It sends no HTTP and skips OAuth token acquisition and `@auth` resolution/injection (explicit headers are kept and missing auth secrets do not fail replay). For requests with `@download`, replay reports `download: {path, bytes}` from the saved raw bytes but never writes a file. Missing or malformed fixture files (including invalid `body_base64`) are per-request failures naming the fixture path (exit `1`); other requests still run unless `--fail-fast`. Conflicting flags (`--record` + `--replay`, or `--replay` + `--dry-run`) are usage/config errors (exit `2`).
 - **Fixtures contain raw responses and resolved request metadata, which may include secrets, captured tokens, cookies, or other sensitive response content.** Fixtures recorded for `@auth` requests redact resolved user/password and generated Basic token values from saved URL, headers, and body (including binary bodies), but other fixture content remains raw. Do not commit, publish, or paste fixtures from production or authenticated runs; handle and delete them like secret material. Normal `suzi` human/JSON/JUnit output still applies known-value redaction when replaying.
 

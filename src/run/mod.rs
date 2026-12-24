@@ -2,6 +2,7 @@
 
 mod assertions;
 mod body;
+mod charset;
 mod client;
 mod describe;
 mod discovery;

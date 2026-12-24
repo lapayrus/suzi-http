@@ -12,7 +12,7 @@ For `@auth` requests the resolved auth values are redacted in the saved URL, hea
 - Files are written atomically, mode `0600` on Unix; a restrictive existing mode is kept. Directory and write errors exit `2`.
 - Requests that fail before a complete response are not saved. A response over 4 MiB fails that request, including downloads.
 - Token responses are never saved. `--dry-run --record` sends and writes nothing.
-- Binary and `@download` bodies are stored as base64 in `body_base64` with `body` empty; other text stays in `body`. Older fixtures without `body_base64` still work.
+- `@download`, binary, and non-UTF-8 bodies are stored as raw bytes in base64 in `body_base64` with `body` empty; other text stays in `body`. Older fixtures without `body_base64` still work.
 
 ## Replay
 

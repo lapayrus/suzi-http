@@ -119,16 +119,20 @@ impl Checker {
         };
         let sources = match crate::config::variable_sources(root, confine) {
             Ok(sources) => sources,
-            Err(message) => {
+            Err(_) => {
                 checker.config_failed = true;
-                checker.report.errors.push(CheckError {
-                    code: ErrorCode::Config,
-                    file: crate::config::CONFIG_FILE.to_string(),
-                    line: None,
-                    message,
-                    expected: None,
-                    hint: None,
-                });
+                let problems = crate::config::problems(root, confine);
+                checker
+                    .report
+                    .errors
+                    .extend(problems.into_iter().map(|message| CheckError {
+                        code: ErrorCode::Config,
+                        file: crate::config::CONFIG_FILE.to_string(),
+                        line: None,
+                        message,
+                        expected: None,
+                        hint: None,
+                    }));
                 return checker;
             }
         };

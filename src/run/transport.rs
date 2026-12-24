@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::assertions::{evaluate_assertions, evaluate_response};
 use super::body::{ResolvedRequest, set_authorization_header};
+use super::charset::decode_body;
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
@@ -456,7 +457,7 @@ pub(super) fn run_live_resolved(
             });
             return Ok((result, None));
         }
-        let body = String::from_utf8_lossy(&response.bytes).into_owned();
+        let body = decode_body(&response.bytes, &response.headers, &*known_values);
         if polls_left > 0 {
             let json: Option<Value> = serde_json::from_str(&body).ok();
             let ready = evaluate_assertions(

@@ -289,6 +289,15 @@ GET https://x/{{later}}
     assert_eq!(code, 2);
     assert_eq!(document["errors"][0]["code"], "config");
     assert_eq!(document["warnings"], json!([]));
+
+    // Every invalid value, not only the first.
+    dir.write(
+        "suzi.toml",
+        "[defaults]\ntimeout_secs = 0\nbody_limit = -1\n",
+    );
+    let (code, document) = check(&dir, &["-"], &[], source);
+    assert_eq!(code, 2);
+    assert_eq!(document["errors"].as_array().unwrap().len(), 2);
 }
 
 #[test]
