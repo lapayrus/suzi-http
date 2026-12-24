@@ -34,12 +34,12 @@
   - With `--fail-fast` it runs sequentially, and the rejections below do not apply.
   - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
 - `--body-limit <BYTES|full>` caps bodies in JSON and `--verbose` output. Default `4096`, or `[defaults] body_limit`; the CLI wins. `full` disables truncation. Invalid values exit `2`.
-- `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`.
+- `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and `timing` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`.
   - Failed results, `warnings`, `summary`, and `"unasserted": true` are unchanged. `--body-limit` still caps failure bodies.
   - A passing download or stream keeps only `response.download` or `response.stream` (`content_type`, `event_count`).
   - With `--dry-run`, results keep their full `request` object (`headers`, `body`, `truncated`).
   - An unasserted 4xx/5xx passes, so its body is omitted too unless you add `--fail-on-status`.
-- `--verbose` adds redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
+- `--verbose` adds a `timing:` line and redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
 - `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, or `--spec` changes, until interrupted. **Agents should not use it.**
   - With `--json`, each run prints one line. Live mutating requests are sent again on every change.
   - Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. It cannot combine with `-`.
@@ -58,12 +58,14 @@
 
 ```json
 {"results":[{"file","name","method","url","status","duration_ms",
+  "timing":{"dns_ms","connect_ms","headers_ms","download_ms"},
   "assertions":[{"expr","passed","actual"}],"error",
   "response":{"status","headers","body","truncated"}}],
  "summary":{"total","passed","failed"}}
 ```
 
 - `status` and `error` are `null` when absent. `response` is omitted unless the HTTP call completed. `"unasserted": true` means nothing was checked.
+- `timing` covers the last send; unmeasured phases are `null`. `dns_ms` and `connect_ms` (TCP and TLS) are `null` on a reused connection. `headers_ms` is the time to first byte, including both and any redirects. `timing` is omitted without a live response.
 - Response headers are lowercased; duplicates are joined by `, `.
 - Bodies are redacted, then cut on a UTF-8 character boundary. `truncated` is `true` only if bytes were removed. Redaction stops once the output limit is exceeded.
 - Streams add `response.stream`; downloads add `"download":{"path","bytes"}`.

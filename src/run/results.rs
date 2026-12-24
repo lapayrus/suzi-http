@@ -92,6 +92,19 @@ pub struct DryRunRequest {
     pub body: Option<String>,
 }
 
+/// Where the time of one send went, in whole milliseconds. Unknown phases are `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTiming {
+    /// DNS lookup for the connection that carried the response, if this send opened it.
+    pub dns_ms: Option<u64>,
+    /// TCP connect, any proxy tunnel, and TLS handshake for that connection.
+    pub connect_ms: Option<u64>,
+    /// From the start of the send, including DNS, connect, and redirects, to the response headers.
+    pub headers_ms: u64,
+    /// From the response headers to the end of the body.
+    pub download_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestResult {
     pub file: String,
@@ -100,6 +113,8 @@ pub struct RequestResult {
     pub url: String,
     pub status: Option<u16>,
     pub duration_ms: u64,
+    /// Breakdown of the last send, when it got response headers from a live server.
+    pub timing: Option<RequestTiming>,
     pub assertions: Vec<AssertionResult>,
     pub error: Option<String>,
     pub response: Option<ResponseResult>,

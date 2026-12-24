@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::discovery::normalize_display_path;
 use super::options::RunOptions;
 use super::results::RunFailure;
+use super::timing::HttpClient;
 
 pub(super) const DEFAULT_REDIRECTS: u8 = 10;
 
@@ -136,7 +137,7 @@ pub(super) fn build_client(
     identity: Option<&ClientIdentity>,
     redirect_limit: u8,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
-) -> Result<reqwest::blocking::Client, RunFailure> {
+) -> Result<HttpClient, RunFailure> {
     let policy = if redirect_limit == 0 {
         reqwest::redirect::Policy::none()
     } else {
@@ -152,7 +153,7 @@ pub(super) fn build_client(
     if let Some(identity) = identity {
         builder = builder.identity(identity.identity.clone());
     }
-    builder.build().map_err(|e| {
+    HttpClient::build(builder).map_err(|e| {
         if let Some(identity) = identity {
             RunFailure::Config(format!(
                 "invalid client certificate/key identity (`{}` / `{}`): {e}",
