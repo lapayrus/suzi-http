@@ -56,6 +56,29 @@
 
 For `@assert` and `@capture` see [assertions](assertions.md). For `@auth` and `@oauth` see [auth](auth.md).
 
+## WebSocket
+
+```http
+# @name updates
+# @assert message update jsonpath $.status == PAID
+# @capture id = message update jsonpath $.id
+WEBSOCKET {{base}}/feed
+
+{"type": "init"}
+=== expect ack jsonpath $.type == ack
+{"type": "subscribe"}
+=== expect update jsonpath $.type == next
+```
+
+- After the headers, text is one message to send. A line starting `===` ends it and may be a step:
+  - `=== wait-for-server`: wait for the next message.
+  - `=== expect <name> (jsonpath|body|schema) ...`: wait for a matching message, skip others, name it.
+  - `=== expect-close [code]`: wait for the server to close. Must be last.
+- Bare `jsonpath`, `body`, and `schema` assertions need `message <name>` in front. `status` is `101`.
+- `@timeout` covers the whole exchange. A message cannot use a value received in the same exchange.
+- A refused upgrade is an ordinary response: check it with `# @assert status == 401` and no steps.
+- Over MCP it always needs `allow_mutating=true`. Results are in `response.websocket.messages`.
+
 ## GraphQL
 
 ```http

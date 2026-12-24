@@ -28,14 +28,17 @@ use super::oauth::{
 };
 use super::options::{INLINE_FILE_NAME, RunOptions};
 use super::queue::run_queue;
-use super::results::{DryRunRequest, RequestResult, RunFailure, RunOutput, StreamSink, Summary};
+use super::results::{
+    DryRunRequest, RequestResult, RunFailure, RunOutput, ShownStep, StreamSink, Summary,
+};
 use super::select::select_requests;
 use super::snapshot;
 use super::stream::StreamMode;
 use super::timing::HttpClient;
 use super::transport::run_live_resolved;
+use super::websocket;
 use crate::coverage::Contract;
-use crate::parser::{FormPart, OAuthGrant, Request, RequestFile};
+use crate::parser::{FormPart, OAuthGrant, Request, RequestFile, Step};
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -149,22 +152,43 @@ fn template_replay_warnings<'a>(
             resolve_assertions(request, &vars, &mut BTreeSet::new())
                 .unwrap_or(Cow::Borrowed(request))
         };
-        let raw = fixture.raw_body().map_err(RunFailure::Config)?;
-        let (replayed, _) = evaluate_response(
-            fixture.status,
-            &decode_body(&raw, &fixture.headers, []),
-            &fixture.headers,
-            // A replay has no real duration, which says nothing about placeholders.
-            live.duration_ms,
-            &resolved.directives,
-            &mut captures,
-            &mut BTreeSet::new(),
-        );
+        let replayed = if let Some(exchange) = &fixture.websocket {
+            let (_, replayed, _) = websocket::replay(
+                exchange,
+                fixture.status,
+                &fixture.headers,
+                &resolved,
+                &mut captures,
+                &mut BTreeSet::new(),
+            );
+            // Results of the steps come before those of the assertions.
+            let steps = replayed
+                .len()
+                .saturating_sub(request.directives.assertions.len());
+            replayed.into_iter().skip(steps).collect()
+        } else {
+            let raw = fixture.raw_body().map_err(RunFailure::Config)?;
+            let (replayed, _) = evaluate_response(
+                fixture.status,
+                &decode_body(&raw, &fixture.headers, []),
+                &fixture.headers,
+                // A replay has no real duration, which says nothing about placeholders.
+                live.duration_ms,
+                &resolved.directives,
+                &mut captures,
+                &mut BTreeSet::new(),
+            );
+            replayed
+        };
+        let live_steps = live
+            .assertions
+            .len()
+            .saturating_sub(request.directives.assertions.len());
         let changed: Vec<String> = request
             .directives
             .assertions
             .iter()
-            .zip(live.assertions.iter().zip(&replayed))
+            .zip(live.assertions.iter().skip(live_steps).zip(&replayed))
             .filter(|(assertion, (live, replayed))| {
                 assertion.template().is_some() && live.passed != replayed.passed
             })
@@ -245,7 +269,7 @@ fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunO
     let Some(response) = &result.response else {
         return;
     };
-    let no_assertions = request.directives.assertions.is_empty();
+    let no_assertions = request.has_no_assertions();
     let snapshot = request.directives.snapshot.is_some();
     result.unasserted = no_assertions && !snapshot;
     // Updating a snapshot accepts any response, so it does not judge the status either.
@@ -381,6 +405,25 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match prepared {
+            Ok((resolved, _, request)) if request.steps.is_some() => {
+                recorded_auth_values = resolved.auth_values.clone();
+                let connect = websocket::ConnectOptions {
+                    timeout_secs: ctx.timeout_secs,
+                    cacerts: ctx.cacerts,
+                    identity: ctx.client_identity,
+                    cookie_jar: &state.cookie_jar,
+                    is_cancelled: ctx.is_cancelled,
+                };
+                let (result, complete) = websocket::run_live(
+                    file,
+                    &request,
+                    resolved,
+                    &connect,
+                    &mut state.captures,
+                    &mut state.known_values,
+                )?;
+                (result, (complete && ctx.record_fixtures).then(Vec::new))
+            }
             Ok((resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
@@ -1250,7 +1293,12 @@ fn run_dry(
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
-        Ok((resolved, _)) => {
+        Ok((resolved, request)) => {
+            for step in request.steps.iter().flatten() {
+                if let Step::Send(text) = step {
+                    crate::redact::collect_request_credentials("", &[], Some(text), known);
+                }
+            }
             crate::redact::collect_request_credentials(
                 &resolved.url,
                 &resolved.headers,
@@ -1273,6 +1321,10 @@ fn run_dry(
                 dry_run_request: Some(DryRunRequest {
                     headers: resolved.headers,
                     body: resolved.dry_body,
+                    steps: request
+                        .steps
+                        .as_ref()
+                        .map(|steps| steps.iter().map(ShownStep::new).collect()),
                 }),
             }
         }

@@ -149,18 +149,28 @@ fn route_from_fixture(fixture: Fixture, display: &str) -> Result<Route, RunFailu
     })
 }
 
-fn load_routes(dir: &Path) -> Result<Vec<Route>, RunFailure> {
-    let routes = run::load_fixtures(dir)?
+/// The routes, and how many fixtures were left out because they are WebSocket exchanges.
+fn load_routes(dir: &Path) -> Result<(Vec<Route>, usize), RunFailure> {
+    let (exchanges, fixtures): (Vec<_>, Vec<_>) = run::load_fixtures(dir)?
+        .into_iter()
+        .partition(|(_, fixture)| fixture.websocket.is_some());
+    let routes = fixtures
         .into_iter()
         .map(|(display, fixture)| route_from_fixture(fixture, &display))
         .collect::<Result<Vec<_>, _>>()?;
+    if routes.is_empty() && !exchanges.is_empty() {
+        return Err(RunFailure::Config(format!(
+            "every fixture in `{}` is a WebSocket exchange, which `suzi mock` cannot serve; use `suzi run --replay`",
+            run::normalize_display_path(dir)
+        )));
+    }
     if routes.is_empty() {
         return Err(RunFailure::Config(format!(
             "no fixtures found in `{}`; create them with `suzi run --record <DIR>`",
             run::normalize_display_path(dir)
         )));
     }
-    Ok(routes)
+    Ok((routes, exchanges.len()))
 }
 
 /// Prefer an exact path, and for one path an exact query, then one that differs only where the
@@ -251,7 +261,8 @@ fn handle_connection(stream: &mut TcpStream, routes: &[Route], port: u16) -> std
 
 /// Serve fixtures from `dir` on 127.0.0.1 until interrupted. Prints the base URL on stdout.
 pub fn serve(dir: &Path, port: u16, quiet: bool) -> Result<(), SuziError> {
-    let routes = Arc::new(load_routes(dir).map_err(SuziError::from_run_failure)?);
+    let (routes, skipped) = load_routes(dir).map_err(SuziError::from_run_failure)?;
+    let routes = Arc::new(routes);
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|err| SuziError::config(format!("failed to bind 127.0.0.1:{port}: {err}")))?;
     let port = listener
@@ -268,6 +279,11 @@ pub fn serve(dir: &Path, port: u16, quiet: bool) -> Result<(), SuziError> {
         }
     }
     if !quiet {
+        if skipped > 0 {
+            eprintln!(
+                "skipped {skipped} WebSocket fixture(s); replay them with `suzi run --replay`"
+            );
+        }
         eprintln!("serving {} fixture(s); press Ctrl-C to stop", routes.len());
     }
     let active = Arc::new(AtomicUsize::new(0));

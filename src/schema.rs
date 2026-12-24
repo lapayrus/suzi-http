@@ -25,6 +25,28 @@ pub fn schema_value() -> Value {
                 "syntax": "METHOD URL",
                 "description": "Uppercase RFC token method followed by the request URL.",
             },
+            "websocket": {
+                "syntax": "WEBSOCKET URL",
+                "description": "A WebSocket exchange. After the headers and a blank line, text is sent as one message and lines starting with === separate the steps, which run in order.",
+                "steps": [
+                    {
+                        "syntax": "===",
+                        "description": "End a message; the next text is another one.",
+                    },
+                    {
+                        "syntax": "=== wait-for-server",
+                        "description": "Wait for the next message.",
+                    },
+                    {
+                        "syntax": "=== expect <name> (jsonpath|body|schema) ...",
+                        "description": "Wait for a message that meets an @assert condition, skipping others, and name it for @assert message and @capture message.",
+                    },
+                    {
+                        "syntax": "=== expect-close [code]",
+                        "description": "Wait for the server to close, optionally with this code; must be the last step.",
+                    },
+                ],
+            },
             "directives": [
                 {
                     "name": "name",
@@ -40,9 +62,9 @@ pub fn schema_value() -> Value {
                 },
                 {
                     "name": "assert",
-                    "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>",
+                    "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms> | message <name> (jsonpath|body|schema) ...",
                     "repeatable": true,
-                    "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema.",
+                    "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema; message checks the WebSocket message that an expect step named.",
                 },
                 {
                     "name": "snapshot",
@@ -52,7 +74,7 @@ pub fn schema_value() -> Value {
                 },
                 {
                     "name": "capture",
-                    "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern>",
+                    "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern> | message <name> (jsonpath <expr> | body regex <pattern>)",
                     "repeatable": true,
                     "description": "Capture a response value into a run-scoped variable for later requests.",
                 },
@@ -225,7 +247,8 @@ pub fn schema_value() -> Value {
     })
 }
 
-/// The schema with only the named directives and without the `suzi.toml` settings; all of it when
+/// The schema with only the named directives and without the WebSocket steps and
+/// `suzi.toml` settings; all of it when
 /// `names` is empty. A name may start with `@`.
 pub fn schema_for(names: &[String]) -> Result<Value, SuziError> {
     let mut schema = schema_value();
@@ -252,6 +275,7 @@ pub fn schema_for(names: &[String]) -> Result<Value, SuziError> {
             .is_some_and(|name| wanted.contains(name))
     });
     schema.as_object_mut().unwrap().remove("config");
+    schema["http"].as_object_mut().unwrap().remove("websocket");
     Ok(schema)
 }
 

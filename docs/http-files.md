@@ -246,7 +246,43 @@ MCP never emits incremental lines; it returns the aggregated JSON document. In f
 }
 ```
 
-`response.body` is the aggregated raw body redacted and truncated by the usual body limit. `# @stream` cannot combine with `@download` (config error exit `2` before any request). WebSocket and gRPC streaming are intentionally out of scope.
+`response.body` is the aggregated raw body redacted and truncated by the usual body limit. `# @stream` cannot combine with `@download` (config error exit `2` before any request).
+
+## WebSocket
+
+A `WEBSOCKET` request connects, sends messages, waits for the ones you expect, and closes. It passes or fails like any other request.
+
+```http
+### order-updates
+# @timeout 20
+# @assert message update jsonpath $.payload.status == PAID
+# @capture order_id = message update jsonpath $.payload.id
+WEBSOCKET {{base}}/feed
+Authorization: Bearer {{token}}
+
+{"type": "connection_init"}
+=== expect ack jsonpath $.type == connection_ack
+{"type": "subscribe", "topic": "orders"}
+=== expect update jsonpath $.type == next
+```
+
+After the headers and a blank line come the steps. Text is sent as one message, and a line that starts with `===` ends it:
+
+| Step | Meaning |
+| --- | --- |
+| `===` | The text below is another message |
+| `=== wait-for-server` | Wait for the next message |
+| `=== expect <name> <condition>` | Wait for a message that meets the condition, skipping others, and name it |
+| `=== expect-close [code]` | Wait for the server to close. Must be last |
+
+- The condition is a `jsonpath`, `body`, or `schema` [assertion](assertions.md). `# @assert message <name> ...` and `# @capture <var> = message <name> ...` read a named message.
+- The URL can use `ws`, `wss`, `http`, or `https`, so an existing `base` works.
+- `# @timeout` covers the whole exchange. The error names the step that was waiting.
+- A server that refuses the upgrade gives an ordinary response: without steps, check it with `# @assert status == 401`.
+- Secrets and captured values are hidden in every message, sent or received. If one is split over several messages, suzi hides all text in that direction. It cannot detect a value split between JSON wrappers, such as `{"d":"abc"}` then `{"d":"def"}`.
+- A message cannot use a value received earlier in the same exchange, and only text can be sent.
+
+See the [reference](REFERENCE.md#websocket) for limits, output, and fixtures.
 
 ## Downloads
 

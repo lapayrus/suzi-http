@@ -831,6 +831,7 @@ mod tests {
             body: body.to_string(),
             download: None,
             stream: None,
+            websocket: None,
         }
     }
 

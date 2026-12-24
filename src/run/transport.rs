@@ -80,7 +80,23 @@ pub(super) enum TargetSendError {
     Cancelled,
 }
 
-fn request_error_message(err: &reqwest::Error) -> String {
+/// Headers by lowercase name, repeated ones joined.
+pub(super) fn joined_headers(received: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in received {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        headers
+            .entry(name.as_str().to_ascii_lowercase())
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    headers
+}
+
+pub(super) fn request_error_message(err: &reqwest::Error) -> String {
     let mut message = format!("request failed: {err}");
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
@@ -184,18 +200,7 @@ fn send_target_request(
             }
         }
 
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in response.headers() {
-            let name = name.as_str().to_ascii_lowercase();
-            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            headers
-                .entry(name)
-                .and_modify(|existing| {
-                    existing.push_str(", ");
-                    existing.push_str(&value);
-                })
-                .or_insert(value);
-        }
+        let headers = joined_headers(response.headers());
 
         if let Some(stream_ctx) = stream.as_deref_mut() {
             stream_ctx
@@ -479,6 +484,7 @@ pub(super) fn run_live_resolved(
                 body,
                 download: None,
                 stream: response.stream,
+                websocket: None,
             });
             return Ok((result, None));
         }
@@ -554,6 +560,7 @@ pub(super) fn run_live_resolved(
             body: response_body,
             download,
             stream: stream_result,
+            websocket: None,
         });
         return Ok((result, record_body));
     }

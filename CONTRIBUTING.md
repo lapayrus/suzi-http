@@ -61,6 +61,7 @@ Turn every failure into a regression test in the normal test suite. Seeds hold f
 | `src/run/discovery.rs`, `src/run/select.rs`, `src/run/describe.rs` | File discovery, tag/name selection with dependencies, request listing and details |
 | `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
 | `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
+| `src/run/websocket.rs` | WebSocket exchanges, live and replayed |
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
 | `src/run/data.rs` | `--data` files: CSV, JSON, and NDJSON rows |
 | `src/run/timing.rs` | DNS and connection timing inside the HTTP client |

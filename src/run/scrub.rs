@@ -79,6 +79,11 @@ impl Scrubber {
         }
     }
 
+    /// The redactor for the values this replaces.
+    pub(super) fn into_redactor(self) -> Redactor {
+        self.redactor
+    }
+
     /// Replace every known value in `text`, adding what was written instead to `used`.
     pub(super) fn text(&mut self, text: &str, used: &mut BTreeSet<String>) -> String {
         let mut out = self.pass(text, used);

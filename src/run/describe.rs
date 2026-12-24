@@ -6,9 +6,11 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::results::RunFailure;
+use super::results::ShownStep;
 use super::select::{ListedRequest, visit_selected};
 use crate::parser::{
-    Assertion, AuthDirective, Capture, CaptureSource, FormPart, OAuthDirective, OAuthGrant, Request,
+    Assertion, AuthDirective, Capture, CaptureSource, FormPart, OAuthDirective, OAuthGrant,
+    Request, Step,
 };
 
 /// List matching requests without resolving variables or sending HTTP.
@@ -141,7 +143,11 @@ fn capture_detail(capture: &Capture) -> Value {
         CaptureSource::Jsonpath(expr) => ("jsonpath", Some(masked(expr))),
         CaptureSource::Header(name) => ("header", Some(masked(name))),
     };
-    json!({"name": capture.name, "kind": kind, "expr": expr})
+    let mut detail = json!({"name": capture.name, "kind": kind, "expr": expr});
+    if let Some(message) = &capture.message {
+        detail["message"] = json!(message);
+    }
+    detail
 }
 
 /// Call `visit` with every template-bearing string in a request, including directives.
@@ -152,6 +158,17 @@ pub(crate) fn for_each_request_template<'a>(request: &'a Request, mut visit: imp
     }
     if let Some(body) = &request.body {
         visit(body);
+    }
+    for step in request.steps.iter().flatten() {
+        match step {
+            Step::Send(text) => visit(text),
+            Step::Expect { condition, .. } => {
+                if let Some(value) = condition.template() {
+                    visit(value);
+                }
+            }
+            Step::Wait | Step::ExpectClose(_) => {}
+        }
     }
     if let Some(auth) = &request.directives.auth {
         visit(&auth.user);
@@ -342,7 +359,9 @@ pub fn request_detail(
     let content_type_json = request.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("content-type") && value.to_ascii_lowercase().contains("json")
     });
-    let body_type = if directives.body_file.is_some() {
+    let body_type = if request.steps.is_some() {
+        "websocket"
+    } else if directives.body_file.is_some() {
         "body_file"
     } else if !directives.form.is_empty() {
         "form"
@@ -409,6 +428,13 @@ pub fn request_detail(
         })),
         "mutating": mutating,
     });
+    if let Some(steps) = &request.steps {
+        let steps: Vec<ShownStep> = steps
+            .iter()
+            .map(|step| ShownStep::new(step).map(masked))
+            .collect();
+        detail["steps"] = json!(steps);
+    }
     if let Some(snapshot) = &directives.snapshot {
         detail["snapshot"] = json!({"ignore": snapshot.ignore});
     }

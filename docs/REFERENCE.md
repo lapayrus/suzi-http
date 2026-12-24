@@ -493,6 +493,40 @@ GET {{base}}/users/{{id}}
 - `--stream` auto-detects live SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) responses and emits redacted events incrementally; other content types run buffered. `# @stream` before a request line requires streaming and fails the request on other content types; it cannot combine with `@download`. `--dry-run` and `--replay` never stream.
 - Each complete event is emitted as `STREAM  <request>  event=<1-based index>  +<elapsed_ms>ms` followed by two-space-indented redacted data lines. Incremental events go to stdout in human mode and to stderr with `--json` so stdout stays one JSON document; with `--json --error-json` incremental lines are omitted so stderr stays JSON-only. Events are redacted with known values and response credentials; if any selected request has `@capture`, incremental output is suppressed for the whole run (final output is still redacted). MCP `run_requests` with `stream=true` returns only the aggregated `response.stream` object (`content_type`, `event_count`, `events` with `index`, `elapsed_ms`, `data`); JSON responses include `response.stream` and `response.body` remains the aggregated raw body.
 
+## WebSocket
+
+`WEBSOCKET <url>` runs a scripted exchange. The body is a list of steps: text is one message to send; `===` ends a message; `=== wait-for-server` waits for the next message; `=== expect <name> <condition>` waits for a message that meets a `jsonpath`, `body`, or `schema` condition, skips others, and names it; `=== expect-close [code]` waits for the server to close and must be last. Each step continues after the last message received. HTTP bodies that contain `===` are unchanged.
+
+- **Handshake:** suzi sets `Upgrade`, `Connection`, and the `Sec-WebSocket-*` key and version, rejects files that set them, and checks the reply. `Sec-WebSocket-Protocol` is yours to set. `ws`, `wss`, `http`, and `https` URLs work. It uses HTTP/1.1, does not follow redirects, and offers no compression. `--cacert`, client certificates, cookies, `@auth`, `@oauth`, and proxies apply; a rejected OAuth token is not refreshed. `wss` goes through a proxy with `CONNECT`; `ws` through `HTTP_PROXY` is a plain `GET`, which some proxies refuse.
+- **Variables:** all steps are resolved before connecting, so a message cannot use a value received in the same exchange.
+- **Checks:** each `expect` and `expect-close` adds a result to `assertions`. `# @assert message <name> (jsonpath|body|schema) ...` and `# @capture <var> = message <name> (jsonpath <expr> | body regex <pattern>)` read a named message. `status`, `header`, and `duration` work as usual. If a step fails, the assertions and captures of the request are not evaluated.
+- **Refused upgrade:** any status other than `101` is an ordinary response. Without steps its assertions decide; with steps the request fails.
+- **Timeouts and retries:** `# @timeout`, `--timeout`, or the default covers the whole exchange. `# @retry` repeats only the handshake.
+- **Ending:** after the last step suzi closes with code `1000` and waits up to one second for the reply.
+- **Limits:** received messages may total 4 MiB and 10,000. Only text can be sent. A binary message is reported by size and matches no condition.
+- **Not supported:** `@body-file`, `@form-*`, `@download`, `@graphql`, `@stream`, `@redirects`, `@poll`, and `@snapshot` are parse errors. `suzi export` refuses these requests, and `suzi coverage` and `--spec` ignore them.
+- **MCP:** every `WEBSOCKET` request needs `allow_mutating=true`.
+
+JSON output has `status: 101`, an empty `body`, and a `websocket` object. `--compact` drops `messages` of passing requests, and `--body-limit` covers the total message text:
+
+```json
+"websocket": {
+  "sent_count": 1,
+  "received_count": 1,
+  "close": {"code": 1000, "reason": "", "by": "client"},
+  "messages": [
+    {"index": 1, "direction": "sent", "elapsed_ms": 4, "data": "{\"type\":\"init\"}"},
+    {"index": 2, "direction": "received", "elapsed_ms": 9, "name": "ack", "data": "{\"type\":\"ack\"}"}
+  ]
+}
+```
+
+Binary messages have `binary_bytes` instead of `data`. Human output shows counts, and the last message of a failed request; `--verbose` lists all messages. Messages appear when the request ends, not live. `--dry-run` lists the resolved steps in `request.steps`, and `suzi list --detailed --json` in `steps`.
+
+**Redaction:** each whole message and the close reason are scanned and redacted, after all values of the run are known. If a known value is split over several messages of one direction, all text in that direction is shown as `***`. A value split between JSON wrappers is not detected.
+
+**Fixtures:** `--record` saves the received messages and the server's close, not the sent ones. An exchange with a failed step is not saved. `--replay` runs the steps against them with no network. `suzi mock` skips them.
+
 ## Structured errors
 
 CLI commands accept a global `--error-json` flag (alias `--json-errors`) before or after the subcommand. By default errors remain human-readable `error: ...` lines on stderr (some followed by a `hint:` line) and exit codes are unchanged (`0` success, `1` request failure/missing variable, `2` usage/parse/config/no-match). With `--error-json`, errors are emitted as one JSON object per stderr line with the envelope:

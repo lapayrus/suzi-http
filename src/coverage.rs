@@ -478,6 +478,10 @@ pub fn report(args: &CoverageArgs) -> Result<CoverageReport, SuziError> {
         &[],
         args.no_ignore,
         |file, _, file_vars, request| {
+            // An OpenAPI document does not describe WebSocket exchanges.
+            if request.steps.is_some() {
+                return;
+            }
             requests += 1;
             let file = redactor.redact(file);
             let name = redactor.redact(&request.name);
@@ -661,7 +665,7 @@ impl Contract {
     /// Add the outcome for `result.response` to its assertions. Whatever cannot be checked becomes
     /// a warning, never a passed assertion.
     pub(crate) fn check(&self, file: &RequestFile, request: &Request, result: &mut RequestResult) {
-        if result.response.is_none() {
+        if result.response.is_none() || request.steps.is_some() {
             return;
         }
         let mut assertions = Vec::new();

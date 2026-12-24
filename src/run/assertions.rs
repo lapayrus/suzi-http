@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use jsonpath_rust::JsonPath;
 use serde_json::{Number, Value};
 
-use super::results::AssertionResult;
+use super::results::{AssertionResult, WebSocketResult};
 use crate::parser::{
     AssertSubject, AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp,
-    JsonType, Request,
+    JsonType, Request, Step,
 };
 use crate::redact::collect_response_credentials;
 use crate::vars::Vars;
@@ -17,7 +17,7 @@ use crate::vars::Vars;
 /// Start of the error for a resolved assertion value that cannot be compared.
 pub(crate) const INVALID_ASSERT_VALUE: &str = "invalid @assert value";
 
-/// The request with the templates in its assertion values resolved. Expressions stay as written.
+/// The request with the templates in its assertion values and WebSocket steps resolved. Expressions stay as written.
 /// Errors name the assertion, never the resolved value.
 pub(super) fn resolve_assertions<'a>(
     request: &'a Request,
@@ -26,33 +26,60 @@ pub(super) fn resolve_assertions<'a>(
 ) -> Result<Cow<'a, Request>, String> {
     let mut request = Cow::Borrowed(request);
     for index in 0..request.directives.assertions.len() {
-        let assertion = &request.directives.assertions[index];
-        let AssertTarget::Template { subject, value } = &assertion.target else {
-            continue;
-        };
-        let (value, sensitive) = vars.resolve_inner(value, known)?;
-        let target = match subject.needs() {
-            None => subject.target(&value),
-            Some(needs) => {
-                let target = subject.target(value.trim()).ok_or_else(|| {
-                    format!(
-                        "{INVALID_ASSERT_VALUE}: `{}` needs {needs}, but its variables give something else",
-                        assertion.expr
-                    )
-                })?;
-                if sensitive {
-                    known.extend(number_spellings(&target));
-                }
-                Some(target)
+        if let Some(resolved) =
+            resolve_assertion(&request.directives.assertions[index], vars, known)?
+        {
+            request.to_mut().directives.assertions[index] = resolved;
+        }
+    }
+    for index in 0..request.steps.as_ref().map_or(0, Vec::len) {
+        let resolved = match &request.steps.as_ref().expect("has steps")[index] {
+            Step::Send(text) => Some(Step::Send(vars.resolve(text, known)?)),
+            Step::Expect { name, condition } => {
+                resolve_assertion(condition, vars, known)?.map(|condition| Step::Expect {
+                    name: name.clone(),
+                    condition,
+                })
             }
+            Step::Wait | Step::ExpectClose(_) => None,
         };
-        let target = target.expect("text subjects accept any value");
-        let expected = shown_expected(subject, &value);
-        let assertion = &mut request.to_mut().directives.assertions[index];
-        assertion.target = target;
-        assertion.expected = expected;
+        if let Some(resolved) = resolved {
+            request.to_mut().steps.as_mut().expect("has steps")[index] = resolved;
+        }
     }
     Ok(request)
+}
+
+/// `None` when the assertion has no templates.
+fn resolve_assertion(
+    assertion: &Assertion,
+    vars: &Vars<'_>,
+    known: &mut BTreeSet<String>,
+) -> Result<Option<Assertion>, String> {
+    let AssertTarget::Template { subject, value } = &assertion.target else {
+        return Ok(None);
+    };
+    let (value, sensitive) = vars.resolve_inner(value, known)?;
+    let target = match subject.needs() {
+        None => subject.target(&value),
+        Some(needs) => {
+            let target = subject.target(value.trim()).ok_or_else(|| {
+                format!(
+                    "{INVALID_ASSERT_VALUE}: `{}` needs {needs}, but its variables give something else",
+                    assertion.expr
+                )
+            })?;
+            if sensitive {
+                known.extend(number_spellings(&target));
+            }
+            Some(target)
+        }
+    };
+    Ok(Some(Assertion {
+        target: target.expect("text subjects accept any value"),
+        expected: shown_expected(subject, &value),
+        ..assertion.clone()
+    }))
 }
 
 /// The resolved value as a failure shows it. Secrets and captures in it are known values by now.
@@ -115,21 +142,64 @@ pub fn evaluate_response(
         &directives.assertions,
     );
 
-    let mut capture_error = None;
+    let capture_error = store_captures(directives, captures, known_values, |capture| {
+        evaluate_capture(status, body, &json, headers, capture)
+    });
+    (assertions, capture_error)
+}
+
+/// Evaluate captures in order, stopping at the first error, which is returned.
+fn store_captures(
+    directives: &Directives,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut BTreeSet<String>,
+    evaluate: impl Fn(&Capture) -> Result<String, String>,
+) -> Option<String> {
     for capture in &directives.captures {
-        match evaluate_capture(status, body, &json, headers, capture) {
+        match evaluate(capture) {
             Ok(value) => {
                 if !value.is_empty() {
                     known_values.insert(value.clone());
                 }
                 captures.insert(capture.name.clone(), value);
             }
-            Err(err) => {
-                capture_error = Some(format!("capture `{}` failed: {err}", capture.name));
-                break;
-            }
+            Err(err) => return Some(format!("capture `{}` failed: {err}", capture.name)),
         }
     }
+    None
+}
+
+/// Like [`evaluate_response`], for a WebSocket exchange whose steps all succeeded: each assertion
+/// and capture reads the message it names.
+pub(super) fn evaluate_exchange(
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    duration_ms: u64,
+    directives: &Directives,
+    exchange: &WebSocketResult,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut BTreeSet<String>,
+) -> (Vec<AssertionResult>, Option<String>) {
+    // The parser made sure that a step names every message, and all steps succeeded.
+    let text = |message: &Option<String>| {
+        let name = message.as_deref();
+        name.and_then(|name| exchange.text(name))
+            .unwrap_or_default()
+    };
+    let assertions = directives
+        .assertions
+        .iter()
+        .flat_map(|assertion| {
+            let body = text(&assertion.message);
+            let json: Option<Value> = serde_json::from_str(body).ok();
+            let one = std::slice::from_ref(assertion);
+            evaluate_assertions(status, body, json.as_ref(), headers, duration_ms, one)
+        })
+        .collect();
+    let capture_error = store_captures(directives, captures, known_values, |capture| {
+        let body = text(&capture.message);
+        evaluate_capture(status, body, &serde_json::from_str(body), headers, capture)
+    });
     (assertions, capture_error)
 }
 

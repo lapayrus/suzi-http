@@ -256,7 +256,7 @@ impl Checker {
                     message,
                 });
             };
-            if request.directives.assertions.is_empty()
+            if request.has_no_assertions()
                 && request.directives.snapshot.is_none()
                 && !span.broken_assert
             {

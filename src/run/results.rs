@@ -62,6 +62,124 @@ impl StreamResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Sent,
+    Received,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageData {
+    Text(String),
+    /// Size in bytes; the content is not kept.
+    Binary(usize),
+}
+
+/// One message of a WebSocket exchange. Raw: renderers must redact it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSocketMessage {
+    pub index: usize,
+    pub direction: Direction,
+    pub elapsed_ms: u64,
+    /// Name given by the `=== expect` step that accepted it.
+    pub name: Option<String>,
+    pub data: MessageData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSocketClose {
+    pub code: u16,
+    pub reason: String,
+    pub by_server: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSocketResult {
+    pub messages: Vec<WebSocketMessage>,
+    pub close: Option<WebSocketClose>,
+}
+
+impl WebSocketResult {
+    fn count(&self, direction: Direction) -> usize {
+        self.messages
+            .iter()
+            .filter(|message| message.direction == direction)
+            .count()
+    }
+
+    pub fn sent_count(&self) -> usize {
+        self.count(Direction::Sent)
+    }
+
+    pub fn received_count(&self) -> usize {
+        self.count(Direction::Received)
+    }
+
+    /// Text of the message called `name`.
+    pub(super) fn text(&self, name: &str) -> Option<&str> {
+        self.messages
+            .iter()
+            .find_map(|message| match &message.data {
+                MessageData::Text(text) if message.name.as_deref() == Some(name) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+    }
+}
+
+/// A step of a WebSocket exchange as dry runs and request details show it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShownStep {
+    pub step: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
+
+impl ShownStep {
+    pub(crate) fn new(step: &crate::parser::Step) -> Self {
+        use crate::parser::Step;
+        let mut shown = Self {
+            step: "send",
+            name: None,
+            condition: None,
+            code: None,
+            data: None,
+        };
+        match step {
+            Step::Send(text) => shown.data = Some(text.clone()),
+            Step::Wait => shown.step = "wait-for-server",
+            Step::Expect { name, condition } => {
+                shown.step = "expect";
+                shown.name = Some(name.clone());
+                shown.condition = Some(condition.expr.clone());
+            }
+            Step::ExpectClose(code) => {
+                shown.step = "expect-close";
+                shown.code = *code;
+            }
+        }
+        shown
+    }
+
+    /// The same step with `change` applied to its text.
+    pub(crate) fn map(&self, change: impl Fn(&str) -> String) -> Self {
+        Self {
+            step: self.step,
+            name: self.name.as_deref().map(&change),
+            condition: self.condition.as_deref().map(&change),
+            code: self.code,
+            data: self.data.as_deref().map(&change),
+        }
+    }
+}
+
 /// Redacted stream event delivered incrementally to a `StreamSink`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmittedStreamEvent {
@@ -108,12 +226,15 @@ pub struct ResponseResult {
     pub body: String,
     pub download: Option<DownloadResult>,
     pub stream: Option<StreamResult>,
+    pub websocket: Option<WebSocketResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DryRunRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// Steps of a WebSocket exchange, which has these instead of a body.
+    pub steps: Option<Vec<ShownStep>>,
 }
 
 /// Where the time of one send went, in whole milliseconds. Unknown phases are `None`.

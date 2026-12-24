@@ -94,10 +94,10 @@
         "syntax": "# @tag <name>"
       },
       {
-        "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema.",
+        "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema; message checks the WebSocket message that an expect step named.",
         "name": "assert",
         "repeatable": true,
-        "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>"
+        "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms> | message <name> (jsonpath|body|schema) ..."
       },
       {
         "description": "Compare the response status and body with a redacted copy in <file>.http.snapshots/, written only by --update-snapshots; a missing copy fails; values at ignored paths may change but must exist; needs a unique request name and cannot combine with @download.",
@@ -109,7 +109,7 @@
         "description": "Capture a response value into a run-scoped variable for later requests.",
         "name": "capture",
         "repeatable": true,
-        "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern>"
+        "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern> | message <name> (jsonpath <expr> | body regex <pattern>)"
       },
       {
         "description": "Positive integer timeout in seconds overriding --timeout/config for this request and its @oauth token acquisition.",
@@ -210,6 +210,28 @@
     "request_separator": {
       "description": "Starts a new request; an optional name applies unless # @name is present (which wins).",
       "syntax": "### [name]"
+    },
+    "websocket": {
+      "description": "A WebSocket exchange. After the headers and a blank line, text is sent as one message and lines starting with === separate the steps, which run in order.",
+      "steps": [
+        {
+          "description": "End a message; the next text is another one.",
+          "syntax": "==="
+        },
+        {
+          "description": "Wait for the next message.",
+          "syntax": "=== wait-for-server"
+        },
+        {
+          "description": "Wait for a message that meets an @assert condition, skipping others, and name it for @assert message and @capture message.",
+          "syntax": "=== expect <name> (jsonpath|body|schema) ..."
+        },
+        {
+          "description": "Wait for the server to close, optionally with this code; must be the last step.",
+          "syntax": "=== expect-close [code]"
+        }
+      ],
+      "syntax": "WEBSOCKET URL"
     }
   },
   "schema_version": 1

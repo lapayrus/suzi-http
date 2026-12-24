@@ -167,6 +167,14 @@ fn export_selected(
         )));
     };
 
+    if request.steps.is_some() {
+        return Err(SuziError::usage(format!(
+            "request `{name}` is a WebSocket exchange, which curl commands cannot express"
+        ))
+        .with_file(file.path.clone())
+        .with_request(request.name.clone()));
+    }
+
     let mut exporter = Exporter {
         file_vars: &file.file_vars,
         config_vars: &config.env_vars,
