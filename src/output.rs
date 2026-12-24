@@ -301,12 +301,25 @@ fn push_verbose_response_lines(
 
 /// Build the JSON document value with all known values redacted and bodies truncated.
 pub fn to_json_value(output: &RunOutput) -> Value {
+    json_document(output, false)
+}
+
+/// Like `to_json_value`, but passing results drop the response (keeping only download and stream
+/// summaries) and replace `assertions`, whose `actual` can hold most of a body, with an
+/// `assertions_passed` count. Failed results are unchanged, and top-level `compact: true` marks
+/// the omission.
+pub fn to_compact_json_value(output: &RunOutput) -> Value {
+    json_document(output, true)
+}
+
+fn json_document(output: &RunOutput, compact: bool) -> Value {
     let redactor = Redactor::new(output.known_values.iter().cloned());
     let header_redactor = header_name_redactor(&output.known_values);
     let results: Vec<Value> = output
         .results
         .iter()
         .map(|result| {
+            let brief = compact && result.passed();
             let mut obj = serde_json::Map::new();
             obj.insert("file".into(), json!(redactor.redact(&result.file)));
             obj.insert("name".into(), json!(redactor.redact(&result.name)));
@@ -320,18 +333,22 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                 },
             );
             obj.insert("duration_ms".into(), json!(result.duration_ms));
-            let assertions: Vec<Value> = result
-                .assertions
-                .iter()
-                .map(|assertion| {
-                    json!({
-                        "expr": redactor.redact(&assertion.expr),
-                        "passed": assertion.passed,
-                        "actual": redactor.redact(&assertion.actual),
+            if brief {
+                obj.insert("assertions_passed".into(), json!(result.assertions.len()));
+            } else {
+                let assertions: Vec<Value> = result
+                    .assertions
+                    .iter()
+                    .map(|assertion| {
+                        json!({
+                            "expr": redactor.redact(&assertion.expr),
+                            "passed": assertion.passed,
+                            "actual": redactor.redact(&assertion.actual),
+                        })
                     })
-                })
-                .collect();
-            obj.insert("assertions".into(), json!(assertions));
+                    .collect();
+                obj.insert("assertions".into(), json!(assertions));
+            }
             obj.insert(
                 "error".into(),
                 match &result.error {
@@ -342,7 +359,14 @@ pub fn to_json_value(output: &RunOutput) -> Value {
             if result.unasserted {
                 obj.insert("unasserted".into(), json!(true));
             }
-            if let Some(response) = &result.response {
+            if brief {
+                if let Some(response) = &result.response {
+                    let summary = brief_response(response, &redactor);
+                    if !summary.is_empty() {
+                        obj.insert("response".into(), Value::Object(summary));
+                    }
+                }
+            } else if let Some(response) = &result.response {
                 let headers: serde_json::Map<String, Value> = response
                     .headers
                     .iter()
@@ -409,6 +433,9 @@ pub fn to_json_value(output: &RunOutput) -> Value {
             "failed": output.summary.failed,
         }
     });
+    if compact {
+        document["compact"] = json!(true);
+    }
     if !output.warnings.is_empty()
         && let Some(object) = document.as_object_mut()
     {
@@ -426,8 +453,36 @@ pub fn to_json_value(output: &RunOutput) -> Value {
     document
 }
 
+/// Download and stream facts worth keeping when a passing response is omitted.
+fn brief_response(
+    response: &ResponseResult,
+    redactor: &Redactor,
+) -> serde_json::Map<String, Value> {
+    let mut summary = serde_json::Map::new();
+    if let Some(download) = &response.download {
+        summary.insert(
+            "download".into(),
+            json!({"path": redactor.redact(&download.path), "bytes": download.bytes}),
+        );
+    }
+    if let Some(stream) = &response.stream {
+        summary.insert(
+            "stream".into(),
+            json!({
+                "content_type": redactor.redact(&stream.content_type),
+                "event_count": stream.event_count(),
+            }),
+        );
+    }
+    summary
+}
+
 pub fn render_json(output: &RunOutput) -> String {
     to_json_value(output).to_string()
+}
+
+pub fn render_compact_json(output: &RunOutput) -> String {
+    to_compact_json_value(output).to_string()
 }
 
 /// Render a JUnit XML report. Known values are redacted before XML escaping.

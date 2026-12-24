@@ -48,6 +48,9 @@ pub enum Command {
         /// Print results as a single JSON document
         #[arg(long)]
         json: bool,
+        /// With --json, shorten passing requests to status, timing, and an assertion count; failures keep full detail
+        #[arg(long, requires = "json")]
+        compact: bool,
         /// Stop after the first failed request
         #[arg(long)]
         fail_fast: bool,
@@ -382,6 +385,7 @@ pub fn execute(cli: Cli) -> i32 {
             no_ignore,
             dry_run,
             json,
+            compact,
             fail_fast,
             fail_on_status,
             jobs,
@@ -412,6 +416,7 @@ pub fn execute(cli: Cli) -> i32 {
             no_ignore,
             dry_run,
             json,
+            compact,
             fail_fast,
             fail_on_status,
             jobs,
@@ -663,6 +668,7 @@ fn run_command(
     no_ignore: bool,
     dry_run: bool,
     json: bool,
+    compact: bool,
     fail_fast: bool,
     fail_on_status: bool,
     jobs: Option<u64>,
@@ -750,7 +756,15 @@ fn run_command(
         }
     }
     if !watch {
-        return run_once(path, &options, json, verbose, junit.as_deref(), error_json);
+        return run_once(
+            path,
+            &options,
+            json,
+            compact,
+            verbose,
+            junit.as_deref(),
+            error_json,
+        );
     }
     let mut watched = vec![
         options.root.join("suzi.toml"),
@@ -761,7 +775,15 @@ fn run_command(
     loop {
         // Snapshot before running so an edit made during the run triggers another one.
         let before = watch_snapshot(&watched, no_ignore);
-        run_once(path, &options, json, verbose, junit.as_deref(), error_json);
+        run_once(
+            path,
+            &options,
+            json,
+            compact,
+            verbose,
+            junit.as_deref(),
+            error_json,
+        );
         if !error_json {
             eprintln!("watching for changes; press Ctrl-C to stop");
         }
@@ -804,6 +826,7 @@ fn run_once(
     path: &str,
     options: &RunOptions,
     json: bool,
+    compact: bool,
     verbose: bool,
     junit: Option<&std::path::Path>,
     error_json: bool,
@@ -825,7 +848,9 @@ fn run_once(
                     return report_error(error_json, error, 2);
                 }
             }
-            let text = if json {
+            let text = if json && compact {
+                format!("{}\n", crate::output::render_compact_json(&output))
+            } else if json {
                 format!("{}\n", crate::output::render_json(&output))
             } else {
                 crate::output::render_human_verbose(&output, verbose)
@@ -1363,6 +1388,7 @@ mod tests {
                 no_ignore,
                 dry_run,
                 json,
+                compact,
                 fail_fast,
                 fail_on_status,
                 jobs,
@@ -1393,6 +1419,7 @@ mod tests {
                 assert!(!no_ignore);
                 assert!(!dry_run);
                 assert!(!json);
+                assert!(!compact);
                 assert!(!fail_fast);
                 assert!(!fail_on_status);
                 assert_eq!(jobs, None);
@@ -1425,6 +1452,7 @@ mod tests {
             "dir",
             "--dry-run",
             "--json",
+            "--compact",
             "--fail-fast",
             "--fail-on-status",
             "--jobs",
@@ -1476,6 +1504,7 @@ mod tests {
                 no_ignore,
                 dry_run,
                 json,
+                compact,
                 fail_fast,
                 fail_on_status,
                 jobs,
@@ -1506,6 +1535,7 @@ mod tests {
                 assert!(!no_ignore);
                 assert!(dry_run);
                 assert!(json);
+                assert!(compact);
                 assert!(fail_fast);
                 assert!(fail_on_status);
                 assert_eq!(jobs, Some(4));

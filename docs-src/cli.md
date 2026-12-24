@@ -3,7 +3,7 @@
 `suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
-suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
+suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
@@ -101,6 +101,7 @@ suzi run api.http --tag smoke --request get-users
 | --- | --- |
 | `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
+| `--compact` | With `--json`: passing results omit `response` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`). |
 | `--fail-fast` | Stop after the first failed request. |
 | `--fail-on-status` | Fail a request that has no `# @assert` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
 | `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
