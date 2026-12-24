@@ -20,6 +20,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Directory discovery skips hidden folders, `node_modules`, `target`, and, inside a git repository, `.gitignore` matches. This applies to `run`, `list`, `--watch`, `suzi ui`, and the MCP default pattern. Naming a file or folder directly still works, and `--no-ignore` on `run` and `list` restores the old search.
 - `--jobs N` no longer runs in batches: each worker starts the next request as soon as it is free, so one slow request no longer holds up the others.
+- `--jobs N` reuses connections: each worker keeps its connections open between requests instead of opening a new one every time. Cookies are still isolated per request.
 - Release builds use thin LTO, one codegen unit, and stripped symbols.
 
 ## [2.2.0] - 2026-12-24

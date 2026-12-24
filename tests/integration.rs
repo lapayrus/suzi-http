@@ -20856,3 +20856,140 @@ fn parallel_jobs_start_the_next_request_as_soon_as_a_worker_is_free() {
         8
     );
 }
+
+/// HTTP/1.1 server that keeps connections open and counts how many were accepted.
+struct KeepAliveServer {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl KeepAliveServer {
+    fn start(handler: impl Fn(&Recorded) -> Response + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(handler);
+        let (accepted, stopping) = (Arc::clone(&connections), Arc::clone(&stop));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || {
+                    while let Some(req) = read_request(&mut stream) {
+                        let response = handler(&req);
+                        let mut head = format!(
+                            "HTTP/1.1 {} OK\r\nContent-Length: {}\r\n",
+                            response.status,
+                            response.body.len()
+                        );
+                        for (name, value) in &response.headers {
+                            head.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let message = [head.as_bytes(), &response.body].concat();
+                        if stream.write_all(&message).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            connections,
+            stop,
+        }
+    }
+}
+
+impl Drop for KeepAliveServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+#[test]
+fn parallel_jobs_reuse_connections() {
+    let dir = TestDir::new("parallel-reuse");
+    let server = KeepAliveServer::start(|_| {
+        thread::sleep(Duration::from_millis(5));
+        json_response(200, r#"{"ok":true}"#)
+    });
+    let requests: Vec<String> = (0..40)
+        .map(|n| format!("# @assert status == 200\nGET http://{}/{n}\n", server.addr))
+        .collect();
+    dir.write("a.http", &requests.join("###\n"));
+    let out = suzi(dir.path(), &["run", "a.http", "--jobs", "4", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["summary"]["passed"], 40);
+    // Ideally 4; leave room for a pool that opens a spare connection under load.
+    let connections = server.connections.load(Ordering::SeqCst);
+    assert!(connections <= 12, "{connections} connections");
+}
+
+#[test]
+fn parallel_jobs_keep_cookies_per_request_on_reused_connections() {
+    let dir = TestDir::new("parallel-reuse-cookies");
+    let next = AtomicUsize::new(0);
+    // /start sets a cookie on a redirect to /landing, which echoes whatever cookie it receives.
+    let server = KeepAliveServer::start(move |req| match req.target.as_str() {
+        "/start" => Response {
+            status: 302,
+            headers: vec![
+                ("Location".into(), "/landing".into()),
+                (
+                    "Set-Cookie".into(),
+                    format!(
+                        "sid=dummyjar{:03}; Path=/",
+                        next.fetch_add(1, Ordering::SeqCst)
+                    ),
+                ),
+            ],
+            body: Vec::new(),
+        },
+        _ => match req.headers.get("cookie") {
+            Some(cookie) => Response {
+                status: 200,
+                headers: Vec::new(),
+                body: format!("saw {cookie}").into_bytes(),
+            },
+            None => json_response(401, "{}"),
+        },
+    });
+    let mut requests = Vec::new();
+    for n in 0..12 {
+        requests.push(format!(
+            "# @name chain{n}\n# @assert status == 200\nGET http://{}/start\n",
+            server.addr
+        ));
+        requests.push(format!(
+            "# @name plain{n}\n# @assert status == 401\nGET http://{}/landing\n",
+            server.addr
+        ));
+    }
+    // A transport failure must not affect the requests that follow it on the same worker.
+    requests.insert(8, "# @name refused\nGET http://127.0.0.1:1/\n".to_string());
+    dir.write("a.http", &requests.join("###\n"));
+    for extra in [&["--verbose"][..], &["--json"]] {
+        let mut args = vec!["run", "a.http", "--jobs", "2"];
+        args.extend(extra);
+        let out = suzi(dir.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("24 passed, 1 failed") || text.contains(r#""passed":24"#),
+            "{text}"
+        );
+        assert!(text.contains("saw sid=***"), "{text}");
+        assert!(!text.contains("dummyjar"), "{text}");
+    }
+    let connections = server.connections.load(Ordering::SeqCst);
+    assert!(connections <= 24, "{connections} connections");
+}

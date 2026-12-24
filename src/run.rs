@@ -1099,6 +1099,14 @@ impl RequestState {
             clients: BTreeMap::new(),
         }
     }
+
+    /// Forget everything the previous request learned, keeping only its open connections.
+    fn reset(&mut self, known_values: BTreeSet<String>) {
+        self.captures.clear();
+        self.token_cache.clear();
+        self.cookie_jar.clear();
+        self.known_values = known_values;
+    }
 }
 
 fn ensure_client(
@@ -1366,17 +1374,21 @@ fn execute_request(
 /// Run `work` for every index in `0..count` on up to `jobs` threads, each taking the next index as
 /// soon as it is free, and return the values in index order.
 ///
+/// Each thread also owns an `S`, starting at its default, that `work` can use to carry resources from
+/// one index to the next.
+///
 /// After cancellation, an error, or a panic no further index starts; work already in flight finishes
 /// and the error with the lowest index is returned.
-fn run_queue<T: Send>(
+fn run_queue<S: Default, T: Send>(
     count: usize,
     jobs: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-    work: impl Fn(usize) -> Result<T, RunFailure> + Sync,
+    work: impl Fn(&mut S, usize) -> Result<T, RunFailure> + Sync,
 ) -> Result<Vec<T>, RunFailure> {
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let worker = || {
+        let mut own = S::default();
         let mut done = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let index = next.fetch_add(1, Ordering::Relaxed);
@@ -1386,7 +1398,7 @@ fn run_queue<T: Send>(
             let outcome = if is_cancelled() {
                 Err(RunFailure::Config("run cancelled".to_string()))
             } else {
-                catch_unwind(AssertUnwindSafe(|| work(index))).unwrap_or_else(|_| {
+                catch_unwind(AssertUnwindSafe(|| work(&mut own, index))).unwrap_or_else(|_| {
                     Err(RunFailure::Config(
                         "parallel request worker panicked".to_string(),
                     ))
@@ -1989,19 +2001,39 @@ pub fn run_file_groups_with_cancel(
             .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
             .collect();
         let known_seed = state.known_values.clone();
-        let outcomes = run_queue(tasks.len(), jobs, &is_cancelled, |index| {
-            let (file, request) = tasks[index];
-            let mut state = RequestState::isolated(known_seed.clone());
-            let (result, raw_body, auth_values) = execute_request(&ctx, file, request, &mut state)?;
-            let fixture = fixture_from_result(
-                request,
-                &result,
-                raw_body.as_deref(),
-                &auth_values,
-                ctx.record_fixtures,
-            );
-            Ok((result, fixture, state.known_values))
-        })?;
+        // Each worker keeps its clients, and so its connections, between requests; cookies and
+        // everything else are reset.
+        let outcomes = run_queue(
+            tasks.len(),
+            jobs,
+            &is_cancelled,
+            |reuse: &mut Option<RequestState>, index| {
+                let (file, request) = tasks[index];
+                let mut state = match reuse.take() {
+                    Some(mut state) => {
+                        state.reset(known_seed.clone());
+                        state
+                    }
+                    None => RequestState::isolated(known_seed.clone()),
+                };
+                let (result, raw_body, auth_values) =
+                    execute_request(&ctx, file, request, &mut state)?;
+                let fixture = fixture_from_result(
+                    request,
+                    &result,
+                    raw_body.as_deref(),
+                    &auth_values,
+                    ctx.record_fixtures,
+                );
+                let known = std::mem::take(&mut state.known_values);
+                // reqwest may still be finishing a timed-out request in the background, where a late
+                // Set-Cookie would land in the next request's jar, so only reuse after a response.
+                if result.response.is_some() {
+                    *reuse = Some(state);
+                }
+                Ok((result, fixture, known))
+            },
+        )?;
         for (result, fixture, known) in outcomes {
             state.known_values.extend(known);
             fixtures.extend(fixture);
@@ -6137,9 +6169,13 @@ GET https://x/x
 
     #[test]
     fn run_queue_keeps_order_and_refills_free_workers() {
-        let doubled = run_queue(50, 4, &|| false, |index| Ok(index * 2)).unwrap();
+        let doubled = run_queue(50, 4, &|| false, |_: &mut (), index| Ok(index * 2)).unwrap();
         assert_eq!(doubled, (0..50).map(|index| index * 2).collect::<Vec<_>>());
-        assert!(run_queue(0, 4, &|| false, Ok).unwrap().is_empty());
+        assert!(
+            run_queue(0, 4, &|| false, |_: &mut (), index| Ok(index))
+                .unwrap()
+                .is_empty()
+        );
 
         // Index 0 can only finish once every other index has run, so one worker must take them all.
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -6147,7 +6183,7 @@ GET https://x/x
             std::sync::Mutex::new(sender),
             std::sync::Mutex::new(receiver),
         );
-        let order = run_queue(6, 2, &|| false, |index| {
+        let order = run_queue(6, 2, &|| false, |_: &mut (), index| {
             if index == 0 {
                 let receiver = receiver.lock().unwrap();
                 for _ in 1..6 {
@@ -6170,7 +6206,7 @@ GET https://x/x
         let run = |cancel_after: usize, fail: &(dyn Fn(usize) -> Result<(), RunFailure> + Sync)| {
             started.store(0, Ordering::SeqCst);
             let cancelled = || started.load(Ordering::SeqCst) >= cancel_after;
-            let outcome = run_queue(1000, 2, &cancelled, |index| {
+            let outcome = run_queue(1000, 2, &cancelled, |_: &mut (), index| {
                 started.fetch_add(1, Ordering::SeqCst);
                 fail(index)?;
                 std::thread::sleep(Duration::from_millis(1));
@@ -6205,10 +6241,15 @@ GET https://x/x
 
         // A cancellation that arrives after the last request started does not discard the run.
         let last = AtomicBool::new(false);
-        let done = run_queue(3, 1, &|| last.load(Ordering::SeqCst), |index| {
-            last.store(index == 2, Ordering::SeqCst);
-            Ok(index)
-        });
+        let done = run_queue(
+            3,
+            1,
+            &|| last.load(Ordering::SeqCst),
+            |_: &mut (), index| {
+                last.store(index == 2, Ordering::SeqCst);
+                Ok(index)
+            },
+        );
         assert_eq!(done.unwrap(), [0, 1, 2]);
     }
 }
