@@ -34,6 +34,15 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 - Exit `2` with errors, `0` with only warnings.
 - `--json` prints `{ok, files, requests, errors: [{code, file, line, message, expected, hint}], warnings: [{code, file, line, request, message}]}`.
 
+## coverage
+
+`suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]` lists which operations of an OpenAPI document the requests test. It sends nothing and resolves no secrets.
+
+- Groups: `tested`, `untested`, `unmatched` (requests that fit no operation, with a `reason`), and `unasserted` (matching requests without `# @assert`). `summary` has the counts and `percent`.
+- `/users/{{id}}` matches a path parameter. File variables use their values, and base paths from `servers` are optional.
+- Exit `1` only below `--fail-under`; `2` for usage, spec, or parse errors.
+- To check responses against the document, use `suzi run --spec <FILE>`: see [run](run.md#flags).
+
 ## schema
 
 `suzi schema [--json]` prints the supported directives and `suzi.toml` settings. `--json` gives one deterministic document with `schema_version`, `http.directives`, and `config.tables`. Use it as the contract for authoring and validation.

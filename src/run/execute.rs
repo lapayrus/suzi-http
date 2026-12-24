@@ -28,6 +28,7 @@ use super::results::{DryRunRequest, RequestResult, RunFailure, RunOutput, Stream
 use super::select::select_requests;
 use super::stream::StreamMode;
 use super::transport::run_live_resolved;
+use crate::coverage::Contract;
 use crate::parser::{FormPart, OAuthGrant, Request, RequestFile};
 use crate::secrets;
 use crate::vars::Vars;
@@ -69,6 +70,7 @@ struct ExecutionContext<'a> {
     client_identity: Option<&'a ClientIdentity>,
     record_fixtures: bool,
     replay_dir: Option<&'a Path>,
+    contract: Option<&'a Contract>,
     confine: bool,
     stream_sink: Option<&'a StreamSink>,
     is_cancelled: &'a (dyn Fn() -> bool + Sync),
@@ -348,6 +350,9 @@ fn execute_request(
         }
     };
     mark_unasserted(&mut result, request, options.fail_on_status);
+    if let Some(contract) = ctx.contract {
+        contract.check(file, request, &mut result);
+    }
     Ok((result, raw_body, recorded_auth_values))
 }
 
@@ -401,6 +406,13 @@ pub fn run_file_groups_with_cancel(
     };
     let replay = match options.replay.as_deref() {
         Some(dir) => Some(confine_option(dir, "--replay")?),
+        None => None,
+    };
+    let contract = match options.spec.as_deref() {
+        Some(path) => Some(
+            Contract::load(&confine_option(path, "--spec")?)
+                .map_err(|err| RunFailure::Config(err.message))?,
+        ),
         None => None,
     };
     let secret_backend = config.secret_backend;
@@ -519,7 +531,7 @@ pub fn run_file_groups_with_cancel(
         }
     }
 
-    let warnings = select_requests(&mut parsed_files, options, &env_file)?;
+    let mut warnings = select_requests(&mut parsed_files, options, &env_file)?;
 
     if options.jobs == 0 {
         return Err(RunFailure::Config(
@@ -844,6 +856,7 @@ pub fn run_file_groups_with_cancel(
         client_identity: client_identity.as_ref(),
         record_fixtures: record.is_some() && !options.dry_run && replay_dir.is_none(),
         replay_dir,
+        contract: contract.as_ref(),
         confine,
         stream_sink,
         is_cancelled: &is_cancelled,
@@ -973,6 +986,7 @@ pub fn run_file_groups_with_cancel(
         write_fixtures(dir, &fixtures)?;
     }
 
+    warnings.extend(contract.into_iter().flat_map(Contract::into_warnings));
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed()).count();
     let summary = Summary {

@@ -224,7 +224,7 @@ pub(super) fn select_requests(
     Ok(warnings)
 }
 
-pub(super) fn visit_selected(
+pub(crate) fn visit_selected(
     path: &Path,
     tags: &[String],
     request_names: &[String],

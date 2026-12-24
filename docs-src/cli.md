@@ -6,7 +6,7 @@
 suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
-         [--env-file <path>] [--record <dir>] [--replay <dir>]
+         [--env-file <path>] [--record <dir>] [--replay <dir>] [--spec <file>]
          [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
@@ -14,6 +14,7 @@ suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-stat
 
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
 suzi check [PATH|-] [--json] [--no-ignore]
+suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
 suzi mock <DIR> [--port <PORT>]
@@ -118,7 +119,7 @@ suzi run api.http --tag smoke --request get-users
 | `--jobs <N>` | Maximum concurrent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Each of the N workers starts the next request that is ready as soon as it is free. A request that uses a captured value waits for every earlier request that captures that name, and gets the value a sequential run would give it; if the capture failed, it fails as in a sequential run. It starts with the cookies set by the requests it depends on, directly or through another request, applied in file order. A request that uses no capture starts with an empty cookie jar, so a login that only sets a cookie needs a `@capture` that later requests use, or a sequential run. Captured values are redacted in every result, including requests that finished before the capture. Workers reuse their connections, and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth`, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |
 | `--timeout <secs>` | Request timeout in seconds. Default `30`; overrides `[defaults] timeout_secs`. A request's `# @timeout` overrides both. |
 | `--body-limit <BYTES\|full>` | Cap bodies in JSON `response.body`, dry-run `request.body`, and human `--verbose`. Human `--dry-run` output is not truncated. Default `4096` bytes, or `[defaults] body_limit`. Non-negative integer limits bytes; `full` disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. `truncated` is `true` iff bytes were removed (`false` for `full`). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit `2` before any request. |
-| `--junit <path>` | Write a JUnit XML report to `<path>` after the run (never stdout). Existing stdout and exit codes are unchanged. One `<testcase>` per request, testsuite `tests`/`failures` counts, durations in seconds, failed cases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped. Works with or without `--json`. Unwritable path exits `2` with no normal output; parse/config errors write no report. |
+| `--junit <path>` | Write a JUnit XML report to `<path>` after the run (never stdout). Existing stdout and exit codes are unchanged. One `<testcase>` per request, testsuite `tests`/`failures` counts, durations in seconds, failed cases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped, and run warnings go in a `<system-out>` of the suite. Works with or without `--json`. Unwritable path exits `2` with no normal output; parse/config errors write no report. |
 | `--cacert <path>` | Trust a custom PEM CA certificate bundle for HTTPS requests. Missing/unreadable/invalid bundle exits `2` before any request (including `--dry-run`). Overrides `[defaults] cacert`. There is **no** `--insecure` flag. |
 | `--client-cert <PEM>` | Present a client certificate chain for mutual TLS on every live request, including OAuth token acquisition/refresh. Must be paired with `--client-key` (CLI pair overrides config pair). Read/validate before any request (including `--dry-run`). |
 | `--client-key <PEM>` | Matching private key for `--client-cert`. Invalid, mismatched, or unreadable identity files are config errors (exit `2`); key contents never print. `--replay` skips reading certificate/key files (structural pairing still validated). |
@@ -127,10 +128,11 @@ suzi run api.http --tag smoke --request get-users
 | `--discover-config` | Opt in to searching the current directory and its parents for the closest `suzi.toml` (monorepo service runs). Discovery stops after checking the nearest ancestor containing `.git` or the filesystem root. Default off: only `./suzi.toml` is considered. |
 | `--env <name>` | Select `[environments.<name>]` from the project config. Unknown environment exits `2` before any request. |
 | `--var <NAME=VALUE>` | Overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, `suzi.toml`, and env files; only captures beat it. Values are not redacted, so never pass secrets this way. |
-| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
+| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, or `--spec` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
 | `--session <NAME>` | Persist cookies and OAuth tokens across live runs under `.suzi/sessions/<NAME>/`. Name must match `[A-Za-z0-9_.-]+`; CLI overrides `[defaults] session`. State loads before any request; corrupt state exits `2`; updated state is saved even when requests fail or `--fail-fast` stops. Concurrent live runs sharing a session serialize load through save; distinct sessions remain concurrent. See [Sessions](configuration.html#sessions). |
 | `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
 | `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
+| `--spec <file>` | Check each live or replayed response against an OpenAPI 3.x document (YAML or JSON). See [response checks](#response-checks). An unusable document exits `2` before any request. |
 | `--tag <tag>` | Repeatable tag selection (see above). |
 | `--request <name>` | Repeatable exact-name selection (see above). |
 | `--with-deps` | Opt-in dependency-aware selection: transitively prepend earlier same-file capture producers needed by selected requests, preserving order and deduplicating. Fails closed (exit `2`) on cycles, later-only producers, and cross-file producers; warns for added potentially mutating requests. Only applies with `--tag`/`--request`. Default off. |
@@ -286,6 +288,40 @@ suzi check .
 suzi check api.http --json | jq '.errors'
 printf 'GET http://localhost:3000/health\n' | suzi check -
 ```
+
+## suzi coverage
+
+`suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]` reports which operations of an OpenAPI document (YAML or JSON; 3.x or Swagger 2.0) the matching `.http` files test. It sends nothing, resolves no secrets, and never fetches a remote `$ref`.
+
+- An operation is `tested` when at least one request has its method and path. `untested` lists the others.
+- `unmatched` lists requests that belong to no operation, with the reason. `unasserted` lists requests that match an operation but have no `# @assert`; they still count as tested.
+- Paths match with or without a base path from `servers` (or `basePath`), so `{{base}}/users`, `http://localhost:3000/users`, and `https://api.example.com/v1/users` can all be `/users`. The host, query, and fragment are ignored.
+- File variables are replaced by their values. A segment with any other variable, such as `/users/{{id}}`, matches a path parameter but not a fixed segment.
+- The most specific path wins, so `/users/me` is not counted for `/users/{id}`. As in OpenAPI, the path is chosen before the method.
+- `--json` prints `{spec, summary: {operations, tested, untested, percent, requests, unmatched, unasserted}, tested: [{method, path, operation_id, requests: [{file, name}]}], untested: [same], unmatched: [{file, name, method, url, reason}], unasserted: [{file, name, method, path}], warnings: [string]}`. URLs omit the query, and secrets show as `***`.
+- Exit codes: `0` when the report was made, whatever the coverage; `1` when less than `--fail-under <PERCENT>` (0 to 100) of the operations is tested; `2` for usage errors, unreadable or invalid files, and a document without operations.
+
+```bash
+suzi coverage --spec openapi.yaml
+suzi coverage requests --spec openapi.yaml --fail-under 80
+suzi coverage --spec openapi.yaml --json | jq '.untested'
+```
+
+### Response checks
+
+`suzi run --spec <FILE>` checks each live or replayed response against an OpenAPI 3.x document. The operation is found as in `suzi coverage`, using the URL that was sent. Results are ordinary assertions named `spec <METHOD> <path> ...`, so they fail the run (exit `1`) and appear in every output like `# @assert`:
+
+- `status`: the status is documented, exactly, as a range such as `2XX`, or by `default`.
+- `<status> content type`: the `Content-Type` is documented for that status, exactly or by a wildcard. Skipped when the response documents no content.
+- `<status> body`: a JSON body matches the schema. Failures name the path, such as `$.items[0].id: expected integer, got string`, and never the value.
+
+What cannot be checked is never a passed assertion. It is listed in `warnings` (also in JUnit, as suite `<system-out>`) and does not fail the run:
+
+- Requests that match no operation, operations without `responses`, streams, `@download` bodies, and bodies that are not JSON.
+- Schemas with keywords suzi does not support, such as `propertyNames` or `unevaluatedProperties`, regular expressions it cannot run (lookaround), and external or unresolved `$ref`s. Mismatches found in the rest of the schema still fail.
+- `format` is an annotation: the body can pass, and its `actual` and one warning say that `format` was not checked.
+
+In OpenAPI 3.0, `nullable: true` allows `null` wherever it is written, also next to `$ref`, `allOf`, or `enum`. A missing `required` property is allowed when it is `writeOnly`. `# @poll` waits only for `# @assert` lines, and `--fail-on-status` still applies to requests without them. A result with any `spec` assertion is not marked `unasserted`.
 
 ## suzi schema
 

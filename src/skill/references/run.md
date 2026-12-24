@@ -40,7 +40,7 @@
   - With `--dry-run`, results keep their full `request` object (`headers`, `body`, `truncated`).
   - An unasserted 4xx/5xx passes, so its body is omitted too unless you add `--fail-on-status`.
 - `--verbose` adds redacted status, lowercased headers, and body to human output, after failed assertion details. It has no effect with `--json` or on `--dry-run`. Streamed responses show a stream summary and events instead of repeating the body.
-- `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. **Agents should not use it.**
+- `--watch` re-runs when a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, or `--spec` changes, until interrupted. **Agents should not use it.**
   - With `--json`, each run prints one line. Live mutating requests are sent again on every change.
   - Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. It cannot combine with `-`.
 - `--junit <path>` writes a JUnit XML report to a file, never stdout.
@@ -49,6 +49,8 @@
 - `--stream` streams SSE and NDJSON responses: see [syntax](syntax.md#streaming).
 - `--no-browser`, `--oauth-login-timeout <secs>`: see [auth](auth.md#browser).
 - `--config`, `--discover-config`, `--env`, `--env-file`, `--session`, `--cacert`, `--client-cert`, `--client-key`: see [config](config.md).
+- `--spec <file>` checks each response against an OpenAPI 3.x document. Status, content type, and JSON body become ordinary assertions named `spec GET /users/{id} ...`, and failures give the path in the body.
+  - **Read `warnings`:** whatever could not be checked (no matching operation, unsupported schema keywords, external `$ref`, non-JSON bodies, `format`) is listed there and does not fail.
 - `--record <dir>`, `--replay <dir>`: see [fixtures](fixtures.md).
 
 ## JSON output
