@@ -13,6 +13,8 @@ suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-stat
          [--var <NAME=VALUE>]... [--watch] [--no-ignore]
 
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
+suzi init [--json]
+suzi doctor [--json]
 suzi check [PATH|-] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
@@ -39,7 +41,7 @@ suzi ui [PATH] [--port <PORT>]
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter, and `check` when it finds only warnings. |
+| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter, `check` and `doctor` when they find no errors, and `init` when it skips existing files. |
 | `1` | Any request, assertion, capture, or variable/secret lookup failed; a fixture is missing/malformed during replay; or `suzi skill --check` found a missing/stale skill. |
 | `2` | Usage, parse, or config error — unknown flags, invalid values, malformed `.http`/`suzi.toml`/env file/fixtures, unknown environment, bind error, or no requests matched selection. |
 
@@ -235,6 +237,60 @@ suzi list api.http
 suzi list . --tag smoke --json
 suzi list . --detailed --json | jq '.[0]'
 ```
+
+## suzi init
+
+`suzi init [--json]` adds a small working example to the current directory, so a new project reaches a passing request in two commands, offline:
+
+```bash
+suzi init
+suzi run example.http --replay example-fixtures
+```
+
+- It creates `suzi.toml`, `example.http`, and a saved response in `example-fixtures/`, and makes `.gitignore` cover `.suzi/`: it appends that one line when no project `.gitignore` rule covers it yet, and changes nothing else in the file.
+- Existing files are never overwritten and symlinks are never followed; both are listed as skipped, with the reason. If you already have a different `example.http`, the saved response is skipped too.
+- To send the example over HTTP, run `suzi mock example-fixtures --port 4000`, then `suzi run example.http --env local`.
+- `--json` prints `{ok, created: [path], updated: [path], skipped: [{path, reason}], errors: [{path, message}], next}`. `next` is the command to run next: the replay above, or `suzi doctor` when the example cannot run as it is.
+- Exit `0`, also when files were skipped; `2` when a file could not be written. The other files are still written.
+
+## suzi doctor
+
+`suzi doctor [--json]` reports every setup problem of the project in the current directory at once. It is read-only: it writes nothing, sends no HTTP, prints secret names but never values, and does not open the OS keyring. Exit `2` when a finding is an error, `0` otherwise.
+
+`--json` prints one document:
+
+```json
+{
+  "ok": false,
+  "version": "2.3.0",
+  "files": 1,
+  "requests": 2,
+  "environments": ["dev"],
+  "findings": [
+    {
+      "code": "missing_secret",
+      "severity": "error",
+      "file": "api.http",
+      "line": 4,
+      "message": "secret `api_token` is not set",
+      "fix": "run `suzi secret set api_token`, or set `SUZI_SECRET_API_TOKEN` in the environment or an env file"
+    }
+  ]
+}
+```
+
+Every finding has a `fix`; `file` and `line` are `null` when they do not apply. A code always has the same severity:
+
+| Severity | Codes |
+| --- | --- |
+| `error` | `invalid_config`, `parse_error`, `invalid_request` (`@stream` with `@download`), `unreadable_file`, `unreadable_default_env_file`, `missing_tls_file`, `missing_secret`, `invalid_secret_name`, `unreadable_secret_store`, `secret_store_not_ignored` |
+| `warning` | `unasserted_request`, `undefined_variable`, `duplicate_name` (as in `suzi check`), `unreadable_env_file` (of one environment), `environment_missing_variable` (requests use it and another environment defines it), `env_file_not_ignored` (an env file with `SUZI_SECRET_*` values), `gitignore_entry_missing`, `stale_skill`, `unreadable_skill`, `no_requests` |
+| `info` | `secrets_not_checked`, `not_a_git_repository`, `skill_not_installed` |
+
+- A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring backend or a broken `suzi.toml`, the remaining names are listed under `secrets_not_checked` instead of being called missing.
+- `.gitignore` files, `.git/info/exclude`, and global excludes count for what git ignores. `doctor` does not notice files that are already committed.
+- The skill is checked for every harness that has it installed in the project, not in the home directory.
+- With `--error-json`, each error is also written to stderr as an error envelope.
 
 ## suzi check
 
