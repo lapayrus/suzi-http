@@ -982,7 +982,7 @@ fn parse_directive(
                 return Err((line_no, "duplicate @oauth directive".to_string()));
             }
             let oauth = parse_oauth(rest)
-                .ok_or_else(|| (line_no, format!("malformed @oauth directive: `{}`", rest)))?;
+                .ok_or_else(|| (line_no, "malformed @oauth directive".to_string()))?;
             directives.oauth = Some(oauth);
         }
         "auth" => {
@@ -990,7 +990,7 @@ fn parse_directive(
                 return Err((line_no, "duplicate @auth directive".to_string()));
             }
             let auth = parse_auth(rest)
-                .ok_or_else(|| (line_no, format!("malformed @auth directive: `{}`", rest)))?;
+                .ok_or_else(|| (line_no, "malformed @auth directive".to_string()))?;
             directives.auth = Some(auth);
         }
         "timeout" => {
@@ -1125,11 +1125,12 @@ fn parse_directive(
             let Some((name, value)) = rest.split_once('=') else {
                 return Err((
                     line_no,
-                    format!("malformed @form-field directive: expected `name=value`, got `{rest}`"),
+                    // The value may be a credential, so it is never quoted.
+                    "malformed @form-field directive: expected `name=value`".to_string(),
                 ));
             };
             if !is_valid_header_name(name) {
-                return Err((line_no, format!("invalid @form-field name `{name}`")));
+                return Err((line_no, "invalid @form-field name".to_string()));
             }
             directives.form.push(FormPart::Field {
                 name: name.to_string(),
@@ -1167,7 +1168,9 @@ fn parse_directive(
             directive_lines.form.get_or_insert(line_no);
         }
         _ => {
-            return Err((line_no, format!("unknown directive: `# @{}`", keyword)));
+            // `# @token=value` is one word, so quote only the part before `=`.
+            let name = keyword.split('=').next().unwrap_or(keyword);
+            return Err((line_no, format!("unknown directive: `# @{name}`")));
         }
     }
     Ok(())

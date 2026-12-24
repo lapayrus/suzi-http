@@ -7295,10 +7295,7 @@ Authorization: Bearer manual-dry-token\n",
     let text = stdout(&out);
     assert!(text.contains("DRY-RUN  auto"), "{text}");
     assert!(text.contains("DRY-RUN  manual"), "{text}");
-    assert!(
-        text.contains("  Authorization: Bearer manual-dry-token\n"),
-        "{text}"
-    );
+    assert!(text.contains("  Authorization: Bearer ***\n"), "{text}");
     assert_eq!(
         text.lines()
             .filter(|line| line.trim_start().starts_with("Authorization:"))
@@ -7723,10 +7720,7 @@ Authorization: Bearer manual-dry-token\n",
     assert!(text.contains("DRY-RUN  refresh-dry"), "{text}");
     assert!(text.contains("DRY-RUN  code-dry"), "{text}");
     assert!(text.contains("DRY-RUN  manual-dry"), "{text}");
-    assert!(
-        text.contains("  Authorization: Bearer manual-dry-token\n"),
-        "{text}"
-    );
+    assert!(text.contains("  Authorization: Bearer ***\n"), "{text}");
     assert_eq!(
         text.lines()
             .filter(|line| line.trim_start().starts_with("Authorization:"))

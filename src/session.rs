@@ -528,7 +528,9 @@ impl SessionCookieJar {
 
     pub fn add_known_values(&self, known: &mut BTreeSet<String>) {
         if let Ok(seen) = self.seen.lock() {
-            known.extend(seen.iter().filter(|value| !value.is_empty()).cloned());
+            for value in seen.iter() {
+                crate::redact::insert_cookie_value(value, known);
+            }
         }
     }
 
