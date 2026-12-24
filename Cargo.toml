@@ -8,6 +8,7 @@ repository = "https://github.com/lapayrus/suzi-http"
 readme = "README.md"
 keywords = ["http", "cli", "api", "testing", "mcp"]
 categories = ["command-line-utilities"]
+include = ["/src", "/tests", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [[bin]]
 name = "suzi"
@@ -47,6 +48,16 @@ rcgen = "0.14"
 rustls = "0.23"
 tokio = { version = "1", features = ["net", "rt-multi-thread"] }
 tokio-rustls = "0.26"
+
+# Lets `cargo binstall` use the release archives.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/suzi-{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "suzi-{ version }-{ target }/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/suzi-{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [profile.release]
 codegen-units = 1

@@ -38,7 +38,7 @@ Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` 
 
 ## Upgrading
 
-1. Download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
+1. Run the [install script](install.html#install-script) again and go to step 3, or download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
 2. Verify the checksum, extract the archive, and replace the `suzi` binary on your `PATH` with the new one.
 3. Confirm the version:
    ```bash

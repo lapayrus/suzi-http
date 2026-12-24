@@ -65,6 +65,8 @@ cargo run -- --help
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script, and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo media, and `.nojekyll` for GitHub Pages |
+| `docs/install.sh`, `docs/install.ps1` | Install scripts, served by GitHub Pages |
+| `packaging/` | Homebrew and AUR file generator; tests for it and for the install scripts |
 
 Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 

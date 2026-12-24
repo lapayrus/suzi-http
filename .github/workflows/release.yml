@@ -155,6 +155,10 @@ jobs:
       id-token: write # sign the attestation with the workflow identity
       attestations: write # store the attestation
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Download archives
         uses: actions/download-artifact@v8
         with:
@@ -164,6 +168,11 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist
         run: sha256sum suzi-* > SHA256SUMS
+
+      # Homebrew and the AUR have no pre-releases.
+      - name: Generate Homebrew and AUR files
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: packaging/generate.sh "${GITHUB_REF_NAME#v}" dist/SHA256SUMS dist
 
       # Attest before publishing: if this fails, no release is created.
       - name: Attest release assets
@@ -180,3 +189,102 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             --verify-tag
+
+  # The jobs below run after the release is published, and each only when its repository variable
+  # is 'true'. See "Publishing setup" in docs-src/contributing.md. A failure here does not affect
+  # the release; fix the cause and rerun the failed job.
+  crates-io:
+    name: Publish to crates.io
+    needs: release
+    if: >-
+      vars.PUBLISH_CRATES_IO == 'true' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Build here, so that no dependency's build script runs with the token.
+      - name: Verify package
+        run: cargo package --locked
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --no-verify
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: release
+    if: >-
+      vars.PUBLISH_HOMEBREW == 'true' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download formula
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern suzi.rb
+
+      - name: Push formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          gh auth setup-git
+          git clone "https://github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp suzi.rb tap/Formula/suzi.rb
+          cd tap
+          git add Formula/suzi.rb
+          if git diff --cached --quiet; then
+            echo "the tap is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "suzi ${GITHUB_REF_NAME#v}"
+          git push origin HEAD
+
+  aur:
+    name: Update AUR package
+    needs: release
+    if: >-
+      vars.PUBLISH_AUR == 'true' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download package files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern PKGBUILD --pattern SRCINFO
+
+      - name: Push package
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          # The host key fingerprint is listed on https://aur.archlinux.org.
+          mkdir -p ~/.ssh
+          echo "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN" >> ~/.ssh/known_hosts
+          # Keep the key in the agent only, never on disk.
+          eval "$(ssh-agent -s)"
+          trap 'ssh-agent -k >/dev/null' EXIT
+          printf '%s\n' "$AUR_SSH_KEY" | ssh-add -
+          unset AUR_SSH_KEY
+
+          git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/suzi-http-bin.git aur
+          cp PKGBUILD aur/PKGBUILD
+          cp SRCINFO aur/.SRCINFO
+          cd aur
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "the AUR package is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update to ${GITHUB_REF_NAME#v}"
+          git push origin HEAD:master
