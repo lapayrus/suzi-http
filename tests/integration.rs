@@ -5738,6 +5738,7 @@ fn assert_tool_annotations(tools: &[Value]) {
             "openWorldHint": false
         })
     );
+    assert_eq!(annotations("get_schema"), annotations("list_requests"));
     assert_eq!(
         annotations("run_requests"),
         serde_json::json!({
@@ -5814,6 +5815,7 @@ fn mcp_stdio_protocol_and_tools() {
         names,
         [
             "describe_requests",
+            "get_schema",
             "list_environments",
             "list_requests",
             "list_secrets",
@@ -6085,6 +6087,7 @@ GET {{base}}/other
             "timeout": null,
             "redirects": null,
             "retry": null,
+            "poll": null,
             "mutating": true
         }])
     );
@@ -10663,6 +10666,7 @@ GET {{base}}/plain?access={{ secret:api_token }}
             "timeout": 12,
             "redirects": 3,
             "retry": {"attempts": 3, "delay_ms": 2000, "backoff": 2},
+            "poll": null,
             "mutating": true
         })
     );
@@ -20144,4 +20148,848 @@ fn closed_stdout_pipe_preserves_failed_run_exit_and_error_json() {
     );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("\"command\":\"run\""), "stderr: {err}");
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn json_reply(status: u16, body: &str) -> ScriptReply {
+    delayed_response(status, body, 0)
+}
+
+#[test]
+fn poll_repeats_until_assertions_pass_and_captures_only_the_final_response() {
+    let dir = TestDir::new("poll-pass");
+    let server = ScriptServer::start(vec![
+        ScriptReply::Close,
+        json_reply(202, r#"{"state":"queued","id":"early"}"#),
+        json_reply(200, r#"{"state":"running","id":"mid"}"#),
+        json_reply(200, r#"{"state":"done","id":"final"}"#),
+        json_reply(200, "{}"),
+    ]);
+    dir.write(
+        "a.http",
+        &format!(
+            "@base = {}\n# @name job\n# @poll 10 interval=1ms\n# @assert status == 200\n# @assert jsonpath $.state == done\n# @capture id = jsonpath $.id\nGET {{{{base}}}}/job\n###\n# @name next\nGET {{{{base}}}}/next/{{{{id}}}}\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "a.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(server.connection_count(), 5);
+    assert_eq!(server.requests()[4].target, "/next/final");
+}
+
+#[test]
+fn poll_exhaustion_reports_last_response_and_dry_run_sends_nothing() {
+    let dir = TestDir::new("poll-fail");
+    let server = ScriptServer::start(vec![
+        json_reply(200, r#"{"n":1}"#),
+        json_reply(200, r#"{"n":2}"#),
+        json_reply(200, r#"{"n":3}"#),
+        json_reply(200, r#"{"n":4}"#),
+    ]);
+    dir.write(
+        "a.http",
+        &format!(
+            "# @poll 3 interval=1ms\n# @assert jsonpath $.n == 4\nGET {}/n\n",
+            server.base()
+        ),
+    );
+    let dry = suzi(dir.path(), &["run", "a.http", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0));
+    assert_eq!(server.connection_count(), 0);
+    let out = suzi(dir.path(), &["run", "a.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(server.connection_count(), 3);
+    assert_eq!(json(&out)["results"][0]["assertions"][0]["actual"], "3");
+}
+
+#[test]
+fn poll_parse_errors_exit_2() {
+    let dir = TestDir::new("poll-parse");
+    for (directives, expected) in [
+        ("# @poll 5", "requires at least one @assert"),
+        ("# @assert status == 200\n# @poll 1", "malformed @poll"),
+        ("# @assert status == 200\n# @poll 101", "malformed @poll"),
+        (
+            "# @assert status == 200\n# @poll 5 interval=61s",
+            "malformed @poll",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5 every=1s",
+            "malformed @poll",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5\n# @poll 5",
+            "duplicate @poll",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5\n# @stream",
+            "cannot be combined",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5\n# @download x",
+            "cannot be combined",
+        ),
+    ] {
+        dir.write(
+            "a.http",
+            &format!("{directives}\nGET http://127.0.0.1:1/\n"),
+        );
+        let out = suzi(dir.path(), &["run", "a.http"]);
+        assert_eq!(out.status.code(), Some(2), "{directives}");
+        assert!(
+            stderr(&out).contains(expected),
+            "{directives}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn var_overrides_beat_file_and_env_but_not_captures() {
+    let dir = TestDir::new("var");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        "@base = http://127.0.0.1:1\n# @name login\n# @capture other = jsonpath $.other\nPOST {{base}}/login\n###\n# @name me\nGET {{base}}/me?p={{plain}}&o={{other}}\n",
+    );
+    let base = format!("base={}", server.base());
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "run",
+            "a.http",
+            "--var",
+            &base,
+            "--var",
+            "plain=a=b",
+            "--var",
+            "other=cli",
+        ],
+        &[("plain", "from-env")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(server.requests()[1].target, "/me?p=a=b&o=unknown-cred-777");
+
+    let bad = suzi(dir.path(), &["run", "a.http", "--var", "1bad=hunter2"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("variable name must match"));
+}
+
+#[test]
+fn run_and_list_read_http_source_from_stdin() {
+    let dir = TestDir::new("stdin");
+    let server = TestServer::start();
+    dir.write("payload.json", r#"{"from":"file"}"#);
+    let source = format!(
+        "# @name adhoc\n# @assert status == 200\n# @body-file payload.json\nPOST {}/login\n",
+        server.base()
+    );
+    let out = suzi_piped(dir.path(), &["run", "-", "--json"], &source);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(json(&out)["results"][0]["file"], "stdin.http");
+    assert_eq!(server.requests()[0].body, r#"{"from":"file"}"#);
+
+    let listed = suzi_piped(dir.path(), &["list", "-", "--json"], &source);
+    assert_eq!(json(&listed)[0]["name"], "adhoc");
+    let bad = suzi_piped(dir.path(), &["run", "-"], "get lower\n");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("stdin.http:1"), "{}", stderr(&bad));
+    let watch = suzi_piped(dir.path(), &["run", "-", "--watch"], &source);
+    assert_eq!(watch.status.code(), Some(2));
+}
+
+#[test]
+fn import_curl_strips_credentials_and_runs() {
+    let dir = TestDir::new("import-curl");
+    let server = TestServer::start();
+    let command = format!(
+        "curl -s '{}/login?api_key=qk-leak-1' -H 'Authorization: Bearer tk-leak-2' -b 'sid=ck-leak-3' \\\n  --json '{{\"user\":\"me\",\"password\":\"pw-leak-4\"}}' && curl -u me:pw-leak-5 -F note=hi {}/me",
+        server.base(),
+        server.base()
+    );
+    let out = suzi_piped(dir.path(), &["import", "curl", "-"], &command);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let source = stdout(&out);
+    assert!(
+        !format!("{source}{}", stderr(&out)).contains("-leak-"),
+        "{source}"
+    );
+    for expected in [
+        "POST ",
+        "Authorization: Bearer {{secret:AUTHORIZATION}}",
+        "Cookie: {{secret:COOKIE}}",
+        "{{secret:PASSWORD}}",
+        "Content-Type: application/json",
+        "# @auth basic user=me password={{secret:BASIC_AUTH_PASSWORD}}",
+        "# @form-field note=hi",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?} in {source}"
+        );
+    }
+    dir.write("imported.http", &source);
+    let run = suzi_with_env(
+        dir.path(),
+        &["run", "imported.http"],
+        &[
+            ("SUZI_SECRET_API_KEY", "k-value-1"),
+            ("SUZI_SECRET_AUTHORIZATION", "k-value-2"),
+            ("SUZI_SECRET_COOKIE", "sid=k-value-3"),
+            ("SUZI_SECRET_PASSWORD", "k-value-4"),
+            ("SUZI_SECRET_BASIC_AUTH_PASSWORD", "k-value-5"),
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&run),
+        stderr(&run)
+    );
+    let sent = server.requests();
+    assert_eq!(sent[0].target, "/login?api_key=k-value-1");
+    assert!(sent[0].body.contains("k-value-4"));
+    assert!(sent[1].headers["content-type"].starts_with("multipart/form-data"));
+
+    let empty = suzi_piped(dir.path(), &["import", "curl", "-"], "echo hi\n");
+    assert_eq!(empty.status.code(), Some(2));
+}
+
+#[test]
+fn mock_serves_recorded_fixtures_on_loopback() {
+    let dir = TestDir::new("mock");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        "# @name login\n# @assert status == 200\n# @assert jsonpath $.other == unknown-cred-777\nPOST {{base}}/login?x=1\n",
+    );
+    let live = format!("base={}", server.base());
+    let recorded = suzi(
+        dir.path(),
+        &["run", "a.http", "--var", &live, "--record", "fixtures"],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    let mut child = KillOnDrop(spawn_suzi_with_env(dir.path(), &["mock", "fixtures"], &[]));
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let base = line.trim().to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+    let addr = &base[7..];
+    let mocked = suzi(
+        dir.path(),
+        &["run", "a.http", "--var", &format!("base={base}")],
+    );
+    assert_eq!(mocked.status.code(), Some(0), "{}", stdout(&mocked));
+    assert_eq!(server.request_count(), 1);
+    let get = |path: &str, host: &str| {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        http_call(addr, &request).0
+    };
+    assert_eq!(get("/missing", addr), 404);
+    assert_eq!(get("/login", addr), 405);
+    assert_eq!(get("/login", "evil.example"), 403);
+
+    dir.write("empty/readme.txt", "x");
+    let empty = suzi(dir.path(), &["mock", "empty"]);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(stderr(&empty).contains("no fixtures found"));
+}
+
+#[test]
+fn watch_reruns_after_a_file_changes() {
+    let dir = TestDir::new("watch");
+    dir.write("a.http", "# @name first\nGET http://127.0.0.1:1/\n");
+    let mut child = KillOnDrop(spawn_suzi_with_env(
+        dir.path(),
+        &["run", ".", "--dry-run", "--json", "--watch"],
+        &[],
+    ));
+    let (tx, rx) = mpsc::channel();
+    let reader = BufReader::new(child.0.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(10));
+    dir.write("b.http", "# @name second\nGET http://127.0.0.1:1/\n");
+    let second = rx.recv_timeout(Duration::from_secs(10));
+    assert!(!first.unwrap().contains("second"));
+    assert!(second.unwrap().contains("second"));
+}
+
+#[test]
+fn mcp_runs_inline_source_with_vars_and_exposes_schema() {
+    let dir = TestDir::new("mcp-inline");
+    let server = TestServer::start();
+    let call = |id: i64, name: &str, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let source = "# @assert status == 200\nGET {{base}}/me\n";
+    let vars = serde_json::json!({"base": server.base()});
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, "run_requests", serde_json::json!({"source": source, "vars": vars})),
+        call(3, "run_requests", serde_json::json!({"source": "POST {{base}}/login\n", "vars": vars})),
+        call(4, "run_requests", serde_json::json!({"source": source, "pattern": "*.http"})),
+        call(5, "run_requests", serde_json::json!({"source": source, "vars": {"bad-name": "x"}})),
+        call(6, "get_schema", serde_json::json!({})),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect::<String>();
+    let (status, out, err) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "{err}");
+    let responses = parse_mcp_responses(&out, &err);
+    let result = |id: i64| &responses[&id]["result"];
+    assert_eq!(result(2)["isError"], false, "{}", result(2));
+    assert_eq!(result(2)["structuredContent"]["summary"]["passed"], 1);
+    for id in [3, 4, 5] {
+        assert_eq!(result(id)["isError"], true, "{}", result(id));
+    }
+    assert!(result(3).to_string().contains("allow_mutating"));
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(result(6)["structuredContent"]["schema_version"], 1);
+    assert!(result(6).to_string().contains("# @poll"));
+}
+
+#[test]
+fn unasserted_responses_are_marked_and_fail_on_status_is_opt_in() {
+    let dir = TestDir::new("unasserted");
+    let server = TestServer::start();
+    let base = format!("base={}", server.base());
+    dir.write(
+        "a.http",
+        "\
+# @name broken
+GET {{base}}/status/500
+###
+# @name missing
+GET {{base}}/status/404
+###
+# @name fine
+GET {{base}}/status/200
+###
+# @name expected
+# @assert status == 500
+GET {{base}}/status/500
+",
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "a.http", "--var", &base];
+        args.extend(extra);
+        suzi(dir.path(), &args)
+    };
+
+    // Default: same verdicts and exit code as before, but the gap is visible everywhere.
+    let human = run(&["--junit", "r.xml"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    for (name, status, unasserted) in [
+        ("broken", 500, true),
+        ("missing", 404, true),
+        ("fine", 200, true),
+        ("expected", 500, false),
+    ] {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("PASS  {name}  {status}  ")))
+            .unwrap_or_else(|| panic!("no line for {name}: {text}"));
+        assert_eq!(line.ends_with("ms  (unasserted)"), unasserted, "{line}");
+    }
+    let xml = fs::read_to_string(dir.path().join("r.xml")).unwrap();
+    assert_eq!(xml.matches("<system-out>unasserted").count(), 3, "{xml}");
+    assert!(!xml.contains("<failure"), "{xml}");
+    let doc = json(&run(&["--json", "--record", "fixtures"]));
+    for index in 0..3 {
+        assert_eq!(doc["results"][index]["unasserted"], true);
+    }
+    assert!(doc["results"][3].get("unasserted").is_none());
+
+    // Opt-in: only unasserted 4xx/5xx fail, live and replayed.
+    let live = run(&[
+        "--json",
+        "--fail-on-status",
+        "--error-json",
+        "--junit",
+        "f.xml",
+    ]);
+    let replayed = run(&[
+        "--json",
+        "--fail-on-status",
+        "--error-json",
+        "--replay",
+        "fixtures",
+    ]);
+    for out in [&live, &replayed] {
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(out));
+        let doc = json(out);
+        assert_eq!(
+            doc["summary"],
+            serde_json::json!({"total": 4, "passed": 2, "failed": 2})
+        );
+        let error = doc["results"][0]["error"].as_str().unwrap();
+        assert!(error.starts_with("unexpected status 500 "), "{error}");
+        assert!(doc["results"][2]["error"].is_null());
+        assert!(doc["results"][3]["error"].is_null());
+        let envelopes = error_envelopes(out);
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes[0]["error"]["code"], "assertion");
+        assert_eq!(envelopes[1]["error"]["context"]["request"], "missing");
+    }
+    let xml = fs::read_to_string(dir.path().join("f.xml")).unwrap();
+    assert_eq!(
+        xml.matches("<failure message=\"request error: unexpected status ")
+            .count(),
+        2
+    );
+
+    let stopped = json(&run(&["--json", "--fail-on-status", "--fail-fast"]));
+    assert_eq!(stopped["results"].as_array().unwrap().len(), 1);
+
+    // No response, so there is nothing to mark or fail.
+    let dry = run(&["--json", "--fail-on-status", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!stdout(&dry).contains("unasserted"));
+    let refused = suzi_piped(
+        dir.path(),
+        &["run", "-", "--json"],
+        "GET http://127.0.0.1:1/\n",
+    );
+    assert!(json(&refused)["results"][0].get("unasserted").is_none());
+}
+
+#[test]
+fn mcp_fail_on_status_fails_unasserted_errors() {
+    let dir = TestDir::new("mcp-fail-on-status");
+    let server = TestServer::start();
+    let source = format!("GET {}/status/503\n", server.base());
+    let call = |id: i64, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_requests", "arguments": arguments}});
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, serde_json::json!({"source": source})),
+        call(3, serde_json::json!({"source": source, "fail_on_status": true})),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect::<String>();
+    let (_, out, err) = run_mcp_session(&dir, &[], &input);
+    let responses = parse_mcp_responses(&out, &err);
+    for (id, failed) in [(2, 0), (3, 1)] {
+        let doc = &responses[&id]["result"]["structuredContent"];
+        assert_eq!(doc["results"][0]["unasserted"], true, "{doc}");
+        assert_eq!(doc["summary"]["failed"], failed, "{doc}");
+    }
+}
+
+/// Listed file paths, for checking which files directory discovery found.
+fn listed_files(dir: &Path, args: &[&str]) -> Vec<String> {
+    let mut full = vec!["list", "--json"];
+    full.extend(args);
+    let out = suzi(dir, &full);
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+    json(&out)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["file"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn write_ignored_tree(dir: &TestDir) {
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    dir.write(".gitignore", "/generated/\nscratch.http\n");
+    dir.write("api/.gitignore", "local/\n");
+    for path in [
+        "a.http",
+        "api/b.http",
+        "api/local/ignored.http",
+        "api/node_modules/dep/nested.http",
+        "generated/sub/gen.http",
+        "node_modules/pkg/dep.http",
+        "scratch.http",
+        "target/debug/built.http",
+        ".hidden/h.http",
+        ".visible-file.http",
+    ] {
+        dir.write(path, "GET http://127.0.0.1:1/\n");
+    }
+}
+
+#[test]
+fn directory_discovery_skips_dependency_hidden_and_gitignored_paths() {
+    let dir = TestDir::new("discovery");
+    write_ignored_tree(&dir);
+    let found = [".visible-file.http", "a.http", "api/b.http"];
+    let all = [
+        ".hidden/h.http",
+        ".visible-file.http",
+        "a.http",
+        "api/b.http",
+        "api/local/ignored.http",
+        "api/node_modules/dep/nested.http",
+        "generated/sub/gen.http",
+        "node_modules/pkg/dep.http",
+        "scratch.http",
+        "target/debug/built.http",
+    ];
+    assert_eq!(listed_files(dir.path(), &[]), found);
+    assert_eq!(listed_files(dir.path(), &["--no-ignore"]), all);
+    let run_count = |args: &[&str]| {
+        let mut full = vec!["run", ".", "--dry-run", "--json"];
+        full.extend(args);
+        json(&suzi(dir.path(), &full))["summary"]["total"].clone()
+    };
+    assert_eq!(run_count(&[]), found.len());
+    assert_eq!(run_count(&["--no-ignore"]), all.len());
+
+    // Naming a file or starting folder always works, including below an ignored folder.
+    for (path, expected) in [
+        ("scratch.http", "scratch.http"),
+        ("node_modules/pkg/dep.http", "node_modules/pkg/dep.http"),
+        ("node_modules", "node_modules/pkg/dep.http"),
+        ("target", "target/debug/built.http"),
+        (".hidden", ".hidden/h.http"),
+        ("generated", "generated/sub/gen.http"),
+        ("generated/sub", "generated/sub/gen.http"),
+    ] {
+        assert_eq!(listed_files(dir.path(), &[path]), [expected], "{path}");
+    }
+    // Rules from parent folders still apply when starting in a subfolder.
+    dir.write("api/scratch.http", "GET http://127.0.0.1:1/\n");
+    assert_eq!(listed_files(&dir.path().join("api"), &[]), ["b.http"]);
+}
+
+#[test]
+fn gitignore_applies_only_inside_a_git_repository() {
+    let dir = TestDir::new("discovery-nogit");
+    write_ignored_tree(&dir);
+    fs::remove_dir_all(dir.path().join(".git")).unwrap();
+    assert_eq!(
+        listed_files(dir.path(), &[]),
+        [
+            ".visible-file.http",
+            "a.http",
+            "api/b.http",
+            "api/local/ignored.http",
+            "generated/sub/gen.http",
+            "scratch.http",
+        ]
+    );
+}
+
+#[test]
+fn empty_directory_error_mentions_no_ignore_only_when_files_were_skipped() {
+    let dir = TestDir::new("discovery-empty");
+    dir.write("node_modules/pkg/dep.http", "GET http://127.0.0.1:1/\n");
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    for command in ["run", "list"] {
+        let out = suzi(dir.path(), &[command, "."]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stderr(&out).contains("no .http files found in directory `.`; "),
+            "{}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("--no-ignore"), "{}", stderr(&out));
+        let empty = suzi(dir.path(), &[command, "empty"]);
+        assert_eq!(empty.status.code(), Some(2));
+        assert!(
+            !stderr(&empty).contains("--no-ignore"),
+            "{}",
+            stderr(&empty)
+        );
+    }
+}
+
+#[test]
+fn mcp_default_pattern_skips_ignored_folders_but_named_ones_match() {
+    let dir = TestDir::new("mcp-discovery");
+    write_ignored_tree(&dir);
+    #[cfg(unix)]
+    let outside = TestDir::new("mcp-discovery-outside");
+    #[cfg(unix)]
+    symlink(
+        outside.write("out.http", "GET http://127.0.0.1:1/\n"),
+        dir.path().join("out.http"),
+    )
+    .unwrap();
+    let call = |id: i64, name: &str, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, "describe_requests", serde_json::json!({})),
+        call(3, "run_requests", serde_json::json!({"dry_run": true})),
+        call(4, "describe_requests", serde_json::json!({"pattern": "node_modules/**/*.http"})),
+        call(5, "run_requests", serde_json::json!({"dry_run": true, "pattern": ".hidden/*.http"})),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect::<String>();
+    let (_, out, err) = run_mcp_session(&dir, &[], &input);
+    let responses = parse_mcp_responses(&out, &err);
+    let files = |id: i64| -> Vec<String> {
+        let text = responses[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let doc: Value = serde_json::from_str(text).unwrap();
+        let items = doc.get("results").unwrap_or(&doc);
+        items
+            .as_array()
+            .unwrap_or_else(|| panic!("no items: {doc}"))
+            .iter()
+            .map(|item| item["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for id in [2, 3] {
+        assert_eq!(files(id), [".visible-file.http", "a.http", "api/b.http"]);
+    }
+    assert_eq!(files(4), ["node_modules/pkg/dep.http"]);
+    assert_eq!(files(5), [".hidden/h.http"]);
+}
+
+#[test]
+fn watch_and_ui_use_the_same_discovery_rules() {
+    let dir = TestDir::new("watch-discovery");
+    write_ignored_tree(&dir);
+    let ui = UiChild::start(dir.path(), &["ui"], &[]);
+    let (_, _, listed) = http_get(&ui, "/api/requests");
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+    let (_, _, ran) = http_post(&ui, "/api/run", r#"{"dry_run": true}"#);
+    let ran: Value = serde_json::from_str(&ran).unwrap();
+    assert_eq!(ran["summary"]["total"], 3, "{ran}");
+
+    let mut child = KillOnDrop(spawn_suzi_with_env(
+        dir.path(),
+        &["run", ".", "--dry-run", "--json", "--watch"],
+        &[],
+    ));
+    let (tx, rx) = mpsc::channel();
+    let reader = BufReader::new(child.0.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    dir.write("node_modules/new.http", "GET http://127.0.0.1:1/\n");
+    assert!(
+        rx.recv_timeout(Duration::from_secs(1)).is_err(),
+        "a skipped file triggered a re-run"
+    );
+    dir.write("new.http", "# @name second\nGET http://127.0.0.1:1/\n");
+    let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(second.contains("second"), "{second}");
+}
+
+#[test]
+fn parallel_jobs_start_the_next_request_as_soon_as_a_worker_is_free() {
+    let dir = TestDir::new("parallel-queue");
+    let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+    let arrived_tx = Mutex::new(arrived_tx);
+    let arrived_rx = Mutex::new(arrived_rx);
+    let released = Arc::new(AtomicBool::new(false));
+    let released_handler = Arc::clone(&released);
+    // The first request only completes once all the others have arrived, which cannot happen if
+    // the others wait for it.
+    let server = ThreadedServer::start(move |req| {
+        if req.target == "/r/0" {
+            let arrived = arrived_rx.lock().unwrap();
+            let all = (1..8).all(|_| arrived.recv_timeout(Duration::from_secs(10)).is_ok());
+            released_handler.store(all, Ordering::SeqCst);
+        } else {
+            let _ = arrived_tx.lock().unwrap().send(());
+        }
+        json_response(200, "{}")
+    });
+    let requests: Vec<String> = (0..8)
+        .map(|n| format!("# @name r{n}\nGET {}/r/{n}\n", server.base()))
+        .collect();
+    dir.write("a.http", &requests.join("###\n"));
+    let out = suzi(
+        dir.path(),
+        &[
+            "run", "a.http", "--jobs", "2", "--json", "--record", "fixtures",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        released.load(Ordering::SeqCst),
+        "requests waited for a slow one instead of using the free worker"
+    );
+    let doc = json(&out);
+    let names: Vec<&str> = doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
+    assert_eq!(
+        fs::read_dir(dir.path().join("fixtures")).unwrap().count(),
+        8
+    );
+}
+
+/// HTTP/1.1 server that keeps connections open and counts how many were accepted.
+struct KeepAliveServer {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl KeepAliveServer {
+    fn start(handler: impl Fn(&Recorded) -> Response + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(handler);
+        let (accepted, stopping) = (Arc::clone(&connections), Arc::clone(&stop));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || {
+                    while let Some(req) = read_request(&mut stream) {
+                        let response = handler(&req);
+                        let mut head = format!(
+                            "HTTP/1.1 {} OK\r\nContent-Length: {}\r\n",
+                            response.status,
+                            response.body.len()
+                        );
+                        for (name, value) in &response.headers {
+                            head.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let message = [head.as_bytes(), &response.body].concat();
+                        if stream.write_all(&message).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            connections,
+            stop,
+        }
+    }
+}
+
+impl Drop for KeepAliveServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+#[test]
+fn parallel_jobs_reuse_connections() {
+    let dir = TestDir::new("parallel-reuse");
+    let server = KeepAliveServer::start(|_| {
+        thread::sleep(Duration::from_millis(5));
+        json_response(200, r#"{"ok":true}"#)
+    });
+    let requests: Vec<String> = (0..40)
+        .map(|n| format!("# @assert status == 200\nGET http://{}/{n}\n", server.addr))
+        .collect();
+    dir.write("a.http", &requests.join("###\n"));
+    let out = suzi(dir.path(), &["run", "a.http", "--jobs", "4", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(json(&out)["summary"]["passed"], 40);
+    // Ideally 4; leave room for a pool that opens a spare connection under load.
+    let connections = server.connections.load(Ordering::SeqCst);
+    assert!(connections <= 12, "{connections} connections");
+}
+
+#[test]
+fn parallel_jobs_keep_cookies_per_request_on_reused_connections() {
+    let dir = TestDir::new("parallel-reuse-cookies");
+    let next = AtomicUsize::new(0);
+    // /start sets a cookie on a redirect to /landing, which echoes whatever cookie it receives.
+    let server = KeepAliveServer::start(move |req| match req.target.as_str() {
+        "/start" => Response {
+            status: 302,
+            headers: vec![
+                ("Location".into(), "/landing".into()),
+                (
+                    "Set-Cookie".into(),
+                    format!(
+                        "sid=dummyjar{:03}; Path=/",
+                        next.fetch_add(1, Ordering::SeqCst)
+                    ),
+                ),
+            ],
+            body: Vec::new(),
+        },
+        _ => match req.headers.get("cookie") {
+            Some(cookie) => Response {
+                status: 200,
+                headers: Vec::new(),
+                body: format!("saw {cookie}").into_bytes(),
+            },
+            None => json_response(401, "{}"),
+        },
+    });
+    let mut requests = Vec::new();
+    for n in 0..12 {
+        requests.push(format!(
+            "# @name chain{n}\n# @assert status == 200\nGET http://{}/start\n",
+            server.addr
+        ));
+        requests.push(format!(
+            "# @name plain{n}\n# @assert status == 401\nGET http://{}/landing\n",
+            server.addr
+        ));
+    }
+    // A transport failure must not affect the requests that follow it on the same worker.
+    requests.insert(8, "# @name refused\nGET http://127.0.0.1:1/\n".to_string());
+    dir.write("a.http", &requests.join("###\n"));
+    for extra in [&["--verbose"][..], &["--json"]] {
+        let mut args = vec!["run", "a.http", "--jobs", "2"];
+        args.extend(extra);
+        let out = suzi(dir.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("24 passed, 1 failed") || text.contains(r#""passed":24"#),
+            "{text}"
+        );
+        assert!(text.contains("saw sid=***"), "{text}");
+        assert!(!text.contains("dummyjar"), "{text}");
+    }
+    let connections = server.connections.load(Ordering::SeqCst);
+    assert!(connections <= 24, "{connections} connections");
 }

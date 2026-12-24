@@ -45,6 +45,8 @@ pub struct Directives {
     pub redirects: Option<u8>,
     /// Retry policy (`# @retry`).
     pub retry: Option<RetryDirective>,
+    /// Re-send until every assertion passes (`# @poll`).
+    pub poll: Option<PollDirective>,
     /// Raw request body file (`# @body-file`), relative to the `.http` file.
     pub body_file: Option<String>,
     /// Ordered multipart directives (`# @form-field` / `# @form-file`).
@@ -69,6 +71,14 @@ pub struct RetryDirective {
     pub delay_ms: u64,
     /// Backoff factor, 1..=10.
     pub backoff: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollDirective {
+    /// Total attempts including the first, 2..=100.
+    pub attempts: u32,
+    /// Fixed wait between attempts, 1ms..=60s.
+    pub interval_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -479,6 +489,21 @@ fn parse_segment(
         }
     }
 
+    if let Some(line_no) = directive_lines.poll {
+        if directives.assertions.is_empty() {
+            return Err((
+                line_no,
+                "@poll requires at least one @assert to wait for".to_string(),
+            ));
+        }
+        if directives.stream || directives.download.is_some() {
+            return Err((
+                line_no,
+                "@poll cannot be combined with @stream or @download".to_string(),
+            ));
+        }
+    }
+
     let (method, url) = parse_request_line(req_line).ok_or_else(|| {
         (
             req_line_no,
@@ -690,6 +715,7 @@ fn parse_request_line(line: &str) -> Option<(&str, &str)> {
 
 #[derive(Default)]
 struct DirectiveLines {
+    poll: Option<usize>,
     graphql_variables: Option<usize>,
     graphql_operation: Option<usize>,
     body_file: Option<usize>,
@@ -777,6 +803,14 @@ fn parse_directive(
             }
             let retry = parse_retry(rest).map_err(|message| (line_no, message))?;
             directives.retry = Some(retry);
+        }
+        "poll" => {
+            if directives.poll.is_some() {
+                return Err((line_no, "duplicate @poll directive".to_string()));
+            }
+            let poll = parse_poll(rest).map_err(|message| (line_no, message))?;
+            directives.poll = Some(poll);
+            directive_lines.poll = Some(line_no);
         }
         "graphql" => {
             if directives.graphql {
@@ -1021,6 +1055,36 @@ fn parse_retry(rest: &str) -> Result<RetryDirective, String> {
         attempts,
         delay_ms: delay_ms.unwrap_or(250),
         backoff: backoff.unwrap_or(1),
+    })
+}
+
+fn parse_poll(rest: &str) -> Result<PollDirective, String> {
+    let malformed = || {
+        format!(
+            "malformed @poll directive: `{rest}` (expected <2..100> [interval=<N>ms|<N>s], interval at most 60s)"
+        )
+    };
+    let mut tokens = rest.split_whitespace();
+    let attempts = tokens
+        .next()
+        .filter(|token| token.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|token| token.parse::<u32>().ok())
+        .filter(|attempts| (2..=100).contains(attempts))
+        .ok_or_else(malformed)?;
+    let interval_ms = match tokens.next() {
+        None => 1_000,
+        Some(token) => token
+            .strip_prefix("interval=")
+            .and_then(parse_retry_delay)
+            .filter(|ms| *ms <= 60_000)
+            .ok_or_else(malformed)?,
+    };
+    if tokens.next().is_some() {
+        return Err(malformed());
+    }
+    Ok(PollDirective {
+        attempts,
+        interval_ms,
     })
 }
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use cookie_store::{Cookie, CookieStore};
 use reqwest::cookie::CookieStore as ReqwestCookieStore;
@@ -494,6 +494,16 @@ impl SessionCookieJar {
             store: RwLock::new(store),
             seen: Mutex::new(seen),
         }
+    }
+
+    /// Drop every cookie and recorded value, so clients sharing this jar can serve an unrelated
+    /// request.
+    pub fn clear(&self) {
+        *self.store.write().unwrap_or_else(PoisonError::into_inner) = CookieStore::new();
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     pub fn add_known_values(&self, known: &mut BTreeSet<String>) {

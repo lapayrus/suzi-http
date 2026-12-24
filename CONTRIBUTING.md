@@ -45,6 +45,8 @@ cargo run -- --help
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
 | `src/skill.rs`, `src/skill/skill.md` | Embedded agent skill |
 | `src/mcp.rs` | Stdio MCP server |
+| `src/mock.rs` | Loopback mock server for recorded fixtures |
+| `src/curl.rs`, `src/import.rs` | curl command parser and importers |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |

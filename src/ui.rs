@@ -31,7 +31,14 @@ struct ServerConfig {
     token: String,
 }
 
-struct ConnectionGuard(Arc<AtomicUsize>);
+pub(crate) struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl ConnectionGuard {
+    pub(crate) fn new(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(active))
+    }
+}
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
@@ -39,16 +46,16 @@ impl Drop for ConnectionGuard {
     }
 }
 
-struct Request {
-    method: String,
-    target: String,
-    headers: BTreeMap<String, String>,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HttpResponse {
-    status: u16,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
     content_type: &'static str,
     body: String,
     allow: Option<&'static str>,
@@ -246,7 +253,7 @@ fn handle_connection(stream: &mut TcpStream, config: &ServerConfig) -> std::io::
     write_response(stream, &response)
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse> {
+pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse> {
     let mut buf = Vec::new();
     let header_deadline = Instant::now() + HEADER_READ_TIMEOUT;
     let header_end = loop {
@@ -322,16 +329,19 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, HttpResponse>
     }))
 }
 
-fn validate_host_and_origin(
-    headers: &BTreeMap<String, String>,
-    port: u16,
-) -> Result<(), HttpResponse> {
+pub(crate) fn is_loopback_host(headers: &BTreeMap<String, String>, port: u16) -> bool {
     let host = headers
         .get("host")
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_default();
-    let allowed_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !allowed_hosts.contains(&host) {
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+fn validate_host_and_origin(
+    headers: &BTreeMap<String, String>,
+    port: u16,
+) -> Result<(), HttpResponse> {
+    if !is_loopback_host(headers, port) {
         return Err(HttpResponse::error(403, "forbidden host"));
     }
     if let Some(origin) = headers.get("origin") {

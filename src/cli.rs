@@ -30,9 +30,18 @@ pub struct Cli {
 pub enum Command {
     /// Run requests from an .http file or directory
     Run {
-        /// File or directory to run (default: current directory)
+        /// File or directory to run, or `-` to read .http source from stdin (default: current directory)
         #[arg(default_value = ".")]
         path: String,
+        /// Set a plain variable, overriding file and environment values (repeatable; not for secrets)
+        #[arg(long = "var", value_name = "NAME=VALUE", value_parser = run::parse_var_override)]
+        vars: Vec<(String, String)>,
+        /// Re-run whenever a .http file, suzi.toml, or the --env-file changes, until interrupted
+        #[arg(long)]
+        watch: bool,
+        /// Also run .http files in hidden folders, node_modules, target, and .gitignore matches
+        #[arg(long)]
+        no_ignore: bool,
         /// Resolve variables and print requests without sending HTTP calls
         #[arg(long)]
         dry_run: bool,
@@ -42,6 +51,9 @@ pub enum Command {
         /// Stop after the first failed request
         #[arg(long)]
         fail_fast: bool,
+        /// Fail requests that have no assertions when the response status is 4xx or 5xx
+        #[arg(long)]
+        fail_on_status: bool,
         /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
@@ -108,9 +120,12 @@ pub enum Command {
     },
     /// List matching requests without resolving variables or sending HTTP
     List {
-        /// File or directory to list (default: current directory)
+        /// File or directory to list, or `-` to read .http source from stdin (default: current directory)
         #[arg(default_value = ".")]
         path: String,
+        /// Also list .http files in hidden folders, node_modules, target, and .gitignore matches
+        #[arg(long)]
+        no_ignore: bool,
         /// Only list requests matching any of these tags (repeatable)
         #[arg(long, value_name = "TAG")]
         tag: Vec<String>,
@@ -130,16 +145,24 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Import an OpenAPI document, Postman collection, or HAR archive into .http
+    /// Import an OpenAPI document, Postman collection, HAR archive, or curl command into .http
     Import {
-        /// Input format (openapi, postman, or har)
+        /// Input format (openapi, postman, har, or curl)
         #[arg(value_enum)]
         format: crate::import::ImportFormat,
-        /// Input file path
+        /// Input file path, or `-` for stdin
         input: String,
         /// Write the generated .http file into DIR instead of printing to stdout
         #[arg(long, value_name = "DIR")]
         out: Option<std::path::PathBuf>,
+    },
+    /// Serve recorded fixtures as a mock API on 127.0.0.1
+    Mock {
+        /// Fixture directory written by `suzi run --record`
+        dir: std::path::PathBuf,
+        /// TCP port on 127.0.0.1 (default: 0 for an ephemeral port)
+        #[arg(long, value_name = "PORT", default_value_t = 0)]
+        port: u16,
     },
     /// List configured environments
     Env {
@@ -334,9 +357,13 @@ pub fn execute(cli: Cli) -> i32 {
     match cli.command {
         Command::Run {
             path,
+            vars,
+            watch,
+            no_ignore,
             dry_run,
             json,
             fail_fast,
+            fail_on_status,
             jobs,
             verbose,
             stream,
@@ -360,9 +387,13 @@ pub fn execute(cli: Cli) -> i32 {
             session,
         } => run_command(
             &path,
+            vars,
+            watch,
+            no_ignore,
             dry_run,
             json,
             fail_fast,
+            fail_on_status,
             jobs,
             verbose,
             stream,
@@ -388,15 +419,20 @@ pub fn execute(cli: Cli) -> i32 {
         ),
         Command::List {
             path,
+            no_ignore,
             tag,
             request,
             json,
             detailed,
-        } => list_command(&path, &tag, &request, json, detailed, error_json),
+        } => list_command(&path, no_ignore, &tag, &request, json, detailed, error_json),
         Command::Schema { json } => schema_command(json, error_json),
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
         }
+        Command::Mock { dir, port } => match crate::mock::serve(&dir, port, error_json) {
+            Ok(()) => 0,
+            Err(err) => report_error(error_json, err.with_command("mock"), 2),
+        },
         Command::Env { command } => match command {
             EnvCommand::List { json, location } => env_list_command(
                 json,
@@ -529,6 +565,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                     | "list"
                     | "schema"
                     | "import"
+                    | "mock"
                     | "env"
                     | "config"
                     | "secret"
@@ -594,9 +631,13 @@ fn current_root(error_json: bool, command: &str) -> Result<std::path::PathBuf, i
 #[allow(clippy::too_many_arguments)]
 fn run_command(
     path: &str,
+    vars: Vec<(String, String)>,
+    watch: bool,
+    no_ignore: bool,
     dry_run: bool,
     json: bool,
     fail_fast: bool,
+    fail_on_status: bool,
     jobs: Option<u64>,
     verbose: bool,
     stream: bool,
@@ -626,7 +667,9 @@ fn run_command(
     };
     let mut options = RunOptions::new(root);
     options.dry_run = dry_run;
+    options.no_ignore = no_ignore;
     options.fail_fast = fail_fast;
+    options.fail_on_status = fail_on_status;
     options.jobs = jobs.unwrap_or(1);
     options.stream = stream;
     if !(json && error_json) {
@@ -662,11 +705,92 @@ fn run_command(
     options.oauth_login_timeout_secs =
         oauth_login_timeout.unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
     options.session_override = session;
-    match run::run_path(std::path::Path::new(path), &options) {
+    options.var_overrides = vars.into_iter().collect();
+    if path == "-" {
+        if watch {
+            let error = SuziError::usage("--watch cannot read requests from stdin (`-`)")
+                .with_command("run")
+                .with_argument("--watch");
+            return report_error(error_json, error, 2);
+        }
+        match std::io::read_to_string(std::io::stdin().lock()) {
+            Ok(source) => options.inline_source = Some(source),
+            Err(err) => {
+                let error =
+                    SuziError::io(format!("failed to read stdin: {err}")).with_command("run");
+                return report_error(error_json, error, 2);
+            }
+        }
+    }
+    if !watch {
+        return run_once(path, &options, json, verbose, junit.as_deref(), error_json);
+    }
+    let mut watched = vec![
+        options.root.join("suzi.toml"),
+        std::path::PathBuf::from(path),
+    ];
+    watched.extend(options.config.clone());
+    watched.extend(options.env_file_override.clone());
+    loop {
+        // Snapshot before running so an edit made during the run triggers another one.
+        let before = watch_snapshot(&watched, no_ignore);
+        run_once(path, &options, json, verbose, junit.as_deref(), error_json);
+        if !error_json {
+            eprintln!("watching for changes; press Ctrl-C to stop");
+        }
+        loop {
+            let scan_start = std::time::Instant::now();
+            if watch_snapshot(&watched, no_ignore) != before {
+                break;
+            }
+            // Scanning a very large tree backs off so watching stays under ~10% of one core.
+            std::thread::sleep(WATCH_INTERVAL.max(scan_start.elapsed() * 10));
+        }
+    }
+}
+
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+type WatchSnapshot = Vec<(std::path::PathBuf, Option<(std::time::SystemTime, u64)>)>;
+
+/// Modification time and size of each watched file; directories expand to their `.http` files.
+fn watch_snapshot(paths: &[std::path::PathBuf], no_ignore: bool) -> WatchSnapshot {
+    paths
+        .iter()
+        .flat_map(|path| {
+            if path.is_dir() {
+                run::find_http_files(path, no_ignore).unwrap_or_default()
+            } else {
+                vec![path.clone()]
+            }
+        })
+        .map(|path| {
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+            (path, stamp)
+        })
+        .collect()
+}
+
+fn run_once(
+    path: &str,
+    options: &RunOptions,
+    json: bool,
+    verbose: bool,
+    junit: Option<&std::path::Path>,
+    error_json: bool,
+) -> i32 {
+    let outcome = if options.inline_source.is_some() {
+        run::run_inline(options, || false)
+    } else {
+        run::run_path(std::path::Path::new(path), options)
+    };
+    match outcome {
         Ok(output) => {
             if let Some(junit_path) = junit {
                 let xml = crate::output::render_junit(&output);
-                if let Err(err) = std::fs::write(&junit_path, xml) {
+                if let Err(err) = std::fs::write(junit_path, xml) {
                     let error =
                         SuziError::io(format!("failed to write {}: {err}", junit_path.display()))
                             .with_command("run")
@@ -701,6 +825,7 @@ fn run_command(
 
 fn list_command(
     path: &str,
+    no_ignore: bool,
     tags: &[String],
     requests: &[String],
     json: bool,
@@ -708,7 +833,8 @@ fn list_command(
     error_json: bool,
 ) -> i32 {
     if detailed {
-        return match run::list_detailed_path(std::path::Path::new(path), tags, requests) {
+        return match run::list_detailed_path(std::path::Path::new(path), tags, requests, no_ignore)
+        {
             Ok(value) => {
                 let text = format!(
                     "{}\n",
@@ -725,7 +851,7 @@ fn list_command(
             }
         };
     }
-    match run::list_path(std::path::Path::new(path), tags, requests) {
+    match run::list_path(std::path::Path::new(path), tags, requests, no_ignore) {
         Ok(entries) => {
             let text = if json {
                 format!("{}\n", crate::output::render_list_json(&entries))
@@ -1146,9 +1272,13 @@ mod tests {
         match cli.command {
             Command::Run {
                 path,
+                vars,
+                watch,
+                no_ignore,
                 dry_run,
                 json,
                 fail_fast,
+                fail_on_status,
                 jobs,
                 verbose,
                 stream,
@@ -1172,9 +1302,13 @@ mod tests {
                 session,
             } => {
                 assert_eq!(path, ".");
+                assert!(vars.is_empty());
+                assert!(!watch);
+                assert!(!no_ignore);
                 assert!(!dry_run);
                 assert!(!json);
                 assert!(!fail_fast);
+                assert!(!fail_on_status);
                 assert_eq!(jobs, None);
                 assert!(!verbose);
                 assert!(!stream);
@@ -1206,6 +1340,7 @@ mod tests {
             "--dry-run",
             "--json",
             "--fail-fast",
+            "--fail-on-status",
             "--jobs",
             "4",
             "--verbose",
@@ -1250,9 +1385,13 @@ mod tests {
         match cli.command {
             Command::Run {
                 path,
+                vars,
+                watch,
+                no_ignore,
                 dry_run,
                 json,
                 fail_fast,
+                fail_on_status,
                 jobs,
                 verbose,
                 stream,
@@ -1276,9 +1415,13 @@ mod tests {
                 session,
             } => {
                 assert_eq!(path, "dir");
+                assert!(vars.is_empty());
+                assert!(!watch);
+                assert!(!no_ignore);
                 assert!(dry_run);
                 assert!(json);
                 assert!(fail_fast);
+                assert!(fail_on_status);
                 assert_eq!(jobs, Some(4));
                 assert!(verbose);
                 assert!(stream);
@@ -1348,8 +1491,8 @@ mod tests {
         let cli = Cli::try_parse_from(["suzi", "list"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::List { path, tag, request, json, detailed }
-                if path == "." && tag.is_empty() && request.is_empty() && !json && !detailed
+            Command::List { path, no_ignore, tag, request, json, detailed }
+                if path == "." && tag.is_empty() && request.is_empty() && !no_ignore && !json && !detailed
         ));
         let cli = Cli::try_parse_from([
             "suzi",
@@ -1366,10 +1509,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::List { path, tag, request, json, detailed }
+            Command::List { path, no_ignore, tag, request, json, detailed }
                 if path == "dir"
                     && tag == vec!["smoke", "auth"]
                     && request == vec!["login"]
+                    && !no_ignore
                     && json
                     && !detailed
         ));

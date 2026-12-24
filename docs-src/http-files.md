@@ -51,6 +51,7 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @timeout <secs>` | Positive integer seconds, overriding `--timeout`/config for this request, its `@oauth` token acquisition, and refreshes. Duplicate directives are parse errors. |
 | `# @redirects <N>` | Integer `0..=100`, overriding the default limit of `10`. `0` disables redirect following and returns the redirect response; `N > 0` follows up to `N` redirects. OAuth token acquisition always uses `10`. |
 | `# @retry <attempts> [delay=<duration>] [backoff=<factor>]` | Retries transient failures. Attempts `2..=10` total including the first; duration is positive integer plus `ms` or `s` (default `250ms`); backoff factor is integer `1..=10` (default `1`). |
+| `# @poll <attempts> [interval=<duration>]` | Re-sends until every `# @assert` passes. Attempts `2..=100` total; interval default `1s`, max `60s`. See [Polling](#polling). |
 | `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
 | `# @stream` | Require a live streaming response (`text/event-stream` or `application/x-ndjson`) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with `@download`. |
 
@@ -65,6 +66,21 @@ GET {{base}}/flaky
 ```
 
 `suzi` retries only transport errors and HTTP statuses `429`, `500`, `502`, `503`, and `504`. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. `--dry-run` and `--replay` perform no retries; `--record` stores only the final target response. Transport errors use the backoff-plus-jitter delay; `Retry-After` applies only to retryable HTTP responses.
+
+### Polling
+
+`# @poll <attempts> [interval=<duration>]` re-sends the request until every `# @assert` passes, for async jobs, eventually consistent reads, and waiting for a server to start. `<attempts>` is the total (`2..=100`); `<duration>` is a positive integer with `ms` or `s` (default `1s`, at most `60s`).
+
+```http
+# @name wait-for-job
+# @poll 30 interval=2s
+# @assert status == 200
+# @assert jsonpath $.state == done
+# @capture result = jsonpath $.result_url
+GET {{base}}/jobs/{{job_id}}
+```
+
+It needs at least one `# @assert` and cannot combine with `# @stream` or `# @download` (parse errors, exit `2`). Transport errors also poll again. Only the last attempt is reported, captured, and recorded, and `duration_ms` and `duration` assertions cover that attempt alone. `# @retry` still applies inside each attempt. Every attempt really sends the request, so be careful polling a mutating one. `--dry-run` and `--replay` never poll.
 
 ## Assertions
 
@@ -112,10 +128,11 @@ Assertions still run when captures fail; failed assertions still allow captures 
 ### Plain variable precedence
 
 1. Earlier captures from the current run
-2. File-level `@name = value` variables
-3. Process environment
-4. Variables from the selected `suzi.toml` environment
-5. Values from the effective env file (`--env-file` overrides environment/config `env_file`)
+2. `--var NAME=VALUE` (or MCP `vars`)
+3. File-level `@name = value` variables
+4. Process environment
+5. Variables from the selected `suzi.toml` environment
+6. Values from the effective env file (`--env-file` overrides environment/config `env_file`)
 
 Missing plain variables fail the request before any HTTP call.
 

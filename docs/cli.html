@@ -57,17 +57,19 @@
 <main id="main">
 <h1 id="cli">CLI</h1>
 <p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
-<pre><code class="language-text">suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
+<pre><code class="language-text">suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
          [--stream] [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
          [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
          [--config &lt;path&gt;] [--discover-config] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
          [--no-browser] [--oauth-login-timeout &lt;secs&gt;]
          [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--with-deps]
+         [--var &lt;NAME=VALUE&gt;]... [--watch] [--no-ignore]
 
-suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json] [--detailed]
+suzi list [PATH|-] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json] [--detailed] [--no-ignore]
 suzi schema [--json]
-suzi import &lt;openapi|postman|har&gt; &lt;FILE&gt; [--out &lt;DIR&gt;]
+suzi import &lt;openapi|postman|har|curl&gt; &lt;FILE|-&gt; [--out &lt;DIR&gt;]
+suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]
 
 suzi secret set NAME
 suzi secret list
@@ -149,6 +151,7 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 <p>Fatal usage/parse/config/no-match errors keep exit <code>2</code>, print no stdout, and emit one envelope line on stderr. For <code>run</code>, failed requests keep exit <code>1</code> and unchanged stdout (<code>PASS</code>/<code>FAIL</code> lines or the <code>--json</code> document); each failed result also emits one envelope line on stderr when <code>--error-json</code> is active.</p>
 <h2 id="suzi-run">suzi run</h2>
 <p><code>PATH</code> is a single <code>.http</code> file or a directory (default <code>.</code>). A directory runs all <code>**/*.http</code> recursively in sorted order.</p>
+<p>Searching a directory skips hidden folders (names starting with <code>.</code>), <code>node_modules</code>, <code>target</code>, and, inside a git repository, anything matched by a <code>.gitignore</code> file, so requests shipped in dependencies never run by accident. <code>suzi list</code>, <code>--watch</code>, the UI, and the MCP default pattern follow the same rules. Pass <code>--no-ignore</code> to <code>run</code> or <code>list</code> to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository <code>.gitignore</code> files have no effect.</p>
 <h3 id="selection">Selection</h3>
 <ul>
 <li><code>--tag &lt;tag&gt;</code> (repeatable) selects requests having <strong>any</strong> listed tag (OR).</li>
@@ -187,6 +190,14 @@ suzi run api.http --tag smoke --request get-users
 <td>Stop after the first failed request.</td>
 </tr>
 <tr>
+<td><code>--fail-on-status</code></td>
+<td>Fail a request that has no <code># @assert</code> when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and <code>--replay</code> runs.</td>
+</tr>
+<tr>
+<td><code>--no-ignore</code></td>
+<td>Also run <code>.http</code> files in hidden folders, <code>node_modules</code>, <code>target</code>, and <code>.gitignore</code> matches.</td>
+</tr>
+<tr>
 <td><code>--verbose</code></td>
 <td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead.</td>
 </tr>
@@ -196,7 +207,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--jobs &lt;N&gt;</code></td>
-<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Parallel requests are isolated (fresh cookie jar per request) and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved <code>@download</code> destinations, or when a <code>@download</code> destination overlaps a selected <code>@body-file</code>/<code>@form-file</code> input. When <code>--fail-fast</code> makes the run sequential, these parallel-only checks are skipped.</td>
+<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Each of the N workers starts the next request as soon as it is free. Workers reuse their connections, but every request starts with an empty cookie jar, and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved <code>@download</code> destinations, or when a <code>@download</code> destination overlaps a selected <code>@body-file</code>/<code>@form-file</code> input. When <code>--fail-fast</code> makes the run sequential, these parallel-only checks are skipped.</td>
 </tr>
 <tr>
 <td><code>--timeout &lt;secs&gt;</code></td>
@@ -237,6 +248,14 @@ suzi run api.http --tag smoke --request get-users
 <tr>
 <td><code>--env &lt;name&gt;</code></td>
 <td>Select <code>[environments.&lt;name&gt;]</code> from the project config. Unknown environment exits <code>2</code> before any request.</td>
+</tr>
+<tr>
+<td><code>--var &lt;NAME=VALUE&gt;</code></td>
+<td>Overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, <code>suzi.toml</code>, and env files; only captures beat it. Values are not redacted, so never pass secrets this way.</td>
+</tr>
+<tr>
+<td><code>--watch</code></td>
+<td>Re-runs whenever a matched <code>.http</code> file, <code>suzi.toml</code>, <code>--config</code>, or <code>--env-file</code> changes, until interrupted. With <code>--json</code>, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by <code>@body-file</code>, <code>@form-file</code>, or <code>@assert schema</code> are not watched. Cannot combine with stdin (<code>-</code>).</td>
 </tr>
 <tr>
 <td><code>--session &lt;NAME&gt;</code></td>
@@ -298,6 +317,7 @@ suzi run api.http --tag smoke --request get-users
   &quot;summary&quot;: { &quot;total&quot;: 1, &quot;passed&quot;: 1, &quot;failed&quot;: 0 }
 }
 </code></pre>
+<p>A request without assertions passes whatever status the server returns. Its result then has <code>&quot;unasserted&quot;: true</code>, its human output line ends with <code>(unasserted)</code>, and its JUnit testcase carries a <code>&lt;system-out&gt;</code> note. Add an <code># @assert</code>, or pass <code>--fail-on-status</code> to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.</p>
 <ul>
 <li><code>status</code> and <code>error</code> are <code>null</code> when absent.</li>
 <li><code>response</code> is omitted unless the HTTP call completed.</li>
@@ -313,6 +333,8 @@ suzi run api.http --tag smoke --request get-users
 suzi run api.http --tag smoke --junit report.xml
 suzi run api.http --replay fixtures --json
 </code></pre>
+<h3 id="requests-from-stdin">Requests from stdin</h3>
+<p><code>suzi run -</code> (and <code>suzi list -</code>) reads <code>.http</code> source from stdin. Results use the file name <code>stdin.http</code>, and relative file directives resolve from the current directory.</p>
 <h3 id="common-run-examples">Common run examples</h3>
 <pre><code class="language-bash">suzi run .                                  # all **/*.http sorted, default PATH .
 suzi run api.http --dry-run --request login # resolve and redact, send nothing
@@ -325,6 +347,9 @@ suzi run api.http --record fixtures
 suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
 suzi run api.http --stream --json
+suzi run api.http --var base=http://localhost:4000
+suzi run api.http --tag smoke --watch       # re-run on every save
+printf &#39;GET http://localhost:3000/health\n&#39; | suzi run -  # one-off request, no file
 </code></pre>
 <h2 id="suzi-list">suzi list</h2>
 <p><code>suzi list [PATH] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json]</code> parses <code>.http</code> files and prints matching requests <strong>without resolving variables or sending HTTP</strong>. Selection semantics match <code>suzi run</code>. Missing paths, parse or I/O errors, and empty directories exit <code>2</code>; no matching requests exit <code>0</code>.</p>
@@ -342,10 +367,11 @@ suzi list . --detailed --json | jq &#39;.[0]&#39;
 <h2 id="suzi-schema">suzi schema</h2>
 <p><code>suzi schema [--json]</code> prints the supported <code>.http</code> directives and <code>suzi.toml</code> settings. <code>--json</code> emits one deterministic JSON document (<code>schema_version: 1</code>) with <code>http</code> directive entries (<code>name</code>, <code>syntax</code>, <code>repeatable</code>, <code>description</code>) and <code>config.tables</code>/settings (<code>name</code>, <code>type</code>, <code>default</code>, <code>description</code>). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without <code>--json</code>, the same schema prints as human-readable text.</p>
 <h2 id="suzi-import">suzi import</h2>
-<p><code>suzi import &lt;openapi|postman|har&gt; &lt;FILE&gt; [--out &lt;DIR&gt;]</code> bootstraps <code>.http</code> files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without <code>--out</code>, the generated source is written to stdout; with <code>--out DIR</code>, the directory is created if needed and the file is written to <code>&lt;sanitized-input-stem&gt;.http</code>. Existing files are never overwritten (exit <code>2</code>).</p>
+<p><code>suzi import &lt;openapi|postman|har|curl&gt; &lt;FILE|-&gt; [--out &lt;DIR&gt;]</code> bootstraps <code>.http</code> files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without <code>--out</code>, the generated source is written to stdout; with <code>--out DIR</code>, the directory is created if needed and the file is written to <code>&lt;sanitized-input-stem&gt;.http</code>. Existing files are never overwritten (exit <code>2</code>).</p>
 <pre><code class="language-bash">suzi import openapi spec.yaml --out requests
 suzi import postman collection.json
 suzi import har session.har --out requests
+pbpaste | suzi import curl - &gt; login.http   # or: wl-paste, xclip -o
 </code></pre>
 <ul>
 <li>Generated files contain <code># @name</code>, tags, headers, example bodies, status assertions (<code># @assert status == N</code>), and file variables such as <code>@base</code>; output is validated by the normal parser before anything is written and works with <code>suzi list</code> and <code>suzi run --dry-run</code> once referenced <code>{{secret:NAME}}</code> values are configured.</li>
@@ -353,6 +379,13 @@ suzi import har session.har --out requests
 <li>Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with <code>warning: ...</code> lines on stderr.</li>
 <li>Exit <code>0</code> on success; <code>2</code> for malformed input, no importable requests, invalid generated output, or output-path errors. With <code>--error-json</code>, structured errors include <code>context.command = &quot;import&quot;</code>.</li>
 </ul>
+<p><code>curl</code> reads one or more pasted curl commands (terminal history, API docs, browser &quot;Copy as cURL&quot;). Shell <code>$NAME</code> references outside single quotes become <code>{{NAME}}</code>; <code>-u</code> becomes <code># @auth basic</code>, <code>-F</code> becomes form directives, <code>-d @file</code> becomes <code># @body-file</code>, and <code>-m</code> becomes <code># @timeout</code>. Credentials become <code>{{secret:NAME}}</code> placeholders, and ignored options warn by name only.</p>
+<h2 id="suzi-mock">suzi mock</h2>
+<p><code>suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]</code> serves fixtures written by <code>suzi run --record</code> on <code>127.0.0.1</code> and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return <code>404</code>, and recorded paths with another method return <code>405</code>. Fixtures load once at startup, <code>Host</code> must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits <code>2</code>.</p>
+<pre><code class="language-bash">suzi run api.http --record fixtures
+suzi mock fixtures --port 4000
+suzi run api.http --var base=http://127.0.0.1:4000
+</code></pre>
 <h2 id="suzi-env-and-config">suzi env and config</h2>
 <pre><code class="language-bash">suzi env list                          # environment names, sorted
 suzi env list --json                   # {&quot;environments&quot;:[&quot;dev&quot;,&quot;prod&quot;]}

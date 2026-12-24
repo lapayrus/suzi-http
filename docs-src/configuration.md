@@ -90,10 +90,11 @@ EMPTY=
 ### Plain `{{name}}` variables
 
 1. Captures from earlier requests in the current run
-2. File-level `@name = value` variables
-3. Process environment
-4. Selected `[environments.<name>]` variables in `suzi.toml`
-5. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
+2. `--var NAME=VALUE` (or MCP `vars`)
+3. File-level `@name = value` variables
+4. Process environment
+5. Selected `[environments.<name>]` variables in `suzi.toml`
+6. Effective env-file values (`--env-file` > environment `env_file` > `[defaults] env_file`)
 
 Missing plain variables fail the request before any HTTP call.
 
@@ -235,6 +236,8 @@ suzi run api.http --replay fixtures
 suzi run api.http --tag smoke --record fixtures/smoke
 suzi run api.http --tag smoke --replay fixtures/smoke --json
 ```
+
+To serve the same fixtures to an app or another tool, use [`suzi mock`](cli.html#suzi-mock).
 
 > **Warning:** Fixtures contain raw responses and resolved request metadata that may include secrets, captured tokens, cookies, or sensitive response content. Do not commit, publish, or paste fixtures from production or authenticated runs. Normal suzi output still redacts known values while replaying.
 

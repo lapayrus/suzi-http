@@ -19,6 +19,7 @@ pub enum ImportFormat {
     Openapi,
     Postman,
     Har,
+    Curl,
 }
 
 impl ImportFormat {
@@ -27,6 +28,7 @@ impl ImportFormat {
             Self::Openapi => "openapi",
             Self::Postman => "postman",
             Self::Har => "har",
+            Self::Curl => "curl",
         }
     }
 
@@ -35,6 +37,7 @@ impl ImportFormat {
             Self::Openapi => "OpenAPI document",
             Self::Postman => "Postman collection",
             Self::Har => "HAR archive",
+            Self::Curl => "curl command",
         }
     }
 }
@@ -46,14 +49,21 @@ pub struct ImportedFile {
     pub written: Option<PathBuf>,
 }
 
-/// Import an OpenAPI, Postman, or HAR file into suzi `.http` source.
+/// Import an OpenAPI, Postman, HAR, or curl file into suzi `.http` source; `-` reads stdin.
 pub fn import_file(
     format: ImportFormat,
     input: &Path,
     out_dir: Option<&Path>,
 ) -> Result<ImportedFile, SuziError> {
-    let raw = fs::read_to_string(input)
-        .map_err(|err| SuziError::io(format!("failed to read {}: {err}", input.display())))?;
+    let stdin = input == Path::new("-");
+    let raw = if stdin {
+        std::io::read_to_string(std::io::stdin().lock())
+            .map_err(|err| SuziError::io(format!("failed to read stdin: {err}")))?
+    } else {
+        fs::read_to_string(input)
+            .map_err(|err| SuziError::io(format!("failed to read {}: {err}", input.display())))?
+    };
+    let input = if stdin { Path::new("stdin") } else { input };
     let source = input
         .file_name()
         .and_then(|name| name.to_str())
@@ -186,7 +196,151 @@ fn generate(
             let (requests, warnings) = build_har(entries);
             Ok((render_import_file(format, source, &[], &requests), warnings))
         }
+        ImportFormat::Curl => {
+            let commands = crate::curl::parse(text).map_err(|err| {
+                SuziError::config(format!("failed to parse {}: {err}", format.label()))
+            })?;
+            let (requests, warnings) = build_curl(&commands);
+            Ok((render_import_file(format, source, &[], &requests), warnings))
+        }
     }
+}
+
+/// Build requests from curl commands through the HAR sanitizers so credentials are never copied.
+fn build_curl(commands: &[crate::curl::CurlCommand]) -> (Vec<String>, Vec<String>) {
+    use crate::curl::CurlForm;
+
+    let mut warnings = Vec::new();
+    let mut requests = Vec::new();
+    let mut used_names = BTreeSet::new();
+    for (index, command) in commands.iter().enumerate() {
+        let label = format!("curl command {}", index + 1);
+        for note in &command.notes {
+            push_warning(&mut warnings, format!("{note} for {label}"));
+        }
+        let Some(raw_url) = command.url.as_deref().filter(|url| !url.trim().is_empty()) else {
+            push_warning(&mut warnings, format!("{label} has no URL; skipped"));
+            continue;
+        };
+        let mut raw_url = raw_url.trim().to_string();
+        if !raw_url.contains("://") && !raw_url.starts_with("{{") {
+            raw_url = format!("http://{raw_url}");
+        }
+        let mut data = command.data.clone();
+        if command.get
+            && let Some(query) = data.take()
+        {
+            raw_url.push(if raw_url.contains('?') { '&' } else { '?' });
+            raw_url.push_str(&query);
+        }
+        let has_body = data.is_some() || command.data_file.is_some() || !command.form.is_empty();
+        let method = match &command.method {
+            Some(method) => method.trim().to_ascii_uppercase(),
+            None if command.head => "HEAD".to_string(),
+            None if command.upload => "PUT".to_string(),
+            None if has_body => "POST".to_string(),
+            None => "GET".to_string(),
+        };
+        if !is_rfc_token(&method) {
+            push_warning(
+                &mut warnings,
+                format!("{label} has an invalid HTTP method; skipped"),
+            );
+            continue;
+        }
+
+        let mime = command
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| {
+                let default = if command.json {
+                    "application/json"
+                } else {
+                    "application/x-www-form-urlencoded"
+                };
+                default.to_string()
+            });
+        let mut request = Map::new();
+        request.insert(
+            "headers".to_string(),
+            command
+                .headers
+                .iter()
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+                .collect(),
+        );
+        if let Some(text) = &data {
+            request.insert(
+                "postData".to_string(),
+                serde_json::json!({"mimeType": mime, "text": text}),
+            );
+        }
+        let url = sanitize_url(&raw_url, &mut warnings, &label);
+        let mut headers = har_headers(&request, &mut warnings, &label);
+        let body = har_body(&request, &mut warnings, &label).map(|(body, _)| body);
+        if (data.is_some() || command.data_file.is_some())
+            && !command.upload
+            && !has_header(&headers, "Content-Type")
+        {
+            upsert_header(&mut headers, "Content-Type", &mime);
+        }
+        if command.json && !has_header(&headers, "Accept") {
+            upsert_header(&mut headers, "Accept", "application/json");
+        }
+
+        push_warning(
+            &mut warnings,
+            format!("{label} has no recorded response; defaulting to status == 200"),
+        );
+        let mut directives = vec!["assert status == 200".to_string()];
+        if let Some(secs) = command.max_time {
+            directives.push(format!("timeout {secs}"));
+        }
+        if let Some(user) = &command.user {
+            let plain = !user.is_empty()
+                && user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b));
+            let user = if plain {
+                user.clone()
+            } else {
+                "{{secret:BASIC_AUTH_USER}}".to_string()
+            };
+            directives.push(format!(
+                "auth basic user={user} password={{{{secret:BASIC_AUTH_PASSWORD}}}}"
+            ));
+            push_warning(
+                &mut warnings,
+                format!("replaced basic auth password with a secret placeholder for {label}"),
+            );
+        }
+        for part in &command.form {
+            directives.push(match part {
+                CurlForm::Field(name, value) if is_sensitive_key(name) && !value.is_empty() => {
+                    format!("form-field {name}={}", secret_ref_for_key(name))
+                }
+                CurlForm::Field(name, value) => format!("form-field {name}={value}"),
+                CurlForm::File(name, path) => format!("form-file {name}={path}"),
+            });
+        }
+        if let Some(path) = &command.data_file {
+            directives.push(format!("body-file {path}"));
+        }
+        if directives.iter().any(|line| line.contains(['\n', '\r'])) {
+            push_warning(
+                &mut warnings,
+                format!("{label} has a multi-line form value; skipped"),
+            );
+            continue;
+        }
+        let name = unique_name(&har_request_name(&method, &url), &mut used_names);
+        let body = safe_body(body, &mut warnings, &label);
+        let block = render_request(&name, &directives, &headers, &method, &url, body.as_deref());
+        add_request_checked(&mut requests, &mut warnings, &label, block);
+    }
+    (requests, warnings)
 }
 
 fn is_yaml_path(path: &Path) -> bool {

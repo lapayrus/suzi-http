@@ -119,7 +119,7 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for Lenient<T> {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct ListRequestsArgs {
-    /// Glob pattern for .http files (default `**/*.http` over the current directory)
+    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
     #[serde(default)]
     pattern: Option<String>,
     /// Only list requests matching any listed tag; empty or omitted means no tag filter
@@ -132,9 +132,15 @@ struct ListRequestsArgs {
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 struct RunRequestsArgs {
-    /// Glob pattern for .http files (default `**/*.http` over the current directory)
+    /// Glob pattern for .http files. The default, `**/*.http`, skips hidden folders, node_modules, target, and .gitignore matches; name such a folder in the pattern to include it
     #[serde(default)]
     pattern: Option<String>,
+    /// Inline .http source to run instead of files; cannot combine with pattern, and relative file directives resolve from the server root
+    #[serde(default)]
+    source: Option<String>,
+    /// Plain variable overrides as a name-to-value object; they beat file and environment values (never pass secrets)
+    #[serde(default)]
+    vars: Option<std::collections::BTreeMap<String, String>>,
     /// Resolve variables and print requests without sending HTTP (default false)
     #[serde(default)]
     dry_run: Option<bool>,
@@ -159,6 +165,9 @@ struct RunRequestsArgs {
     /// Stop after the first failed request (default false)
     #[serde(default)]
     fail_fast: Option<bool>,
+    /// Fail 4xx/5xx responses of requests that have no assertions (default false; such results carry `unasserted: true` either way)
+    #[serde(default)]
+    fail_on_status: Option<bool>,
     /// Stream recognized SSE and NDJSON responses as redacted events in the returned JSON aggregate (default false)
     #[serde(default)]
     stream: Option<bool>,
@@ -211,6 +220,9 @@ struct ListSecretsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct ListSessionsArgs {}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct GetSchemaArgs {}
 
 #[derive(Debug, Clone)]
 pub struct SuziServer {
@@ -439,8 +451,28 @@ impl SuziServer {
     }
 
     #[tool(
+        name = "get_schema",
+        description = "Return the supported .http directives and suzi.toml settings with exact syntax, the same document as `suzi schema --json`. Call this before authoring .http source.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_schema(
+        &self,
+        Parameters(args): Parameters<Lenient<GetSchemaArgs>>,
+    ) -> Result<CallToolResult, String> {
+        Ok(match args.0 {
+            Ok(_) => CallToolResult::structured(crate::schema::schema_value()),
+            Err(problem) => tool_error("get_schema", argument_error("get_schema", problem)),
+        })
+    }
+
+    #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -490,16 +522,24 @@ impl ServerHandler for SuziServer {
 fn matching_files(pattern: &str, root: &Path) -> Result<Vec<(String, PathBuf)>, SuziError> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|e| SuziError::config(format!("failed to resolve server root: {e}")))?;
-    let entries = glob::glob(pattern).map_err(|e| {
-        SuziError::usage(format!("invalid glob pattern `***`: {e}")).with_argument("pattern")
-    })?;
+    // The default pattern searches like `suzi run .`; any other pattern matches as written.
+    let paths = if pattern == DEFAULT_PATTERN {
+        run::find_http_files(Path::new("."), false).map_err(SuziError::from_run_failure)?
+    } else {
+        glob::glob(pattern)
+            .map_err(|e| {
+                SuziError::usage(format!("invalid glob pattern `***`: {e}"))
+                    .with_argument("pattern")
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                SuziError::io(format!("failed to scan paths matching `***`: {e}"))
+                    .with_argument("pattern")
+            })?
+    };
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| {
-            SuziError::io(format!("failed to scan paths matching `***`: {e}"))
-                .with_argument("pattern")
-        })?;
+    for path in paths {
         if path.extension().and_then(|e| e.to_str()) != Some("http") {
             continue;
         }
@@ -652,10 +692,30 @@ fn run_requests_impl_with_cancel(
     root: PathBuf,
     is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<serde_json::Value, SuziError> {
-    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
-    let files = matching_files(pattern, &root)?;
-    if files.is_empty() {
-        return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
+    let files = if args.source.is_some() {
+        if args.pattern.is_some() {
+            return Err(
+                SuziError::usage("source cannot be combined with pattern").with_argument("source")
+            );
+        }
+        Vec::new()
+    } else {
+        let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
+        let files = matching_files(pattern, &root)?;
+        if files.is_empty() {
+            let message = if pattern == DEFAULT_PATTERN {
+                "no .http files match `***`; hidden, node_modules, target, and gitignored paths are skipped unless another pattern names them"
+            } else {
+                "no .http files match `***`"
+            };
+            return Err(SuziError::no_match(message).with_argument("pattern"));
+        }
+        files
+    };
+    let var_overrides = args.vars.clone().unwrap_or_default();
+    for name in var_overrides.keys() {
+        run::validate_var_name(name)
+            .map_err(|message| SuziError::usage(message).with_argument("vars"))?;
     }
     if args
         .session
@@ -680,6 +740,7 @@ fn run_requests_impl_with_cancel(
     let mut options = RunOptions::new(root);
     options.dry_run = args.dry_run.unwrap_or(false);
     options.fail_fast = args.fail_fast.unwrap_or(false);
+    options.fail_on_status = args.fail_on_status.unwrap_or(false);
     options.stream = args.stream.unwrap_or(false);
     options.jobs = args.jobs.unwrap_or(1);
     options.tags = args.tags.clone().unwrap_or_default();
@@ -710,7 +771,14 @@ fn run_requests_impl_with_cancel(
     options.oauth_login_timeout_secs = oauth_login_timeout;
     options.mutation_guard = !args.allow_mutating.unwrap_or(false);
     options.confine_paths_to_root = true;
-    match run::run_file_groups_with_cancel(files, &options, is_cancelled) {
+    options.var_overrides = var_overrides;
+    options.inline_source = args.source.clone();
+    let outcome = if options.inline_source.is_some() {
+        run::run_inline(&options, is_cancelled)
+    } else {
+        run::run_file_groups_with_cancel(files, &options, is_cancelled)
+    };
+    match outcome {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
         Err(err) => {
             let err = SuziError::from_run_failure(err);

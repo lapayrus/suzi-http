@@ -4,9 +4,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{
@@ -127,17 +129,28 @@ pub struct ResponseResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Fixture {
+pub(crate) struct Fixture {
     file: String,
     name: String,
-    method: String,
-    url: String,
-    status: u16,
-    headers: BTreeMap<String, String>,
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
     #[serde(default)]
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_base64: Option<String>,
+}
+
+impl Fixture {
+    pub(crate) fn raw_body(&self) -> Result<Vec<u8>, String> {
+        match self.body_base64.as_deref() {
+            Some(encoded) => STANDARD
+                .decode(encoded)
+                .map_err(|err| format!("invalid body_base64: {err}")),
+            None => Ok(self.body.as_bytes().to_vec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +170,8 @@ pub struct RequestResult {
     pub assertions: Vec<AssertionResult>,
     pub error: Option<String>,
     pub response: Option<ResponseResult>,
+    /// A response arrived but the request has no assertions, so nothing about it was checked.
+    pub unasserted: bool,
     /// Request headers/body resolved for human dry-run output; never serialized.
     pub dry_run_request: Option<DryRunRequest>,
 }
@@ -207,6 +222,8 @@ impl From<ParseError> for RunFailure {
 pub struct RunOptions {
     pub dry_run: bool,
     pub fail_fast: bool,
+    /// Fail 4xx/5xx responses of requests that have no assertions.
+    pub fail_on_status: bool,
     /// Maximum concurrent independent requests (default 1).
     pub jobs: u64,
     pub timeout_secs: u64,
@@ -262,6 +279,13 @@ pub struct RunOptions {
     pub stream: bool,
     /// Optional callback receiving redacted stream events incrementally.
     pub stream_sink: Option<StreamSink>,
+    /// Literal variable overrides from `--var`; they replace same-named file variables, and only
+    /// captures take precedence over them.
+    pub var_overrides: BTreeMap<String, String>,
+    /// `.http` source used instead of reading the listed files from disk (stdin or inline MCP source).
+    pub inline_source: Option<String>,
+    /// Search hidden, dependency, and gitignored folders too when running a directory.
+    pub no_ignore: bool,
 }
 
 impl RunOptions {
@@ -269,6 +293,7 @@ impl RunOptions {
         Self {
             dry_run: false,
             fail_fast: false,
+            fail_on_status: false,
             jobs: 1,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             root,
@@ -297,8 +322,44 @@ impl RunOptions {
             with_deps: false,
             stream: false,
             stream_sink: None,
+            var_overrides: BTreeMap::new(),
+            inline_source: None,
+            no_ignore: false,
         }
     }
+}
+
+/// Display name for requests supplied through stdin or MCP `source`.
+pub const INLINE_FILE_NAME: &str = "stdin.http";
+
+/// Parse one `NAME=VALUE` override. Errors never echo the value.
+pub fn parse_var_override(raw: &str) -> Result<(String, String), String> {
+    let (name, value) = raw
+        .split_once('=')
+        .ok_or_else(|| "expected NAME=VALUE".to_string())?;
+    validate_var_name(name)?;
+    Ok((name.to_string(), value.to_string()))
+}
+
+pub fn validate_var_name(name: &str) -> Result<(), String> {
+    if crate::parser::is_valid_ident(name) {
+        Ok(())
+    } else {
+        Err("variable name must match [A-Za-z_][A-Za-z0-9_]*".to_string())
+    }
+}
+
+/// Run `.http` source held in `options.inline_source`; relative file directives resolve from the root.
+pub fn run_inline(
+    options: &RunOptions,
+    is_cancelled: impl Fn() -> bool + Sync,
+) -> Result<RunOutput, RunFailure> {
+    let path = options.root.join(INLINE_FILE_NAME);
+    run_file_groups_with_cancel(
+        vec![(INLINE_FILE_NAME.to_string(), path)],
+        options,
+        is_cancelled,
+    )
 }
 
 /// Exact 1-based request identity within a parsed `.http` file.
@@ -485,13 +546,23 @@ fn visit_selected(
     path: &Path,
     tags: &[String],
     request_names: &[String],
+    no_ignore: bool,
     mut visit: impl FnMut(&str, usize, &BTreeMap<String, String>, &Request),
 ) -> Result<(), RunFailure> {
-    let paths = collect_http_files(path)?;
-    for path in paths {
-        let display = normalize_display_path(&path);
-        let content = fs::read_to_string(&path)
-            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
+    let sources = if path == Path::new("-") {
+        vec![(INLINE_FILE_NAME.to_string(), None)]
+    } else {
+        collect_http_files_with(path, no_ignore)?
+            .into_iter()
+            .map(|path| (normalize_display_path(&path), Some(path)))
+            .collect()
+    };
+    for (display, path) in sources {
+        let content = match path {
+            Some(path) => fs::read_to_string(&path),
+            None => std::io::read_to_string(std::io::stdin().lock()),
+        }
+        .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
         let file = crate::parser::parse_str(&display, &content)?;
         for (offset, request) in file.requests.iter().enumerate() {
             if selection_matches(request, tags, request_names) {
@@ -507,17 +578,24 @@ pub fn list_path(
     path: &Path,
     tags: &[String],
     request_names: &[String],
+    no_ignore: bool,
 ) -> Result<Vec<ListedRequest>, RunFailure> {
     let mut out = Vec::new();
-    visit_selected(path, tags, request_names, |display, _, _, request| {
-        out.push(ListedRequest {
-            file: display.to_string(),
-            name: request.name.clone(),
-            method: request.method.clone(),
-            url: crate::vars::mask_secret_refs(&request.url_template),
-            tags: request.tags.clone(),
-        });
-    })?;
+    visit_selected(
+        path,
+        tags,
+        request_names,
+        no_ignore,
+        |display, _, _, request| {
+            out.push(ListedRequest {
+                file: display.to_string(),
+                name: request.name.clone(),
+                method: request.method.clone(),
+                url: crate::vars::mask_secret_refs(&request.url_template),
+                tags: request.tags.clone(),
+            });
+        },
+    )?;
     Ok(out)
 }
 
@@ -526,12 +604,14 @@ pub fn list_detailed_path(
     path: &Path,
     tags: &[String],
     request_names: &[String],
+    no_ignore: bool,
 ) -> Result<Value, RunFailure> {
     let mut out = Vec::new();
     visit_selected(
         path,
         tags,
         request_names,
+        no_ignore,
         |display, index, file_vars, request| {
             out.push(request_detail(display, index, file_vars, request));
         },
@@ -877,6 +957,10 @@ pub fn request_detail(
             "delay_ms": retry.delay_ms,
             "backoff": retry.backoff,
         })),
+        "poll": directives.poll.as_ref().map(|poll| json!({
+            "attempts": poll.attempts,
+            "interval_ms": poll.interval_ms,
+        })),
         "mutating": mutating,
     })
 }
@@ -888,56 +972,89 @@ pub fn normalize_display_path(path: &Path) -> String {
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
-/// Resolve the `<path>` argument into the list of `.http` files to run, sorted.
+/// Resolve the `<path>` argument into the list of `.http` files to run, sorted. Directories are
+/// searched with the default skip rules (see [`find_http_files`]).
 pub fn collect_http_files(path: &Path) -> Result<Vec<PathBuf>, RunFailure> {
+    collect_http_files_with(path, false)
+}
+
+/// Like [`collect_http_files`]; `no_ignore` also searches hidden, dependency, and ignored folders.
+pub fn collect_http_files_with(path: &Path, no_ignore: bool) -> Result<Vec<PathBuf>, RunFailure> {
+    let files = find_http_files(path, no_ignore)?;
+    if files.is_empty() {
+        let mut message = format!(
+            "no .http files found in directory `{}`",
+            normalize_display_path(path)
+        );
+        if !no_ignore && find_http_files(path, true).is_ok_and(|skipped| !skipped.is_empty()) {
+            message.push_str(
+                "; files in hidden, node_modules, target, or gitignored paths were skipped (name one directly, or pass --no-ignore to `run` or `list`)",
+            );
+        }
+        return Err(RunFailure::Config(message));
+    }
+    Ok(files)
+}
+
+/// `.http` files at or under `path`, sorted and without symlink duplicates; may be empty.
+///
+/// Below a directory, hidden folders, `node_modules`, `target`, and (inside a git repository)
+/// `.gitignore` matches are skipped unless `no_ignore`. The rules never apply to `path` itself, so
+/// an explicitly named file or folder is always used. Only `.gitignore` files count, not a user's
+/// global or `.git/info/exclude` rules, so every checkout finds the same files.
+pub fn find_http_files(path: &Path, no_ignore: bool) -> Result<Vec<PathBuf>, RunFailure> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
-    if path.is_dir() {
-        let mut files = Vec::new();
-        visit_dir(path, &mut files).map_err(|e| {
+    if !path.is_dir() {
+        return Err(RunFailure::Config(format!(
+            "path not found: `{}`",
+            normalize_display_path(path)
+        )));
+    }
+    let mut walk = ignore::WalkBuilder::new(path);
+    walk.standard_filters(false)
+        .follow_links(false)
+        .git_ignore(!no_ignore)
+        .parents(!no_ignore);
+    if !no_ignore {
+        walk.filter_entry(|entry| {
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            entry.depth() == 0 || !is_dir || !is_skipped_dir_name(entry.file_name())
+        });
+    }
+    let mut files = Vec::new();
+    for entry in walk.build() {
+        let entry = entry.map_err(|e| {
+            let reason = e
+                .io_error()
+                .map_or_else(|| e.to_string(), |io| io.to_string());
             RunFailure::Config(format!(
-                "failed to read directory `{}`: {e}",
+                "failed to read directory `{}`: {reason}",
                 normalize_display_path(path)
             ))
         })?;
-        files.sort_by_key(|p| normalize_display_path(p));
-        let mut seen = std::collections::HashSet::new();
-        files.retain(|p| {
-            let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            seen.insert(key)
-        });
-        if files.is_empty() {
-            return Err(RunFailure::Config(format!(
-                "no .http files found in directory `{}`",
-                normalize_display_path(path)
-            )));
+        let candidate = entry.path();
+        if candidate.extension().and_then(|e| e.to_str()) == Some("http") && candidate.is_file() {
+            files.push(entry.into_path());
         }
-        return Ok(files);
     }
-    Err(RunFailure::Config(format!(
-        "path not found: `{}`",
-        normalize_display_path(path)
-    )))
+    files.sort_by_key(|p| normalize_display_path(p));
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|p| {
+        let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        seen.insert(key)
+    });
+    Ok(files)
 }
 
-fn visit_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            visit_dir(&path, out)?;
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("http") {
-            out.push(path);
-        }
-    }
-    Ok(())
+fn is_skipped_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".") || name == "node_modules" || name == "target"
 }
 
 /// Run a file or directory path.
 pub fn run_path(path: &Path, options: &RunOptions) -> Result<RunOutput, RunFailure> {
-    let paths = collect_http_files(path)?;
+    let paths = collect_http_files_with(path, options.no_ignore)?;
     let files: Vec<(String, PathBuf)> = paths
         .into_iter()
         .map(|p| {
@@ -981,6 +1098,14 @@ impl RequestState {
             cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
             clients: BTreeMap::new(),
         }
+    }
+
+    /// Forget everything the previous request learned, keeping only its open connections.
+    fn reset(&mut self, known_values: BTreeSet<String>) {
+        self.captures.clear();
+        self.token_cache.clear();
+        self.cookie_jar.clear();
+        self.known_values = known_values;
     }
 }
 
@@ -1052,6 +1177,20 @@ fn fixture_from_result(
     Some(fixture)
 }
 
+/// Flag a response nobody asserted on, and fail it on 4xx/5xx when the caller opted in.
+fn mark_unasserted(result: &mut RequestResult, request: &Request, fail_on_status: bool) {
+    let Some(response) = &result.response else {
+        return;
+    };
+    result.unasserted = request.directives.assertions.is_empty();
+    if fail_on_status && result.unasserted && result.error.is_none() && response.status >= 400 {
+        result.error = Some(format!(
+            "unexpected status {} (fail-on-status is set and the request has no assertions)",
+            response.status
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_request(
     ctx: &ExecutionContext<'_>,
@@ -1061,7 +1200,7 @@ fn execute_request(
 ) -> Result<ExecutedRequest, RunFailure> {
     let options = ctx.options;
     let mut recorded_auth_values: Vec<String> = Vec::new();
-    let (result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
+    let (mut result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
         let (resolved, fatal) = {
             let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
                 .with_config_vars(ctx.config_vars)
@@ -1228,7 +1367,59 @@ fn execute_request(
             Err((err, url)) => (failure_result(&file.path, request, url, err), None),
         }
     };
+    mark_unasserted(&mut result, request, options.fail_on_status);
     Ok((result, raw_body, recorded_auth_values))
+}
+
+/// Run `work` for every index in `0..count` on up to `jobs` threads, each taking the next index as
+/// soon as it is free, and return the values in index order.
+///
+/// Each thread also owns an `S`, starting at its default, that `work` can use to carry resources from
+/// one index to the next.
+///
+/// After cancellation, an error, or a panic no further index starts; work already in flight finishes
+/// and the error with the lowest index is returned.
+fn run_queue<S: Default, T: Send>(
+    count: usize,
+    jobs: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    work: impl Fn(&mut S, usize) -> Result<T, RunFailure> + Sync,
+) -> Result<Vec<T>, RunFailure> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let worker = || {
+        let mut own = S::default();
+        let mut done = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            let outcome = if is_cancelled() {
+                Err(RunFailure::Config("run cancelled".to_string()))
+            } else {
+                catch_unwind(AssertUnwindSafe(|| work(&mut own, index))).unwrap_or_else(|_| {
+                    Err(RunFailure::Config(
+                        "parallel request worker panicked".to_string(),
+                    ))
+                })
+            };
+            if outcome.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            done.push((index, outcome));
+        }
+        done
+    };
+    let mut outcomes: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..jobs.min(count)).map(|_| scope.spawn(worker)).collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("worker catches panics"))
+            .collect()
+    });
+    outcomes.sort_unstable_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
 /// Run explicit `(display_path, filesystem_path)` groups. Parses every file before any send.
@@ -1438,14 +1629,18 @@ pub fn run_file_groups_with_cancel(
     // Read and parse all files up front so parse errors abort before any request is sent.
     let mut parsed_files = Vec::with_capacity(files.len());
     for (display, path) in files {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
+        let content = match &options.inline_source {
+            Some(source) => source.clone(),
+            None => fs::read_to_string(&path)
+                .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?,
+        };
         let base_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let file = crate::parser::parse_str_at(&display, &base_dir, &content)?;
+        let mut file = crate::parser::parse_str_at(&display, &base_dir, &content)?;
+        file.file_vars.extend(options.var_overrides.clone());
         parsed_files.push(file);
     }
 
@@ -1806,54 +2001,43 @@ pub fn run_file_groups_with_cancel(
             .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
             .collect();
         let known_seed = state.known_values.clone();
-        let ctx = &ctx;
-        for chunk in tasks.chunks(jobs) {
-            if is_cancelled() {
-                return Err(RunFailure::Config("run cancelled".to_string()));
-            }
-            let outcomes = std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|task| {
-                        let (file, request) = *task;
-                        let known_seed = &known_seed;
-                        scope.spawn(move || {
-                            let mut state = RequestState::isolated(known_seed.clone());
-                            let (result, raw_body, auth_values) =
-                                execute_request(ctx, file, request, &mut state)?;
-                            let fixture = fixture_from_result(
-                                request,
-                                &result,
-                                raw_body.as_deref(),
-                                &auth_values,
-                                ctx.record_fixtures,
-                            );
-                            Ok::<_, RunFailure>((result, fixture, state.known_values))
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| match handle.join() {
-                        Ok(outcome) => outcome,
-                        Err(_) => Err(RunFailure::Config(
-                            "parallel request worker panicked".to_string(),
-                        )),
-                    })
-                    .collect::<Vec<_>>()
-            });
-            for outcome in outcomes {
-                match outcome {
-                    Ok((result, fixture, known)) => {
-                        state.known_values.extend(known);
-                        if let Some(fixture) = fixture {
-                            fixtures.push(fixture);
-                        }
-                        results.push(result);
+        // Each worker keeps its clients, and so its connections, between requests; cookies and
+        // everything else are reset.
+        let outcomes = run_queue(
+            tasks.len(),
+            jobs,
+            &is_cancelled,
+            |reuse: &mut Option<RequestState>, index| {
+                let (file, request) = tasks[index];
+                let mut state = match reuse.take() {
+                    Some(mut state) => {
+                        state.reset(known_seed.clone());
+                        state
                     }
-                    Err(err) => return Err(err),
+                    None => RequestState::isolated(known_seed.clone()),
+                };
+                let (result, raw_body, auth_values) =
+                    execute_request(&ctx, file, request, &mut state)?;
+                let fixture = fixture_from_result(
+                    request,
+                    &result,
+                    raw_body.as_deref(),
+                    &auth_values,
+                    ctx.record_fixtures,
+                );
+                let known = std::mem::take(&mut state.known_values);
+                // reqwest may still be finishing a timed-out request in the background, where a late
+                // Set-Cookie would land in the next request's jar, so only reuse after a response.
+                if result.response.is_some() {
+                    *reuse = Some(state);
                 }
-            }
+                Ok((result, fixture, known))
+            },
+        )?;
+        for (result, fixture, known) in outcomes {
+            state.known_values.extend(known);
+            fixtures.extend(fixture);
+            results.push(result);
         }
     } else {
         for file in &parsed_files {
@@ -2072,6 +2256,33 @@ fn write_fixtures(dir: &Path, fixtures: &[Fixture]) -> Result<(), RunFailure> {
     Ok(())
 }
 
+/// Load every `*.json` fixture in `dir`, sorted by file name, as `(display path, fixture)`.
+pub(crate) fn load_fixtures(dir: &Path) -> Result<Vec<(String, Fixture)>, RunFailure> {
+    validate_replay_dir(dir)?;
+    let failed = |path: &Path, err: &dyn std::fmt::Display| {
+        RunFailure::Config(format!(
+            "failed to load fixture `{}`: {err}",
+            normalize_display_path(path)
+        ))
+    };
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|err| failed(dir, &err))? {
+        let path = entry.map_err(|err| failed(dir, &err))?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let content = fs::read_to_string(&path).map_err(|err| failed(&path, &err))?;
+            let fixture = serde_json::from_str(&content).map_err(|err| failed(&path, &err))?;
+            Ok((normalize_display_path(&path), fixture))
+        })
+        .collect()
+}
+
 fn replay_response(
     file: &RequestFile,
     request: &Request,
@@ -2115,19 +2326,16 @@ fn replay_response(
             ),
         );
     }
-    let raw_body = match fixture.body_base64.as_deref() {
-        Some(encoded) => match STANDARD.decode(encoded) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return failure_result(
-                    &file.path,
-                    request,
-                    resolved.url,
-                    format!("failed to parse fixture `{display}`: invalid body_base64: {err}"),
-                );
-            }
-        },
-        None => fixture.body.as_bytes().to_vec(),
+    let raw_body = match fixture.raw_body() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return failure_result(
+                &file.path,
+                request,
+                resolved.url,
+                format!("failed to parse fixture `{display}`: {err}"),
+            );
+        }
     };
     let lossy_body = String::from_utf8_lossy(&raw_body).into_owned();
     for (name, value) in &fixture.headers {
@@ -2173,6 +2381,7 @@ fn replay_response(
             download,
             stream: None,
         }),
+        unasserted: false,
         dry_run_request: None,
     }
 }
@@ -3699,6 +3908,7 @@ fn failure_result(file: &str, request: &Request, url: String, error: String) -> 
         assertions: Vec::new(),
         error: Some(error),
         response: None,
+        unasserted: false,
         dry_run_request: None,
     }
 }
@@ -3720,6 +3930,7 @@ fn run_dry(
             assertions: Vec::new(),
             error: None,
             response: None,
+            unasserted: false,
             dry_run_request: Some(DryRunRequest {
                 headers: resolved.headers,
                 body: resolved.dry_body,
@@ -4314,12 +4525,16 @@ fn run_live_resolved(
         assertions: Vec::new(),
         error: None,
         response: None,
+        unasserted: false,
         dry_run_request: None,
     };
 
     let request_timeout = request.directives.timeout.map(Duration::from_secs);
     let mut elapsed = Duration::ZERO;
     let mut retried_after_401 = false;
+    let poll = request.directives.poll.as_ref();
+    let mut polls_left = poll.map_or(0, |poll| poll.attempts - 1);
+    let poll_interval = Duration::from_millis(poll.map_or(0, |poll| poll.interval_ms));
 
     loop {
         let pass_start = Instant::now();
@@ -4364,6 +4579,12 @@ fn run_live_resolved(
             Ok(response) => response,
             Err(TargetSendError::Build(err)) => {
                 return Ok((failure_result(&file.path, request, resolved.url, err), None));
+            }
+            Err(TargetSendError::Final { .. }) if polls_left > 0 => {
+                polls_left -= 1;
+                poll_wait(poll_interval, is_cancelled)?;
+                elapsed = Duration::ZERO;
+                continue;
             }
             Err(TargetSendError::Final { status, message }) => {
                 let mut result = base(resolved.url);
@@ -4425,6 +4646,25 @@ fn run_live_resolved(
             return Ok((result, None));
         }
         let body = String::from_utf8_lossy(&response.bytes).into_owned();
+        if polls_left > 0 {
+            let json: Option<Value> = serde_json::from_str(&body).ok();
+            let ready = evaluate_assertions(
+                response.status,
+                &body,
+                json.as_ref(),
+                &response.headers,
+                duration_ms,
+                &request.directives.assertions,
+            )
+            .iter()
+            .all(|assertion| assertion.passed);
+            if !ready {
+                polls_left -= 1;
+                poll_wait(poll_interval, is_cancelled)?;
+                elapsed = Duration::ZERO;
+                continue;
+            }
+        }
 
         let (assertions, capture_error) = evaluate_response(
             response.status,
@@ -4478,6 +4718,24 @@ fn run_live_resolved(
             stream: stream_result,
         });
         return Ok((result, record_body));
+    }
+}
+
+/// Sleep between polls in short slices so cancellation stays responsive.
+fn poll_wait(
+    interval: Duration,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), RunFailure> {
+    let deadline = Instant::now() + interval;
+    loop {
+        if is_cancelled() {
+            return Err(RunFailure::Config("run cancelled".to_string()));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -5907,5 +6165,91 @@ GET https://x/x
         }
         let _ = fs::remove_file(&pid_file);
         assert!(reaped, "browser helper process {pid} was not reaped");
+    }
+
+    #[test]
+    fn run_queue_keeps_order_and_refills_free_workers() {
+        let doubled = run_queue(50, 4, &|| false, |_: &mut (), index| Ok(index * 2)).unwrap();
+        assert_eq!(doubled, (0..50).map(|index| index * 2).collect::<Vec<_>>());
+        assert!(
+            run_queue(0, 4, &|| false, |_: &mut (), index| Ok(index))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Index 0 can only finish once every other index has run, so one worker must take them all.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = (
+            std::sync::Mutex::new(sender),
+            std::sync::Mutex::new(receiver),
+        );
+        let order = run_queue(6, 2, &|| false, |_: &mut (), index| {
+            if index == 0 {
+                let receiver = receiver.lock().unwrap();
+                for _ in 1..6 {
+                    receiver
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| RunFailure::Config("worker waited for a batch".into()))?;
+                }
+            } else {
+                sender.lock().unwrap().send(()).unwrap();
+            }
+            Ok(index)
+        })
+        .unwrap();
+        assert_eq!(order, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn run_queue_stops_on_cancel_error_and_panic() {
+        let started = AtomicUsize::new(0);
+        let run = |cancel_after: usize, fail: &(dyn Fn(usize) -> Result<(), RunFailure> + Sync)| {
+            started.store(0, Ordering::SeqCst);
+            let cancelled = || started.load(Ordering::SeqCst) >= cancel_after;
+            let outcome = run_queue(1000, 2, &cancelled, |_: &mut (), index| {
+                started.fetch_add(1, Ordering::SeqCst);
+                fail(index)?;
+                std::thread::sleep(Duration::from_millis(1));
+                Ok(())
+            });
+            (
+                outcome.unwrap_err().to_string(),
+                started.load(Ordering::SeqCst),
+            )
+        };
+        let (error, count) = run(4, &|_| Ok(()));
+        assert_eq!(error, "run cancelled");
+        assert!(count <= 5, "{count}");
+
+        let (error, count) = run(usize::MAX, &|index| match index {
+            0 => {
+                std::thread::sleep(Duration::from_millis(20));
+                Err(RunFailure::Config("first".into()))
+            }
+            1 => Err(RunFailure::Config("second".into())),
+            _ => Ok(()),
+        });
+        assert_eq!(error, "first");
+        assert!(count < 1000, "{count}");
+
+        let (error, count) = run(usize::MAX, &|index| {
+            assert!(index != 3, "expected test panic");
+            Ok(())
+        });
+        assert_eq!(error, "parallel request worker panicked");
+        assert!(count < 1000, "{count}");
+
+        // A cancellation that arrives after the last request started does not discard the run.
+        let last = AtomicBool::new(false);
+        let done = run_queue(
+            3,
+            1,
+            &|| last.load(Ordering::SeqCst),
+            |_: &mut (), index| {
+                last.store(index == 2, Ordering::SeqCst);
+                Ok(index)
+            },
+        );
+        assert_eq!(done.unwrap(), [0, 1, 2]);
     }
 }

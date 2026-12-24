@@ -64,6 +64,12 @@ pub fn schema_value() -> Value {
                     "description": "Total attempts 2..=10 (default delay 250ms, factor 1); honors retryable responses' Retry-After capped at 60s, otherwise backoff with up to 20% jitter; retries transport errors and statuses 429, 500, 502, 503, 504.",
                 },
                 {
+                    "name": "poll",
+                    "syntax": "# @poll <attempts> [interval=<N>ms|<N>s]",
+                    "repeatable": false,
+                    "description": "Re-send until every @assert passes, 2..=100 total attempts with a fixed interval (default 1s, max 60s); transport errors also poll again, only the final attempt is reported and captured, duration_ms covers that attempt, and it cannot combine with @stream or @download.",
+                },
+                {
                     "name": "oauth",
                     "syntax": "# @oauth browser <token-url> authorize_url=<url> client_id=<value> [client_secret=<value>] [scope=<scope>] | client_credentials <token-url> client_id=<value> client_secret=<value> [scope=<scope>] | refresh_token <token-url> client_id=<value> [client_secret=<value>] refresh_token=<value> [scope=<scope>] | authorization_code <token-url> client_id=<value> [client_secret=<value>] code=<value> redirect_uri=<value> [code_verifier=<value>] [scope=<scope>]",
                     "repeatable": false,

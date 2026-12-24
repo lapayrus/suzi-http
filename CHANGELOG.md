@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `# @poll <attempts> [interval=<N>ms|<N>s]` re-sends a request until every assertion passes, for async jobs and waiting for a server to start. `list --detailed --json` and `describe_requests` gain an additive `poll` field.
+- `suzi run -` and `suzi list -` read `.http` source from stdin.
+- `suzi run --var NAME=VALUE` overrides plain variables; only captures take precedence.
+- `suzi run --watch` re-runs when `.http` files, `suzi.toml`, or the env file change.
+- `suzi import curl <FILE|->` converts pasted curl commands, replacing credentials with `{{secret:NAME}}` placeholders. All import formats accept `-` for stdin.
+- `suzi mock <DIR>` serves recorded fixtures on `127.0.0.1`.
+- `suzi run --fail-on-status` and MCP `fail_on_status` fail 4xx/5xx responses from requests that have no assertions. Off by default.
+- Responses that nothing was asserted about are marked: `"unasserted": true` in JSON, `(unasserted)` in human output, and a `<system-out>` note in JUnit. Verdicts and exit codes are unchanged.
+- MCP: `run_requests` accepts inline `source` and `vars`, and the read-only `get_schema` tool returns the directive and config schema.
+
+### Changed
+
+- Directory discovery skips hidden folders, `node_modules`, `target`, and, inside a git repository, `.gitignore` matches. This applies to `run`, `list`, `--watch`, `suzi ui`, and the MCP default pattern. Naming a file or folder directly still works, and `--no-ignore` on `run` and `list` restores the old search.
+- `--jobs N` no longer runs in batches: each worker starts the next request as soon as it is free, so one slow request no longer holds up the others.
+- `--jobs N` reuses connections: each worker keeps its connections open between requests instead of opening a new one every time. Cookies are still isolated per request.
+- Release builds use thin LTO, one codegen unit, and stripped symbols.
+
 ## [2.2.0] - 2026-12-24
 
 ### Added
