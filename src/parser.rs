@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::jsonschema;
 
@@ -132,8 +133,13 @@ pub struct Assertion {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssertTarget {
     Status {
-        op: EqOp,
+        op: CmpOp,
         code: u16,
+    },
+    /// `status == 2xx` or `status != 5xx`; `class` is the leading digit.
+    StatusClass {
+        op: CmpOp,
+        class: u16,
     },
     Jsonpath {
         expr: String,
@@ -143,6 +149,18 @@ pub enum AssertTarget {
     JsonpathMatches {
         expr: String,
         regex: AssertRegex,
+    },
+    /// Ordering comparison against a JSON number.
+    JsonpathNumber {
+        expr: String,
+        op: CmpOp,
+        number: Number,
+    },
+    /// Item, character, or key count of an array, string, or object.
+    JsonpathLength {
+        expr: String,
+        op: CmpOp,
+        length: u64,
     },
     JsonpathExists {
         expr: String,
@@ -170,15 +188,49 @@ pub enum AssertTarget {
         regex: AssertRegex,
     },
     Duration {
-        op: DurationOp,
+        op: CmpOp,
         ms: u64,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EqOp {
+pub enum CmpOp {
     Eq,
     Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token {
+            "==" => Self::Eq,
+            "!=" => Self::Ne,
+            "<" => Self::Lt,
+            "<=" => Self::Le,
+            ">" => Self::Gt,
+            ">=" => Self::Ge,
+            _ => return None,
+        })
+    }
+
+    fn is_ordering(self) -> bool {
+        !matches!(self, Self::Eq | Self::Ne)
+    }
+
+    /// Whether the operator accepts `actual.cmp(expected)`.
+    pub fn accepts(self, ordering: Ordering) -> bool {
+        match self {
+            Self::Eq => ordering.is_eq(),
+            Self::Ne => ordering.is_ne(),
+            Self::Lt => ordering.is_lt(),
+            Self::Le => ordering.is_le(),
+            Self::Gt => ordering.is_gt(),
+            Self::Ge => ordering.is_ge(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,14 +238,6 @@ pub enum JsonOp {
     Eq,
     Ne,
     Contains,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DurationOp {
-    Lt,
-    Le,
-    Gt,
-    Ge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +338,8 @@ pub struct ParseError {
     pub file: String,
     pub line: usize,
     pub message: String,
+    /// How to fix the line, when that can be told. Never quotes the line.
+    pub hint: Option<String>,
 }
 
 impl fmt::Display for ParseError {
@@ -303,6 +349,52 @@ impl fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
+
+/// Where a request sits in its file, plus what error recovery could not know about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestSpan {
+    /// First line after the `###` separator (or the top of the file).
+    pub first: usize,
+    /// Request line.
+    pub line: usize,
+    /// Last line before the next `###` separator (or the end of the file).
+    pub last: usize,
+    /// A rejected directive was, or may have been, an assertion.
+    pub broken_assert: bool,
+}
+
+/// Everything one pass over a file found. Requests with errors are kept as far as they parsed, so
+/// they are fit for reporting but not for running.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseReport {
+    pub file: RequestFile,
+    /// One span per entry of `file.requests`.
+    pub spans: Vec<RequestSpan>,
+    /// Every error, in line order.
+    pub errors: Vec<ParseError>,
+    /// Names that rejected lines appear to define, such as `token` in `# @capture token jsonpath`.
+    pub doubtful_names: BTreeSet<String>,
+}
+
+/// Marker that parsing ended at its first error, which is in the sink.
+struct Stopped;
+
+/// Receives errors as they are found and decides whether parsing goes on.
+struct ErrorSink {
+    collect_all: bool,
+    errors: Vec<(usize, String)>,
+}
+
+impl ErrorSink {
+    fn report(&mut self, line: usize, message: impl Into<String>) -> Result<(), Stopped> {
+        self.errors.push((line, message.into()));
+        if self.collect_all {
+            Ok(())
+        } else {
+            Err(Stopped)
+        }
+    }
+}
 
 pub fn is_valid_ident(s: &str) -> bool {
     let mut chars = s.chars();
@@ -337,7 +429,21 @@ pub fn parse_str(path: &str, content: &str) -> Result<RequestFile, ParseError> {
 }
 
 /// Parse an `.http` file with an explicit filesystem base directory for relative file directives.
+/// Stops at the first error.
 pub fn parse_str_at(path: &str, base_dir: &Path, content: &str) -> Result<RequestFile, ParseError> {
+    let mut report = parse_file(path, base_dir, content, false);
+    match report.errors.pop() {
+        Some(error) => Err(error),
+        None => Ok(report.file),
+    }
+}
+
+/// Like [`parse_str_at`], but recover after each error and report all of them.
+pub fn parse_all(path: &str, base_dir: &Path, content: &str) -> ParseReport {
+    parse_file(path, base_dir, content, true)
+}
+
+fn parse_file(path: &str, base_dir: &Path, content: &str, collect_all: bool) -> ParseReport {
     let stem = Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -381,31 +487,87 @@ pub fn parse_str_at(path: &str, base_dir: &Path, content: &str) -> Result<Reques
 
     let mut file_vars = BTreeMap::new();
     let mut requests = Vec::new();
+    let mut spans = Vec::new();
+    let mut sink = ErrorSink {
+        collect_all,
+        errors: Vec::new(),
+    };
     for (idx, segment) in segments.into_iter().enumerate() {
         let vars = if idx == 0 { Some(&mut file_vars) } else { None };
-        parse_segment(
+        let outcome = parse_segment(
             &stem,
             base_dir,
             &segment.lines,
             segment.separator_name.as_deref(),
             vars,
             &mut requests,
-        )
-        .map_err(|(line, message)| ParseError {
-            file: path.to_string(),
-            line,
-            message,
-        })?;
+            &mut spans,
+            &mut sink,
+        );
+        if outcome.is_err() {
+            break;
+        }
     }
 
-    Ok(RequestFile {
-        path: path.to_string(),
-        base_dir: base_dir.to_path_buf(),
-        file_vars,
-        requests,
-    })
+    let mut errors = sink.errors;
+    // Checks that span a whole request report earlier lines after later ones.
+    errors.sort_by_key(|(line, _)| *line);
+    let doubtful_names = errors
+        .iter()
+        .filter_map(|(line, _)| intended_name(lines[line - 1]))
+        .collect();
+    ParseReport {
+        file: RequestFile {
+            path: path.to_string(),
+            base_dir: base_dir.to_path_buf(),
+            file_vars,
+            requests,
+        },
+        spans,
+        errors: errors
+            .into_iter()
+            .map(|(line, message)| ParseError {
+                file: path.to_string(),
+                line,
+                hint: crate::hints::parse_hint(lines[line - 1], &message),
+                message,
+            })
+            .collect(),
+        doubtful_names,
+    }
 }
 
+/// The name a rejected `@name ...` or `# @directive name ...` line was probably meant to define.
+fn intended_name(line: &str) -> Option<String> {
+    let line = line.trim();
+    let rest = match line.strip_prefix("# @") {
+        Some(directive) => directive.split_once(char::is_whitespace)?.1.trim_start(),
+        None => line.strip_prefix('@')?.trim_start(),
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    is_valid_ident(&rest[..end]).then(|| rest[..end].to_string())
+}
+
+/// Whether a malformed request line is a stray line, with the real request line still to come:
+/// one follows directly, or after a blank line and at least one directive.
+fn request_line_follows(lines: &[(usize, &str)]) -> bool {
+    let (mut blank, mut directive) = (false, false);
+    for (_, line) in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank = true;
+        } else if trimmed.starts_with("# @") {
+            directive = true;
+        } else if (!blank || directive) && parse_request_line(line).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_segment(
     stem: &str,
     base_dir: &Path,
@@ -413,11 +575,15 @@ fn parse_segment(
     separator_name: Option<&str>,
     mut file_vars: Option<&mut BTreeMap<String, String>>,
     requests: &mut Vec<Request>,
-) -> Result<(), (usize, String)> {
+    spans: &mut Vec<RequestSpan>,
+    sink: &mut ErrorSink,
+) -> Result<(), Stopped> {
     let mut name_directive: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let mut directives = Directives::default();
     let mut directive_lines = DirectiveLines::default();
+    let mut broken_assert = false;
+    let mut stray_lines: Option<bool> = None;
     let mut idx = 0;
 
     // Preamble: directives and comments until the request line.
@@ -432,7 +598,7 @@ fn parse_segment(
         }
         if let Some(rest) = trimmed.strip_prefix("# @") {
             last_directive_line = Some(line_no);
-            parse_directive(
+            let outcome = parse_directive(
                 rest.trim(),
                 base_dir,
                 line_no,
@@ -440,7 +606,12 @@ fn parse_segment(
                 &mut tags,
                 &mut directives,
                 &mut directive_lines,
-            )?;
+            );
+            if let Err((line_no, message)) = outcome {
+                broken_assert |=
+                    directive_keyword(rest) == "assert" || message.starts_with("unknown directive");
+                sink.report(line_no, message)?;
+            }
             idx += 1;
             continue;
         }
@@ -451,13 +622,27 @@ fn parse_segment(
         }
         if trimmed.starts_with('@') {
             let Some(vars) = file_vars.as_deref_mut() else {
-                return Err((
+                sink.report(
                     line_no,
-                    "file variable outside file header: must appear before the first request and before any `###`".to_string(),
-                ));
+                    "file variable outside file header: must appear before the first request and before any `###`",
+                )?;
+                idx += 1;
+                continue;
             };
-            let (name, value) = parse_file_var(trimmed).map_err(|message| (line_no, message))?;
-            vars.insert(name, value);
+            match parse_file_var(trimmed) {
+                Ok((name, value)) => {
+                    vars.insert(name, value);
+                }
+                Err(message) => sink.report(line_no, message)?,
+            }
+            idx += 1;
+            continue;
+        }
+        if sink.collect_all
+            && parse_request_line(line).is_none()
+            && *stray_lines.get_or_insert_with(|| request_line_follows(&lines[idx + 1..]))
+        {
+            sink.report(line_no, MALFORMED_REQUEST_LINE)?;
             idx += 1;
             continue;
         }
@@ -468,7 +653,7 @@ fn parse_segment(
 
     let Some((req_line_no, req_line)) = request_line else {
         if let Some(line_no) = last_directive_line {
-            return Err((line_no, "directive without a request line".to_string()));
+            sink.report(line_no, "directive without a request line")?;
         }
         return Ok(());
     };
@@ -485,31 +670,29 @@ fn parse_segment(
             (None, None) => None,
         };
         if let Some((line_no, directive)) = missing {
-            return Err((line_no, format!("{directive} requires @graphql")));
+            sink.report(line_no, format!("{directive} requires @graphql"))?;
         }
     }
 
     if let Some(line_no) = directive_lines.poll {
-        if directives.assertions.is_empty() {
-            return Err((
-                line_no,
-                "@poll requires at least one @assert to wait for".to_string(),
-            ));
+        if directives.assertions.is_empty() && !broken_assert {
+            sink.report(line_no, "@poll requires at least one @assert to wait for")?;
         }
         if directives.stream || directives.download.is_some() {
-            return Err((
+            sink.report(
                 line_no,
-                "@poll cannot be combined with @stream or @download".to_string(),
-            ));
+                "@poll cannot be combined with @stream or @download",
+            )?;
         }
     }
 
-    let (method, url) = parse_request_line(req_line).ok_or_else(|| {
-        (
-            req_line_no,
-            "malformed request line: expected uppercase METHOD and URL".to_string(),
-        )
-    })?;
+    let (method, url) = match parse_request_line(req_line) {
+        Some(parts) => parts,
+        None => {
+            sink.report(req_line_no, MALFORMED_REQUEST_LINE)?;
+            ("", req_line.trim())
+        }
+    };
 
     let name = if let Some(n) = name_directive {
         n
@@ -535,33 +718,41 @@ fn parse_segment(
             in_body = true;
             continue;
         }
-        if trimmed.starts_with("# @") {
-            return Err((line_no, "directive after request line".to_string()));
+        if let Some(directive) = trimmed.strip_prefix("# @") {
+            broken_assert |= directive_keyword(directive) == "assert";
+            sink.report(line_no, "directive after request line")?;
+            continue;
         }
         if trimmed.starts_with('#') {
             continue;
         }
         let Some((header_name, header_value)) = line.split_once(':') else {
-            return Err((
-                line_no,
-                "malformed header: expected `Name: value`".to_string(),
-            ));
+            sink.report(line_no, "malformed header: expected `Name: value`")?;
+            if starts_like_body(trimmed) {
+                in_body = true;
+                body_lines.push(line);
+            }
+            continue;
         };
         let header_name = header_name.trim();
         if header_name.is_empty() {
-            return Err((line_no, "malformed header: empty header name".to_string()));
+            sink.report(line_no, "malformed header: empty header name")?;
+            continue;
         }
         if !is_valid_header_name(header_name) {
-            return Err((line_no, "malformed header: invalid header name".to_string()));
+            sink.report(line_no, "malformed header: invalid header name")?;
+            if starts_like_body(trimmed) {
+                in_body = true;
+                body_lines.push(line);
+            }
+            continue;
         }
         if !header_value
             .bytes()
             .all(|b| b == b'\t' || (32..=126).contains(&b))
         {
-            return Err((
-                line_no,
-                "malformed header: invalid header value".to_string(),
-            ));
+            sink.report(line_no, "malformed header: invalid header value")?;
+            continue;
         }
         headers.push((header_name.to_string(), header_value.trim().to_string()));
     }
@@ -576,24 +767,30 @@ fn parse_segment(
     };
 
     if directives.graphql && body.as_deref().is_none_or(|b| b.trim().is_empty()) {
-        return Err((req_line_no, "empty @graphql query body".to_string()));
+        sink.report(req_line_no, "empty @graphql query body")?;
     }
 
     if body.is_some() {
         if let Some(line_no) = directive_lines.body_file {
-            return Err((
+            sink.report(
                 line_no,
-                "@body-file cannot be combined with a literal request body".to_string(),
-            ));
+                "@body-file cannot be combined with a literal request body",
+            )?;
         }
         if let Some(line_no) = directive_lines.form {
-            return Err((
+            sink.report(
                 line_no,
-                "form directives cannot be combined with a literal request body".to_string(),
-            ));
+                "form directives cannot be combined with a literal request body",
+            )?;
         }
     }
 
+    spans.push(RequestSpan {
+        first: lines[0].0,
+        line: req_line_no,
+        last: lines[lines.len() - 1].0,
+        broken_assert,
+    });
     requests.push(Request {
         name,
         method: method.to_string(),
@@ -604,6 +801,19 @@ fn parse_segment(
         directives,
     });
     Ok(())
+}
+
+const MALFORMED_REQUEST_LINE: &str = "malformed request line: expected uppercase METHOD and URL";
+
+/// The first word of a directive, given the text after `# @`.
+pub(crate) fn directive_keyword(directive: &str) -> &str {
+    directive.split_whitespace().next().unwrap_or("")
+}
+
+/// A rejected header that opens JSON or markup means the blank line before the body is missing,
+/// so the lines after it are not worth reporting as headers.
+fn starts_like_body(line: &str) -> bool {
+    line.starts_with(['{', '[', '<', '"'])
 }
 
 /// Parse a file-level `@name = value` line. Values are literal (no template resolution).
@@ -772,7 +982,7 @@ fn parse_directive(
                 return Err((line_no, "duplicate @oauth directive".to_string()));
             }
             let oauth = parse_oauth(rest)
-                .ok_or_else(|| (line_no, format!("malformed @oauth directive: `{}`", rest)))?;
+                .ok_or_else(|| (line_no, "malformed @oauth directive".to_string()))?;
             directives.oauth = Some(oauth);
         }
         "auth" => {
@@ -780,7 +990,7 @@ fn parse_directive(
                 return Err((line_no, "duplicate @auth directive".to_string()));
             }
             let auth = parse_auth(rest)
-                .ok_or_else(|| (line_no, format!("malformed @auth directive: `{}`", rest)))?;
+                .ok_or_else(|| (line_no, "malformed @auth directive".to_string()))?;
             directives.auth = Some(auth);
         }
         "timeout" => {
@@ -816,13 +1026,14 @@ fn parse_directive(
             if directives.graphql {
                 return Err((line_no, "duplicate @graphql directive".to_string()));
             }
+            // Set before the argument check so recovery does not also report "requires @graphql".
+            directives.graphql = true;
             if !rest.is_empty() {
                 return Err((
                     line_no,
                     "malformed @graphql directive: expected no arguments".to_string(),
                 ));
             }
-            directives.graphql = true;
         }
         "graphql-variables" => {
             if directives.graphql_variables.is_some() {
@@ -914,11 +1125,12 @@ fn parse_directive(
             let Some((name, value)) = rest.split_once('=') else {
                 return Err((
                     line_no,
-                    format!("malformed @form-field directive: expected `name=value`, got `{rest}`"),
+                    // The value may be a credential, so it is never quoted.
+                    "malformed @form-field directive: expected `name=value`".to_string(),
                 ));
             };
             if !is_valid_header_name(name) {
-                return Err((line_no, format!("invalid @form-field name `{name}`")));
+                return Err((line_no, "invalid @form-field name".to_string()));
             }
             directives.form.push(FormPart::Field {
                 name: name.to_string(),
@@ -956,7 +1168,9 @@ fn parse_directive(
             directive_lines.form.get_or_insert(line_no);
         }
         _ => {
-            return Err((line_no, format!("unknown directive: `# @{}`", keyword)));
+            // `# @token=value` is one word, so quote only the part before `=`.
+            let name = keyword.split('=').next().unwrap_or(keyword);
+            return Err((line_no, format!("unknown directive: `# @{name}`")));
         }
     }
     Ok(())
@@ -1290,13 +1504,17 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
         if tokens.len() != 2 {
             return Err(malformed());
         }
-        let op = match tokens[0] {
-            "==" => EqOp::Eq,
-            "!=" => EqOp::Ne,
-            _ => return Err(malformed()),
-        };
-        let code: u16 = tokens[1].parse().map_err(|_| malformed())?;
-        AssertTarget::Status { op, code }
+        let op = CmpOp::parse(tokens[0]).ok_or_else(malformed)?;
+        match tokens[1].as_bytes() {
+            [digit @ b'1'..=b'5', b'x', b'x'] if !op.is_ordering() => AssertTarget::StatusClass {
+                op,
+                class: u16::from(digit - b'0'),
+            },
+            _ => AssertTarget::Status {
+                op,
+                code: tokens[1].parse().map_err(|_| malformed())?,
+            },
+        }
     } else if let Some(duration_rest) = expr.strip_prefix("duration") {
         if !duration_rest.starts_with(char::is_whitespace) {
             return Err(malformed());
@@ -1305,13 +1523,9 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
         if tokens.len() != 2 {
             return Err(malformed());
         }
-        let op = match tokens[0] {
-            "<" => DurationOp::Lt,
-            "<=" => DurationOp::Le,
-            ">" => DurationOp::Gt,
-            ">=" => DurationOp::Ge,
-            _ => return Err(malformed()),
-        };
+        let op = CmpOp::parse(tokens[0])
+            .filter(|op| op.is_ordering())
+            .ok_or_else(malformed)?;
         if !tokens[1].bytes().all(|b| b.is_ascii_digit()) {
             return Err(malformed());
         }
@@ -1341,7 +1555,7 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
             return Err(malformed());
         }
         let json_rest = json_rest.trim_start();
-        let (path_expr, after_expr) = split_first_token(json_rest).ok_or_else(malformed)?;
+        let (path_expr, after_expr) = split_jsonpath(json_rest).ok_or_else(malformed)?;
         if path_expr.is_empty() {
             return Err(malformed());
         }
@@ -1376,6 +1590,23 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
                 AssertTarget::JsonpathMatches {
                     expr: path_expr.to_string(),
                     regex: compile(literal_raw)?,
+                }
+            } else if op_token == "length" {
+                let (op_token, count) = split_first_token(literal_raw).ok_or_else(malformed)?;
+                let count = count.trim();
+                if !count.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(malformed());
+                }
+                AssertTarget::JsonpathLength {
+                    expr: path_expr.to_string(),
+                    op: CmpOp::parse(op_token).ok_or_else(malformed)?,
+                    length: count.parse().map_err(|_| malformed())?,
+                }
+            } else if let Some(op) = CmpOp::parse(op_token).filter(|op| op.is_ordering()) {
+                AssertTarget::JsonpathNumber {
+                    expr: path_expr.to_string(),
+                    op,
+                    number: serde_json::from_str(literal_raw).map_err(|_| malformed())?,
                 }
             } else {
                 let op = parse_op(op_token).ok_or_else(malformed)?;
@@ -1537,6 +1768,31 @@ fn parse_op(token: &str) -> Option<JsonOp> {
     }
 }
 
+/// Split a JSONPath from what follows it. Whitespace inside `[...]` belongs to the path, so
+/// filters such as `$.items[?(@.price > 10)]` stay whole. An unclosed bracket or quote is never
+/// a valid path and falls back to the first whitespace.
+fn split_jsonpath(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut chars = s.char_indices();
+    while let Some((pos, c)) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') if depth > 0 => quote = Some(c),
+            (None, '[') => depth += 1,
+            (None, ']') => depth = depth.saturating_sub(1),
+            (None, _) if depth == 0 && c.is_whitespace() => return Some((&s[..pos], &s[pos..])),
+            _ => {}
+        }
+    }
+    split_first_token(s)
+}
+
 fn split_first_token(s: &str) -> Option<(&str, &str)> {
     let s = s.trim_start();
     if s.is_empty() {
@@ -1600,10 +1856,92 @@ Authorization: Bearer {{token}}
         assert!(matches!(
             r2.directives.assertions[0].target,
             AssertTarget::Status {
-                op: EqOp::Eq,
+                op: CmpOp::Eq,
                 code: 200
             }
         ));
+    }
+
+    fn all_errors(src: &str) -> Vec<(usize, String)> {
+        let report = parse_all("all.http", Path::new("."), src);
+        assert_eq!(report.spans.len(), report.file.requests.len());
+        if report.errors.is_empty() {
+            assert_eq!(parse_str("all.http", src).unwrap(), report.file);
+        } else {
+            let first = parse_str("all.http", src).unwrap_err();
+            assert!(report.errors.contains(&first), "{first}: {src}");
+        }
+        report
+            .errors
+            .into_iter()
+            .map(|error| (error.line, error.message))
+            .collect()
+    }
+
+    #[test]
+    fn parse_all_reports_every_error_once() {
+        let errors = all_errors(
+            "\
+@bad-name = x
+# @assert status = 200
+# @nope
+# @timeout zero
+GET https://a.example/
+Bad Header: x
+no colon
+
+###
+get https://a.example/
+X-Ok: yes
+: empty
+
+###
+# @name fine
+GET https://a.example/
+###
+# @tag orphan
+",
+        );
+        let lines: Vec<usize> = errors.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, [1, 2, 3, 4, 6, 7, 10, 12, 18], "{errors:?}");
+    }
+
+    #[test]
+    fn parse_all_does_not_report_consequences_of_an_error() {
+        for (src, expected) in [
+            // A broken @assert or @graphql still counts as present.
+            ("# @poll 3\n# @assert status\nGET https://x\n", vec![2]),
+            (
+                "# @graphql yes\n# @graphql-operation Q\nPOST https://x\n\nquery Q { a }\n",
+                vec![1],
+            ),
+            // A stray line does not turn the real request line into a header.
+            ("assert status == 200\nGET https://x\nA: b\n", vec![1]),
+            ("oops\n\n# @name a\nGET https://x\n", vec![1]),
+            // A missing blank line before the body is one mistake.
+            ("POST https://x\nA: b\n{\"a\": 1,\n\"b\": 2}\n", vec![3]),
+            ("# @graphql\nPOST https://x\n{ viewer { id } }\n", vec![3]),
+            // Text after the blank line is a body, even when the request line is wrong.
+            ("GET https://x HTTP/1.1\nA: b\n\nGET /y\n", vec![1]),
+        ] {
+            let lines: Vec<usize> = all_errors(src).iter().map(|(line, _)| *line).collect();
+            assert_eq!(lines, expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn parse_all_matches_strict_parsing_and_keeps_doubtful_names() {
+        assert!(all_errors("@a = 1\n# @assert status == 200\nGET https://x/{{a}}\n").is_empty());
+        assert!(all_errors("").is_empty());
+        let report = parse_all(
+            "d.http",
+            Path::new("."),
+            "@base https://x\n# @capture token jsonpath $.t\n# @asert status == 200\nGET https://x\n",
+        );
+        assert_eq!(report.errors.len(), 3);
+        assert!(report.doubtful_names.contains("base"));
+        assert!(report.doubtful_names.contains("token"));
+        assert!(report.spans[0].broken_assert);
     }
 
     #[test]
@@ -1754,7 +2092,7 @@ GET https://a.example/x
         assert!(matches!(
             d.assertions[0].target,
             AssertTarget::Status {
-                op: EqOp::Ne,
+                op: CmpOp::Ne,
                 code: 404
             }
         ));
@@ -1808,6 +2146,152 @@ GET https://x
                 if schema["required"] == serde_json::json!(["id"])
                     && schema["properties"]["id"]["type"] == "integer"
         ));
+    }
+
+    #[test]
+    fn numeric_assertions_parse() {
+        let parse = |expr: &str| parse_assert(expr, Path::new(".")).unwrap().target;
+        for (token, op) in [
+            ("==", CmpOp::Eq),
+            ("!=", CmpOp::Ne),
+            ("<", CmpOp::Lt),
+            ("<=", CmpOp::Le),
+            (">", CmpOp::Gt),
+            (">=", CmpOp::Ge),
+        ] {
+            assert_eq!(
+                parse(&format!("status {token} 300")),
+                AssertTarget::Status { op, code: 300 }
+            );
+            assert_eq!(
+                parse(&format!("jsonpath $.a length {token} 3")),
+                AssertTarget::JsonpathLength {
+                    expr: "$.a".into(),
+                    op,
+                    length: 3
+                }
+            );
+            let compared = parse(&format!("jsonpath $.a {token} -1.5"));
+            if op.is_ordering() {
+                assert_eq!(
+                    compared,
+                    AssertTarget::JsonpathNumber {
+                        expr: "$.a".into(),
+                        op,
+                        number: Number::from_f64(-1.5).unwrap()
+                    }
+                );
+            } else {
+                assert!(
+                    matches!(compared, AssertTarget::Jsonpath { literal, .. } if literal == "-1.5")
+                );
+            }
+        }
+        assert_eq!(
+            parse("status == 2xx"),
+            AssertTarget::StatusClass {
+                op: CmpOp::Eq,
+                class: 2
+            }
+        );
+        assert_eq!(
+            parse("status != 5xx"),
+            AssertTarget::StatusClass {
+                op: CmpOp::Ne,
+                class: 5
+            }
+        );
+    }
+
+    #[test]
+    fn jsonpath_operators_inside_brackets_and_quotes_stay_in_the_path() {
+        for path in [
+            "$.items[?(@.n > 3)].n",
+            "$.items[?(@.n >= 3 && @.m < 9)].n",
+            "$.items[?(@.name == 'a')].n",
+            "$.items[?(@.tags[0] == 'a ] > b')].n",
+            r#"$.items[?(@.name == "it's ] < 5")].n"#,
+            r"$.items[?(@.name == 'it\'s ] < 5')].n",
+            "$['a > 1']",
+            "$['x == y'].n",
+            "$['size length > 2']",
+        ] {
+            for rest in [
+                "> 3",
+                "== 5",
+                "!= \"a > b\"",
+                "contains [",
+                "matches ^[0-9]+$",
+                "length >= 2",
+                "exists",
+                "type number",
+            ] {
+                let target = parse_assert(&format!("jsonpath {path} {rest}"), Path::new("."))
+                    .unwrap_or_else(|err| panic!("{path} {rest}: {err}"))
+                    .target;
+                let (expr, kind) = match target {
+                    AssertTarget::JsonpathNumber { expr, .. } => (expr, ">"),
+                    AssertTarget::Jsonpath { expr, op, .. } => (
+                        expr,
+                        match op {
+                            JsonOp::Eq => "==",
+                            JsonOp::Ne => "!=",
+                            JsonOp::Contains => "contains",
+                        },
+                    ),
+                    AssertTarget::JsonpathMatches { expr, .. } => (expr, "matches"),
+                    AssertTarget::JsonpathLength { expr, .. } => (expr, "length"),
+                    AssertTarget::JsonpathExists { expr } => (expr, "exists"),
+                    AssertTarget::JsonpathType { expr, .. } => (expr, "type"),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(expr, path, "{rest}");
+                assert_eq!(kind, rest.split(' ').next().unwrap(), "{path}");
+            }
+        }
+        // An unclosed bracket still parses as before; the path matches nothing at run time.
+        assert!(matches!(
+            parse_assert("jsonpath $.x[ == y", Path::new(".")).unwrap().target,
+            AssertTarget::Jsonpath { expr, literal, .. } if expr == "$.x[" && literal == "y"
+        ));
+    }
+
+    #[test]
+    fn malformed_numeric_assertions_are_rejected() {
+        for expr in [
+            "status 2xx",
+            "status < 2xx",
+            "status >= 5xx",
+            "status == 0xx",
+            "status == 6xx",
+            "status == 2XX",
+            "status == 20x",
+            "status < abc",
+            "status < -1",
+            "status <300",
+            "status => 300",
+            "duration == 5",
+            "duration != 5",
+            "jsonpath $.n >",
+            "jsonpath $.n >3",
+            "jsonpath $.n > abc",
+            "jsonpath $.n > \"3\"",
+            "jsonpath $.n > 3 4",
+            "jsonpath $.n > true",
+            "jsonpath $.n > NaN",
+            "jsonpath $.n > 1e999",
+            "jsonpath $.n => 3",
+            "jsonpath $.n length",
+            "jsonpath $.n length 3",
+            "jsonpath $.n length >",
+            "jsonpath $.n length > -1",
+            "jsonpath $.n length > 1.5",
+            "jsonpath $.n length > 1 2",
+            "jsonpath $.n length contains 3",
+        ] {
+            let err = parse_assert(expr, Path::new(".")).expect_err(expr);
+            assert_eq!(err, format!("malformed @assert directive: `{expr}`"));
+        }
     }
 
     #[test]
@@ -1990,28 +2474,28 @@ GET https://x
         assert!(matches!(
             d.assertions[5].target,
             AssertTarget::Duration {
-                op: DurationOp::Lt,
+                op: CmpOp::Lt,
                 ms: 50
             }
         ));
         assert!(matches!(
             d.assertions[6].target,
             AssertTarget::Duration {
-                op: DurationOp::Le,
+                op: CmpOp::Le,
                 ms: 0
             }
         ));
         assert!(matches!(
             d.assertions[7].target,
             AssertTarget::Duration {
-                op: DurationOp::Gt,
+                op: CmpOp::Gt,
                 ms: 10
             }
         ));
         assert!(matches!(
             d.assertions[8].target,
             AssertTarget::Duration {
-                op: DurationOp::Ge,
+                op: CmpOp::Ge,
                 ms: 20
             }
         ));

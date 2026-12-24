@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use super::body::{BodyMode, resolve_request};
@@ -11,7 +11,7 @@ use super::client::{
     ClientIdentity, DEFAULT_REDIRECTS, build_client, load_cacerts, load_client_identity,
     resolve_client_identity_paths,
 };
-use super::describe::for_each_request_template;
+use super::describe::{for_each_request_template, request_provides, request_requires};
 use super::discovery::{collect_http_files_with, confine_path_to_root, normalize_display_path};
 use super::download::{download_destination, resolved_path_key};
 use super::fixtures::{
@@ -28,6 +28,7 @@ use super::results::{DryRunRequest, RequestResult, RunFailure, RunOutput, Stream
 use super::select::select_requests;
 use super::stream::StreamMode;
 use super::transport::run_live_resolved;
+use crate::coverage::Contract;
 use crate::parser::{FormPart, OAuthGrant, Request, RequestFile};
 use crate::secrets;
 use crate::vars::Vars;
@@ -69,6 +70,7 @@ struct ExecutionContext<'a> {
     client_identity: Option<&'a ClientIdentity>,
     record_fixtures: bool,
     replay_dir: Option<&'a Path>,
+    contract: Option<&'a Contract>,
     confine: bool,
     stream_sink: Option<&'a StreamSink>,
     is_cancelled: &'a (dyn Fn() -> bool + Sync),
@@ -100,6 +102,38 @@ impl RequestState {
         self.cookie_jar.clear();
         self.known_values = known_values;
     }
+}
+
+/// What a finished request hands to the requests that depend on it in a parallel run.
+struct Handoff {
+    captures: BTreeMap<String, String>,
+    cookies: Vec<crate::session::ReceivedCookie>,
+}
+
+/// For each request, every earlier request it depends on, directly or through another one.
+///
+/// A request depends on all earlier producers of a name it uses, not just the nearest: when the
+/// nearest fails to capture, a sequential run still uses the older value. Names that are also file
+/// variables count, because captures take precedence over them.
+fn capture_dependencies(tasks: &[(&RequestFile, &Request)]) -> Vec<BTreeSet<usize>> {
+    let no_file_vars = BTreeMap::new();
+    let mut producers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut needs: Vec<BTreeSet<usize>> = Vec::with_capacity(tasks.len());
+    for (index, (_, request)) in tasks.iter().enumerate() {
+        let mut own = BTreeSet::new();
+        for name in request_requires(request, &no_file_vars) {
+            for &producer in producers.get(&name).into_iter().flatten() {
+                if own.insert(producer) {
+                    own.extend(&needs[producer]);
+                }
+            }
+        }
+        needs.push(own);
+        for name in request_provides(request) {
+            producers.entry(name).or_default().push(index);
+        }
+    }
+    needs
 }
 
 fn ensure_client(
@@ -316,6 +350,9 @@ fn execute_request(
         }
     };
     mark_unasserted(&mut result, request, options.fail_on_status);
+    if let Some(contract) = ctx.contract {
+        contract.check(file, request, &mut result);
+    }
     Ok((result, raw_body, recorded_auth_values))
 }
 
@@ -352,13 +389,30 @@ pub fn run_file_groups_with_cancel(
         options.discover_config,
         confine,
     )
-    .map_err(RunFailure::Config)?;
+    .map_err(|message| {
+        let hint = crate::config::environment_hint(
+            &message,
+            config_path.as_deref(),
+            &options.root,
+            options.env.as_deref(),
+            options.discover_config,
+            confine,
+        );
+        RunFailure::config(message, hint)
+    })?;
     let record = match options.record.as_deref() {
         Some(dir) => Some(confine_option(dir, "--record")?),
         None => None,
     };
     let replay = match options.replay.as_deref() {
         Some(dir) => Some(confine_option(dir, "--replay")?),
+        None => None,
+    };
+    let contract = match options.spec.as_deref() {
+        Some(path) => Some(
+            Contract::load(&confine_option(path, "--spec")?)
+                .map_err(|err| RunFailure::Config(err.message))?,
+        ),
         None => None,
     };
     let secret_backend = config.secret_backend;
@@ -477,7 +531,7 @@ pub fn run_file_groups_with_cancel(
         }
     }
 
-    let warnings = select_requests(&mut parsed_files, options)?;
+    let mut warnings = select_requests(&mut parsed_files, options, &env_file)?;
 
     if options.jobs == 0 {
         return Err(RunFailure::Config(
@@ -499,12 +553,6 @@ pub fn run_file_groups_with_cancel(
                 if request.directives.oauth.is_some() {
                     return Err(RunFailure::Config(
                         "--jobs greater than 1 cannot run requests with `@oauth`; run sequentially"
-                            .to_string(),
-                    ));
-                }
-                if !request.directives.captures.is_empty() {
-                    return Err(RunFailure::Config(
-                        "--jobs greater than 1 cannot run requests with `@capture` dependencies; run sequentially"
                             .to_string(),
                     ));
                 }
@@ -808,6 +856,7 @@ pub fn run_file_groups_with_cancel(
         client_identity: client_identity.as_ref(),
         record_fixtures: record.is_some() && !options.dry_run && replay_dir.is_none(),
         replay_dir,
+        contract: contract.as_ref(),
         confine,
         stream_sink,
         is_cancelled: &is_cancelled,
@@ -823,10 +872,13 @@ pub fn run_file_groups_with_cancel(
             .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
             .collect();
         let known_seed = state.known_values.clone();
-        // Each worker keeps its clients, and so its connections, between requests; cookies and
-        // everything else are reset.
+        let needs = capture_dependencies(&tasks);
+        let handoffs: Vec<OnceLock<Handoff>> = tasks.iter().map(|_| OnceLock::new()).collect();
+        // Each worker keeps its clients, and so its connections, between requests; everything else
+        // is reset, then filled with the captures and cookies of the requests this one depends on.
+        // Applying them in run order makes the result independent of worker timing.
         let outcomes = run_queue(
-            tasks.len(),
+            &needs,
             jobs,
             &is_cancelled,
             |reuse: &mut Option<RequestState>, index| {
@@ -838,6 +890,17 @@ pub fn run_file_groups_with_cancel(
                     }
                     None => RequestState::isolated(known_seed.clone()),
                 };
+                for handoff in needs[index].iter().filter_map(|need| handoffs[*need].get()) {
+                    state.captures.extend(handoff.captures.clone());
+                    state.cookie_jar.inherit(&handoff.cookies);
+                }
+                // An inherited value this request replaces but does not use may be out of date, and
+                // must not be handed on as its own if its capture fails.
+                let provides = request_provides(request);
+                let requires = request_requires(request, &BTreeMap::new());
+                state
+                    .captures
+                    .retain(|name, _| requires.contains(name) || !provides.contains(name));
                 let (result, raw_body, auth_values) =
                     execute_request(&ctx, file, request, &mut state)?;
                 let fixture = fixture_from_result(
@@ -847,6 +910,10 @@ pub fn run_file_groups_with_cancel(
                     &auth_values,
                     ctx.record_fixtures,
                 );
+                let mut captures = std::mem::take(&mut state.captures);
+                captures.retain(|name, _| provides.contains(name));
+                let cookies = state.cookie_jar.take_received();
+                let _ = handoffs[index].set(Handoff { captures, cookies });
                 let known = std::mem::take(&mut state.known_values);
                 // reqwest may still be finishing a timed-out request in the background, where a late
                 // Set-Cookie would land in the next request's jar, so only reuse after a response.
@@ -919,6 +986,7 @@ pub fn run_file_groups_with_cancel(
         write_fixtures(dir, &fixtures)?;
     }
 
+    warnings.extend(contract.into_iter().flat_map(Contract::into_warnings));
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed()).count();
     let summary = Summary {
@@ -965,22 +1033,30 @@ fn run_dry(
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
-        Ok(resolved) => RequestResult {
-            file: file.path.clone(),
-            name: request.name.clone(),
-            method: request.method.clone(),
-            url: resolved.url,
-            status: None,
-            duration_ms: 0,
-            assertions: Vec::new(),
-            error: None,
-            response: None,
-            unasserted: false,
-            dry_run_request: Some(DryRunRequest {
-                headers: resolved.headers,
-                body: resolved.dry_body,
-            }),
-        },
+        Ok(resolved) => {
+            crate::redact::collect_request_credentials(
+                &resolved.url,
+                &resolved.headers,
+                resolved.dry_body.as_deref(),
+                known,
+            );
+            RequestResult {
+                file: file.path.clone(),
+                name: request.name.clone(),
+                method: request.method.clone(),
+                url: resolved.url,
+                status: None,
+                duration_ms: 0,
+                assertions: Vec::new(),
+                error: None,
+                response: None,
+                unasserted: false,
+                dry_run_request: Some(DryRunRequest {
+                    headers: resolved.headers,
+                    body: resolved.dry_body,
+                }),
+            }
+        }
         Err((err, url)) => failure_result(&file.path, request, url, err),
     }
 }

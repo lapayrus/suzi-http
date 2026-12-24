@@ -52,6 +52,37 @@ fn selection_description(
     parts.join(", ")
 }
 
+/// Suggest values for each filter that nothing matches.
+fn selection_hint(
+    parsed_files: &[RequestFile],
+    options: &RunOptions,
+    env_file: &BTreeMap<String, String>,
+) -> Option<String> {
+    let redactor = crate::hints::redactor(&options.root, env_file)?;
+    let requests = || parsed_files.iter().flat_map(|file| &file.requests);
+    let tags: BTreeSet<&str> = requests()
+        .flat_map(|request| request.tags.iter().map(String::as_str))
+        .collect();
+    let names: BTreeSet<&str> = requests().map(|request| request.name.as_str()).collect();
+    let mut hints = Vec::new();
+    let mut all_known = true;
+    for (kind, typed, known) in [
+        ("tag", &options.tags, &tags),
+        ("request", &options.request_names, &names),
+    ] {
+        let typed: Vec<&str> = typed.iter().map(String::as_str).collect();
+        if typed.is_empty() || typed.iter().any(|value| known.contains(value)) {
+            continue;
+        }
+        all_known = false;
+        hints.extend(crate::hints::suggest(kind, &typed, known, &redactor));
+    }
+    if all_known && options.request_targets.is_empty() {
+        return Some("each filter matches a request, but no request matches both".to_string());
+    }
+    (!hints.is_empty()).then(|| hints.join("; "))
+}
+
 fn expand_file_dependencies(
     parsed_files: &[RequestFile],
     file_idx: usize,
@@ -119,9 +150,10 @@ fn expand_file_dependencies(
     Ok(needed)
 }
 
-pub(super) fn select_requests(
+pub(crate) fn select_requests(
     parsed_files: &mut [RequestFile],
     options: &RunOptions,
+    env_file: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, RunFailure> {
     let filters_active = !options.tags.is_empty()
         || !options.request_names.is_empty()
@@ -150,14 +182,16 @@ pub(super) fn select_requests(
         .collect();
     let total: usize = selected.iter().map(BTreeSet::len).sum();
     if total == 0 {
-        return Err(RunFailure::Config(format!(
+        let message = format!(
             "no requests match selection: {}",
             selection_description(
                 &options.tags,
                 &options.request_names,
                 &options.request_targets
             )
-        )));
+        );
+        let hint = selection_hint(parsed_files, options, env_file);
+        return Err(RunFailure::config(message, hint));
     }
     let mut expanded = selected.clone();
     let mut warnings = Vec::new();
@@ -190,7 +224,7 @@ pub(super) fn select_requests(
     Ok(warnings)
 }
 
-pub(super) fn visit_selected(
+pub(crate) fn visit_selected(
     path: &Path,
     tags: &[String],
     request_names: &[String],

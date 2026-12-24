@@ -10,7 +10,7 @@ use crate::errors::SuziError;
 
 type HeaderPairs = Vec<(String, String)>;
 
-const HTTP_METHODS: [&str; 8] = [
+pub(crate) const HTTP_METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 
@@ -128,6 +128,29 @@ pub fn import_file(
     })
 }
 
+/// Parse an OpenAPI document as YAML or JSON, chosen by the extension of `input`.
+pub(crate) fn parse_openapi(text: &str, input: &Path) -> Result<Map<String, Value>, SuziError> {
+    let label = ImportFormat::Openapi.label();
+    let doc = if is_yaml_path(input) {
+        serde_yaml_ng::from_str::<Value>(text).map_err(|err| {
+            SuziError::config(format!(
+                "failed to parse {label}: {}",
+                first_line(&err.to_string())
+            ))
+        })?
+    } else {
+        serde_json::from_str::<Value>(text)
+            .map_err(|err| SuziError::config(format!("failed to parse {label}: {err}")))?
+    };
+    let Value::Object(root) = doc else {
+        return Err(SuziError::config(format!("{label} root must be an object")));
+    };
+    if !root.contains_key("paths") {
+        return Err(SuziError::config("OpenAPI document has no `paths` object"));
+    }
+    Ok(root)
+}
+
 fn generate(
     format: ImportFormat,
     text: &str,
@@ -136,26 +159,8 @@ fn generate(
 ) -> Result<(String, Vec<String>), SuziError> {
     match format {
         ImportFormat::Openapi => {
-            let doc = if is_yaml_path(input) {
-                serde_yaml_ng::from_str::<Value>(text).map_err(|err| {
-                    SuziError::config(format!(
-                        "failed to parse {}: {}",
-                        format.label(),
-                        first_line(&err.to_string())
-                    ))
-                })?
-            } else {
-                serde_json::from_str::<Value>(text).map_err(|err| {
-                    SuziError::config(format!("failed to parse {}: {err}", format.label()))
-                })?
-            };
-            let root = doc.as_object().ok_or_else(|| {
-                SuziError::config(format!("{} root must be an object", format.label()))
-            })?;
-            if !root.contains_key("paths") {
-                return Err(SuziError::config("OpenAPI document has no `paths` object"));
-            }
-            let (vars, requests, warnings) = build_openapi(root);
+            let root = parse_openapi(text, input)?;
+            let (vars, requests, warnings) = build_openapi(&root);
             Ok((
                 render_import_file(format, source, &vars, &requests),
                 warnings,
@@ -500,7 +505,7 @@ fn sanitize_ident(raw: &str) -> String {
     out
 }
 
-fn sanitize_secret_name(raw: &str) -> String {
+pub(crate) fn sanitize_secret_name(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().to_ascii_uppercase().chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -557,7 +562,7 @@ fn compact_key(key: &str) -> String {
         .collect()
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let key = compact_key(key);
     if key.is_empty() {
         return false;
@@ -791,7 +796,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut index = 0;
@@ -1281,7 +1286,7 @@ fn openapi_base_url(root: &Map<String, Value>, warnings: &mut Vec<String>) -> St
     "http://localhost".to_string()
 }
 
-fn substitute_server_vars(
+pub(crate) fn substitute_server_vars(
     raw: &str,
     variables: Option<&Map<String, Value>>,
     warnings: &mut Vec<String>,

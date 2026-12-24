@@ -105,7 +105,7 @@ pub struct RequestResult {
     pub response: Option<ResponseResult>,
     /// A response arrived but the request has no assertions, so nothing about it was checked.
     pub unasserted: bool,
-    /// Request headers/body resolved for human dry-run output; never serialized.
+    /// Request headers/body resolved by a dry run. Raw: renderers must redact them.
     pub dry_run_request: Option<DryRunRequest>,
 }
 
@@ -131,13 +131,29 @@ pub struct RunOutput {
 #[derive(Debug)]
 pub enum RunFailure {
     Config(String),
+    /// Like `Config`, with a suggestion for fixing it.
+    Hinted {
+        message: String,
+        hint: String,
+    },
     Parse(ParseError),
+}
+
+impl RunFailure {
+    pub(crate) fn config(message: String, hint: Option<String>) -> Self {
+        match hint {
+            Some(hint) => Self::Hinted { message, hint },
+            None => Self::Config(message),
+        }
+    }
 }
 
 impl std::fmt::Display for RunFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RunFailure::Config(msg) => write!(f, "{msg}"),
+            RunFailure::Config(msg) | RunFailure::Hinted { message: msg, .. } => {
+                write!(f, "{msg}")
+            }
             RunFailure::Parse(err) => write!(f, "{err}"),
         }
     }

@@ -573,6 +573,7 @@ fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut
     {
         known_values.insert(refresh_token.clone());
     }
+    known_values.extend(response.id_token.clone());
 }
 
 fn request_refreshed_oauth_token(
@@ -870,6 +871,7 @@ fn oauth_form_body(grant: &OAuthGrant) -> String {
 
 struct OAuthTokenResponse {
     access_token: String,
+    id_token: Option<String>,
     refresh_token: Option<String>,
     expires_at: Option<u64>,
 }
@@ -935,6 +937,10 @@ fn acquire_oauth_token(
     let expires_at = oauth_expires_at(&value);
     Ok(OAuthTokenResponse {
         access_token: token.to_string(),
+        id_token: value
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         refresh_token,
         expires_at,
     })

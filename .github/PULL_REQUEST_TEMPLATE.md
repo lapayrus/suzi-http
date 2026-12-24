@@ -16,7 +16,7 @@
 ## Documentation
 
 - [ ] `docs/REFERENCE.md` updated for CLI/config/format/transport/output changes
-- [ ] `src/skill/skill.md` updated for grammar/directive/agent-facing changes
+- [ ] `src/skill/` updated for grammar/directive/agent-facing changes
 - [ ] `README.md` or `CHANGELOG.md` updated when relevant
 
 ## Security

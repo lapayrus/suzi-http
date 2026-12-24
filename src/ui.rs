@@ -619,7 +619,9 @@ fn route_request(
             match run::run_path(path, &options) {
                 Ok(output) => HttpResponse::json(200, output::render_json(&output)),
                 Err(RunFailure::Parse(err)) => HttpResponse::error(400, err.to_string()),
-                Err(RunFailure::Config(err)) => HttpResponse::error(path_error_status(&err), err),
+                Err(RunFailure::Config(err) | RunFailure::Hinted { message: err, .. }) => {
+                    HttpResponse::error(path_error_status(&err), err)
+                }
             }
         }
         _ => HttpResponse::error(404, "not found"),

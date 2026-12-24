@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jsonpath_rust::JsonPath;
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use super::results::AssertionResult;
 use crate::parser::{
-    AssertTarget, Assertion, Capture, CaptureSource, Directives, DurationOp, EqOp, JsonOp, JsonType,
+    AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp, JsonType,
 };
 use crate::redact::collect_response_credentials;
 
@@ -65,12 +65,10 @@ pub fn evaluate_assertions(
         .map(|assertion| {
             let (passed, actual) = match &assertion.target {
                 AssertTarget::Status { op, code } => {
-                    let actual = status.to_string();
-                    let passed = match op {
-                        EqOp::Eq => status == *code,
-                        EqOp::Ne => status != *code,
-                    };
-                    (passed, actual)
+                    (op.accepts(status.cmp(code)), status.to_string())
+                }
+                AssertTarget::StatusClass { op, class } => {
+                    (op.accepts((status / 100).cmp(class)), status.to_string())
                 }
                 AssertTarget::Jsonpath { expr, op, literal } => {
                     let Some(json) = json else {
@@ -112,6 +110,12 @@ pub fn evaluate_assertions(
                     };
                     let passed = regex.is_match(&render_json_value(value));
                     (passed, match_actual(passed))
+                }
+                AssertTarget::JsonpathNumber { expr, op, number } => {
+                    compare_number(json.map(|json| query_first(json, expr)), *op, number)
+                }
+                AssertTarget::JsonpathLength { expr, op, length } => {
+                    compare_length(json.map(|json| query_first(json, expr)), *op, *length)
                 }
                 AssertTarget::JsonpathExists { expr } => {
                     let Some(json) = json else {
@@ -194,13 +198,7 @@ pub fn evaluate_assertions(
                     (passed, match_actual(passed))
                 }
                 AssertTarget::Duration { op, ms } => {
-                    let passed = match op {
-                        DurationOp::Lt => duration_ms < *ms,
-                        DurationOp::Le => duration_ms <= *ms,
-                        DurationOp::Gt => duration_ms > *ms,
-                        DurationOp::Ge => duration_ms >= *ms,
-                    };
-                    (passed, format!("{duration_ms}ms"))
+                    (op.accepts(duration_ms.cmp(ms)), format!("{duration_ms}ms"))
                 }
             };
             AssertionResult {
@@ -210,6 +208,52 @@ pub fn evaluate_assertions(
             }
         })
         .collect()
+}
+
+/// `found` is `None` for a non-JSON body and `Some(None)` for a path that matched nothing.
+fn compare_number(found: Option<Option<&Value>>, op: CmpOp, expected: &Number) -> (bool, String) {
+    match found {
+        None => (false, "not JSON".to_string()),
+        Some(None) => (false, "<missing>".to_string()),
+        Some(Some(Value::Number(actual))) => {
+            // Integers compare exactly; anything else as doubles.
+            let ordering = match (actual.as_i128(), expected.as_i128()) {
+                (Some(actual), Some(expected)) => Some(actual.cmp(&expected)),
+                _ => actual
+                    .as_f64()
+                    .zip(expected.as_f64())
+                    .and_then(|(actual, expected)| actual.partial_cmp(&expected)),
+            };
+            (
+                ordering.is_some_and(|ordering| op.accepts(ordering)),
+                actual.to_string(),
+            )
+        }
+        Some(Some(other)) => (
+            false,
+            format!("not a number ({})", JsonType::of(other).as_str()),
+        ),
+    }
+}
+
+fn compare_length(found: Option<Option<&Value>>, op: CmpOp, expected: u64) -> (bool, String) {
+    let length = match found {
+        None => return (false, "not JSON".to_string()),
+        Some(None) => return (false, "<missing>".to_string()),
+        Some(Some(Value::Array(items))) => items.len(),
+        Some(Some(Value::Object(fields))) => fields.len(),
+        Some(Some(Value::String(text))) => text.chars().count(),
+        Some(Some(other)) => {
+            return (
+                false,
+                format!("no length ({})", JsonType::of(other).as_str()),
+            );
+        }
+    };
+    (
+        op.accepts((length as u64).cmp(&expected)),
+        length.to_string(),
+    )
 }
 
 fn evaluate_capture(
@@ -299,6 +343,165 @@ GET https://x/ping
         assert!(!results[2].passed);
         assert_eq!(results[2].expr, "status == 404");
         assert_eq!(results[2].actual, "200");
+    }
+
+    /// Evaluate one assertion against `body`, returning `(passed, actual)`.
+    fn check(expr: &str, status: u16, body: &str) -> (bool, String) {
+        let src = format!("# @assert {expr}\nGET https://x/x\n");
+        let file = parse_str("t.http", &src).unwrap_or_else(|err| panic!("{expr}: {err}"));
+        let json: Option<Value> = serde_json::from_str(body).ok();
+        let result = evaluate_assertions(
+            status,
+            body,
+            json.as_ref(),
+            &BTreeMap::new(),
+            0,
+            &file.requests[0].directives.assertions,
+        )
+        .remove(0);
+        (result.passed, result.actual)
+    }
+
+    #[test]
+    fn status_ranges_and_classes_evaluate() {
+        for (expr, status, passed) in [
+            ("status < 300", 299, true),
+            ("status < 300", 300, false),
+            ("status <= 300", 300, true),
+            ("status <= 300", 301, false),
+            ("status > 300", 301, true),
+            ("status > 300", 300, false),
+            ("status >= 300", 300, true),
+            ("status >= 300", 299, false),
+            ("status == 2xx", 200, true),
+            ("status == 2xx", 299, true),
+            ("status == 2xx", 199, false),
+            ("status == 2xx", 300, false),
+            ("status != 5xx", 499, true),
+            ("status != 5xx", 500, false),
+            ("status != 5xx", 599, false),
+        ] {
+            assert_eq!(
+                check(expr, status, ""),
+                (passed, status.to_string()),
+                "{expr} with {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn jsonpath_numbers_compare_numerically() {
+        let body = r#"{"n":10,"f":2.5,"neg":-3,"max":18446744073709551615,"big":9007199254740993}"#;
+        for (expr, passed, actual) in [
+            // As text, "10" sorts before "9".
+            ("$.n > 9", true, "10"),
+            ("$.n < 9", false, "10"),
+            ("$.n < 10", false, "10"),
+            ("$.n <= 10", true, "10"),
+            ("$.n > 10", false, "10"),
+            ("$.n >= 10", true, "10"),
+            ("$.n >= 10.0", true, "10"),
+            ("$.n < 1e2", true, "10"),
+            ("$.f > 2", true, "2.5"),
+            ("$.f < 2.49", false, "2.5"),
+            ("$.neg < -2", true, "-3"),
+            ("$.neg > 0", false, "-3"),
+            // Exact above 2^53, where doubles would call these equal.
+            ("$.big > 9007199254740992", true, "9007199254740993"),
+            ("$.max > -1", true, "18446744073709551615"),
+            ("$.max > 18446744073709551614", true, "18446744073709551615"),
+        ] {
+            assert_eq!(
+                check(&format!("jsonpath {expr}"), 200, body),
+                (passed, actual.to_string()),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn jsonpath_length_counts_items_characters_and_keys() {
+        let body = r#"{"arr":[1,2,3],"none":[],"str":"h\u00e9llo","obj":{"a":1,"b":2}}"#;
+        for (expr, passed, actual) in [
+            ("$.arr length == 3", true, "3"),
+            ("$.arr length != 3", false, "3"),
+            ("$.arr length > 2", true, "3"),
+            ("$.arr length > 3", false, "3"),
+            ("$.arr length >= 3", true, "3"),
+            ("$.arr length < 3", false, "3"),
+            ("$.arr length <= 3", true, "3"),
+            ("$.none length == 0", true, "0"),
+            ("$.none length > 0", false, "0"),
+            ("$.str length == 5", true, "5"),
+            ("$.obj length == 2", true, "2"),
+        ] {
+            assert_eq!(
+                check(&format!("jsonpath {expr}"), 200, body),
+                (passed, actual.to_string()),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_assertions_never_pass_without_a_usable_value() {
+        let body = r#"{"str":"10","flag":true,"nil":null,"arr":[10],"obj":{"n":10},"n":10}"#;
+        for op in ["<", "<=", ">", ">="] {
+            for (path, actual) in [
+                ("$.str", "not a number (string)"),
+                ("$.flag", "not a number (boolean)"),
+                ("$.nil", "not a number (null)"),
+                ("$.arr", "not a number (array)"),
+                ("$.obj", "not a number (object)"),
+                ("$.missing", "<missing>"),
+            ] {
+                assert_eq!(
+                    check(&format!("jsonpath {path} {op} 10"), 200, body),
+                    (false, actual.to_string()),
+                    "{path} {op}"
+                );
+            }
+            assert_eq!(
+                check(&format!("jsonpath $.n {op} 10"), 200, "<html>"),
+                (false, "not JSON".to_string())
+            );
+        }
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            for (path, actual) in [
+                ("$.n", "no length (number)"),
+                ("$.flag", "no length (boolean)"),
+                ("$.nil", "no length (null)"),
+                ("$.missing", "<missing>"),
+            ] {
+                assert_eq!(
+                    check(&format!("jsonpath {path} length {op} 1"), 200, body),
+                    (false, actual.to_string()),
+                    "{path} {op}"
+                );
+            }
+            assert_eq!(
+                check(&format!("jsonpath $.arr length {op} 1"), 200, ""),
+                (false, "not JSON".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn filters_containing_operators_evaluate() {
+        let body = r#"{"items":[{"n":2,"name":"a > b"},{"n":7,"name":"x ] y"}],"k > 1":[1,2]}"#;
+        for (expr, passed, actual) in [
+            ("$.items[?(@.n > 3)].n > 6", true, "7"),
+            ("$.items[?(@.n < 3)].n >= 3", false, "2"),
+            ("$.items[?(@.name == 'a > b')].n == 2", true, "2"),
+            ("$.items[?(@.name == 'x ] y')].n != 7", false, "7"),
+            ("$['k > 1'] length == 2", true, "2"),
+        ] {
+            assert_eq!(
+                check(&format!("jsonpath {expr}"), 200, body),
+                (passed, actual.to_string()),
+                "{expr}"
+            );
+        }
     }
 
     #[test]

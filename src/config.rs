@@ -296,7 +296,7 @@ fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
     (line, column)
 }
 
-fn read_raw_with_options(
+fn parse_with_options(
     explicit: Option<&Path>,
     root: &Path,
     discover: bool,
@@ -317,37 +317,67 @@ fn read_raw_with_options(
         }
         None => RawConfig::default(),
     };
+    Ok((raw, location))
+}
+
+/// Every invalid value in a config that parsed.
+fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
+    let mut problems = Vec::new();
     if raw.defaults.timeout_secs == Some(0) {
-        return Err(format!(
+        problems.push(format!(
             "config `{display}`: [defaults] timeout_secs must be greater than 0 seconds"
         ));
     }
-    let _ = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display)?;
-    if let Some(backend) = raw.secrets.backend.as_ref() {
-        SecretBackend::parse(backend, display)?;
+    if let Err(problem) = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display) {
+        problems.push(problem);
+    }
+    if let Some(backend) = raw.secrets.backend.as_ref()
+        && let Err(problem) = SecretBackend::parse(backend, display)
+    {
+        problems.push(problem);
     }
     if let Some(session) = raw.defaults.session.as_deref()
         && !crate::session::is_valid_name(session)
     {
-        return Err(format!(
+        problems.push(format!(
             "config `{display}`: [defaults] invalid session name (must match [A-Za-z0-9_.-]+)"
         ));
     }
     for (name, env) in &raw.environments {
         for (key, value) in &env.vars {
             if !is_valid_ident(key) {
-                return Err(format!(
+                problems.push(format!(
                     "config `{display}`: environment `{name}` key `{key}` is not a valid variable name (must match [A-Za-z_][A-Za-z0-9_]*)"
                 ));
-            }
-            if !matches!(value, toml::Value::String(_)) {
-                return Err(format!(
+            } else if !matches!(value, toml::Value::String(_)) {
+                problems.push(format!(
                     "config `{display}`: environment `{name}` value for `{key}` must be a string"
                 ));
             }
         }
     }
-    Ok((raw, location))
+    problems
+}
+
+/// Every problem in the implicit project config; `load` stops at the first one.
+pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
+    match parse_with_options(None, root, false, confine_to_root) {
+        Ok((raw, location)) => invalid_values(&raw, &location.display),
+        Err(problem) => vec![problem],
+    }
+}
+
+fn read_raw_with_options(
+    explicit: Option<&Path>,
+    root: &Path,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<(RawConfig, ConfigLocation), String> {
+    let (raw, location) = parse_with_options(explicit, root, discover, confine_to_root)?;
+    match invalid_values(&raw, &location.display).into_iter().next() {
+        Some(problem) => Err(problem),
+        None => Ok((raw, location)),
+    }
 }
 
 fn load_with_options(
@@ -458,6 +488,72 @@ pub fn environment_names_with_options(
 ) -> Result<Vec<String>, String> {
     let (raw, _) = read_raw_with_options(explicit, root, discover, confine_to_root)?;
     Ok(raw.environments.into_keys().collect())
+}
+
+/// Suggestion for a `load` error about an environment the config does not define. A confined caller
+/// is only told about the environments that `list_environments` shows.
+pub(crate) fn environment_hint(
+    message: &str,
+    explicit: Option<&Path>,
+    root: &Path,
+    env_name: Option<&str>,
+    discover: bool,
+    confine_to_root: bool,
+) -> Option<String> {
+    let env_name = env_name?;
+    if !message.contains("unknown environment `") {
+        return None;
+    }
+    let mut names =
+        environment_names_with_options(explicit, root, discover, confine_to_root).ok()?;
+    if confine_to_root {
+        let listed = environment_names_with_options(None, root, false, true).ok()?;
+        let defined = names.len();
+        names.retain(|name| listed.contains(name));
+        if names.is_empty() && defined > 0 {
+            return None;
+        }
+    }
+    let redactor = crate::hints::redactor(root, &BTreeMap::new())?;
+    let names = names.iter().map(String::as_str).collect();
+    crate::hints::suggest("environment", &[env_name], &names, &redactor)
+}
+
+/// Every place project config can define plain variables, whichever environment is selected.
+#[derive(Debug, Default)]
+pub(crate) struct VariableSources {
+    pub names: std::collections::BTreeSet<String>,
+    /// `(filesystem path, display path)` of each configured env file.
+    pub env_files: Vec<(PathBuf, String)>,
+}
+
+pub(crate) fn variable_sources(
+    root: &Path,
+    confine_to_root: bool,
+) -> Result<VariableSources, String> {
+    let (raw, location) = read_raw_with_options(None, root, false, confine_to_root)?;
+    let base_dir = location
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(root);
+    let mut sources = VariableSources::default();
+    let mut env_files: Vec<String> = raw.defaults.env_file.into_iter().collect();
+    for environment in raw.environments.into_values() {
+        sources.names.extend(environment.vars.into_keys());
+        env_files.extend(environment.env_file);
+    }
+    env_files.sort();
+    env_files.dedup();
+    sources.env_files = env_files
+        .iter()
+        .map(|value| {
+            let path = resolve_relative(base_dir, value);
+            let display = display_path(&path, root);
+            (path, display)
+        })
+        .collect();
+    Ok(sources)
 }
 
 fn display_option(path: Option<&Path>, root: &Path) -> serde_json::Value {

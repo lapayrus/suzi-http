@@ -1,21 +1,41 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::Regex;
 use serde_json::{Number, Value};
 
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_ERRORS: usize = 8;
+const TOO_DEEP: &str = "values nested too deeply";
+
+/// Which rules apply where JSON Schema and OpenAPI schemas differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    /// `# @assert schema`: unsupported keywords are ignored.
+    Plain,
+    /// OpenAPI 3.0: `nullable`, boolean `exclusiveMinimum`, and `$ref` replacing its siblings.
+    OpenApi30,
+    /// OpenAPI 3.1 and later: JSON Schema 2020-12.
+    OpenApi31,
+}
 
 /// Validate the supported JSON Schema subset shape at parse time.
 pub fn check_schema(schema: &Value) -> Result<(), String> {
     if !schema.is_object() && !schema.is_boolean() {
         return Err("schema root must be a JSON object or boolean".to_string());
     }
-    check_at(schema, schema, "$", 0)
+    check_at(schema, schema, "$", 0, Dialect::Plain)
 }
 
-fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<(), String> {
+fn check_at(
+    schema: &Value,
+    root: &Value,
+    path: &str,
+    depth: usize,
+    dialect: Dialect,
+) -> Result<(), String> {
+    let openapi = dialect != Dialect::Plain;
     if depth > MAX_SCHEMA_DEPTH {
         return Err(format!("schema {path}: nesting is too deep"));
     }
@@ -26,6 +46,9 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
         return Err(format!("schema {path}: must be a JSON object or boolean"));
     };
     let fail = |msg: &str| Err(format!("schema {path}: {msg}"));
+    if dialect == Dialect::OpenApi30 && map.contains_key("$ref") {
+        return Ok(());
+    }
 
     if let Some(kind) = map.get("type") {
         match kind {
@@ -62,10 +85,10 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
                 return fail(&format!("`{keyword}` must be an object of schemas"));
             };
             for (key, sub) in entries {
-                if keyword == "patternProperties" {
+                if keyword == "patternProperties" && !openapi {
                     check_pattern(key).map_err(|err| format!("schema {path}: {err}"))?;
                 }
-                check_at(sub, root, &child_key(path, key), depth + 1)?;
+                check_at(sub, root, &child_key(path, key), depth + 1, dialect)?;
             }
         }
     }
@@ -86,7 +109,13 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
         "contains",
     ] {
         if let Some(value) = map.get(keyword) {
-            check_at(value, root, &format!("{path}.{keyword}"), depth + 1)?;
+            check_at(
+                value,
+                root,
+                &format!("{path}.{keyword}"),
+                depth + 1,
+                dialect,
+            )?;
         }
     }
     if let Some(items) = map.get("items") {
@@ -95,10 +124,10 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
                 return fail("`items` array must not be empty");
             }
             for (index, sub) in tuple.iter().enumerate() {
-                check_at(sub, root, &child_index(path, index), depth + 1)?;
+                check_at(sub, root, &child_index(path, index), depth + 1, dialect)?;
             }
         } else {
-            check_at(items, root, &format!("{path}.items"), depth + 1)?;
+            check_at(items, root, &format!("{path}.items"), depth + 1, dialect)?;
         }
     }
     for keyword in ["prefixItems", "allOf", "anyOf", "oneOf"] {
@@ -110,7 +139,7 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
                 return fail(&format!("`{keyword}` must not be empty"));
             }
             for (index, sub) in items.iter().enumerate() {
-                check_at(sub, root, &child_index(path, index), depth + 1)?;
+                check_at(sub, root, &child_index(path, index), depth + 1, dialect)?;
             }
         }
     }
@@ -118,11 +147,17 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
         let Some(pattern) = pattern.as_str() else {
             return fail("`pattern` must be a string");
         };
-        check_pattern(pattern).map_err(|err| format!("schema {path}: {err}"))?;
+        // OpenAPI patterns are ECMAScript; ones this engine lacks are reported as not checked.
+        if !openapi {
+            check_pattern(pattern).map_err(|err| format!("schema {path}: {err}"))?;
+        }
     }
     for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
         if let Some(value) = map.get(keyword)
             && !value.is_number()
+            && !(dialect == Dialect::OpenApi30
+                && value.is_boolean()
+                && keyword.starts_with("exclusive"))
         {
             return fail(&format!("`{keyword}` must be a number"));
         }
@@ -156,6 +191,9 @@ fn check_at(schema: &Value, root: &Value, path: &str, depth: usize) -> Result<()
             return fail("`$ref` must be a string");
         };
         let Some(target) = resolve_ref(root, reference) else {
+            if openapi {
+                return Ok(());
+            }
             return fail(&format!("unresolved `$ref` `{reference}`"));
         };
         if !target.is_object() && !target.is_boolean() {
@@ -178,7 +216,7 @@ fn is_schema_type(name: &str) -> bool {
     )
 }
 
-fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+pub(crate) fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     if reference == "#" {
         return Some(root);
     }
@@ -198,17 +236,230 @@ fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
 /// Validate an instance against a schema already checked with [`check_schema`].
 /// Errors carry JSON paths and never echo instance values.
 pub fn validate(schema: &Value, instance: &Value) -> Vec<String> {
+    let ctx = Context::new(schema, Dialect::Plain);
     let mut errors = Vec::new();
-    validate_at(schema, instance, "$", 0, schema, &mut errors, MAX_ERRORS);
+    validate_at(schema, instance, "$", 0, &ctx, &mut errors, MAX_ERRORS);
     errors
 }
 
-fn is_valid(schema: &Value, instance: &Value, path: &str, depth: usize, root: &Value) -> bool {
-    if depth > MAX_SCHEMA_DEPTH {
+/// Result of [`validate_openapi`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct OpenApiOutcome {
+    /// Definite mismatches; same guarantees as [`validate`].
+    pub errors: Vec<String>,
+    /// Schema features that could not be checked. The instance is only known to be valid when both
+    /// this and `errors` are empty.
+    pub not_checked: BTreeSet<String>,
+    /// The schema uses `format`, which is an annotation and never checked.
+    pub has_format: bool,
+}
+
+/// Validate a response against a schema inside the OpenAPI document `root`.
+pub(crate) fn validate_openapi(
+    schema: &Value,
+    root: &Value,
+    dialect: Dialect,
+    instance: &Value,
+) -> OpenApiOutcome {
+    let ctx = Context::new(root, dialect);
+    let mut gaps = Gaps::default();
+    gaps.scan(schema, &ctx);
+    if let Some(dialect) = root.get("jsonSchemaDialect")
+        && !is_known_dialect(dialect)
+    {
+        gaps.blocked.insert("`jsonSchemaDialect`".to_string());
+    }
+    let mut errors = Vec::new();
+    if gaps.blocked.is_empty() {
+        validate_at(schema, instance, "$", 0, &ctx, &mut errors, MAX_ERRORS);
+    }
+    if ctx.inconclusive.borrow().contains(TOO_DEEP) {
+        // A `not` or `oneOf` may have counted a value accepted only because of its depth.
+        errors.clear();
+    }
+    let mut not_checked = gaps.found;
+    not_checked.append(&mut gaps.blocked);
+    not_checked.append(&mut ctx.inconclusive.into_inner());
+    OpenApiOutcome {
+        errors,
+        not_checked,
+        has_format: gaps.format,
+    }
+}
+
+/// In the OpenAPI dialects a keyword that cannot be checked accepts everything, so an error always
+/// means the instance is invalid; what was let through is reported as not checked.
+struct Context<'a> {
+    root: &'a Value,
+    dialect: Dialect,
+    /// What let an instance through without proof.
+    inconclusive: RefCell<BTreeSet<String>>,
+    /// Whether the subschema at an address has unchecked features, `format` included.
+    has_gaps: RefCell<BTreeMap<usize, bool>>,
+}
+
+impl<'a> Context<'a> {
+    fn new(root: &'a Value, dialect: Dialect) -> Self {
+        Self {
+            root,
+            dialect,
+            inconclusive: RefCell::default(),
+            has_gaps: RefCell::default(),
+        }
+    }
+
+    fn openapi(&self) -> bool {
+        self.dialect != Dialect::Plain
+    }
+
+    /// Whether `schema` accepting an instance may only be due to a feature that was not checked.
+    /// Records `keyword` when so.
+    fn is_doubtful(&self, schema: &Value, keyword: &str) -> bool {
+        if !self.openapi() {
+            return false;
+        }
+        let key = std::ptr::from_ref(schema) as usize;
+        let known = self.has_gaps.borrow().get(&key).copied();
+        let doubtful = known.unwrap_or_else(|| {
+            let mut gaps = Gaps::default();
+            gaps.scan(schema, self);
+            let doubtful = gaps.format || !gaps.found.is_empty();
+            self.has_gaps.borrow_mut().insert(key, doubtful);
+            doubtful
+        });
+        if doubtful {
+            self.inconclusive.borrow_mut().insert(format!(
+                "`{keyword}` whose result depends on unchecked keywords"
+            ));
+        }
+        doubtful
+    }
+}
+
+/// Schema features reachable from a schema that validation cannot decide.
+#[derive(Default)]
+struct Gaps {
+    found: BTreeSet<String>,
+    /// Problems that make any result meaningless, such as a malformed schema.
+    blocked: BTreeSet<String>,
+    format: bool,
+    visited: BTreeSet<usize>,
+}
+
+impl Gaps {
+    fn scan(&mut self, schema: &Value, ctx: &Context<'_>) {
+        if let Err(message) = check_at(schema, ctx.root, "$", 0, ctx.dialect) {
+            self.blocked.insert(format!("malformed {message}"));
+            return;
+        }
+        self.walk(schema, ctx);
+    }
+
+    /// Call only on schemas that passed `check_at`, which also bounds the nesting.
+    fn walk(&mut self, schema: &Value, ctx: &Context<'_>) {
+        if !self.visited.insert(std::ptr::from_ref(schema) as usize) {
+            return;
+        }
+        let Some(map) = schema.as_object() else {
+            return;
+        };
+        if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+            match resolve_ref(ctx.root, reference) {
+                Some(target) => self.scan(target, ctx),
+                None if reference.starts_with('#') => {
+                    self.found.insert("unresolved `$ref`".to_string());
+                }
+                None => {
+                    self.found.insert("external `$ref`".to_string());
+                }
+            }
+            if ctx.dialect == Dialect::OpenApi30 {
+                return;
+            }
+        }
+        for (keyword, value) in map {
+            match keyword.as_str() {
+                "properties" | "patternProperties" => {
+                    for (key, sub) in value.as_object().into_iter().flatten() {
+                        if keyword == "patternProperties" && Regex::new(key).is_err() {
+                            self.found
+                                .insert("`patternProperties` regular expression".to_string());
+                        }
+                        self.walk(sub, ctx);
+                    }
+                }
+                "additionalProperties"
+                | "additionalItems"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "contains" => self.walk(value, ctx),
+                "items" | "prefixItems" | "allOf" | "anyOf" | "oneOf" => match value {
+                    Value::Array(items) => items.iter().for_each(|sub| self.walk(sub, ctx)),
+                    sub => self.walk(sub, ctx),
+                },
+                "pattern" => {
+                    if value.as_str().is_some_and(|text| Regex::new(text).is_err()) {
+                        self.found
+                            .insert("`pattern` regular expression".to_string());
+                    }
+                }
+                "format" => self.format = true,
+                "$schema" if !is_known_dialect(value) => {
+                    self.blocked.insert("`$schema`".to_string());
+                }
+                "$id" => {
+                    self.blocked.insert("`$id`".to_string());
+                }
+                "$ref" | "$defs" | "definitions" | "type" | "enum" | "const" | "required"
+                | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+                | "multipleOf" | "minLength" | "maxLength" | "minItems" | "maxItems"
+                | "uniqueItems" | "minProperties" | "maxProperties" | "nullable" => {}
+                // Annotations, which never decide validity.
+                "title" | "description" | "default" | "example" | "examples" | "deprecated"
+                | "readOnly" | "writeOnly" | "externalDocs" | "xml" | "discriminator"
+                | "$comment" | "$schema" | "$anchor" | "contentMediaType" | "contentEncoding"
+                | "contentSchema" => {}
+                extension if extension.starts_with("x-") => {}
+                unsupported => {
+                    self.found.insert(format!("`{unsupported}`"));
+                }
+            }
+        }
+    }
+}
+
+fn is_known_dialect(uri: &Value) -> bool {
+    uri.as_str().is_some_and(|uri| {
+        uri.contains("json-schema.org/draft/2020-12/") || uri.contains("spec.openapis.org/oas/")
+    })
+}
+
+/// Whether a property is only ever sent in requests, so a response may omit it even if required.
+fn is_write_only(schema: Option<&Value>, root: &Value) -> bool {
+    let mut current = schema;
+    for _ in 0..MAX_SCHEMA_DEPTH {
+        let Some(schema) = current else {
+            return false;
+        };
+        if schema.get("writeOnly") == Some(&Value::Bool(true)) {
+            return true;
+        }
+        current = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| resolve_ref(root, reference));
+    }
+    false
+}
+
+fn is_valid(schema: &Value, instance: &Value, path: &str, depth: usize, ctx: &Context<'_>) -> bool {
+    if depth > MAX_SCHEMA_DEPTH && !ctx.openapi() {
         return false;
     }
     let mut errors = Vec::new();
-    validate_at(schema, instance, path, depth, root, &mut errors, 1);
+    validate_at(schema, instance, path, depth, ctx, &mut errors, 1);
     errors.is_empty()
 }
 
@@ -217,7 +468,7 @@ fn validate_at(
     instance: &Value,
     path: &str,
     depth: usize,
-    root: &Value,
+    ctx: &Context<'_>,
     errors: &mut Vec<String>,
     limit: usize,
 ) {
@@ -225,6 +476,10 @@ fn validate_at(
         return;
     }
     if depth > MAX_SCHEMA_DEPTH {
+        if ctx.openapi() {
+            ctx.inconclusive.borrow_mut().insert(TOO_DEEP.to_string());
+            return;
+        }
         push(
             errors,
             limit,
@@ -239,16 +494,25 @@ fn validate_at(
         return;
     };
 
+    let openapi30 = ctx.dialect == Dialect::OpenApi30;
+    // Honoured wherever it is written: generators also put it next to `$ref`, `allOf`, or `enum`.
+    if openapi30 && instance.is_null() && map.get("nullable") == Some(&Value::Bool(true)) {
+        return;
+    }
     if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-        match resolve_ref(root, reference) {
+        match resolve_ref(ctx.root, reference) {
             Some(target) => {
-                validate_at(target, instance, path, depth + 1, root, errors, limit);
+                validate_at(target, instance, path, depth + 1, ctx, errors, limit);
             }
+            None if ctx.openapi() => {}
             None => push(
                 errors,
                 limit,
                 format!("{path}: unresolved schema reference `{reference}`"),
             ),
+        }
+        if openapi30 {
+            return;
         }
     }
 
@@ -285,15 +549,23 @@ fn validate_at(
     }
 
     if let Value::Number(number) = instance {
-        if let Some(Value::Number(bound)) = map.get("minimum")
-            && compare_numbers(number, bound) == Ordering::Less
-        {
-            push(errors, limit, format!("{path}: expected >= {bound}"));
+        // OpenAPI 3.0 makes a bound exclusive with a boolean next to it.
+        let exclusive = |keyword: &str| openapi30 && map.get(keyword) == Some(&Value::Bool(true));
+        if let Some(Value::Number(bound)) = map.get("minimum") {
+            let ordering = compare_numbers(number, bound);
+            if exclusive("exclusiveMinimum") && ordering != Ordering::Greater {
+                push(errors, limit, format!("{path}: expected > {bound}"));
+            } else if ordering == Ordering::Less {
+                push(errors, limit, format!("{path}: expected >= {bound}"));
+            }
         }
-        if let Some(Value::Number(bound)) = map.get("maximum")
-            && compare_numbers(number, bound) == Ordering::Greater
-        {
-            push(errors, limit, format!("{path}: expected <= {bound}"));
+        if let Some(Value::Number(bound)) = map.get("maximum") {
+            let ordering = compare_numbers(number, bound);
+            if exclusive("exclusiveMaximum") && ordering != Ordering::Less {
+                push(errors, limit, format!("{path}: expected < {bound}"));
+            } else if ordering == Ordering::Greater {
+                push(errors, limit, format!("{path}: expected <= {bound}"));
+            }
         }
         if let Some(Value::Number(bound)) = map.get("exclusiveMinimum")
             && compare_numbers(number, bound) != Ordering::Greater
@@ -347,7 +619,7 @@ fn validate_at(
             );
         }
         if let Some(pattern) = map.get("pattern").and_then(Value::as_str) {
-            let matched = Regex::new(pattern).is_ok_and(|regex| regex.is_match(text));
+            let matched = Regex::new(pattern).map_or(ctx.openapi(), |regex| regex.is_match(text));
             if !matched {
                 push(
                     errors,
@@ -378,9 +650,13 @@ fn validate_at(
                 format!("{path}: expected at most {max} properties"),
             );
         }
+        let properties = map.get("properties").and_then(Value::as_object);
         if let Some(required) = map.get("required").and_then(Value::as_array) {
             for key in required.iter().filter_map(Value::as_str) {
-                if !object.contains_key(key) {
+                if !object.contains_key(key)
+                    && !(ctx.openapi()
+                        && is_write_only(properties.and_then(|all| all.get(key)), ctx.root))
+                {
                     push(
                         errors,
                         limit,
@@ -389,7 +665,6 @@ fn validate_at(
                 }
             }
         }
-        let properties = map.get("properties").and_then(Value::as_object);
         let pattern_properties = map.get("patternProperties").and_then(Value::as_object);
         if let Some(properties) = properties {
             for (key, sub) in properties {
@@ -399,7 +674,7 @@ fn validate_at(
                         value,
                         &child_key(path, key),
                         depth + 1,
-                        root,
+                        ctx,
                         errors,
                         limit,
                     );
@@ -415,9 +690,11 @@ fn validate_at(
                     .map(String::as_str),
             );
         }
+        let mut covers_all = false;
         if let Some(pattern_properties) = pattern_properties {
             for (pattern, sub) in pattern_properties {
                 let Ok(regex) = Regex::new(pattern) else {
+                    covers_all = ctx.openapi();
                     continue;
                 };
                 for (key, value) in object {
@@ -428,7 +705,7 @@ fn validate_at(
                             value,
                             &child_key(path, key),
                             depth + 1,
-                            root,
+                            ctx,
                             errors,
                             limit,
                         );
@@ -436,7 +713,9 @@ fn validate_at(
                 }
             }
         }
-        if let Some(additional) = map.get("additionalProperties") {
+        if let Some(additional) = map.get("additionalProperties")
+            && !covers_all
+        {
             for (key, value) in object {
                 if covered.contains(key.as_str()) {
                     continue;
@@ -453,7 +732,7 @@ fn validate_at(
                         value,
                         &child_key(path, key),
                         depth + 1,
-                        root,
+                        ctx,
                         errors,
                         limit,
                     ),
@@ -504,15 +783,17 @@ fn validate_at(
                     &array[index],
                     &child_index(path, index),
                     depth + 1,
-                    root,
+                    ctx,
                     errors,
                     limit,
                 );
             }
         }
-        if let Some(contains) = map.get("contains") {
+        if let Some(contains) = map.get("contains")
+            && !(ctx.openapi() && map.contains_key("minContains"))
+        {
             let matched = array.iter().enumerate().any(|(index, item)| {
-                is_valid(contains, item, &child_index(path, index), depth + 1, root)
+                is_valid(contains, item, &child_index(path, index), depth + 1, ctx)
             });
             if !matched {
                 push(
@@ -530,7 +811,7 @@ fn validate_at(
                         &array[index],
                         &child_index(path, index),
                         depth + 1,
-                        root,
+                        ctx,
                         errors,
                         limit,
                     );
@@ -554,7 +835,7 @@ fn validate_at(
                                     value,
                                     &child_index(path, index),
                                     depth + 1,
-                                    root,
+                                    ctx,
                                     errors,
                                     limit,
                                 );
@@ -569,7 +850,7 @@ fn validate_at(
                         value,
                         &child_index(path, index),
                         depth + 1,
-                        root,
+                        ctx,
                         errors,
                         limit,
                     );
@@ -580,13 +861,13 @@ fn validate_at(
 
     if let Some(all) = map.get("allOf").and_then(Value::as_array) {
         for sub in all {
-            validate_at(sub, instance, path, depth + 1, root, errors, limit);
+            validate_at(sub, instance, path, depth + 1, ctx, errors, limit);
         }
     }
     if let Some(any) = map.get("anyOf").and_then(Value::as_array)
         && !any
             .iter()
-            .any(|sub| is_valid(sub, instance, path, depth + 1, root))
+            .any(|sub| is_valid(sub, instance, path, depth + 1, ctx))
     {
         push(
             errors,
@@ -597,9 +878,10 @@ fn validate_at(
     if let Some(one) = map.get("oneOf").and_then(Value::as_array) {
         let matched = one
             .iter()
-            .filter(|sub| is_valid(sub, instance, path, depth + 1, root))
+            .filter(|sub| is_valid(sub, instance, path, depth + 1, ctx))
             .count();
-        if matched != 1 {
+        let doubtful = matched > 1 && one.iter().any(|sub| ctx.is_doubtful(sub, "oneOf"));
+        if matched != 1 && !doubtful {
             push(
                 errors,
                 limit,
@@ -610,7 +892,8 @@ fn validate_at(
         }
     }
     if let Some(not) = map.get("not")
-        && is_valid(not, instance, path, depth + 1, root)
+        && is_valid(not, instance, path, depth + 1, ctx)
+        && !ctx.is_doubtful(not, "not")
     {
         push(
             errors,
@@ -619,12 +902,14 @@ fn validate_at(
         );
     }
     if let Some(condition) = map.get("if") {
-        if is_valid(condition, instance, path, depth + 1, root) {
-            if let Some(then) = map.get("then") {
-                validate_at(then, instance, path, depth + 1, root, errors, limit);
+        if is_valid(condition, instance, path, depth + 1, ctx) {
+            if let Some(then) = map.get("then")
+                && !ctx.is_doubtful(condition, "if")
+            {
+                validate_at(then, instance, path, depth + 1, ctx, errors, limit);
             }
         } else if let Some(otherwise) = map.get("else") {
-            validate_at(otherwise, instance, path, depth + 1, root, errors, limit);
+            validate_at(otherwise, instance, path, depth + 1, ctx, errors, limit);
         }
     }
 }
@@ -784,7 +1069,7 @@ fn child_index(path: &str, index: usize) -> String {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{check_schema, validate};
+    use super::{Dialect, check_schema, validate, validate_openapi};
 
     #[test]
     fn validates_core_keywords_with_paths() {
@@ -1102,5 +1387,253 @@ mod tests {
                 .unwrap_err()
                 .contains("unresolved")
         );
+    }
+
+    /// Errors, unchecked features, and whether `format` was seen.
+    fn openapi(
+        dialect: Dialect,
+        schema: Value,
+        instance: Value,
+    ) -> (Vec<String>, Vec<String>, bool) {
+        let root = json!({"components": {"schemas": {
+            "Name": {"type": "string"},
+            "Id": {"type": "string", "format": "uuid"},
+            "Tree": {"type": "object", "properties": {
+                "kids": {"type": "array", "items": {"$ref": "#/components/schemas/Tree"}}
+            }}
+        }}});
+        let outcome = validate_openapi(&schema, &root, dialect, &instance);
+        (
+            outcome.errors,
+            outcome.not_checked.into_iter().collect(),
+            outcome.has_format,
+        )
+    }
+
+    #[test]
+    fn openapi_dialects_differ_where_the_specs_do() {
+        use Dialect::{OpenApi30, OpenApi31};
+        let name = "#/components/schemas/Name";
+        for (dialect, schema, instance, errors) in [
+            (
+                OpenApi30,
+                json!({"type": "string", "nullable": true}),
+                json!(null),
+                vec![],
+            ),
+            (
+                OpenApi30,
+                json!({"nullable": true, "allOf": [{"$ref": name}]}),
+                json!(null),
+                vec![],
+            ),
+            (
+                OpenApi30,
+                json!({"nullable": true, "enum": ["a"]}),
+                json!(null),
+                vec![],
+            ),
+            (
+                OpenApi30,
+                json!({"type": "string", "nullable": true}),
+                json!(1),
+                vec!["$: expected string, got number"],
+            ),
+            (
+                OpenApi31,
+                json!({"type": "string", "nullable": true}),
+                json!(null),
+                vec!["$: expected string, got null"],
+            ),
+            (
+                OpenApi31,
+                json!({"type": ["string", "null"]}),
+                json!(null),
+                vec![],
+            ),
+            (
+                OpenApi30,
+                json!({"minimum": 5, "exclusiveMinimum": true}),
+                json!(5),
+                vec!["$: expected > 5"],
+            ),
+            (
+                OpenApi30,
+                json!({"maximum": 5, "exclusiveMaximum": true}),
+                json!(5),
+                vec!["$: expected < 5"],
+            ),
+            (
+                OpenApi30,
+                json!({"minimum": 5, "exclusiveMinimum": false}),
+                json!(5),
+                vec![],
+            ),
+            (
+                OpenApi31,
+                json!({"exclusiveMinimum": 5}),
+                json!(5),
+                vec!["$: expected > 5"],
+            ),
+            // `$ref` replaces its siblings in 3.0 only.
+            (
+                OpenApi30,
+                json!({"$ref": name, "maxLength": 1}),
+                json!("long"),
+                vec![],
+            ),
+            (
+                OpenApi31,
+                json!({"$ref": name, "maxLength": 1}),
+                json!("long"),
+                vec!["$: expected at most 1 characters"],
+            ),
+            // A response may omit what only requests send.
+            (
+                OpenApi30,
+                json!({"required": ["pw", "id"], "properties": {"pw": {"writeOnly": true}}}),
+                json!({}),
+                vec!["$.id: required property is missing"],
+            ),
+            (
+                OpenApi30,
+                json!({"type": "object", "properties": {"a": {"items": {"$ref": name}}}}),
+                json!({"a": ["x", 2]}),
+                vec!["$.a[1]: expected string, got number"],
+            ),
+        ] {
+            let label = format!("{dialect:?} {schema} {instance}");
+            let (found, not_checked, _) = openapi(dialect, schema, instance);
+            assert_eq!(found, errors, "{label}");
+            assert!(not_checked.is_empty(), "{label}: {not_checked:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_openapi_schema_features_are_reported_and_never_fail() {
+        use Dialect::{OpenApi30, OpenApi31};
+        for (dialect, schema, instance, expected) in [
+            (
+                OpenApi31,
+                json!({"propertyNames": {"maxLength": 1}}),
+                json!({"long": 1}),
+                "`propertyNames`",
+            ),
+            (
+                OpenApi31,
+                json!({"unevaluatedProperties": false}),
+                json!({"a": 1}),
+                "`unevaluatedProperties`",
+            ),
+            (
+                OpenApi31,
+                json!({"contains": {"type": "string"}, "minContains": 0}),
+                json!([1]),
+                "`minContains`",
+            ),
+            (
+                OpenApi30,
+                json!({"items": {"$ref": "https://example.com/s.json"}}),
+                json!([1]),
+                "external `$ref`",
+            ),
+            (
+                OpenApi30,
+                json!({"$ref": "#/components/schemas/Nope"}),
+                json!(1),
+                "unresolved `$ref`",
+            ),
+            (
+                OpenApi30,
+                json!({"pattern": "^(?!x)"}),
+                json!("x"),
+                "`pattern` regular expression",
+            ),
+            (
+                OpenApi31,
+                json!({"patternProperties": {"(?=x)": {}}, "additionalProperties": false}),
+                json!({"x": 1}),
+                "`patternProperties` regular expression",
+            ),
+            (
+                OpenApi30,
+                json!({"type": "any"}),
+                json!(1),
+                "malformed schema $: unknown type `any`",
+            ),
+            (
+                OpenApi31,
+                json!({"$id": "https://example.com/s", "type": "string"}),
+                json!(1),
+                "`$id`",
+            ),
+            (
+                OpenApi31,
+                json!({"$schema": "http://json-schema.org/draft-07/schema#", "type": "string"}),
+                json!(1),
+                "`$schema`",
+            ),
+            (OpenApi30, json!({"typo": 1}), json!(1), "`typo`"),
+        ] {
+            let label = format!("{schema} {instance}");
+            let (errors, not_checked, _) = openapi(dialect, schema, instance);
+            assert!(errors.is_empty(), "{label}: {errors:?}");
+            assert_eq!(not_checked, [expected], "{label}");
+        }
+        // What can be checked still is.
+        let (errors, not_checked, _) = openapi(
+            OpenApi31,
+            json!({"type": "object", "propertyNames": {"maxLength": 1}}),
+            json!([]),
+        );
+        assert_eq!(errors, ["$: expected object, got array"]);
+        assert_eq!(not_checked, ["`propertyNames`"]);
+    }
+
+    #[test]
+    fn unchecked_keywords_do_not_decide_one_of_not_or_if() {
+        let id = json!({"$ref": "#/components/schemas/Id"});
+        let doubtful =
+            |keyword: &str| format!("`{keyword}` whose result depends on unchecked keywords");
+        for (schema, instance, keyword) in [
+            (
+                json!({"oneOf": [id, {"type": "string", "format": "email"}]}),
+                json!("x"),
+                "oneOf",
+            ),
+            (json!({"not": id}), json!("x"), "not"),
+            (json!({"if": id, "then": false}), json!("x"), "if"),
+        ] {
+            let (errors, not_checked, has_format) = openapi(Dialect::OpenApi31, schema, instance);
+            assert!(errors.is_empty(), "{keyword}: {errors:?}");
+            assert_eq!(not_checked, [doubtful(keyword)]);
+            assert!(has_format);
+        }
+        // No match at all is certain, whatever `format` would have said.
+        let (errors, not_checked, _) = openapi(
+            Dialect::OpenApi31,
+            json!({"oneOf": [id, {"type": "boolean"}]}),
+            json!(1),
+        );
+        assert_eq!(
+            errors,
+            ["$: expected exactly one schema in oneOf to match (matched 0)"]
+        );
+        assert!(not_checked.is_empty());
+        let (errors, ..) = openapi(Dialect::OpenApi31, json!({"oneOf": [true, true]}), json!(1));
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn deep_openapi_values_are_not_checked_rather_than_failed() {
+        let tree = json!({"$ref": "#/components/schemas/Tree"});
+        let nest =
+            |depth: usize, leaf: Value| (0..depth).fold(leaf, |inner, _| json!({"kids": [inner]}));
+        let (errors, not_checked, _) = openapi(Dialect::OpenApi30, tree.clone(), nest(5, json!(1)));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(not_checked.is_empty());
+        let (errors, not_checked, _) = openapi(Dialect::OpenApi30, tree, nest(40, json!({})));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(not_checked, ["values nested too deeply"]);
     }
 }

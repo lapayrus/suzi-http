@@ -35,7 +35,7 @@ pub(super) struct ClientIdentity {
     identity: reqwest::Identity,
 }
 
-pub(super) fn resolve_client_identity_paths(
+pub(crate) fn resolve_client_identity_paths(
     options: &RunOptions,
     config: &crate::config::ConfigSettings,
 ) -> Result<Option<(PathBuf, PathBuf)>, RunFailure> {
