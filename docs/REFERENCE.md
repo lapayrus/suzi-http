@@ -42,6 +42,14 @@ Expand-Archive $zip -DestinationPath .
 
 On macOS, verify with `shasum -a 256` against the matching line of `SHA256SUMS` instead of `sha256sum`.
 
+From v2.3.0, every archive and `SHA256SUMS` has a GitHub build attestation, which shows that this repository's workflow built the file. Verify with the GitHub CLI (signed in); a non-zero exit means do not install:
+
+```bash
+gh attestation verify <file> --repo lapayrus/suzi-http
+```
+
+The binaries are **not** code signed: macOS builds have no Apple Developer ID signature or notarization, and the Windows build has no Authenticode signature. macOS Gatekeeper may block a browser-downloaded binary until you allow it under System Settings > Privacy & Security. Windows SmartScreen may warn about an unknown publisher, and Smart App Control or organization policy may block it.
+
 ### Build from source
 
 ```bash
@@ -51,7 +59,7 @@ cargo build --release
 
 ### Release workflow
 
-`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.2.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, and publishes a GitHub Release with generated notes. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release, even when run on a tag.
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.2.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, attests the archives and `SHA256SUMS`, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
 
 Manual tag workflow check:
 
@@ -62,7 +70,7 @@ git push origin v2.2.0                     # build and publish the GitHub Releas
 gh release view v2.2.0                     # confirm archives, LICENSE, README, SHA256SUMS
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and Apple/Windows code signing are not set up.
 
 ## Quick start
 
