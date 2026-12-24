@@ -1,0 +1,1280 @@
+//! Leak matrix: every output surface of the real binary against every encoding of a secret,
+//! plus credential discovery, false positives, and the documented limits.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("suzi-redact-{}-{label}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        fs::write(self.0.join(rel), content).unwrap();
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// Bytes per write; 0 sends the body at once.
+    chunk: usize,
+    /// Declare this many more bytes than are sent, so the read fails midway.
+    missing: usize,
+}
+
+fn reply(body: impl Into<Vec<u8>>) -> Reply {
+    Reply {
+        status: 200,
+        body: body.into(),
+        ..Reply::default()
+    }
+}
+
+impl Reply {
+    fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+}
+
+/// Loopback server answering `/<key>` with a canned reply.
+struct Server {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(routes: BTreeMap<String, Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let routes = Arc::new(routes);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    let routes = Arc::clone(&routes);
+                    thread::spawn(move || serve(stream, &routes));
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn one(reply: Reply) -> Self {
+        Self::start(BTreeMap::from([("x".to_string(), reply)]))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve(stream: TcpStream, routes: &BTreeMap<String, Reply>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_nodelay(true)?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut length = 0usize;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    std::io::copy(
+        &mut reader.by_ref().take(length as u64),
+        &mut std::io::sink(),
+    )?;
+    let key = target
+        .trim_start_matches('/')
+        .split(['?', '/'])
+        .next()
+        .unwrap_or_default();
+    let missing = Reply {
+        status: 404,
+        ..Reply::default()
+    };
+    let reply = routes.get(key).unwrap_or(&missing);
+    let mut stream = reader.into_inner();
+    let mut head = format!(
+        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reply.body.len() + reply.missing
+    );
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if reply.chunk == 0 {
+        stream.write_all(&reply.body)?;
+    } else {
+        for chunk in reply.body.chunks(reply.chunk) {
+            stream.write_all(chunk)?;
+            stream.flush()?;
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+    stream.flush()
+}
+
+fn command(dir: &Path, args: &[&str], secrets: &[(&str, &str)]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    cmd.current_dir(dir).args(args);
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"] {
+        cmd.env_remove(key).env_remove(key.to_ascii_lowercase());
+    }
+    for (name, value) in secrets {
+        cmd.env(format!("SUZI_SECRET_{}", name.to_ascii_uppercase()), value);
+    }
+    cmd
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn unescape_xml(xml: &str) -> String {
+    xml.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Every string in every JSON line, so a check sees what a JSON consumer sees.
+fn json_strings(output: &str) -> String {
+    fn walk(value: &Value, out: &mut String) {
+        match value {
+            Value::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+                // MCP text content is itself a JSON document.
+                if text.starts_with('{')
+                    && let Ok(nested) = serde_json::from_str::<Value>(text)
+                {
+                    walk(&nested, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            Value::Object(map) => {
+                for (key, value) in map {
+                    out.push_str(key);
+                    out.push('\n');
+                    walk(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for line in output.lines() {
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            walk(&value, &mut out);
+        }
+    }
+    out
+}
+
+fn mcp_run(dir: &Path, secrets: &[(&str, &str)], arguments: Value) -> String {
+    let raw = mcp_call(dir, secrets, "run_requests", arguments);
+    assert!(raw.contains("\"structuredContent\""), "{raw}");
+    raw
+}
+
+fn mcp_call(dir: &Path, secrets: &[(&str, &str)], tool: &str, arguments: Value) -> String {
+    let input = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            },
+            "name": tool,
+            "arguments": arguments,
+        }
+    });
+    let mut child = command(dir, &["mcp"], secrets)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Like a real client, keep stdin open until the reply: once it closes, the server gives a call
+    // only a few seconds, which slow machines can exceed.
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{input}").unwrap();
+    let mut reply = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    reply + &text(&out)
+}
+
+fn ui_run(dir: &Path, secrets: &[(&str, &str)]) -> String {
+    let mut child = command(dir, &["ui", "--port", "0"], secrets)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let rest = line.trim().strip_prefix("http://").unwrap();
+    let (addr, token) = rest.split_once("/?token=").unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "POST /api/run HTTP/1.1\r\nHost: {addr}\r\nX-Suzi-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    assert!(raw.contains("\"results\""), "{raw}");
+    raw
+}
+
+/// Run `api.http` on every surface, all at once because they mostly wait for the server; each
+/// entry is what a reader of that surface sees.
+fn all_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let run = |args: &[&str]| text(&command(&dir.0, args, secrets).output().unwrap());
+    let plain = |name, args: &[&str]| vec![(name, run(args))];
+    let json = || {
+        let json = run(&[
+            "run",
+            "api.http",
+            "--json",
+            "--error-json",
+            "--body-limit",
+            "full",
+            "--junit",
+            "out.xml",
+        ]);
+        let xml = fs::read_to_string(dir.0.join("out.xml")).unwrap();
+        vec![
+            ("json", json_strings(&json)),
+            ("json raw", json),
+            ("junit", unescape_xml(&xml)),
+            ("junit raw", xml),
+        ]
+    };
+    let mcp = || {
+        let mcp = mcp_run(
+            &dir.0,
+            secrets,
+            json!({"pattern": "api.http", "allow_mutating": true, "stream": true, "body_limit": "full"}),
+        );
+        vec![("mcp", json_strings(&mcp)), ("mcp raw", mcp)]
+    };
+    let ui = || {
+        let ui = ui_run(&dir.0, secrets);
+        vec![("ui", json_strings(&ui)), ("ui raw", ui)]
+    };
+    thread::scope(|scope| {
+        [
+            scope.spawn(|| plain("human", &["run", "api.http"])),
+            scope.spawn(|| {
+                plain(
+                    "verbose",
+                    &["run", "api.http", "--verbose", "--body-limit", "full"],
+                )
+            }),
+            scope.spawn(|| plain("dry-run", &["run", "api.http", "--dry-run"])),
+            scope.spawn(|| plain("stream", &["run", "api.http", "--stream", "--verbose"])),
+            scope.spawn(json),
+            scope.spawn(mcp),
+            scope.spawn(ui),
+        ]
+        .into_iter()
+        .flat_map(|surface| surface.join().unwrap())
+        .collect()
+    })
+}
+
+// ---- encodings, written independently of src/redact.rs ----
+
+fn percent(value: &str, all: bool, digits: fn(u8) -> String) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if !all && (byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte)) {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&digits(byte));
+        }
+    }
+    out
+}
+
+fn upper(byte: u8) -> String {
+    format!("{byte:02X}")
+}
+
+fn lower(byte: u8) -> String {
+    format!("{byte:02x}")
+}
+
+/// Both cases in the same byte where possible, such as `%2f` next to `%2F` and `aB`.
+fn mixed(byte: u8) -> String {
+    let text = format!("{byte:02x}");
+    text[..1].to_string() + &text[1..].to_ascii_uppercase()
+}
+
+fn hex(value: &str, digits: fn(u8) -> String) -> String {
+    value.bytes().map(digits).collect()
+}
+
+fn json_escape(value: &str) -> String {
+    let quoted = serde_json::to_string(value).unwrap();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+fn unicode_escape(value: &str, upper: bool) -> String {
+    value
+        .encode_utf16()
+        .map(|unit| {
+            if upper {
+                format!("\\u{unit:04X}")
+            } else {
+                format!("\\u{unit:04x}")
+            }
+        })
+        .collect()
+}
+
+fn html(value: &str, numeric: fn(char) -> Option<String>) -> String {
+    value
+        .chars()
+        .map(|ch| match (numeric(ch), ch) {
+            (Some(entity), _) => entity,
+            (None, '&') => "&amp;".to_string(),
+            (None, '<') => "&lt;".to_string(),
+            (None, '>') => "&gt;".to_string(),
+            (None, '"') => "&quot;".to_string(),
+            (None, '\'') => "&apos;".to_string(),
+            (None, ch) => ch.to_string(),
+        })
+        .collect()
+}
+
+/// Payloads that must be replaced completely, so `[[payload]]` renders as `[[***]]`.
+fn whole_encodings(secret: &str) -> Vec<(&'static str, String)> {
+    let plus = percent(secret, false, upper).replace("%20", "+");
+    let escaped = json_escape(secret);
+    vec![
+        ("raw", secret.to_string()),
+        ("percent upper", percent(secret, false, upper)),
+        ("percent lower", percent(secret, false, lower)),
+        (
+            "percent every byte, mixed case",
+            percent(secret, true, mixed),
+        ),
+        ("form plus", plus),
+        (
+            "double percent",
+            percent(&percent(secret, false, upper), false, upper),
+        ),
+        ("json", escaped.clone()),
+        ("json slash", escaped.replace('/', "\\/")),
+        ("json in json", json_escape(&escaped)),
+        ("json unicode lower", unicode_escape(secret, false)),
+        ("json unicode upper", unicode_escape(secret, true)),
+        (
+            "json in json unicode",
+            unicode_escape(secret, false).replace('\\', "\\\\"),
+        ),
+        ("html named", html(secret, |_| None)),
+        (
+            "html decimal",
+            html(secret, |ch| {
+                (!ch.is_ascii_alphanumeric()).then(|| format!("&#{};", ch as u32))
+            }),
+        ),
+        (
+            "html padded decimal",
+            html(secret, |ch| Some(format!("&#{:03};", ch as u32))),
+        ),
+        (
+            "html hex",
+            html(secret, |ch| Some(format!("&#x{:X};", ch as u32))),
+        ),
+        (
+            "html hex lower",
+            html(secret, |ch| Some(format!("&#x{:x};", ch as u32))),
+        ),
+        ("json escaped html", json_escape(&html(secret, |_| None))),
+        (
+            "js byte escapes",
+            secret
+                .bytes()
+                .map(|byte| format!("\\x{byte:02x}"))
+                .collect(),
+        ),
+        ("hex lower", hex(secret, lower)),
+        ("hex upper", hex(secret, upper)),
+        ("hex mixed", hex(secret, mixed)),
+        ("base64", STANDARD.encode(secret)),
+        ("base64 unpadded", STANDARD_NO_PAD.encode(secret)),
+        ("base64url", URL_SAFE.encode(secret)),
+        ("base64url unpadded", URL_SAFE_NO_PAD.encode(secret)),
+        (
+            "percent base64",
+            percent(&STANDARD.encode(secret), false, lower),
+        ),
+        ("json base64", STANDARD.encode(secret).replace('/', "\\/")),
+    ]
+}
+
+/// The secret inside a larger encoded value: only the characters it decides must disappear.
+fn embedded_encodings(secret: &str) -> Vec<(String, String, String)> {
+    let mut cases = Vec::new();
+    for prefix in ["", "u", "u:", "user:", "{\"user\":\"me\",\"k\":\""] {
+        for suffix in ["", "\"}", ":and more text"] {
+            let plain = format!("{prefix}{secret}{suffix}");
+            for (alphabet, encoded) in [
+                ("std", STANDARD.encode(&plain)),
+                ("std unpadded", STANDARD_NO_PAD.encode(&plain)),
+                ("url", URL_SAFE.encode(&plain)),
+                ("url unpadded", URL_SAFE_NO_PAD.encode(&plain)),
+            ] {
+                let start = (prefix.len() * 8).div_ceil(6);
+                let end = (prefix.len() + secret.len()) * 8 / 6;
+                cases.push((
+                    format!("base64 {alphabet} of {prefix:?}+secret+{suffix:?}"),
+                    encoded.clone(),
+                    encoded[start..end].to_string(),
+                ));
+            }
+        }
+    }
+    cases.push((
+        "hex of user:secret".to_string(),
+        hex(&format!("user:{secret}"), lower),
+        hex(secret, lower),
+    ));
+    cases
+}
+
+fn windows(needle: &str, size: usize) -> Vec<String> {
+    let chars: Vec<char> = needle.chars().collect();
+    chars.windows(size).map(|w| w.iter().collect()).collect()
+}
+
+const PLAIN: &str = "tk_Alpha-Bravo-7391";
+const SPECIAL: &str = "Zq7\"x&K <9/pL+w>'\\é";
+
+#[test]
+fn every_surface_hides_every_encoding() {
+    let mut routes = BTreeMap::new();
+    let mut whole: Vec<(String, String)> = Vec::new();
+    let mut hidden: Vec<(String, String)> = Vec::new();
+    let mut source = String::from(
+        "# @name seed\nPOST {{base}}/seed\nX-Plain: {{secret:plain}}\n\n{{secret:special}}\n",
+    );
+    routes.insert("seed".to_string(), reply("ok"));
+    let mut add = |payload: &str| -> String {
+        let id = format!("c{}", routes.len());
+        let framed = format!("[[{id}:{payload}]]");
+        // The payload arrives in a header, a body split into tiny writes, and an SSE event.
+        let mut body = reply(framed.clone()).header("X-Echo", framed.clone());
+        if routes.len() % 3 == 0 {
+            body.chunk = 7;
+        } else if routes.len() % 3 == 1 {
+            body.body = format!("data: {framed}\n\n").into_bytes();
+            body.chunk = 11;
+            body = body.header("Content-Type", "text/event-stream");
+        }
+        routes.insert(id.clone(), body);
+        source.push_str(&format!(
+            "\n###\n# @name {id}\n# @assert header x-echo == nope\nGET {{{{base}}}}/{id}\n"
+        ));
+        id
+    };
+    for secret in [PLAIN, SPECIAL] {
+        for (label, payload) in whole_encodings(secret) {
+            whole.push((add(&payload), format!("{label}: {payload}")));
+        }
+        for (label, payload, core) in embedded_encodings(secret) {
+            hidden.push((format!("{label} ({})", add(&payload)), core));
+        }
+    }
+    let server = Server::start(routes);
+    let dir = TestDir::new("matrix");
+    dir.write(
+        "api.http",
+        &format!("@base = http://{}\n{source}", server.addr),
+    );
+    let secrets = [("plain", PLAIN), ("special", SPECIAL)];
+    let mut leaks = Vec::new();
+    for (surface, output) in all_surfaces(&dir, &secrets) {
+        if surface == "dry-run" {
+            assert!(output.contains("X-Plain: ***"), "{output}");
+            for secret in [PLAIN, SPECIAL] {
+                assert!(!output.contains(secret), "{output}");
+            }
+            continue;
+        }
+        for (id, label) in &whole {
+            let start = format!("[[{id}:");
+            let mut seen = 0;
+            for (at, _) in output.match_indices(&start) {
+                seen += 1;
+                let rest = &output[at + start.len()..];
+                let shown = &rest[..rest.find("]]").unwrap_or(rest.len())];
+                if shown != "***" {
+                    leaks.push(format!("{surface}: {label} -> {shown}"));
+                    break;
+                }
+            }
+            assert!(seen > 0, "{surface} never rendered {id}");
+        }
+        for (label, core) in &hidden {
+            if let Some(part) = windows(core, 6).iter().find(|part| output.contains(*part)) {
+                leaks.push(format!("{surface}: {label} -> {part}"));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+/// Setup commands run before any request, on whatever state the project is in.
+fn setup_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let run = |args: &[&str]| text(&command(&dir.0, args, secrets).output().unwrap());
+    // `init` last, because it adds files.
+    [
+        ("doctor", &["doctor"][..]),
+        ("doctor json", &["doctor", "--json", "--error-json"]),
+        ("check", &["check", "."]),
+        ("check json", &["check", ".", "--json", "--error-json"]),
+        ("init", &["init"]),
+        ("init json", &["init", "--json", "--error-json"]),
+    ]
+    .into_iter()
+    .flat_map(|(surface, args)| {
+        let out = run(args);
+        [(surface, json_strings(&out)), (surface, out)]
+    })
+    .collect()
+}
+
+/// `init`, `doctor`, and `check` know secrets from the environment and from env files. Each value is put
+/// where a finding quotes the project: names, paths, settings, and broken lines.
+#[test]
+fn setup_commands_hide_secrets() {
+    let secrets = [("from_env", "env-Alpha-7391")];
+    let in_file = "file-Bravo-5528";
+    let env_file = format!("SUZI_SECRET_FROM_FILE={in_file}\n");
+    let mut leaks = Vec::new();
+    for (label, env_file, toml_end) in [
+        ("good project", env_file.clone(), ""),
+        (
+            "quoted value",
+            format!("export SUZI_SECRET_FROM_FILE=\"{in_file}\"\n"),
+            "",
+        ),
+        ("broken env file", format!("{env_file}no equals sign\n"), ""),
+        (
+            "unterminated value",
+            format!("SUZI_SECRET_FROM_FILE=\"{in_file}\n"),
+            "",
+        ),
+        ("broken config", env_file.clone(), "[bogus]\n"),
+    ] {
+        for value in [secrets[0].1, in_file] {
+            let dir = TestDir::new("setup");
+            dir.write(".env", &env_file);
+            dir.write(
+                "suzi.toml",
+                &format!(
+                    "[defaults]\nenv_file = \".env\"\ncacert = \"{value}.pem\"\n[environments.{value}]\nenv_file = \"{value}.env\"\n{toml_end}"
+                ),
+            );
+            let request = format!("# @name {value}\nGET http://127.0.0.1:9/{{{{{value}}}}}\n");
+            dir.write(
+                &format!("{value}.http"),
+                &format!("{request}\n###\n{request}"),
+            );
+            let hex = hex(value, lower);
+            dir.write(
+                "broken.http",
+                &format!("# @assert {value}\n# @{value}\n# @tag {value} {hex}\n{value} http://127.0.0.1:9/{{{{secret:{value}}}}}\n"),
+            );
+            // `init` cannot write here, and reports it.
+            fs::create_dir_all(dir.0.join(".gitignore").join(value)).unwrap();
+            for (surface, output) in setup_surfaces(&dir, &secrets) {
+                for needle in [value, &hex] {
+                    if let Some(line) = output.lines().find(|line| line.contains(needle)) {
+                        leaks.push(format!("{label}: {surface} shows {needle}: {line}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_no_leaks(leaks);
+}
+
+/// One request whose response is `reply`; every surface must hide all `needles`.
+fn assert_hidden(
+    label: &str,
+    source: &str,
+    secrets: &[(&str, &str)],
+    reply: Reply,
+    needles: &[&str],
+) -> Vec<String> {
+    let server = Server::one(reply);
+    let dir = TestDir::new("case");
+    dir.write(
+        "api.http",
+        &source.replace("{{base}}", &format!("http://{}", server.addr)),
+    );
+    let mut leaks = Vec::new();
+    for (surface, output) in all_surfaces(&dir, secrets) {
+        for needle in needles {
+            if output.contains(needle) {
+                leaks.push(format!("{label}: {surface} shows {needle}"));
+            }
+        }
+    }
+    leaks
+}
+
+fn assert_no_leaks(leaks: Vec<String>) {
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+const GET: &str = "# @name case\n# @assert header x-echo == nope\nGET {{base}}/x\n";
+const SEND: &str = "# @name case\n# @assert header x-echo == nope\nPOST {{base}}/x\n\n{{secret:one}}{{secret:two}}\n";
+
+#[test]
+fn hides_short_overlapping_and_multiline_secrets() {
+    let pem = "-----BEGIN PRIVATE KEY-----\nTUlJRXZnSUJBREFOQmdrcWhraUc5\nc2Vjb25kLWxpbmUtb2Yta2V5\n-----END PRIVATE KEY-----";
+    let mut leaks = Vec::new();
+    // No minimum length for values suzi resolved itself.
+    leaks.extend(assert_hidden(
+        "short",
+        SEND,
+        &[("one", "Q9"), ("two", "Zx7")],
+        reply("a[Q9] b[Zx7] c[UTk=] d[Wng3]"),
+        &["Q9", "Zx7", "UTk", "Wng3"],
+    ));
+    leaks.extend(assert_hidden(
+        "shared prefix and overlap",
+        SEND,
+        &[
+            ("one", "shared-prefix-ONE"),
+            ("two", "shared-prefix-ONE-longer-TAIL"),
+        ],
+        reply("shared-prefix-ONE-longer-TAIL shared-prefix-ONE"),
+        &["longer", "TAIL", "ONE", "shared"],
+    ));
+    leaks.extend(assert_hidden(
+        "overlap",
+        SEND,
+        &[("one", "abcdeXYZ99"), ("two", "XYZ99fghij")],
+        reply("[abcdeXYZ99fghij]"),
+        &["fghij", "abcde"],
+    ));
+    for (label, body) in [
+        ("crlf", pem.replace('\n', "\r\n")),
+        ("indented", pem.replace('\n', "\n    ")),
+        ("quoted lines", pem.replace('\n', "\\n\" +\n \"")),
+        ("one line", pem.replace('\n', " ")),
+        ("one line of it", "c2Vjb25kLWxpbmUtb2Yta2V5".to_string()),
+    ] {
+        leaks.extend(assert_hidden(
+            &format!("multi-line {label}"),
+            SEND,
+            &[("one", pem), ("two", "x-unused-x")],
+            reply(body),
+            &["TUlJRXZnSUJBREFO", "c2Vjb25kLWxpbmUt"],
+        ));
+    }
+    let sse = pem.replace('\n', "\ndata: ");
+    leaks.extend(assert_hidden(
+        "multi-line over SSE data lines",
+        SEND,
+        &[("one", pem), ("two", "x-unused-x")],
+        reply(format!("data: {sse}\n\n")).header("Content-Type", "text/event-stream"),
+        &["TUlJRXZnSUJBREFO", "c2Vjb25kLWxpbmUt"],
+    ));
+    leaks.extend(assert_hidden(
+        "surrounding whitespace trimmed by the server",
+        SEND,
+        &[("one", " padded-value-77\n"), ("two", "x-unused-x")],
+        reply("[padded-value-77]"),
+        &["padded-value-77"],
+    ));
+    let wrapped = STANDARD.encode(format!("user:{}", "long-Secret/value".repeat(6)));
+    let lines: Vec<&str> = wrapped
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    leaks.extend(assert_hidden(
+        "wrapped base64",
+        SEND,
+        &[
+            ("one", &"long-Secret/value".repeat(6)),
+            ("two", "x-unused-x"),
+        ],
+        reply(lines.join("\r\n")),
+        &[&lines[0][12..24], &lines[1][4..20]],
+    ));
+    assert_no_leaks(leaks);
+}
+
+#[test]
+fn hides_secrets_cut_by_truncation() {
+    let secret = "cut-Secret-0123456789-ABCDEF";
+    let mut leaks = Vec::new();
+    let mut body = format!("data: ok\n\ndata: {secret}").into_bytes();
+    body.truncate(body.len() - 6);
+    let mut cut = reply(body).header("Content-Type", "text/event-stream");
+    cut.missing = 50;
+    leaks.extend(assert_hidden(
+        "stream dropped inside a secret",
+        SEND,
+        &[("one", secret), ("two", "x-unused-x")],
+        cut,
+        &["cut-Secret", "0123456"],
+    ));
+    assert_no_leaks(leaks);
+
+    // The display limit cuts redacted text, never the secret itself.
+    let server = Server::one(reply(format!(
+        "{}{secret}{}",
+        "a".repeat(20),
+        "b".repeat(50)
+    )));
+    let dir = TestDir::new("limit");
+    dir.write(
+        "api.http",
+        &SEND.replace("{{base}}", &format!("http://{}", server.addr)),
+    );
+    for limit in 15..60 {
+        let limit = limit.to_string();
+        let out = command(
+            &dir.0,
+            &["run", "api.http", "--json", "--body-limit", &limit],
+            &[("one", secret), ("two", "x-unused-x")],
+        )
+        .output()
+        .unwrap();
+        let output = text(&out);
+        assert!(output.contains("aaaa"), "{output}");
+        assert!(!output.contains("cut"), "limit {limit}: {output}");
+    }
+}
+
+#[test]
+fn hides_secrets_in_request_parts_and_transport_errors() {
+    let secret = "Sub-Secret-7Q";
+    let mut leaks = Vec::new();
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let needles = ["Sub-Secret-7Q", "sub-secret-7q", "SUB-SECRET-7Q"];
+    for (label, source) in [
+        ("host name", "GET http://{{secret:one}}.invalid/x\n".to_string()),
+        (
+            "url parts",
+            format!("GET http://u:{{{{secret:one}}}}@127.0.0.1:{closed}/p/{{{{secret:one}}}}?q={{{{secret:one}}}}#f\n"),
+        ),
+        (
+            "header value, echoed as a header name",
+            "GET {{base}}/x\nX-A: {{secret:one}}\n".to_string(),
+        ),
+        (
+            "invalid header value",
+            "GET {{base}}/x\nX-A: {{secret:one}}{{secret:two}}\n".to_string(),
+        ),
+        (
+            "file name",
+            "# @form-file f={{secret:one}}.txt\nPOST {{base}}/x\n".to_string(),
+        ),
+        (
+            "json body",
+            "POST {{base}}/x\nContent-Type: application/json\n\n{\"k\":\"{{secret:one}}\",\"t\":\"{{base64:me:{{secret:one}}}}\",\"u\":\"{{urlencode:{{secret:two}}}}\"}\n"
+                .to_string(),
+        ),
+        (
+            "auth",
+            "# @auth basic user=me password={{secret:one}}\nGET {{base}}/x\n".to_string(),
+        ),
+    ] {
+        leaks.extend(assert_hidden(
+            label,
+            &format!("# @name case\n# @assert status == 999\n{source}"),
+            &[("one", secret), ("two", "line\nbreak")],
+            reply(format!("me:{secret} {}", STANDARD.encode(format!("me:{secret}"))))
+                .header(&format!("X-{secret}"), "1"),
+            &needles,
+        ));
+    }
+    let to_closed = format!("http://127.0.0.1:{closed}/next?token={secret}");
+    for (label, target) in [
+        ("redirect to closed port", to_closed.clone()),
+        ("redirect loop", format!("/x?access_token={secret}")),
+        ("redirect to host", format!("http://{secret}.invalid/")),
+    ] {
+        let mut redirect = reply("").header("Location", target);
+        redirect.status = 302;
+        // Not a value suzi knows from the request: it must be found in the redirect itself.
+        let known = label.ends_with("host");
+        leaks.extend(assert_hidden(
+            label,
+            if known { SEND } else { GET },
+            &[("one", secret), ("two", "x-unused-x")],
+            redirect,
+            &needles,
+        ));
+    }
+    assert_no_leaks(leaks);
+}
+
+#[test]
+fn hides_oauth_tokens_and_cookies() {
+    let token = "at-7f3-Opaque-Value";
+    let refresh = "rt-9a1-Opaque-Value";
+    let id_token = "it-55c-Opaque-Value";
+    let routes = BTreeMap::from([
+        (
+            "token".to_string(),
+            reply(
+                json!({"access_token": token, "refresh_token": refresh, "id_token": id_token})
+                    .to_string(),
+            ),
+        ),
+        (
+            "x".to_string(),
+            reply(format!(
+                "{token} {refresh} {id_token} client-Secret-88 cookie+value/9 cookie%2Bvalue%2F9 quoted-cookie-5"
+            ))
+            .header("Set-Cookie", "sid=cookie%2Bvalue%2F9; Path=/")
+            .header("Set-Cookie", "q=\"quoted-cookie-5\"; Path=/"),
+        ),
+    ]);
+    let server = Server::start(routes);
+    let dir = TestDir::new("oauth");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name case\n# @assert status == 999\n# @oauth client_credentials http://{0}/token client_id=me client_secret={{{{secret:one}}}}\nGET http://{0}/x\n",
+            server.addr
+        ),
+    );
+    let mut leaks = Vec::new();
+    for (surface, output) in all_surfaces(&dir, &[("one", "client-Secret-88")]) {
+        for needle in [
+            token,
+            refresh,
+            id_token,
+            "client-Secret-88",
+            "cookie+value/9",
+            "cookie%2Bvalue",
+            "quoted-cookie-5",
+        ] {
+            if output.contains(needle) {
+                leaks.push(format!("{surface}: {needle}"));
+            }
+        }
+    }
+    assert_no_leaks(leaks);
+}
+
+/// Dummy credentials assembled at run time so secret scanners ignore this file.
+fn discovered() -> Vec<(&'static str, String, String)> {
+    let filler = "aB3dE5fG7hI9jK1lM2nO4pQ6rS8tU0vW1xY2zA3bC4dE5fG6hI7jK8lM9nO0pQ1rS2tU3vW4";
+    let take = |n: usize| &filler[..n];
+    let digits = "123456789012";
+    let mut cases: Vec<(&'static str, String, String)> = Vec::new();
+    let mut vendor = |label: &'static str, parts: &[&str]| {
+        let value = parts.concat();
+        cases.push((label, format!("<p>key: {value} end</p>"), value));
+    };
+    vendor("github", &["gh", "p_", take(36)]);
+    vendor("aws id", &["AK", "IA", "ABCDEFGHIJKLMNOP"]);
+    vendor("slack bot", &["xo", "xb-", digits, "-", take(20)]);
+    vendor("slack app", &["xa", "pp-1-A", digits, "-", take(20)]);
+    vendor("stripe", &["sk", "_live_", take(24)]);
+    vendor("stripe restricted", &["rk", "_test_", take(24)]);
+    vendor("stripe webhook", &["wh", "sec_", take(32)]);
+    vendor("openai", &["sk", "-proj-", take(48)]);
+    vendor("anthropic", &["sk", "-ant-api03-", take(60)]);
+    vendor("google api key", &["AI", "za", take(35)]);
+    vendor("google oauth secret", &["GOC", "SPX-", take(28)]);
+    vendor("google access token", &["ya", "29.", take(40)]);
+    vendor("gitlab", &["gl", "pat-", take(20)]);
+    vendor("npm", &["np", "m_", take(36)]);
+    vendor("pypi", &["py", "pi-AgEI", take(60)]);
+    vendor("sendgrid", &["S", "G.", take(22), ".", take(43)]);
+    vendor(
+        "shopify",
+        &["shp", "at_", "0123456789abcdef0123456789abcdef"],
+    );
+    vendor(
+        "digitalocean",
+        &["do", "p_v1_", &"0123456789abcdef".repeat(4)],
+    );
+    vendor("hugging face", &["h", "f_", take(34)]);
+    vendor(
+        "jwt",
+        &[
+            "ey",
+            "JhbGciOiJIUzI1NiJ9",
+            ".ey",
+            "JzdWIiOiIxMjMifQ.",
+            take(20),
+        ],
+    );
+    let plain = "open-Sesame-42".to_string();
+    for (label, body) in [
+        ("bearer", format!("Authorization: Bearer {plain}")),
+        ("camel case key", format!("{{\"accessToken\":\"{plain}\"}}")),
+        ("kebab case key", format!("{{\"X-Api-Key\":\"{plain}\"}}")),
+        (
+            "aws secret key",
+            format!("{{\"SecretAccessKey\":\"{plain}\"}}"),
+        ),
+        (
+            "array under a key",
+            format!("{{\"form\":{{\"password\":[\"{plain}\"]}}}}"),
+        ),
+        (
+            "json inside a string",
+            json!({"data": json!({"client_secret": plain}).to_string()}).to_string(),
+        ),
+        (
+            "ndjson",
+            format!("{{\"id\":1}}\n{{\"api_key\":\"{plain}\"}}\n"),
+        ),
+        (
+            "cut json",
+            format!("{{\"api_key\":\"{plain}\",\"rest\":\"unterm"),
+        ),
+        (
+            "json in html",
+            format!("<script>var c = {{\"refreshToken\": \"{plain}\"}}</script>"),
+        ),
+        (
+            "fragment",
+            format!("https://a.invalid/cb#access_token={plain}&x=1"),
+        ),
+        (
+            "url userinfo",
+            format!("{{\"dsn\":\"postgres://app:{plain}@db.invalid/x\"}}"),
+        ),
+    ] {
+        cases.push((label, body, plain.clone()));
+    }
+    let signature = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    cases.push((
+        "presigned url",
+        format!("https://b.invalid/o?X-Amz-Date=1&X-Amz-Signature={signature}"),
+        signature.to_string(),
+    ));
+    let basic = STANDARD.encode(format!("me:{plain}"));
+    cases.push((
+        "basic scheme",
+        format!("got header Basic {basic}"),
+        basic.clone(),
+    ));
+    cases.push(("basic decoded", format!("Basic {basic} {plain}"), plain));
+    let key_body = "TUlJRXZnSUJBREFOQmdrcWhraUc5dzBCQVFFRkFBU0NCS2d3";
+    let pem = |sep: &str| {
+        [
+            "-----BEGIN RSA PRIV",
+            "ATE KEY-----",
+            sep,
+            key_body,
+            sep,
+            "-----END RSA PRIV",
+            "ATE KEY-----",
+        ]
+        .concat()
+    };
+    cases.push(("private key", pem("\n"), key_body.to_string()));
+    cases.push((
+        "private key in json",
+        json!({"cert": pem("\n")}).to_string(),
+        key_body.to_string(),
+    ));
+    cases
+}
+
+#[test]
+fn hides_credentials_discovered_in_responses() {
+    let mut leaks = Vec::new();
+    for (label, body, credential) in discovered() {
+        leaks.extend(assert_hidden(
+            label,
+            GET,
+            &[],
+            reply(body.clone()).header("X-Echo", body.replace('\n', "\\n")),
+            &[&credential],
+        ));
+    }
+    for header in [
+        "Authorization",
+        "X-Api-Key",
+        "X-Auth-Token",
+        "X-Access-Token",
+        "X-CSRF-Token",
+        "X-Amz-Security-Token",
+    ] {
+        leaks.extend(assert_hidden(
+            header,
+            GET,
+            &[],
+            reply("said open-Sesame-42").header(header, "open-Sesame-42"),
+            &["open-Sesame-42"],
+        ));
+    }
+    assert_no_leaks(leaks);
+}
+
+#[test]
+fn ordinary_json_is_left_alone() {
+    let body = json!({
+        "id": 1234567890,
+        "uuid": "123e4567-e89b-12d3-a456-426614174000",
+        "uuid_hex": "123e4567e89b12d3a456426614174000",
+        "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "commit": "360c88e",
+        "etag": "\"33a64df551425fcc55e4d42a148795d9\"",
+        "object_id": "507f1f77bcf86cd799439011",
+        "ulid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "created": "2026-01-02T03:04:05.678Z",
+        "url": "https://example.com/users/42?page=2&sort=name#top",
+        "email": "someone@example.com",
+        "phone": "+1-202-555-0100",
+        "slug": "a-basic-introduction-to-bearer-tokens",
+        "text": "Basic authentication uses Bearer tokens; the token expires soon.",
+        "note": "sk-learn and task-runner, ghp_ prefix, AIza prefix, https://host:8080/@user",
+        "token_type": "bearer",
+        "max_tokens": 4096,
+        "password_required": true,
+        "secret": null,
+        "price": 12.5,
+        "tags": ["alpha", "beta"],
+        "nested": {"version": "1.2.3-beta.4+build.5", "path": "/usr/local/lib/python3.12/site-packages"}
+    });
+    // A ULID and other identifiers must stay readable, so the entropy rule is kept strict.
+    let server = Server::one(reply(body.to_string()).header("X-Request-Id", "req-20260102-0001"));
+    let dir = TestDir::new("ordinary");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    let shown: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+    assert_eq!(shown, body);
+    assert_eq!(response["headers"]["x-request-id"], "req-20260102-0001");
+}
+
+#[test]
+fn parse_errors_do_not_quote_credentials() {
+    let literal = "typed-Literal-9";
+    let mut leaks = Vec::new();
+    for directive in [
+        "auth me:LITERAL",
+        "auth basic user=me pass=LITERAL",
+        "oauth client_credentials https://x.invalid client_secret=LITERAL",
+        "form-field LITERAL",
+        "form-field a LITERAL=x",
+        "password=LITERAL",
+    ] {
+        let source = format!(
+            "# @{}\nPOST http://127.0.0.1:1/x\n",
+            directive.replace("LITERAL", literal)
+        );
+        let dir = TestDir::new("parse");
+        dir.write("api.http", &source);
+        let mut outputs = Vec::new();
+        for args in [
+            &["run", "api.http"][..],
+            &["run", "api.http", "--json", "--error-json"],
+            &["list", "api.http", "--error-json"],
+            &["list", "api.http", "--detailed", "--json"],
+            &["check", "api.http"],
+            &["check", "api.http", "--json"],
+        ] {
+            let out = command(&dir.0, args, &[]).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{directive}: {}", text(&out));
+            outputs.push((args.join(" "), text(&out)));
+        }
+        for tool in ["run_requests", "list_requests", "describe_requests"] {
+            let raw = mcp_call(&dir.0, &[], tool, json!({"pattern": "api.http"}));
+            outputs.push((format!("mcp {tool}"), raw));
+        }
+        for (surface, output) in outputs {
+            assert!(output.contains("directive") || output.contains("@form-field"));
+            if output.contains(literal) {
+                leaks.push(format!("{directive}: {surface}"));
+            }
+        }
+    }
+    assert_no_leaks(leaks);
+}
+
+#[test]
+fn literal_request_credentials_are_hidden_and_ordinary_values_are_not() {
+    let literal = "typed-Literal-9";
+    let basic = STANDARD.encode(format!("me:{literal}"));
+    let source = format!(
+        "POST {{{{base}}}}/x?api_key={literal}&page=ordinary-page\nAuthorization: Bearer {literal}\nProxy-Authorization: Basic {basic}\nCookie: sid={literal}\nX-Api-Key: {literal}\nX-Trace: 01ARZ3NDEKTSV4RRFFQ69G5FAV\nContent-Type: application/json\n\n{{\"password\":\"{literal}\",\"cursor\":\"Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0\",\"id\":\"123e4567-e89b-12d3-a456-426614174000\"}}\n"
+    );
+    let server = Server::one(reply(format!("echo {literal} {basic}")));
+    let dir = TestDir::new("literal");
+    dir.write(
+        "api.http",
+        &source.replace("{{base}}", &format!("http://{}", server.addr)),
+    );
+    for (surface, output) in all_surfaces(&dir, &[]) {
+        for needle in [literal, &basic] {
+            assert!(!output.contains(needle), "{surface}: {output}");
+        }
+    }
+    for args in [
+        &["run", "api.http", "--dry-run"][..],
+        &["run", "api.http", "--dry-run", "--json"],
+    ] {
+        let output = text(&command(&dir.0, args, &[]).output().unwrap());
+        assert!(!output.contains(literal), "{output}");
+        for ordinary in [
+            "ordinary-page",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "password",
+        ] {
+            assert!(output.contains(ordinary), "{ordinary}: {output}");
+        }
+    }
+}
+
+#[test]
+fn curl_import_keeps_literals_out_of_files_and_warnings() {
+    let dir = TestDir::new("import");
+    dir.write(
+        "in.sh",
+        "curl -X POST -u 'me:typed-Literal-9' -b 'sid=typed-Literal-9' -H 'Authorization: Bearer typed-Literal-9' -H 'X-Api-Key: typed-Literal-9' -d '{\"password\":\"typed-Literal-9\"}' 'https://x.invalid/a?api_key=typed-Literal-9'\n",
+    );
+    for args in [
+        &["import", "curl", "in.sh"][..],
+        &["import", "curl", "in.sh", "--out", "out"],
+    ] {
+        let out = command(&dir.0, args, &[]).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!text(&out).contains("typed-Literal"), "{}", text(&out));
+    }
+    for entry in fs::read_dir(dir.0.join("out")).unwrap() {
+        let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!content.contains("typed-Literal"), "{content}");
+    }
+}
+
+/// The limits stated in docs-src/configuration.md. If one of these starts passing the other
+/// way, update the documentation.
+#[test]
+fn documented_limits_are_accurate() {
+    let secret = "limit-Secret-0123456789";
+    let reversed: String = secret.chars().rev().collect();
+    let twice = STANDARD.encode(STANDARD.encode(secret));
+    let (upper, lower) = (secret.to_uppercase(), secret.to_lowercase());
+    let start = &secret[..12];
+    let shown = [&reversed, &twice, &upper, &lower, start];
+    let server = Server::one(reply(format!(
+        "{reversed} {twice} {upper} {lower} {start}..."
+    )));
+    let dir = TestDir::new("limits");
+    dir.write(
+        "api.http",
+        &SEND.replace("{{base}}", &format!("http://{}", server.addr)),
+    );
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--verbose"],
+        &[("one", secret), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    for form in shown {
+        assert!(text(&out).contains(form), "{form} is hidden now");
+    }
+}

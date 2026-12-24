@@ -24,7 +24,7 @@ fn transform_parts(inner: &str) -> Option<(&str, &str)> {
     .then_some((name, operand.trim()))
 }
 
-fn transform_inner(inner: &str) -> Result<Option<(&str, &str)>, String> {
+pub(crate) fn transform_inner(inner: &str) -> Result<Option<(&str, &str)>, String> {
     if let Some((name, operand)) = transform_parts(inner) {
         if TRANSFORMS.contains(&name) {
             return Ok(Some((name, operand)));
@@ -73,14 +73,24 @@ pub fn mask_secret_refs(input: &str) -> String {
     out
 }
 
-fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
+struct TemplateRef {
+    name: String,
+    secret: bool,
+    has_default: bool,
+}
+
+fn collect_template_refs(inner: &str, out: &mut Vec<TemplateRef>) {
     if let Some(rest) = inner.strip_prefix("secret:") {
         if inner.contains("??") {
             return;
         }
         let name = rest.trim();
         if !name.is_empty() {
-            out.push((name.to_string(), true));
+            out.push(TemplateRef {
+                name: name.to_string(),
+                secret: true,
+                has_default: false,
+            });
         }
         return;
     }
@@ -88,17 +98,25 @@ fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
         return;
     }
     if let Some((_, operand)) = transform_parts(inner) {
-        for (start, end) in template_ranges(operand) {
-            collect_template_refs(operand[start + 2..end - 2].trim(), out);
-        }
+        collect_refs(operand, out);
         return;
     }
-    let name = inner
-        .split_once("??")
-        .map(|(name, _)| name.trim())
-        .unwrap_or(inner);
+    let (name, has_default) = match inner.split_once("??") {
+        Some((name, _)) => (name.trim(), true),
+        None => (inner, false),
+    };
     if !name.is_empty() {
-        out.push((name.to_string(), false));
+        out.push(TemplateRef {
+            name: name.to_string(),
+            secret: false,
+            has_default,
+        });
+    }
+}
+
+fn collect_refs(input: &str, out: &mut Vec<TemplateRef>) {
+    for (start, end) in template_ranges(input) {
+        collect_template_refs(input[start + 2..end - 2].trim(), out);
     }
 }
 
@@ -106,11 +124,22 @@ fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
 /// Built-in `$` variables and empty names are skipped; a plain variable with a `??` fallback
 /// reports the variable name. Transform operands are scanned recursively.
 pub fn template_refs(input: &str) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    for (start, end) in template_ranges(input) {
-        collect_template_refs(input[start + 2..end - 2].trim(), &mut out);
-    }
-    out
+    let mut refs = Vec::new();
+    collect_refs(input, &mut refs);
+    refs.into_iter()
+        .map(|item| (item.name, item.secret))
+        .collect()
+}
+
+/// Plain variables that `input` cannot be resolved without: no secrets, built-ins, or variables
+/// with a `??` fallback.
+pub(crate) fn required_plain_refs(input: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    collect_refs(input, &mut refs);
+    refs.into_iter()
+        .filter(|item| !item.secret && !item.has_default)
+        .map(|item| item.name)
+        .collect()
 }
 
 /// Parse a dotenv-style file into a key/value map. Errors are formatted as `path:line: message`.
@@ -249,7 +278,8 @@ impl<'a> Vars<'a> {
         self.resolve_inner(input, known).map(|(value, _)| value)
     }
 
-    fn resolve_inner(
+    /// Like [`Self::resolve`]; also returns whether a secret or capture went into the value.
+    pub(crate) fn resolve_inner(
         &self,
         input: &str,
         known: &mut BTreeSet<String>,
@@ -359,7 +389,7 @@ impl<'a> Vars<'a> {
         }
         match self.lookup_plain(inner) {
             Some(value) => Ok((value.into_owned(), self.captures.contains_key(inner))),
-            None => Err(self.missing_var_message(inner)),
+            None => Err(missing_var_message(inner, &self.capture_names())),
         }
     }
 
@@ -382,27 +412,39 @@ impl<'a> Vars<'a> {
         None
     }
 
-    fn missing_var_message(&self, name: &str) -> String {
-        format!(
-            "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file or suzi.toml; available captures: {})",
-            self.capture_names()
-        )
-    }
-
     fn capture_names(&self) -> String {
         if self.captures.is_empty() {
-            "none".to_string()
+            NO_CAPTURES.to_string()
         } else {
             self.captures.keys().cloned().collect::<Vec<_>>().join(", ")
         }
     }
 }
 
+const NO_CAPTURES: &str = "none";
+
+fn missing_var_message(name: &str, captures: &str) -> String {
+    format!(
+        "missing variable `{name}` (set environment variable `{name}` or provide it in --env-file or suzi.toml; available captures: {captures})"
+    )
+}
+
+/// In the error of a dry run, which captures nothing, say that `producer` captures variable `name`
+/// in a live run. Errors about other variables stay as they are.
+pub(crate) fn explain_dry_run_capture(error: &str, name: &str, producer: &str) -> String {
+    error.replace(
+        &missing_var_message(name, NO_CAPTURES),
+        &format!(
+            "missing variable `{name}` in this dry run: request `{producer}` captures it, so its value is known only in a live run"
+        ),
+    )
+}
+
 fn template_expr(inner: &str) -> String {
     format!("{{{{{inner}}}}}")
 }
 
-fn apply_transform(name: &str, value: &str) -> String {
+pub(crate) fn apply_transform(name: &str, value: &str) -> String {
     match name {
         "base64" => STANDARD.encode(value.as_bytes()),
         "urlencode" => {
@@ -424,7 +466,7 @@ fn apply_transform(name: &str, value: &str) -> String {
     }
 }
 
-fn resolve_builtin(expr: &str) -> Result<String, String> {
+pub(crate) fn resolve_builtin(expr: &str) -> Result<String, String> {
     match expr {
         "$uuid" => generate_uuid_v4(expr),
         "$timestamp" => current_unix_secs(expr).map(|secs| secs.to_string()),

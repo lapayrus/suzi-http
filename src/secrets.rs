@@ -680,19 +680,24 @@ pub fn list_secret_names(root: &Path) -> Result<Vec<String>, String> {
     Ok(secrets.into_keys().collect())
 }
 
-/// List stored secret names without creating the store directory or `.gitignore`.
-pub fn list_secret_names_readonly(root: &Path) -> Result<Vec<String>, String> {
+/// Load the local secret store without creating its directory or `.gitignore`.
+pub(crate) fn load_store_readonly(root: &Path) -> Result<BTreeMap<String, String>, String> {
     #[cfg(unix)]
     {
         match open_existing_store_dir(root)? {
-            Some(dir) => Ok(read_store_from_dir(&dir, root)?.into_keys().collect()),
-            None => Ok(Vec::new()),
+            Some(dir) => read_store_from_dir(&dir, root),
+            None => Ok(BTreeMap::new()),
         }
     }
     #[cfg(not(unix))]
     {
-        Ok(read_store_portable_existing(root)?.into_keys().collect())
+        read_store_portable_existing(root)
     }
+}
+
+/// List stored secret names without creating the store directory or `.gitignore`.
+pub fn list_secret_names_readonly(root: &Path) -> Result<Vec<String>, String> {
+    Ok(load_store_readonly(root)?.into_keys().collect())
 }
 
 pub fn remove_secret(root: &Path, name: &str) -> Result<(), String> {
@@ -830,8 +835,18 @@ fn keyring_account(root: &Path, kind: &str, name: Option<&str>) -> String {
     }
 }
 
-fn keyring_access_error(context: &str, err: impl std::fmt::Display) -> String {
-    format!("{context}: {err}")
+/// Point at the alternatives when the store itself is out of reach, as in containers that block the
+/// kernel keyring. Callers handle a missing entry first, so `NoEntry` here is a denied access.
+fn keyring_access_error(context: &str, err: keyring::Error) -> String {
+    use keyring::Error::{NoEntry, NoStorageAccess, PlatformFailure};
+    let hint = match err {
+        NoEntry | NoStorageAccess(_) | PlatformFailure(_) => {
+            ". If the OS keyring is unavailable here, use SUZI_SECRET_<NAME>, --env-file, or \
+             `[secrets] backend = \"file\"`"
+        }
+        _ => "",
+    };
+    format!("{context}: {err}{hint}")
 }
 
 fn keyring_entry(account: &str, context: &str) -> Result<keyring::Entry, String> {
@@ -1744,6 +1759,9 @@ mod tests {
             err.contains("failed to access keyring secret store for project"),
             "{err}"
         );
+        assert!(err.contains("test keyring unavailable"), "{err}");
+        assert!(err.contains("SUZI_SECRET_<NAME>"), "{err}");
+        assert!(err.contains("backend = \"file\""), "{err}");
         let err = keyring_remove_secret(&root, "api").unwrap_err();
         assert!(
             err.contains("failed to access keyring secret store for project"),
@@ -1759,6 +1777,7 @@ mod tests {
             err.contains("failed to store secret `api` in keyring"),
             "{err}"
         );
+        assert!(err.contains("SUZI_SECRET_<NAME>"), "{err}");
         assert!(!err.contains("new-secret-value-444"), "{err}");
         assert!(!err.contains(value), "{err}");
 

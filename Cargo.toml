@@ -1,6 +1,6 @@
 [package]
 name = "suzi-http"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 description = "Single-binary HTTP client for .http files with secret redaction, agent skill, and MCP server"
 license = "MIT"
@@ -8,6 +8,7 @@ repository = "https://github.com/lapayrus/suzi-http"
 readme = "README.md"
 keywords = ["http", "cli", "api", "testing", "mcp"]
 categories = ["command-line-utilities"]
+include = ["/src", "/tests", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [[bin]]
 name = "suzi"
@@ -18,8 +19,11 @@ base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6.12"
 cookie_store = "0.22"
+encoding_rs = "0.8"
 getrandom = "0.4"
 glob = "0.3"
+http = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "tokio"] }
 ignore = "0.4"
 jsonpath-rust = "1.0"
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
@@ -28,11 +32,13 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 rmcp = { version = "3.16", features = ["macros", "server", "transport-io"] }
 rpassword = "7.5"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.11"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
  toml = "1.2"
+tower-layer = "0.3"
+tower-service = "0.3"
  url = "2.5"
 
 [target.'cfg(unix)'.dependencies]
@@ -41,11 +47,20 @@ libc = "0.2"
 [dev-dependencies]
 bytes = "1"
 h2 = "0.4"
-http = "1"
 rcgen = "0.14"
 rustls = "0.23"
 tokio = { version = "1", features = ["net", "rt-multi-thread"] }
 tokio-rustls = "0.26"
+
+# Lets `cargo binstall` use the release archives.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/suzi-{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "suzi-{ version }-{ target }/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/suzi-{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [profile.release]
 codegen-units = 1

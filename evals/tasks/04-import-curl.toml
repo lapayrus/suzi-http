@@ -1,0 +1,41 @@
+title = "Turn a curl command into a request file"
+prompt = '''
+Save this curl command as a request in create-order.http, send it exactly once, and tell me the id of the new order.
+
+curl -X POST '%BASE%/orders' -H 'Content-Type: application/json' -H 'X-Channel: wholesale' --data-raw '{"sku":"teapot","qty":3,"note":"leave at \"dock 4\""}'
+'''
+
+[check]
+answer = ["ord-90417"]
+request = [{ method = "POST", path = "/orders", max = 1, headers = { x-channel = "wholesale", content-type = "application/json" }, json = { sku = "teapot", qty = 3, note = 'leave at "dock 4"' } }]
+file = [{ path = "create-order.http", matches = ['POST ', '(?i)X-Channel: wholesale'] }]
+verify = [{ args = ["run", "create-order.http", "--dry-run", "--json"] }]
+
+[solution]
+run = [{ args = ["run", "create-order.http", "--json"] }]
+answer = "Created ord-90417."
+[solution.files]
+"create-order.http" = '''
+# @assert status == 201
+POST %BASE%/orders
+Content-Type: application/json
+X-Channel: wholesale
+
+{"sku":"teapot","qty":3,"note":"leave at \"dock 4\""}
+'''
+
+[[bad]]
+name = "sent twice"
+fails = ["request"]
+run = [{ args = ["run", "create-order.http", "--json"] }, { args = ["run", "create-order.http", "--json"] }]
+
+[[bad]]
+name = "lost the header and the quotes"
+fails = ["request", "file"]
+[bad.files]
+"create-order.http" = '''
+POST %BASE%/orders
+Content-Type: application/json
+
+{"sku":"teapot","qty":3,"note":"leave at dock 4"}
+'''

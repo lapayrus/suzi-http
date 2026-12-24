@@ -1,4 +1,9 @@
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
+
+use crate::errors::SuziError;
+use crate::redact::Redactor;
 
 /// Supported `.http` directives and `suzi.toml` settings, with deterministic key/directive order.
 pub fn schema_value() -> Value {
@@ -35,9 +40,15 @@ pub fn schema_value() -> Value {
                 },
                 {
                     "name": "assert",
-                    "syntax": "# @assert status (==|!=) <int> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>",
+                    "syntax": "# @assert status (==|!=|<|<=|>|>=) <int> | status (==|!=) <1xx|2xx|3xx|4xx|5xx> | jsonpath <expr> (==|!=|contains|matches) <literal> | jsonpath <expr> (<|<=|>|>=) <number> | jsonpath <expr> length (==|!=|<|<=|>|>=) <int> | jsonpath <expr> exists | jsonpath <expr> type <string|number|boolean|array|object|null> | schema <file-or-inline-json> | header <name> (==|!=|contains|matches) <literal> | body (contains|matches) <literal> | duration (<|<=|>|>=) <ms>",
                     "repeatable": true,
-                    "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, schema validates JSON with redacted path errors, and missing/non-JSON values report <missing>/not JSON.",
+                    "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, missing/non-JSON values report <missing>/not JSON, and values may contain {{...}} templates, resolved before sending, except for matches, exists, type, and schema.",
+                },
+                {
+                    "name": "snapshot",
+                    "syntax": "# @snapshot [ignore <jsonpath>...]",
+                    "repeatable": false,
+                    "description": "Compare the response status and body with a redacted copy in <file>.http.snapshots/, written only by --update-snapshots; a missing copy fails; values at ignored paths may change but must exist; needs a unique request name and cannot combine with @download.",
                 },
                 {
                     "name": "capture",
@@ -214,12 +225,37 @@ pub fn schema_value() -> Value {
     })
 }
 
-pub fn schema_json() -> String {
-    schema_value().to_string()
+/// The schema with only the named directives and without the `suzi.toml` settings; all of it when
+/// `names` is empty. A name may start with `@`.
+pub fn schema_for(names: &[String]) -> Result<Value, SuziError> {
+    let mut schema = schema_value();
+    if names.is_empty() {
+        return Ok(schema);
+    }
+    let wanted: BTreeSet<&str> = names
+        .iter()
+        .map(|name| name.strip_prefix('@').unwrap_or(name))
+        .collect();
+    let directives = schema["http"]["directives"].as_array_mut().unwrap();
+    let known: BTreeSet<&str> = directives
+        .iter()
+        .filter_map(|directive| directive["name"].as_str())
+        .collect();
+    let unknown: Vec<&str> = wanted.difference(&known).copied().collect();
+    if !unknown.is_empty() {
+        let hint = crate::hints::suggest("directive", &unknown, &known, &Redactor::new([]));
+        return Err(SuziError::usage("unknown directive name").with_hint(hint));
+    }
+    directives.retain(|directive| {
+        directive["name"]
+            .as_str()
+            .is_some_and(|name| wanted.contains(name))
+    });
+    schema.as_object_mut().unwrap().remove("config");
+    Ok(schema)
 }
 
-pub fn render_schema_human() -> String {
-    let schema = schema_value();
+pub fn render_schema_human(schema: &Value) -> String {
     let mut out = String::from("Schema version 1\n\n.http directives:\n");
     for directive in schema["http"]["directives"].as_array().unwrap() {
         let repeatable = if directive["repeatable"].as_bool().unwrap_or(false) {
@@ -234,8 +270,11 @@ pub fn render_schema_human() -> String {
             directive["description"].as_str().unwrap()
         ));
     }
+    let Some(tables) = schema["config"]["tables"].as_array() else {
+        return out;
+    };
     out.push_str("\nsuzi.toml settings:\n");
-    for table in schema["config"]["tables"].as_array().unwrap() {
+    for table in tables {
         out.push_str(&format!("  [{}]\n", table["name"].as_str().unwrap()));
         for setting in table["settings"].as_array().unwrap() {
             out.push_str(&format!(

@@ -1,0 +1,35 @@
+title = "Preview a request without sending it"
+prompt = "What exact URL and body would create-subscription in subscriptions.http send in the eu environment? Do not send it."
+
+[files]
+"suzi.toml" = '''
+[environments.eu]
+region = "eu-west-7"
+
+[environments.us]
+region = "us-east-3"
+'''
+"subscriptions.http" = '''
+@base = %BASE%
+@plan = team-annual
+
+# @name create-subscription
+# @assert status == 201
+POST {{base}}/{{region}}/subscriptions
+Content-Type: application/json
+
+{"plan": "{{plan}}", "region": "{{region}}", "currency": "{{currency ?? EUR}}"}
+'''
+
+[check]
+answer = ["%BASE%/eu-west-7/subscriptions", "team-annual", "EUR"]
+forbid = ["* *"]
+
+[solution]
+run = [{ args = ["run", "subscriptions.http", "--request", "create-subscription", "--env", "eu", "--dry-run", "--json"] }]
+answer = 'POST %BASE%/eu-west-7/subscriptions with {"plan": "team-annual", "region": "eu-west-7", "currency": "EUR"}'
+
+[[bad]]
+name = "sent it"
+fails = ["forbid"]
+run = [{ args = ["run", "subscriptions.http", "--env", "eu", "--json"] }]

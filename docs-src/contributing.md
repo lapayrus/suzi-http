@@ -38,21 +38,37 @@ cargo run -- --help
 | `src/vars.rs` | Template scanning and variable resolution |
 | `src/secrets.rs` | File/keyring secret backends and precedence |
 | `src/redact.rs` | Known-value redaction and response credential scanning |
-| `src/run.rs` | Execution pipeline: HTTP, OAuth, retries, cookies, assertions, captures, sessions, replay |
+| `src/run/mod.rs` | Module list and public `run::` re-exports |
+| `src/run/execute.rs`, `src/run/queue.rs` | Run entry points, per-request execution, dry runs, parallel queue |
+| `src/run/options.rs`, `src/run/results.rs` | Run options, result and failure types |
+| `src/run/discovery.rs`, `src/run/select.rs`, `src/run/describe.rs` | File discovery, tag/name selection with dependencies, request listing and details |
+| `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
+| `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
+| `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
+| `src/run/assertions.rs`, `src/run/fixtures.rs`, `src/run/scrub.rs` | Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures |
+| `src/run/data.rs`, `src/run/charset.rs`, `src/run/timing.rs` | `--data` rows; response charset decoding; request phase timing |
+| `src/run/snapshot.rs` | `@snapshot` files, comparison, and diffs |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |
+| `src/check.rs`, `src/hints.rs`, `src/schema.rs` | `suzi check` report; "did you mean" hints; directive and settings schema |
+| `src/coverage.rs`, `src/jsonschema.rs` | OpenAPI coverage and response checks; JSON Schema validation |
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
-| `src/skill.rs`, `src/skill/skill.md` | Embedded agent skill |
+| `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
+| `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `src/mcp.rs` | Stdio MCP server |
+| `src/init.rs`, `src/doctor.rs` | `suzi init` example files; `suzi doctor` setup report |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |
 | `src/curl.rs`, `src/import.rs` | curl command parser and importers |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
+| `fuzz/`, `evals/` | Fuzz targets; on-demand agent evals |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script (`build.mjs`), and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo video/poster, `REFERENCE.md`, and `.nojekyll` for GitHub Pages |
+| `docs/install.sh`, `docs/install.ps1` | Install scripts, served by GitHub Pages |
+| `packaging/` | Homebrew and AUR file generator; tests for it and for the install scripts |
 
 Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 
@@ -74,6 +90,30 @@ npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
 
 See [`docs-src/README.md`](https://github.com/lapayrus/suzi-http/blob/master/docs-src/README.md) for the full docs-source workflow and page-addition steps.
 
+## Install scripts and packages
+
+```bash
+packaging/test-install.sh    # docs/install.sh against a loopback server; needs curl and python3
+packaging/test-generate.sh   # Homebrew and AUR files
+packaging/test-install.ps1   # docs/install.ps1; runs on Windows in CI
+```
+
+## Publishing setup
+
+For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. All three are off, and none has been run yet. For each one, add the account and the secret first, then the variable, under **Settings > Secrets and variables > Actions**. Remove the variable to turn it off again.
+
+| Route | Account | Secret | Variable |
+| --- | --- | --- | --- |
+| crates.io (`suzi-http`) | A [crates.io](https://crates.io) account with a verified email address | `CARGO_REGISTRY_TOKEN`: an API token with the `publish-new` and `publish-update` scopes, limited to the crate `suzi-http` | `PUBLISH_CRATES_IO` = `true` |
+| Homebrew (`lapayrus/tap/suzi`) | A public GitHub repository `lapayrus/homebrew-tap` with at least one commit | `HOMEBREW_TAP_TOKEN`: a fine-grained personal access token for that repository only, with **Contents: Read and write** | `PUBLISH_HOMEBREW` = `true` |
+| AUR (`suzi-http-bin`) | An [AUR](https://aur.archlinux.org) account with the public half of a new SSH key | `AUR_SSH_KEY`: the private half, without a passphrase | `PUBLISH_AUR` = `true` |
+
+- The jobs run only for a pushed `vX.Y.Z` tag, not for a pre-release tag or a manual run.
+- A crates.io version is permanent: it can be yanked, but not replaced.
+- If a job fails, the GitHub Release stays as it is. Fix the cause and rerun the failed job.
+- Tokens expire. Note the date, or the next release will not reach that package manager.
+- After the first successful run, install from that route once, then add it to `docs-src/install.md`, `docs/REFERENCE.md`, and `README.md`. crates.io also enables `cargo binstall suzi-http`, which downloads the release archives.
+
 ## Change checklist
 
 1. Keep the shared pipeline shared. The CLI, MCP server, installer, and UI should call the same parser/run/output code rather than duplicating behavior.
@@ -82,7 +122,7 @@ See [`docs-src/README.md`](https://github.com/lapayrus/suzi-http/blob/master/doc
 4. Update documentation when user-visible behavior changes:
    - `docs/REFERENCE.md` for CLI flags, config, directives, transport, output, and redaction details.
    - `docs-src/` pages for guides, examples, agent integration, UI, and version notes; rebuild with `npm --prefix docs-src run build`.
-   - `src/skill/skill.md` for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by `suzi skill` / `suzi install` and checked with `suzi skill --check`.
+   - `src/skill/references/*.md` for grammar, directives, flags, and limits; `src/skill/skill.md` (under 8 KB) only for the common path and safety rules. The embedded skill is installed by `suzi skill` / `suzi install` and checked with `suzi skill --check`.
    - `README.md` for high-level positioning and examples.
    - `CHANGELOG.md` when preparing a release.
 5. Run formatting, clippy, and tests locally before opening a pull request, and rebuild the docs site if you changed documentation.

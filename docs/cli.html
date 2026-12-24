@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>CLI — suzi docs</title>
-<meta name="description" content="suzi command-line reference: run, list, secret, session, skill, install, mcp, ui, completions, output formats, and exit codes.">
+<meta name="description" content="suzi command-line reference: run, list, check, init, doctor, coverage, import, export, mock, secret, session, skill, install, mcp, ui, output formats, and exit codes.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
 <link rel="stylesheet" href="assets/docs.css">
@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.2.0</a>
+<a class="version-pill" href="versions.html">v2.3.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -57,22 +57,27 @@
 <main id="main">
 <h1 id="cli">CLI</h1>
 <p><code>suzi</code> exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.</p>
-<pre><code class="language-text">suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
+<pre><code class="language-text">suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs &lt;N&gt;] [--timeout &lt;secs&gt;] [--verbose]
          [--stream] [--body-limit &lt;BYTES|full&gt;] [--cacert &lt;path&gt;]
          [--client-cert &lt;PEM&gt;] [--client-key &lt;PEM&gt;] [--junit &lt;path&gt;]
-         [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--replay &lt;dir&gt;]
-         [--config &lt;path&gt;] [--discover-config] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
+         [--env-file &lt;path&gt;] [--record &lt;dir&gt;] [--record-raw] [--replay &lt;dir&gt;] [--spec &lt;file&gt;]
+         [--update-snapshots] [--config &lt;path&gt;] [--discover-config] [--env &lt;name&gt;] [--session &lt;NAME&gt;]
          [--no-browser] [--oauth-login-timeout &lt;secs&gt;]
          [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--with-deps]
-         [--var &lt;NAME=VALUE&gt;]... [--watch] [--no-ignore]
+         [--var &lt;NAME=VALUE&gt;]... [--data &lt;FILE&gt;] [--watch] [--no-ignore]
 
 suzi list [PATH|-] [--tag &lt;tag&gt;]... [--request &lt;name&gt;]... [--json] [--detailed] [--no-ignore]
-suzi schema [--json]
+suzi init [--json]
+suzi doctor [--json]
+suzi check [PATH|-] [--data &lt;FILE&gt;] [--json] [--no-ignore]
+suzi coverage --spec &lt;FILE&gt; [PATH|-] [--fail-under &lt;PERCENT&gt;] [--json] [--no-ignore]
+suzi schema [DIRECTIVE]... [--json]
 suzi import &lt;openapi|postman|har|curl&gt; &lt;FILE|-&gt; [--out &lt;DIR&gt;]
+suzi export curl [PATH|-] --request &lt;NAME&gt; [--env &lt;NAME&gt;] [--config &lt;PATH&gt;] [--discover-config]
 suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]
 
 suzi secret set NAME
-suzi secret list
+suzi secret list [--json]
 suzi secret rm NAME
 
 suzi env list [--json] [--config &lt;path&gt;] [--discover-config]
@@ -81,7 +86,7 @@ suzi config show [--json] [--env &lt;name&gt;] [--config &lt;path&gt;] [--discov
 suzi session list
 suzi session rm NAME
 
-suzi skill [--stdout] [--check] [--harness &lt;NAME&gt;]...
+suzi skill [--stdout [--reference &lt;NAME&gt;]] [--check] [--harness &lt;NAME&gt;]...
 suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]
 suzi completions &lt;SHELL&gt;
 suzi mcp
@@ -97,7 +102,7 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 </thead>
 <tbody><tr>
 <td><code>0</code></td>
-<td>All requests passed, or the command succeeded. <code>list</code> exits <code>0</code> even when no request matches a filter.</td>
+<td>All requests passed, or the command succeeded. <code>list</code> exits <code>0</code> even when no request matches a filter, <code>check</code> and <code>doctor</code> when they find no errors, and <code>init</code> when it skips existing files.</td>
 </tr>
 <tr>
 <td><code>1</code></td>
@@ -110,10 +115,14 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 </tbody></table>
 <p><code>run</code> parses every selected <code>.http</code> file and validates configuration before sending any request. Parse errors report <code>file:line</code>; config errors name the affected path; nothing goes on the wire.</p>
 <h2 id="structured-errors">Structured errors</h2>
-<p>Pass the global <code>--error-json</code> flag (alias <code>--json-errors</code>) before or after any subcommand to emit machine-readable error envelopes on stderr. Default stderr messages (<code>error: ...</code>) and exit codes are unchanged; successful stdout, including <code>suzi run --json</code>, is byte-compatible with or without the flag. Help and version output stay human and exit <code>0</code>.</p>
+<p>Pass the global <code>--error-json</code> flag (alias <code>--json-errors</code>) before or after any subcommand to emit machine-readable error envelopes on stderr. Without the flag, stderr stays human (<code>error: ...</code>, sometimes followed by a <code>hint:</code> line); exit codes are the same either way; successful stdout, including <code>suzi run --json</code>, is byte-compatible with or without the flag. Help and version output stay human and exit <code>0</code>.</p>
 <p>Each error is one JSON object on one line:</p>
 <pre><code class="language-json">{&quot;error&quot;:{&quot;code&quot;:&quot;missing_var&quot;,&quot;message&quot;:&quot;missing variable `token` ...&quot;,&quot;context&quot;:{&quot;command&quot;:&quot;run&quot;,&quot;file&quot;:&quot;api.http&quot;,&quot;request&quot;:&quot;get-users&quot;,&quot;variable&quot;:&quot;token&quot;}}}
 </code></pre>
+<p>An error that suzi can suggest a fix for also has a <code>hint</code> string, printed as an indented <code>hint:</code> line in human output: the closest request, tag, environment, or directive names (or up to five existing ones), or the expected syntax of a malformed line:</p>
+<pre><code class="language-json">{&quot;error&quot;:{&quot;code&quot;:&quot;no_match&quot;,&quot;message&quot;:&quot;no requests match selection: --request `aa`&quot;,&quot;hint&quot;:&quot;did you mean request `a`?&quot;,&quot;context&quot;:{&quot;command&quot;:&quot;run&quot;}}}
+</code></pre>
+<p>Hints never repeat rejected input and leave out names that contain a known secret. Over MCP they name only requests and environments the list tools already show.</p>
 <p>Stable codes:</p>
 <table>
 <thead>
@@ -147,11 +156,11 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 <td>HTTP send/response-read failure or invalid request method/headers; context includes <code>request</code> and <code>file</code>.</td>
 </tr>
 </tbody></table>
-<p>Additional coherent codes are <code>assertion</code> (failed assertions), <code>capture</code> (capture failure), <code>io</code> (local file download/fixture I/O), <code>cancelled</code> (run cancelled), and <code>internal</code>. Context fields are omitted when not applicable: <code>command</code>, <code>tool</code>, <code>argument</code>, <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>variable</code>, <code>environment</code>. Messages and context are redacted with the run&#39;s known secret and captured values; resolved secrets and captures never appear in envelopes.</p>
+<p>Additional coherent codes are <code>assertion</code> (failed assertions), <code>capture</code> (capture failure), <code>io</code> (local file download/fixture I/O), <code>cancelled</code> (run cancelled), and <code>internal</code>. Context fields are omitted when not applicable: <code>command</code>, <code>tool</code>, <code>argument</code>, <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>row</code>, <code>variable</code>, <code>environment</code>. Messages and context are redacted with the run&#39;s known secret and captured values; resolved secrets and captures never appear in envelopes.</p>
 <p>Fatal usage/parse/config/no-match errors keep exit <code>2</code>, print no stdout, and emit one envelope line on stderr. For <code>run</code>, failed requests keep exit <code>1</code> and unchanged stdout (<code>PASS</code>/<code>FAIL</code> lines or the <code>--json</code> document); each failed result also emits one envelope line on stderr when <code>--error-json</code> is active.</p>
 <h2 id="suzi-run">suzi run</h2>
 <p><code>PATH</code> is a single <code>.http</code> file or a directory (default <code>.</code>). A directory runs all <code>**/*.http</code> recursively in sorted order.</p>
-<p>Searching a directory skips hidden folders (names starting with <code>.</code>), <code>node_modules</code>, <code>target</code>, and, inside a git repository, anything matched by a <code>.gitignore</code> file, so requests shipped in dependencies never run by accident. <code>suzi list</code>, <code>--watch</code>, the UI, and the MCP default pattern follow the same rules. Pass <code>--no-ignore</code> to <code>run</code> or <code>list</code> to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository <code>.gitignore</code> files have no effect.</p>
+<p>Searching a directory skips hidden folders (names starting with <code>.</code>), <code>node_modules</code>, <code>target</code>, and, inside a git repository, anything matched by a <code>.gitignore</code> file, so requests shipped in dependencies never run by accident. <code>suzi list</code>, <code>suzi check</code>, <code>--watch</code>, the UI, and the MCP default pattern follow the same rules. Pass <code>--no-ignore</code> to <code>run</code>, <code>list</code>, or <code>check</code> to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository <code>.gitignore</code> files have no effect.</p>
 <h3 id="selection">Selection</h3>
 <ul>
 <li><code>--tag &lt;tag&gt;</code> (repeatable) selects requests having <strong>any</strong> listed tag (OR).</li>
@@ -179,11 +188,15 @@ suzi run api.http --tag smoke --request get-users
 </thead>
 <tbody><tr>
 <td><code>--dry-run</code></td>
-<td>Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow.</td>
+<td>Resolve variables and print requests without HTTP calls. Missing variables still fail the request. A request that uses a value an earlier request captures also fails, because a dry run captures nothing; the error names the request that captures it. No downloads, fixtures, retries, token acquisition, or browser flow. With <code>--json</code>, each result has a redacted <a href="#json-output"><code>request</code></a> object.</td>
 </tr>
 <tr>
 <td><code>--json</code></td>
 <td>Print one JSON document on stdout (shape below). <code>--verbose</code> is ignored with <code>--json</code>.</td>
+</tr>
+<tr>
+<td><code>--compact</code></td>
+<td>With <code>--json</code>: passing results omit <code>response</code> and <code>timing</code> and replace <code>assertions</code> with an <code>assertions_passed</code> count, and the document gains top-level <code>&quot;compact&quot;: true</code>. Failed results are identical to plain <code>--json</code>, and <code>warnings</code>, <code>summary</code>, and <code>unasserted</code> are kept. A passing <code>@download</code> or streamed response keeps only <code>response.download</code> or <code>response.stream</code> (<code>content_type</code>, <code>event_count</code>). The dry-run <code>request</code> object is kept whole. An unasserted response counts as passing, whatever its status, unless <code>--fail-on-status</code> fails it. <code>--body-limit</code> still caps the bodies of failures; <code>--verbose</code> stays ignored with <code>--json</code>; <code>--junit</code> and incremental <code>--stream</code> lines are unchanged. Leave it off when you need a value from a passing response: getting it later means sending the request again. Without <code>--json</code> it is a usage error (exit <code>2</code>).</td>
 </tr>
 <tr>
 <td><code>--fail-fast</code></td>
@@ -191,7 +204,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--fail-on-status</code></td>
-<td>Fail a request that has no <code># @assert</code> when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and <code>--replay</code> runs.</td>
+<td>Fail a request that has no <code># @assert</code> or <code># @snapshot</code> when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and <code>--replay</code> runs.</td>
 </tr>
 <tr>
 <td><code>--no-ignore</code></td>
@@ -199,7 +212,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--verbose</code></td>
-<td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead.</td>
+<td>In human output, add an indented redacted response block after each completed request line (and after failed assertion details): a <code>timing:</code> line with the measured phases, status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with <code>--json</code>; <code>--dry-run</code> keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead.</td>
 </tr>
 <tr>
 <td><code>--stream</code></td>
@@ -207,7 +220,7 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--jobs &lt;N&gt;</code></td>
-<td>Maximum concurrent independent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Each of the N workers starts the next request as soon as it is free. Workers reuse their connections, but every request starts with an empty cookie jar, and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code> or has <code>@capture</code> directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved <code>@download</code> destinations, or when a <code>@download</code> destination overlaps a selected <code>@body-file</code>/<code>@form-file</code> input. When <code>--fail-fast</code> makes the run sequential, these parallel-only checks are skipped.</td>
+<td>Maximum concurrent requests. Default <code>1</code> (sequential). Positive integer; <code>0</code> or non-integers exit <code>2</code> before any request. Each of the N workers starts the next request that is ready as soon as it is free. A request that uses a captured value waits for every earlier request that captures that name, and gets the value a sequential run would give it; if the capture failed, it fails as in a sequential run. It starts with the cookies set by the requests it depends on, directly or through another request, applied in file order. A request that uses no capture starts with an empty cookie jar, so a login that only sets a cookie needs a <code>@capture</code> that later requests use, or a sequential run. Captured values are redacted in every result, including requests that finished before the capture. Workers reuse their connections, and output stays in file/request order; <code>--fail-fast</code> runs sequentially so no request is sent after the first failure. <code>--jobs &gt; 1</code> is rejected (exit <code>2</code>) when a session is configured (<code>--session</code>/<code>[defaults] session</code>), when any selected request uses <code>@oauth</code>, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved <code>@download</code> destinations, or when a <code>@download</code> destination overlaps a selected <code>@body-file</code>/<code>@form-file</code> input. When <code>--fail-fast</code> makes the run sequential, these parallel-only checks are skipped.</td>
 </tr>
 <tr>
 <td><code>--timeout &lt;secs&gt;</code></td>
@@ -215,11 +228,11 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--body-limit &lt;BYTES|full&gt;</code></td>
-<td>Cap response bodies for JSON <code>response.body</code> and human <code>--verbose</code>. Default <code>4096</code> bytes, or <code>[defaults] body_limit</code>. Non-negative integer limits bytes; <code>full</code> disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. <code>truncated</code> is <code>true</code> iff bytes were removed (<code>false</code> for <code>full</code>). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit <code>2</code> before any request.</td>
+<td>Cap bodies in JSON <code>response.body</code>, dry-run <code>request.body</code>, and human <code>--verbose</code>. Human <code>--dry-run</code> output is not truncated. Default <code>4096</code> bytes, or <code>[defaults] body_limit</code>. Non-negative integer limits bytes; <code>full</code> disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. <code>truncated</code> is <code>true</code> iff bytes were removed (<code>false</code> for <code>full</code>). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit <code>2</code> before any request.</td>
 </tr>
 <tr>
 <td><code>--junit &lt;path&gt;</code></td>
-<td>Write a JUnit XML report to <code>&lt;path&gt;</code> after the run (never stdout). Existing stdout and exit codes are unchanged. One <code>&lt;testcase&gt;</code> per request, testsuite <code>tests</code>/<code>failures</code> counts, durations in seconds, failed cases include the request error and failed assertions (<code>expr</code> + actual), redacted and XML-escaped. Works with or without <code>--json</code>. Unwritable path exits <code>2</code> with no normal output; parse/config errors write no report.</td>
+<td>Write a JUnit XML report to <code>&lt;path&gt;</code> after the run (never stdout). Existing stdout and exit codes are unchanged. One <code>&lt;testcase&gt;</code> per request, testsuite <code>tests</code>/<code>failures</code> counts, durations in seconds, failed cases include the request error and failed assertions (<code>expr</code> + actual), redacted and XML-escaped, and run warnings go in a <code>&lt;system-out&gt;</code> of the suite. Works with or without <code>--json</code>. Unwritable path exits <code>2</code> with no normal output; parse/config errors write no report.</td>
 </tr>
 <tr>
 <td><code>--cacert &lt;path&gt;</code></td>
@@ -254,8 +267,12 @@ suzi run api.http --tag smoke --request get-users
 <td>Overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, <code>suzi.toml</code>, and env files; only captures beat it. Values are not redacted, so never pass secrets this way.</td>
 </tr>
 <tr>
+<td><code>--data &lt;FILE&gt;</code></td>
+<td>Runs the selection once per row of a CSV, JSON, or NDJSON file, with its columns as variables. See <a href="#data-driven-runs">Data-driven runs</a>.</td>
+</tr>
+<tr>
 <td><code>--watch</code></td>
-<td>Re-runs whenever a matched <code>.http</code> file, <code>suzi.toml</code>, <code>--config</code>, or <code>--env-file</code> changes, until interrupted. With <code>--json</code>, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by <code>@body-file</code>, <code>@form-file</code>, or <code>@assert schema</code> are not watched. Cannot combine with stdin (<code>-</code>).</td>
+<td>Re-runs whenever a matched <code>.http</code> file, <code>suzi.toml</code>, <code>--config</code>, <code>--env-file</code>, <code>--spec</code>, or <code>--data</code> changes, until interrupted. With <code>--json</code>, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by <code>@body-file</code>, <code>@form-file</code>, or <code>@assert schema</code> are not watched. Cannot combine with stdin (<code>-</code>).</td>
 </tr>
 <tr>
 <td><code>--session &lt;NAME&gt;</code></td>
@@ -263,11 +280,23 @@ suzi run api.http --tag smoke --request get-users
 </tr>
 <tr>
 <td><code>--record &lt;dir&gt;</code></td>
-<td>Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under <code>&lt;dir&gt;</code>, creating it if needed. Fixtures are written via a random <code>create_new(true)</code> temp file with mode <code>0600</code> on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with <code>--replay</code> (exit <code>2</code>). <code>--dry-run --record</code> sends nothing and writes no fixtures.</td>
+<td>Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under <code>&lt;dir&gt;</code>, creating it if needed. Fixtures are written via a random <code>create_new(true)</code> temp file with mode <code>0600</code> on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Known secrets and captured values become placeholders, and binary bodies are left out; see <a href="configuration.html#what-fixtures-hide">What fixtures hide</a>. Conflicts with <code>--replay</code> (exit <code>2</code>). <code>--dry-run --record</code> sends nothing and writes no fixtures.</td>
+</tr>
+<tr>
+<td><code>--record-raw</code></td>
+<td>With <code>--record</code>, save exact responses, including secrets and binary bodies. Never commit or share the result. Without <code>--record</code> it exits <code>2</code>.</td>
 </tr>
 <tr>
 <td><code>--replay &lt;dir&gt;</code></td>
 <td>Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with <code>--record</code> and <code>--dry-run</code> (exit <code>2</code>). Missing/malformed fixture fails that request naming the path (exit <code>1</code>); other requests still run unless <code>--fail-fast</code>.</td>
+</tr>
+<tr>
+<td><code>--update-snapshots</code></td>
+<td>Save the responses of requests with <code># @snapshot</code> as their new snapshots instead of comparing them. See <a href="http-files.html#snapshots">Snapshots</a>. Conflicts with <code>--dry-run</code> (exit <code>2</code>).</td>
+</tr>
+<tr>
+<td><code>--spec &lt;file&gt;</code></td>
+<td>Check each live or replayed response against an OpenAPI 3.x document (YAML or JSON). See <a href="#response-checks">response checks</a>. An unusable document exits <code>2</code> before any request.</td>
 </tr>
 <tr>
 <td><code>--tag &lt;tag&gt;</code></td>
@@ -302,6 +331,7 @@ suzi run api.http --tag smoke --request get-users
       &quot;url&quot;: &quot;http://localhost:3000/auth/login&quot;,
       &quot;status&quot;: 200,
       &quot;duration_ms&quot;: 42,
+      &quot;timing&quot;: { &quot;dns_ms&quot;: 1, &quot;connect_ms&quot;: 12, &quot;headers_ms&quot;: 38, &quot;download_ms&quot;: 3 },
       &quot;assertions&quot;: [
         { &quot;expr&quot;: &quot;status == 200&quot;, &quot;passed&quot;: true, &quot;actual&quot;: &quot;200&quot; }
       ],
@@ -317,14 +347,24 @@ suzi run api.http --tag smoke --request get-users
   &quot;summary&quot;: { &quot;total&quot;: 1, &quot;passed&quot;: 1, &quot;failed&quot;: 0 }
 }
 </code></pre>
-<p>A request without assertions passes whatever status the server returns. Its result then has <code>&quot;unasserted&quot;: true</code>, its human output line ends with <code>(unasserted)</code>, and its JUnit testcase carries a <code>&lt;system-out&gt;</code> note. Add an <code># @assert</code>, or pass <code>--fail-on-status</code> to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.</p>
+<p>A request without assertions passes whatever status the server returns. Its result then has <code>&quot;unasserted&quot;: true</code>, its human output line ends with <code>(unasserted)</code>, and its JUnit testcase carries a <code>&lt;system-out&gt;</code> note. Add an <code># @assert</code> or <code># @snapshot</code>, or pass <code>--fail-on-status</code> to fail unasserted 4xx/5xx responses. The field is omitted when the request has assertions or no response arrived.</p>
 <ul>
 <li><code>status</code> and <code>error</code> are <code>null</code> when absent.</li>
 <li><code>response</code> is omitted unless the HTTP call completed.</li>
+<li>An assertion has <code>expected</code> only when it failed and its value uses <a href="http-files.html#variables-in-assertions">variables</a>.</li>
+<li><code>row</code> is present only in a <a href="#data-driven-runs"><code>--data</code></a> run.</li>
+<li><code>timing</code> shows where the time of the last send went. A phase that was not measured is <code>null</code>, never estimated. The field is omitted when no response headers arrived, and with <code>--replay</code> and <code>--dry-run</code>.<ul>
+<li><code>dns_ms</code> and <code>connect_ms</code> (TCP, proxy tunnel, and TLS) describe the connection that carried the response. Both are <code>null</code> when it was reused, and <code>dns_ms</code> is <code>null</code> for an IP address.</li>
+<li><code>headers_ms</code> is the time to first byte: from the start of the send to the response headers, including DNS, connect, and redirects.</li>
+<li><code>download_ms</code> runs from the headers to the end of the body, and is <code>null</code> when the body did not complete.</li>
+<li><code>duration_ms</code> also includes <code>@retry</code> attempts and delays, so it can be longer than <code>headers_ms + download_ms</code>.</li>
+</ul>
+</li>
 <li>Response header names are lowercased; duplicate values are joined with <code>, </code>.</li>
 <li>Bodies are redacted then truncated to the effective body limit; <code>truncated</code> is <code>true</code> iff bytes were removed.</li>
 <li>With <code># @download &lt;path&gt;</code>, the response keeps <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, and adds <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code> (raw bytes are never embedded). Downloads stream to a private random temp file (<code>0600</code> on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).</li>
 <li>With a streamed response (<code>--stream</code> auto-detected or <code># @stream</code>), the response adds <code>&quot;stream&quot;: {&quot;content_type&quot;: &quot;text/event-stream&quot;, &quot;event_count&quot;: N, &quot;events&quot;: [{&quot;index&quot;: 1, &quot;elapsed_ms&quot;: 12, &quot;data&quot;: &quot;...&quot;}]}</code>. Event <code>data</code> is redacted with the run&#39;s known values and response credentials; <code>content_type</code> and event data are redacted again at final render. <code>response.body</code> remains the aggregated raw body (redacted and truncated to the body limit). Incremental event lines are written to stderr in <code>--json</code> mode unless <code>--error-json</code> is also set; MCP returns only the aggregated document.</li>
+<li>With <code>--dry-run</code>, each result that resolved has <code>&quot;request&quot;: {&quot;headers&quot;: {...}, &quot;body&quot;: &quot;...&quot;, &quot;truncated&quot;: false}</code>: the redacted headers and body that human dry-run output shows. Header names, the body limit, and <code>truncated</code> work as in <code>response</code>, and <code>body</code> is <code>null</code> when there is none. <code>@body-file</code> and form requests show placeholder lines such as <code>@body-file &lt;path&gt; (&lt;N&gt; bytes)</code>, never file contents; <code>@graphql</code> shows the JSON body that would be sent. <code>@auth</code> and <code>@oauth</code> are skipped, so their headers are absent. Results with an <code>error</code> have no <code>request</code>.</li>
 <li>URLs, errors, and warnings use the same redaction as human output.</li>
 <li>Top-level <code>warnings</code> is present only when dependency expansion added a potentially mutating request; it is an array of redacted warning strings. Human output prints matching <code>WARN  ...</code> lines before the summary.</li>
 </ul>
@@ -333,6 +373,63 @@ suzi run api.http --tag smoke --request get-users
 suzi run api.http --tag smoke --junit report.xml
 suzi run api.http --replay fixtures --json
 </code></pre>
+<h3 id="data-driven-runs">Data-driven runs</h3>
+<p><code>--data &lt;FILE&gt;</code> runs the whole selection once per row, with the columns as plain variables. The extension picks the format:</p>
+<table>
+<thead>
+<tr>
+<th>Extension</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>.csv</code></td>
+<td>Comma-separated with a header row. Cells may be quoted (RFC 4180), so they can hold commas, <code>&quot;&quot;</code> quotes, and line breaks.</td>
+</tr>
+<tr>
+<td><code>.json</code></td>
+<td>An array of objects.</td>
+</tr>
+<tr>
+<td><code>.ndjson</code>, <code>.jsonl</code></td>
+<td>One object per line.</td>
+</tr>
+</tbody></table>
+<pre><code class="language-bash">suzi run api.http --request get-user --data users.csv
+suzi check api.http --data users.csv   # count the columns as defined variables
+</code></pre>
+<p><strong>Files</strong></p>
+<ul>
+<li>Files are UTF-8; a UTF-8 byte-order mark is ignored and any other encoding is refused. The limits are 10,000 rows and 16 MiB. Blank lines are skipped.</li>
+<li>Column names must be variable names (<code>[A-Za-z_][A-Za-z0-9_]*</code>). Spaces around CSV column names are dropped; spaces in cells are kept.</li>
+<li>Every CSV row needs as many cells as the header. An empty cell is an empty string. A missing JSON key or <code>null</code> leaves the variable unset for that row, so a file variable or <code>??</code> default applies. Other JSON values are used exactly as written: <code>1.50</code>, <code>true</code>, <code>{&quot;a&quot;: 1}</code>.</li>
+<li>An unusable file, including one without rows, exits <code>2</code> before any request. Errors name the row, line, or column, never a cell value.</li>
+</ul>
+<p><strong>Variables</strong></p>
+<ul>
+<li>Precedence is captures &gt; <code>--var</code> &gt; columns &gt; file variables &gt; the rest. For <code>--with-deps</code>, columns count like file variables.</li>
+<li>Cells are literal text: <code>{{name}}</code> or <code>{{secret:NAME}}</code> in a cell is sent as written. Cells are not redacted, so keep secrets in the secret store and reference them from the <code>.http</code> file.</li>
+</ul>
+<p><strong>Expected values</strong></p>
+<p>A column can also hold what to expect, because <a href="http-files.html#variables-in-assertions">assertion values take variables</a>:</p>
+<pre><code class="language-csv">id,expected
+1,200
+999,404
+abc,4xx
+</code></pre>
+<pre><code class="language-http"># @name get-user
+# @assert status == {{expected}}
+GET {{base}}/users/{{id}}
+</code></pre>
+<p><strong>Rows</strong></p>
+<ul>
+<li>Each row is a separate pass: captures, cookies, and OAuth tokens never reach another row, so a browser login is repeated for each row. Open connections are reused.</li>
+<li>Rows run in order. With <code>--jobs &lt;N&gt;</code> rows also run in parallel, and output keeps row order. <code>--fail-fast</code> stops the whole run at the first failure in any row.</li>
+<li>JSON results have a 1-based <code>row</code>, not counting the header. Human output, JUnit test cases, and streamed event lines show <code>get-user [row 2]</code>, and <code>--error-json</code> has <code>context.row</code>. Secrets and captures of every row are redacted in the whole output.</li>
+<li><code># @snapshot</code> keeps one file per row, <code>&lt;request&gt;@row-&lt;N&gt;.json</code>. Files follow the row number, so add new rows at the end.</li>
+<li><code>--dry-run</code> prints every row, and <code>--watch</code> also re-runs when the data file changes.</li>
+<li>Sessions (<code>--session</code> or <code>[defaults] session</code>), <code>--record</code>, <code>--replay</code>, and requests with <code># @download</code> are refused (exit <code>2</code>), because rows would share cookies or files.</li>
+</ul>
 <h3 id="requests-from-stdin">Requests from stdin</h3>
 <p><code>suzi run -</code> (and <code>suzi list -</code>) reads <code>.http</code> source from stdin. Results use the file name <code>stdin.http</code>, and relative file directives resolve from the current directory.</p>
 <h3 id="common-run-examples">Common run examples</h3>
@@ -348,6 +445,7 @@ suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
 suzi run api.http --stream --json
 suzi run api.http --var base=http://localhost:4000
+suzi run api.http --data users.csv          # once per row, columns as variables
 suzi run api.http --tag smoke --watch       # re-run on every save
 printf &#39;GET http://localhost:3000/health\n&#39; | suzi run -  # one-off request, no file
 </code></pre>
@@ -357,15 +455,150 @@ printf &#39;GET http://localhost:3000/health\n&#39; | suzi run -  # one-off requ
 <pre><code class="language-text">&lt;file&gt;  &lt;name&gt;  &lt;METHOD&gt;  &lt;url&gt;  tags=&lt;comma-joined&gt;
 </code></pre>
 <p><code>--json</code> prints an array of <code>{file, name, method, url, tags}</code>. <code>{{secret:NAME}}</code> in URLs prints as <code>***</code>; plain placeholders stay literal; untagged requests have <code>tags: []</code>.</p>
-<p><code>--detailed</code> requires <code>--json</code> and prints one masked metadata object per request: <code>file</code>, 1-based <code>index</code> (matching <code>suzi run</code> targeting and the UI API), <code>name</code>, <code>method</code>, redacted <code>url</code>, <code>tags</code>, <code>headers</code> (<code>[{name, value}]</code>), <code>body_type</code> (<code>none</code>, <code>json</code>, <code>text</code>, <code>graphql</code>, <code>form</code>, or <code>body_file</code>), <code>body_template</code>, <code>required_variables</code> (<code>[{name, secret}]</code> from URL, headers, body, auth, OAuth, GraphQL, and form templates), <code>provided_variables</code> (<code>[{name, source}]</code> from file variables and declared captures), <code>requires</code> (sorted unique plain dependency names from request templates, excluding file variables, built-ins, and secrets), <code>provides</code> (sorted unique declared capture names), <code>assertions</code> (<code>[{expr}]</code>), <code>captures</code> (<code>[{name, kind, expr}]</code> where <code>kind</code> is <code>status</code>, <code>jsonpath</code>, <code>header</code>, or <code>body_regex</code>), masked <code>auth</code> (scheme, user, and <code>***</code> password; <code>null</code> when absent), masked <code>oauth</code> (flow, token URL, client ID, client secret, scope, and flow-specific fields), <code>graphql</code> (<code>variables</code>/<code>operation</code> or <code>null</code>), <code>form</code> (<code>[{kind, name, value|path}]</code>), <code>download</code>, <code>body_file</code>, <code>stream</code>, <code>timeout</code>, <code>redirects</code>, <code>retry</code> (<code>{attempts, delay_ms, backoff}</code>), and <code>mutating</code>. <code>mutating</code> is <code>true</code> for non-GET requests, <code>@download</code>, or <code>@oauth</code> without an explicit <code>Authorization</code> header. Secret placeholders become <code>***</code> throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always <code>***</code> when present. No secret is resolved. Plain <code>list --json</code> output is unchanged.</p>
+<p><code>--detailed</code> requires <code>--json</code> and prints one masked metadata object per request: <code>file</code>, 1-based <code>index</code> (matching <code>suzi run</code> targeting and the UI API), <code>name</code>, <code>method</code>, redacted <code>url</code>, <code>tags</code>, <code>headers</code> (<code>[{name, value}]</code>), <code>body_type</code> (<code>none</code>, <code>json</code>, <code>text</code>, <code>graphql</code>, <code>form</code>, or <code>body_file</code>), <code>body_template</code>, <code>required_variables</code> (<code>[{name, secret}]</code> from URL, headers, body, auth, OAuth, GraphQL, form, and assertion value templates), <code>provided_variables</code> (<code>[{name, source}]</code> from file variables and declared captures), <code>requires</code> (sorted unique plain dependency names from request templates, excluding file variables, built-ins, and secrets), <code>provides</code> (sorted unique declared capture names), <code>assertions</code> (<code>[{expr}]</code>), <code>captures</code> (<code>[{name, kind, expr}]</code> where <code>kind</code> is <code>status</code>, <code>jsonpath</code>, <code>header</code>, or <code>body_regex</code>), masked <code>auth</code> (scheme, user, and <code>***</code> password; <code>null</code> when absent), masked <code>oauth</code> (flow, token URL, client ID, client secret, scope, and flow-specific fields), <code>graphql</code> (<code>variables</code>/<code>operation</code> or <code>null</code>), <code>form</code> (<code>[{kind, name, value|path}]</code>), <code>download</code>, <code>body_file</code>, <code>stream</code>, <code>timeout</code>, <code>redirects</code>, <code>retry</code> (<code>{attempts, delay_ms, backoff}</code>), and <code>mutating</code>. <code>mutating</code> is <code>true</code> for non-GET requests, <code>@download</code>, or <code>@oauth</code> without an explicit <code>Authorization</code> header. Secret placeholders become <code>***</code> throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always <code>***</code> when present. No secret is resolved. Plain <code>list --json</code> output is unchanged.</p>
 <pre><code class="language-bash">suzi list api.http --detailed --json
 </code></pre>
 <pre><code class="language-bash">suzi list api.http
 suzi list . --tag smoke --json
 suzi list . --detailed --json | jq &#39;.[0]&#39;
 </code></pre>
+<h2 id="suzi-init">suzi init</h2>
+<p><code>suzi init [--json]</code> adds a small working example to the current directory, so a new project reaches a passing request in two commands, offline:</p>
+<pre><code class="language-bash">suzi init
+suzi run example.http --replay example-fixtures
+</code></pre>
+<ul>
+<li>It creates <code>suzi.toml</code>, <code>example.http</code>, and a saved response in <code>example-fixtures/</code>, and makes <code>.gitignore</code> cover <code>.suzi/</code>: it appends that one line when no project <code>.gitignore</code> rule covers it yet, and changes nothing else in the file.</li>
+<li>Existing files are never overwritten and symlinks are never followed; both are listed as skipped, with the reason. If you already have a different <code>example.http</code>, the saved response is skipped too.</li>
+<li>To send the example over HTTP, run <code>suzi mock example-fixtures --port 4000</code>, then <code>suzi run example.http --env local</code>.</li>
+<li><code>--json</code> prints <code>{ok, created: [path], updated: [path], skipped: [{path, reason}], errors: [{path, message}], next}</code>. <code>next</code> is the command to run next: the replay above, or <code>suzi doctor</code> when the example cannot run as it is.</li>
+<li>Exit <code>0</code>, also when files were skipped; <code>2</code> when a file could not be written. The other files are still written.</li>
+</ul>
+<h2 id="suzi-doctor">suzi doctor</h2>
+<p><code>suzi doctor [--json]</code> reports every setup problem of the project in the current directory at once. It is read-only: it writes nothing, sends no HTTP, prints secret names but never values, and does not open the OS keyring. Exit <code>2</code> when a finding is an error, <code>0</code> otherwise.</p>
+<p><code>--json</code> prints one document:</p>
+<pre><code class="language-json">{
+  &quot;ok&quot;: false,
+  &quot;version&quot;: &quot;2.3.0&quot;,
+  &quot;files&quot;: 1,
+  &quot;requests&quot;: 2,
+  &quot;environments&quot;: [&quot;dev&quot;],
+  &quot;findings&quot;: [
+    {
+      &quot;code&quot;: &quot;missing_secret&quot;,
+      &quot;severity&quot;: &quot;error&quot;,
+      &quot;file&quot;: &quot;api.http&quot;,
+      &quot;line&quot;: 4,
+      &quot;message&quot;: &quot;secret `api_token` is not set&quot;,
+      &quot;fix&quot;: &quot;run `suzi secret set api_token`, or set `SUZI_SECRET_API_TOKEN` in the environment or an env file&quot;
+    }
+  ]
+}
+</code></pre>
+<p>Every finding has a <code>fix</code>; <code>file</code> and <code>line</code> are <code>null</code> when they do not apply. A code always has the same severity:</p>
+<table>
+<thead>
+<tr>
+<th>Severity</th>
+<th>Codes</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>error</code></td>
+<td><code>invalid_config</code>, <code>parse_error</code>, <code>invalid_request</code> (<code>@stream</code> with <code>@download</code>), <code>unreadable_file</code>, <code>unreadable_default_env_file</code>, <code>missing_tls_file</code>, <code>missing_secret</code>, <code>invalid_secret_name</code>, <code>unreadable_secret_store</code>, <code>secret_store_not_ignored</code></td>
+</tr>
+<tr>
+<td><code>warning</code></td>
+<td><code>unasserted_request</code>, <code>undefined_variable</code>, <code>duplicate_name</code> (as in <code>suzi check</code>), <code>unreadable_env_file</code> (of one environment), <code>environment_missing_variable</code> (requests use it and another environment defines it), <code>env_file_not_ignored</code> (an env file with <code>SUZI_SECRET_*</code> values), <code>gitignore_entry_missing</code>, <code>stale_skill</code>, <code>unreadable_skill</code>, <code>no_requests</code></td>
+</tr>
+<tr>
+<td><code>info</code></td>
+<td><code>secrets_not_checked</code>, <code>not_a_git_repository</code>, <code>skill_not_installed</code></td>
+</tr>
+</tbody></table>
+<ul>
+<li>A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring backend or a broken <code>suzi.toml</code>, the remaining names are listed under <code>secrets_not_checked</code> instead of being called missing.</li>
+<li><code>.gitignore</code> files, <code>.git/info/exclude</code>, and global excludes count for what git ignores. <code>doctor</code> does not notice files that are already committed.</li>
+<li>The skill is checked for every harness that has it installed in the project, not in the home directory.</li>
+<li>With <code>--error-json</code>, each error is also written to stderr as an error envelope.</li>
+</ul>
+<h2 id="suzi-check">suzi check</h2>
+<p><code>suzi check [PATH|-] [--json] [--no-ignore]</code> reports every problem in the matching <code>.http</code> files at once, where <code>run</code> and <code>list</code> stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or <code>###</code>. Exit <code>2</code> when there are errors, <code>0</code> when there are none; warnings do not change the exit code.</p>
+<p><code>--json</code> prints one document (MCP <code>validate</code> returns the same one):</p>
+<pre><code class="language-json">{
+  &quot;ok&quot;: false,
+  &quot;files&quot;: 1,
+  &quot;requests&quot;: 2,
+  &quot;errors&quot;: [
+    {
+      &quot;code&quot;: &quot;parse&quot;,
+      &quot;file&quot;: &quot;api.http&quot;,
+      &quot;line&quot;: 3,
+      &quot;message&quot;: &quot;malformed @timeout directive: `soon`&quot;,
+      &quot;expected&quot;: &quot;# @timeout &lt;secs&gt;&quot;,
+      &quot;hint&quot;: &quot;expected syntax: # @timeout &lt;secs&gt;&quot;
+    }
+  ],
+  &quot;warnings&quot;: [
+    {
+      &quot;code&quot;: &quot;undefined_variable&quot;,
+      &quot;file&quot;: &quot;api.http&quot;,
+      &quot;line&quot;: 9,
+      &quot;request&quot;: &quot;get-user&quot;,
+      &quot;message&quot;: &quot;variable `usr_id` is not defined by ...&quot;
+    }
+  ]
+}
+</code></pre>
+<ul>
+<li><code>ok</code> is <code>true</code> when <code>errors</code> is empty. <code>requests</code> counts requests with errors too.</li>
+<li>Error <code>code</code> is <code>parse</code>, <code>config</code> (a broken <code>suzi.toml</code> or <code>--data</code> file, or <code>@stream</code> combined with <code>@download</code>), or <code>io</code> (an unreadable <code>.http</code> file). <code>expected</code> is the syntax for a malformed line, otherwise <code>null</code>. <code>hint</code> suggests a fix, or is <code>null</code>.</li>
+<li>Warning <code>code</code> is one of:<ul>
+<li><code>unasserted_request</code>: the request has no <code># @assert</code> or <code># @snapshot</code>.</li>
+<li><code>undefined_variable</code>: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every <code>suzi.toml</code> environment, configured env files, the process environment, built-ins, and <code>??</code> defaults all count. Values you only pass with <code>--var</code>, <code>--env-file</code>, or <code>--config</code> are not known to <code>check</code>; columns of a <code>--data</code> file are when you pass it to <code>check</code> too. Each variable is reported once per file.</li>
+<li><code>duplicate_name</code>: an earlier request in the same file has the same name.</li>
+<li><code>unreadable_env_file</code>: a configured env file could not be used, so undefined variables were not checked.</li>
+</ul>
+</li>
+<li><code>line</code> is <code>null</code> when a problem is not tied to a line; <code>request</code> is <code>null</code> for <code>unreadable_env_file</code>.</li>
+<li>Messages for malformed <code>@auth</code>, <code>@oauth</code>, and <code>@form-field</code> lines leave out the rejected text, which may hold credentials. <code>SUZI_SECRET_*</code> values from the process environment and configured env files are redacted.</li>
+</ul>
+<p>With <code>--error-json</code>, each error is also written to stderr as an error envelope.</p>
+<pre><code class="language-bash">suzi check .
+suzi check api.http --json | jq &#39;.errors&#39;
+printf &#39;GET http://localhost:3000/health\n&#39; | suzi check -
+</code></pre>
+<h2 id="suzi-coverage">suzi coverage</h2>
+<p><code>suzi coverage --spec &lt;FILE&gt; [PATH|-] [--fail-under &lt;PERCENT&gt;] [--json] [--no-ignore]</code> reports which operations of an OpenAPI document (YAML or JSON; 3.x or Swagger 2.0) the matching <code>.http</code> files test. It sends nothing, resolves no secrets, and never fetches a remote <code>$ref</code>.</p>
+<ul>
+<li>An operation is <code>tested</code> when at least one request has its method and path. <code>untested</code> lists the others.</li>
+<li><code>unmatched</code> lists requests that belong to no operation, with the reason. <code>unasserted</code> lists requests that match an operation but have no <code># @assert</code> or <code># @snapshot</code>; they still count as tested.</li>
+<li>Paths match with or without a base path from <code>servers</code> (or <code>basePath</code>), so <code>{{base}}/users</code>, <code>http://localhost:3000/users</code>, and <code>https://api.example.com/v1/users</code> can all be <code>/users</code>. The host, query, and fragment are ignored.</li>
+<li>File variables are replaced by their values. A segment with any other variable, such as <code>/users/{{id}}</code>, matches a path parameter but not a fixed segment.</li>
+<li>The most specific path wins, so <code>/users/me</code> is not counted for <code>/users/{id}</code>. As in OpenAPI, the path is chosen before the method.</li>
+<li><code>--json</code> prints <code>{spec, summary: {operations, tested, untested, percent, requests, unmatched, unasserted}, tested: [{method, path, operation_id, requests: [{file, name}]}], untested: [same], unmatched: [{file, name, method, url, reason}], unasserted: [{file, name, method, path}], warnings: [string]}</code>. URLs omit the query, and secrets show as <code>***</code>.</li>
+<li>Exit codes: <code>0</code> when the report was made, whatever the coverage; <code>1</code> when less than <code>--fail-under &lt;PERCENT&gt;</code> (0 to 100) of the operations is tested; <code>2</code> for usage errors, unreadable or invalid files, and a document without operations.</li>
+</ul>
+<pre><code class="language-bash">suzi coverage --spec openapi.yaml
+suzi coverage requests --spec openapi.yaml --fail-under 80
+suzi coverage --spec openapi.yaml --json | jq &#39;.untested&#39;
+</code></pre>
+<h3 id="response-checks">Response checks</h3>
+<p><code>suzi run --spec &lt;FILE&gt;</code> checks each live or replayed response against an OpenAPI 3.x document. The operation is found as in <code>suzi coverage</code>, using the URL that was sent. Results are ordinary assertions named <code>spec &lt;METHOD&gt; &lt;path&gt; ...</code>, so they fail the run (exit <code>1</code>) and appear in every output like <code># @assert</code>:</p>
+<ul>
+<li><code>status</code>: the status is documented, exactly, as a range such as <code>2XX</code>, or by <code>default</code>.</li>
+<li><code>&lt;status&gt; content type</code>: the <code>Content-Type</code> is documented for that status, exactly or by a wildcard. Skipped when the response documents no content.</li>
+<li><code>&lt;status&gt; body</code>: a JSON body matches the schema. Failures name the path, such as <code>$.items[0].id: expected integer, got string</code>, and never the value.</li>
+</ul>
+<p>What cannot be checked is never a passed assertion. It is listed in <code>warnings</code> (also in JUnit, as suite <code>&lt;system-out&gt;</code>) and does not fail the run:</p>
+<ul>
+<li>Requests that match no operation, operations without <code>responses</code>, streams, <code>@download</code> bodies, and bodies that are not JSON.</li>
+<li>Schemas with keywords suzi does not support, such as <code>propertyNames</code> or <code>unevaluatedProperties</code>, regular expressions it cannot run (lookaround), and external or unresolved <code>$ref</code>s. Mismatches found in the rest of the schema still fail.</li>
+<li><code>format</code> is an annotation: the body can pass, and its <code>actual</code> and one warning say that <code>format</code> was not checked.</li>
+</ul>
+<p>In OpenAPI 3.0, <code>nullable: true</code> allows <code>null</code> wherever it is written, also next to <code>$ref</code>, <code>allOf</code>, or <code>enum</code>. A missing <code>required</code> property is allowed when it is <code>writeOnly</code>. <code># @poll</code> waits only for <code># @assert</code> lines, and <code>--fail-on-status</code> still applies to requests without them. A result with any <code>spec</code> assertion is not marked <code>unasserted</code>.</p>
 <h2 id="suzi-schema">suzi schema</h2>
-<p><code>suzi schema [--json]</code> prints the supported <code>.http</code> directives and <code>suzi.toml</code> settings. <code>--json</code> emits one deterministic JSON document (<code>schema_version: 1</code>) with <code>http</code> directive entries (<code>name</code>, <code>syntax</code>, <code>repeatable</code>, <code>description</code>) and <code>config.tables</code>/settings (<code>name</code>, <code>type</code>, <code>default</code>, <code>description</code>). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without <code>--json</code>, the same schema prints as human-readable text.</p>
+<p><code>suzi schema [DIRECTIVE]... [--json]</code> prints the supported <code>.http</code> directives and <code>suzi.toml</code> settings. <code>--json</code> emits one deterministic JSON document (<code>schema_version: 1</code>) with <code>http</code> directive entries (<code>name</code>, <code>syntax</code>, <code>repeatable</code>, <code>description</code>) and <code>config.tables</code>/settings (<code>name</code>, <code>type</code>, <code>default</code>, <code>description</code>). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without <code>--json</code>, the same schema prints as human-readable text. Directive names, such as <code>suzi schema assert capture --json</code>, limit it to those directives and leave out <code>config</code>; an unknown name is a usage error (exit <code>2</code>).</p>
 <h2 id="suzi-import">suzi import</h2>
 <p><code>suzi import &lt;openapi|postman|har|curl&gt; &lt;FILE|-&gt; [--out &lt;DIR&gt;]</code> bootstraps <code>.http</code> files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without <code>--out</code>, the generated source is written to stdout; with <code>--out DIR</code>, the directory is created if needed and the file is written to <code>&lt;sanitized-input-stem&gt;.http</code>. Existing files are never overwritten (exit <code>2</code>).</p>
 <pre><code class="language-bash">suzi import openapi spec.yaml --out requests
@@ -379,9 +612,31 @@ pbpaste | suzi import curl - &gt; login.http   # or: wl-paste, xclip -o
 <li>Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with <code>warning: ...</code> lines on stderr.</li>
 <li>Exit <code>0</code> on success; <code>2</code> for malformed input, no importable requests, invalid generated output, or output-path errors. With <code>--error-json</code>, structured errors include <code>context.command = &quot;import&quot;</code>.</li>
 </ul>
-<p><code>curl</code> reads one or more pasted curl commands (terminal history, API docs, browser &quot;Copy as cURL&quot;). Shell <code>$NAME</code> references outside single quotes become <code>{{NAME}}</code>; <code>-u</code> becomes <code># @auth basic</code>, <code>-F</code> becomes form directives, <code>-d @file</code> becomes <code># @body-file</code>, and <code>-m</code> becomes <code># @timeout</code>. Credentials become <code>{{secret:NAME}}</code> placeholders, and ignored options warn by name only.</p>
+<p><code>curl</code> reads one or more pasted curl commands (terminal history, API docs, browser &quot;Copy as cURL&quot;). Shell <code>$NAME</code> references outside single quotes become <code>{{NAME}}</code>; <code>-u</code> becomes <code># @auth basic</code> (a user without a password is commonly an API key, so it becomes a placeholder too), <code>-F</code> becomes form directives, <code>-d @file</code> becomes <code># @body-file</code>, and <code>-m</code> becomes <code># @timeout</code>. Credentials become <code>{{secret:NAME}}</code> placeholders, and ignored options warn by name only.</p>
+<h2 id="suzi-export">suzi export</h2>
+<p><code>suzi export curl [PATH|-] --request &lt;NAME&gt;</code> prints one request as a <code>curl</code> command, to share it with someone who does not use suzi. It sends nothing and never resolves a secret.</p>
+<pre><code class="language-bash">suzi export curl api.http --request create-user
+</code></pre>
+<pre><code class="language-sh">: &quot;${api_token:?}&quot; &amp;&amp;
+curl https://api.example.com/users \
+  --header &quot;Authorization: Bearer ${api_token}&quot; \
+  --header &#39;Content-Type: application/json&#39; \
+  --data-raw &#39;{&quot;name&quot;:&quot;Ada&quot;}&#39; \
+  --compressed \
+  --location
+</code></pre>
+<p>The output is for POSIX <code>sh</code> (also bash and zsh), not PowerShell, <code>cmd</code>, or fish. The first line stops the command when a variable is not set.</p>
+<ul>
+<li><strong>Secrets:</strong> <code>{{secret:NAME}}</code> becomes <code>${NAME}</code>, or <code>${SUZI_SECRET_NAME}</code> when another value or the shell itself uses that name.</li>
+<li><strong>Plain variables:</strong> values from the <code>.http</code> file, the <code>--env</code> environment in <code>suzi.toml</code>, or a <code>??</code> fallback are copied. Captured values and values from the process or an env file stay <code>${NAME}</code>. Precedence is that of <code>suzi run --request</code>.</li>
+<li><strong>Literal credentials:</strong> what <code>suzi import</code> would replace, such as an <code>Authorization</code> header or a JSON <code>password</code>, becomes a variable too, with a warning. So does what a dry run hides, such as <code>Bearer &lt;token&gt;</code> in any header or body, and a variable with a name such as <code>token</code>.</li>
+<li><strong>Transforms and built-ins:</strong> <code>base64</code>, <code>urlencode</code>, and <code>json</code> of a variable, <code>$uuid</code>, and the timestamps are computed in the shell with <code>base64</code>, <code>od</code>, <code>awk</code>, <code>tr</code>, and <code>date</code>. <code>$randomInt</code> is generated once, with a warning.</li>
+<li><strong>Not exported:</strong> <code>@oauth</code> (the command expects an access token in a variable), <code>@assert</code>, <code>@snapshot</code>, <code>@capture</code>, <code>@retry</code>, <code>@poll</code>, <code>@download</code>, and sessions. Each prints a <code>warning: ...</code> line on stderr.</li>
+<li><strong>Differences:</strong> curl adds its own <code>User-Agent</code>, and a <code>Content-Type</code> to each <code>@form-file</code> part. It repeats methods such as <code>PUT</code> after a <code>303</code> redirect, where suzi switches to <code>GET</code>; the last two print a warning. It follows more than suzi&#39;s 10 redirects unless <code># @redirects</code> is set, and has no 30-second default timeout.</li>
+</ul>
+<p>File paths are relative to the current directory. Exit <code>0</code> on success; <code>2</code> when no request or several requests have the name, or the request cannot be exported.</p>
 <h2 id="suzi-mock">suzi mock</h2>
-<p><code>suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]</code> serves fixtures written by <code>suzi run --record</code> on <code>127.0.0.1</code> and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return <code>404</code>, and recorded paths with another method return <code>405</code>. Fixtures load once at startup, <code>Host</code> must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits <code>2</code>.</p>
+<p><code>suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]</code> serves fixtures written by <code>suzi run --record</code> on <code>127.0.0.1</code> and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return <code>404</code>, and recorded paths with another method return <code>405</code>. Where a fixture has a <a href="configuration.html#what-fixtures-hide">placeholder</a> in its path or query, any value matches, after exact matches. Fixtures load once at startup, <code>Host</code> must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits <code>2</code>.</p>
 <pre><code class="language-bash">suzi run api.http --record fixtures
 suzi mock fixtures --port 4000
 suzi run api.http --var base=http://127.0.0.1:4000
@@ -400,7 +655,7 @@ suzi config show --discover-config     # opt in to closest parent suzi.toml
 </ul>
 <h2 id="suzi-secret-and-session">suzi secret and session</h2>
 <pre><code class="language-bash">suzi secret set api_token       # hidden TTY prompt, or one line from piped stdin
-suzi secret list                # names sorted, never values
+suzi secret list                # names sorted, never values; --json for {&quot;secrets&quot;:[...]}
 suzi secret rm api_token        # idempotent; prints only the name
 suzi session list               # persisted session names, never contents
 suzi session rm dev             # removes session dir; missing name succeeds
@@ -413,12 +668,13 @@ suzi session rm dev             # removes session dir; missing name succeeds
 </ul>
 <p>See <a href="configuration.html#secrets-and-redaction">Configuration</a> for backends and redaction details.</p>
 <h2 id="suzi-skill">suzi skill</h2>
-<pre><code class="language-bash">suzi skill              # write embedded skill to .claude/skills/suzi/SKILL.md
-suzi skill --stdout     # print the skill instead
+<pre><code class="language-bash">suzi skill              # write SKILL.md and references/ to .claude/skills/suzi/
+suzi skill --stdout     # print the core skill instead
+suzi skill --stdout --reference auth  # print one reference file
 suzi skill --check      # exit 0 if installed copy matches embedded skill
 suzi skill --check --harness codex  # check Codex project skill path
 </code></pre>
-<p><code>suzi skill</code> creates directories and overwrites a stale copy. <code>--check</code> defaults to comparing the installed <code>.claude/skills/suzi/SKILL.md</code> with the embedded skill: exit <code>0</code> when identical, <code>1</code> when missing or stale (stderr names the path and the fix), <code>2</code> for usage errors such as <code>--stdout --check</code> or read/config errors (unreadable or non-file installed path). Pass repeatable or comma-separated <code>--harness &lt;NAME&gt;</code> names (aliases accepted) with <code>--check</code> to check each selected harness&#39;s project skill path instead (for example <code>.agents/skills/suzi/SKILL.md</code> for Codex); for non-Claude harnesses the fix hint is <code>suzi install --harness &lt;name&gt; --skill</code>. <code>--harness</code> requires <code>--check</code>. Use <code>suzi skill --check</code> in CI to detect a stale installed skill.</p>
+<p><code>suzi skill</code> creates directories, overwrites stale files atomically, and refuses to follow symlinks. <code>--reference &lt;NAME&gt;</code> requires <code>--stdout</code>; an unknown name exits <code>2</code> and lists the valid ones. <code>--check</code> defaults to comparing the installed <code>.claude/skills/suzi/SKILL.md</code> and its <code>references/*.md</code> with the embedded skill: exit <code>0</code> when identical, <code>1</code> when any file is missing or stale (stderr names the first one and the fix), <code>2</code> for usage errors such as <code>--stdout --check</code> or read/config errors (unreadable, symlinked, or non-file installed path). Pass repeatable or comma-separated <code>--harness &lt;NAME&gt;</code> names (aliases accepted) with <code>--check</code> to check each selected harness&#39;s project skill path instead (for example <code>.agents/skills/suzi/SKILL.md</code> for Codex); for non-Claude harnesses the fix hint is <code>suzi install --harness &lt;name&gt; --skill</code>. <code>--harness</code> requires <code>--check</code>. Use <code>suzi skill --check</code> in CI to detect a stale installed skill.</p>
 <h2 id="suzi-install">suzi install</h2>
 <p><code>suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]</code> installs the embedded skill and/or stdio MCP server entry into one or more coding-agent harnesses.</p>
 <pre><code class="language-bash">suzi install                                   # interactive prompts on a TTY
@@ -431,9 +687,9 @@ suzi install --harness cursor --skill
 <li>OpenCode <code>.jsonc</code> configs accept <code>//</code> and <code>/* */</code> comments and trailing commas (rewritten as strict JSON on install). GitHub Copilot CLI global skill/MCP paths honor <code>$COPILOT_HOME</code> when set (empty ignored), otherwise <code>~/.copilot</code>.</li>
 </ul>
 <h2 id="suzi-mcp">suzi mcp</h2>
-<p><code>suzi mcp</code> runs a stdio MCP server exposing <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, <code>structuredContent</code>; <code>describe_requests</code> returns the same masked metadata objects as <code>suzi list --detailed --json</code> and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (<code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>), config-derived paths, and <code>@download</code> destinations are confined to the server working directory. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token require <code>allow_mutating: true</code>; browser OAuth is refused unless <code>no_browser: false</code> and <code>allow_mutating: true</code> are passed. Run options mirror <code>suzi run</code> flags (<code>env_file</code>, <code>session</code>, <code>timeout</code>, <code>body_limit</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>, <code>no_browser</code>, <code>oauth_login_timeout</code>), plus <code>discover_config</code> (default <code>false</code>, confined to the server root). <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See <a href="agents.html#mcp-server">Coding agents</a> for tool schemas, annotations, and examples.</p>
+<p><code>suzi mcp</code> runs a stdio MCP server exposing <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, <code>validate</code> (the <code>suzi check --json</code> document), <code>get_schema</code> (the <code>suzi schema --json</code> document), and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, <code>structuredContent</code>; <code>describe_requests</code> returns the same masked metadata objects as <code>suzi list --detailed --json</code> and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (<code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>), config-derived paths, and <code>@download</code> destinations are confined to the server working directory. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token require <code>allow_mutating: true</code>; browser OAuth is refused unless <code>no_browser: false</code> and <code>allow_mutating: true</code> are passed. Run options mirror <code>suzi run</code> flags (<code>env_file</code>, <code>session</code>, <code>timeout</code>, <code>body_limit</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>, <code>no_browser</code>, <code>oauth_login_timeout</code>), plus <code>discover_config</code> (default <code>false</code>, confined to the server root). <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See <a href="agents.html#mcp-server">Coding agents</a> for tool schemas, annotations, and examples.</p>
 <h3 id="mcp-structured-errors">MCP structured errors</h3>
-<p>MCP tool errors return <code>isError: true</code> with the same <code>{&quot;error&quot;:{&quot;code&quot;,&quot;message&quot;,&quot;context&quot;}}</code> envelope as both the text content and <code>structuredContent</code> (the envelope is an object, so it is available to legacy and modern peers). Error <code>context</code> includes <code>tool</code> plus safe fields such as <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>variable</code>, <code>environment</code>, or <code>argument</code>; resolved secret values are never included, and invalid argument values are replaced with <code>***</code>. Invalid tool arguments, invalid globs, and rejected run options map to <code>usage</code>; malformed <code>.http</code> files map to <code>parse</code> with <code>file</code>/<code>line</code>; malformed/unknown config maps to <code>config</code> with <code>file</code>/<code>line</code>/<code>column</code>/<code>environment</code>; missing files or empty selections map to <code>no_match</code>.</p>
+<p>MCP tool errors return <code>isError: true</code> with the same <code>{&quot;error&quot;:{&quot;code&quot;,&quot;message&quot;,&quot;hint&quot;,&quot;context&quot;}}</code> envelope (<code>hint</code> only when there is a suggestion) as both the text content and <code>structuredContent</code> (the envelope is an object, so it is available to legacy and modern peers). Error <code>context</code> includes <code>tool</code> plus safe fields such as <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>variable</code>, <code>environment</code>, or <code>argument</code>; resolved secret values are never included, and invalid argument values are replaced with <code>***</code>. Invalid tool arguments, invalid globs, and rejected run options map to <code>usage</code>; malformed <code>.http</code> files map to <code>parse</code> with <code>file</code>/<code>line</code>; malformed/unknown config maps to <code>config</code> with <code>file</code>/<code>line</code>/<code>column</code>/<code>environment</code>; missing files or empty selections map to <code>no_match</code>.</p>
 <p>Successful MCP <code>structuredContent</code> payloads are unchanged. Per-request failures in <code>run_requests</code> (<code>missing_var</code>, <code>assertion</code>, <code>capture</code>, <code>transport</code>, fixture/download errors) remain in the successful JSON run document with <code>isError: false</code> (the same document as <code>suzi run --json</code>); use CLI <code>--error-json</code> to receive per-request envelopes.</p>
 <h2 id="suzi-ui">suzi ui</h2>
 <pre><code class="language-bash">suzi ui [PATH] [--port &lt;PORT&gt;]
@@ -456,7 +712,7 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

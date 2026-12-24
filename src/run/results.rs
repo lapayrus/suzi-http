@@ -1,0 +1,214 @@
+//! Result, summary, and failure types returned by a run.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::output::BodyLimit;
+use crate::parser::ParseError;
+
+/// Maximum response bytes buffered in memory per request. Larger bodies fail
+/// unless `@download` streams them to disk.
+pub const MAX_IN_MEMORY_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Summary {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertionResult {
+    pub expr: String,
+    pub passed: bool,
+    pub actual: String,
+    /// The resolved value of a failed assertion whose `expr` shows only its templates. Raw:
+    /// renderers must redact it.
+    pub expected: Option<String>,
+}
+
+impl AssertionResult {
+    /// What a failure shows after `expr`. Raw: renderers must redact it.
+    pub(crate) fn outcome(&self) -> String {
+        match &self.expected {
+            Some(expected) => format!("(actual: {}, expected: {expected})", self.actual),
+            None => format!("(actual: {})", self.actual),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadResult {
+    pub path: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEvent {
+    pub index: usize,
+    pub elapsed_ms: u64,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamResult {
+    pub content_type: String,
+    pub events: Vec<StreamEvent>,
+}
+
+impl StreamResult {
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+}
+
+/// Redacted stream event delivered incrementally to a `StreamSink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedStreamEvent {
+    pub request: String,
+    pub index: usize,
+    pub elapsed_ms: u64,
+    pub data: String,
+}
+
+#[derive(Clone)]
+pub struct StreamSink(Arc<dyn Fn(&EmittedStreamEvent) + Send + Sync>);
+
+impl std::fmt::Debug for StreamSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamSink")
+    }
+}
+
+impl StreamSink {
+    pub fn new(handler: impl Fn(&EmittedStreamEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    /// The same sink, with the `--data` row added to request names.
+    pub(super) fn for_row(&self, row: usize) -> Self {
+        let inner = self.clone();
+        Self::new(move |event| {
+            inner.emit(&EmittedStreamEvent {
+                request: format!("{}{}", event.request, row_suffix(Some(row))),
+                ..event.clone()
+            });
+        })
+    }
+
+    pub(super) fn emit(&self, event: &EmittedStreamEvent) {
+        (self.0)(event);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseResult {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    pub download: Option<DownloadResult>,
+    pub stream: Option<StreamResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunRequest {
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// Where the time of one send went, in whole milliseconds. Unknown phases are `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTiming {
+    /// DNS lookup for the connection that carried the response, if this send opened it.
+    pub dns_ms: Option<u64>,
+    /// TCP connect, any proxy tunnel, and TLS handshake for that connection.
+    pub connect_ms: Option<u64>,
+    /// From the start of the send, including DNS, connect, and redirects, to the response headers.
+    pub headers_ms: u64,
+    /// From the response headers to the end of the body.
+    pub download_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestResult {
+    pub file: String,
+    pub name: String,
+    /// 1-based `--data` row this request ran for.
+    pub row: Option<usize>,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: u64,
+    /// Breakdown of the last send, when it got response headers from a live server.
+    pub timing: Option<RequestTiming>,
+    pub assertions: Vec<AssertionResult>,
+    pub error: Option<String>,
+    pub response: Option<ResponseResult>,
+    /// A response arrived but the request has no assertions, so nothing about it was checked.
+    pub unasserted: bool,
+    /// Request headers/body resolved by a dry run. Raw: renderers must redact them.
+    pub dry_run_request: Option<DryRunRequest>,
+}
+
+impl RequestResult {
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && self.assertions.iter().all(|a| a.passed)
+    }
+}
+
+/// What follows a request name wherever it is shown, to tell the rows of a `--data` run apart.
+pub(crate) fn row_suffix(row: Option<usize>) -> String {
+    row.map_or_else(String::new, |row| format!(" [row {row}]"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    pub results: Vec<RequestResult>,
+    pub summary: Summary,
+    /// Resolved secret values and captured values known to this run, for redaction.
+    pub known_values: BTreeSet<String>,
+    pub dry_run: bool,
+    /// Resolved response body limit (CLI override > config > default).
+    pub body_limit: BodyLimit,
+    /// Non-fatal notices, such as dependency expansion adding potentially mutating requests.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum RunFailure {
+    Config(String),
+    /// Like `Config`, with a suggestion for fixing it.
+    Hinted {
+        message: String,
+        hint: String,
+    },
+    Parse(ParseError),
+}
+
+impl RunFailure {
+    pub(crate) fn config(message: String, hint: Option<String>) -> Self {
+        match hint {
+            Some(hint) => Self::Hinted { message, hint },
+            None => Self::Config(message),
+        }
+    }
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunFailure::Config(msg) | RunFailure::Hinted { message: msg, .. } => {
+                write!(f, "{msg}")
+            }
+            RunFailure::Parse(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for RunFailure {}
+
+impl From<ParseError> for RunFailure {
+    fn from(err: ParseError) -> Self {
+        RunFailure::Parse(err)
+    }
+}

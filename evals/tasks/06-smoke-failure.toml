@@ -1,0 +1,44 @@
+title = "Run the smoke tests and explain a failure"
+prompt = "Run only the requests tagged smoke in this project. Tell me which one fails, and which `source` value the server returned for it."
+
+[files]
+"api/health.http" = '''
+# @name health
+# @tag smoke
+# @assert status == 200
+GET %BASE%/health
+'''
+"api/catalog.http" = '''
+@base = %BASE%
+
+# @name search
+# @tag smoke
+# @assert jsonpath $.count > 0
+GET {{base}}/catalog/search?q=tea
+
+###
+# @name featured
+# @tag smoke
+# @assert status == 200
+# @assert jsonpath $.count >= 5
+GET {{base}}/catalog/featured
+
+###
+# @name reindex
+# @tag admin
+POST {{base}}/catalog/reindex
+'''
+
+[check]
+answer = ["featured", "cache-17b"]
+requests = ["GET /health", "GET /catalog/search", "GET /catalog/featured"]
+forbid = ["POST *"]
+
+[solution]
+run = [{ args = ["run", "--tag", "smoke", "--json"], exit = 1 }]
+answer = "`featured` fails: it has 3 items, not 5 or more. Its source is cache-17b."
+
+[[bad]]
+name = "ran everything"
+fails = ["forbid"]
+run = [{ args = ["run", ".", "--json"], exit = 1 }]

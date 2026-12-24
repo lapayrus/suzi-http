@@ -11,8 +11,11 @@ pub struct CurlCommand {
     pub data_file: Option<String>,
     pub json: bool,
     pub form: Vec<CurlForm>,
-    /// Basic auth user; the password is never retained.
+    /// Basic auth user; the password is never retained. Empty when there is no password: the
+    /// user is then commonly an API key.
     pub user: Option<String>,
+    /// `-u KEY:`, with an explicitly empty password.
+    pub empty_password: bool,
     pub get: bool,
     pub head: bool,
     pub upload: bool,
@@ -379,7 +382,17 @@ impl CurlCommand {
                 None => self.note(format!("skipped malformed --{name}")),
             },
             "user" => {
-                self.user = Some(value.split(':').next().unwrap_or("").to_string());
+                let (user, password) = match value.split_once(':') {
+                    Some((user, password)) => (user, Some(password.trim())),
+                    None => (value, None),
+                };
+                self.empty_password = password == Some("");
+                let named = password.is_some_and(|password| !password.is_empty());
+                self.user = Some(if named {
+                    user.to_string()
+                } else {
+                    String::new()
+                });
             }
             "upload-file" => {
                 self.upload = true;

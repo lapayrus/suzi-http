@@ -2499,6 +2499,23 @@ fn assert_no_tricky_leak(stdout_js: &str, stderr_js: &str, context: &str) {
 }
 
 #[test]
+fn secret_list_json_has_names_only() {
+    let dir = TestDir::new("secretlistjson");
+    let list = || {
+        let out = suzi(dir.path(), &["secret", "list", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("dummy-listed-value"));
+        json(&out)
+    };
+    assert_eq!(list(), serde_json::json!({"secrets": []}));
+    dir.write(
+        ".suzi/secrets.local.toml",
+        "[secrets]\nbeta = \"dummy-listed-value-1\"\nalpha = \"dummy-listed-value-2\"\n",
+    );
+    assert_eq!(list(), serde_json::json!({"secrets": ["alpha", "beta"]}));
+}
+
+#[test]
 fn malformed_store_error_hides_secret_value() {
     let dir = TestDir::new("malformedstore");
     dir.write(
@@ -4428,35 +4445,9 @@ GET {}/session-me
 }
 
 #[test]
-fn parallel_jobs_reject_captures_oauth_and_sessions() {
+fn parallel_jobs_reject_oauth_and_sessions() {
     let dir = TestDir::new("parallel-reject");
     let server = TestServer::start();
-    dir.write(
-        "capture.http",
-        &format!(
-            "\
-# @name first
-# @capture ctype = header content-type
-GET {}/status/200
-
-###
-# @name second
-GET {}/status/200
-",
-            server.base(),
-            server.base()
-        ),
-    );
-    let out = suzi(
-        dir.path(),
-        &["run", "capture.http", "--jobs", "2", "--json"],
-    );
-    assert_eq!(out.status.code(), Some(2));
-    let err = stderr(&out);
-    assert!(err.contains("--jobs"), "stderr: {err}");
-    assert!(err.contains("@capture"), "stderr: {err}");
-    assert_eq!(server.request_count(), 0);
-
     dir.write(
         "oauth.http",
         &format!(
@@ -5739,6 +5730,7 @@ fn assert_tool_annotations(tools: &[Value]) {
         })
     );
     assert_eq!(annotations("get_schema"), annotations("list_requests"));
+    assert_eq!(annotations("validate"), annotations("list_requests"));
     assert_eq!(
         annotations("run_requests"),
         serde_json::json!({
@@ -5820,7 +5812,8 @@ fn mcp_stdio_protocol_and_tools() {
             "list_requests",
             "list_secrets",
             "list_sessions",
-            "run_requests"
+            "run_requests",
+            "validate"
         ]
     );
     assert_tool_annotations(tools);
@@ -7319,10 +7312,7 @@ Authorization: Bearer manual-dry-token\n",
     let text = stdout(&out);
     assert!(text.contains("DRY-RUN  auto"), "{text}");
     assert!(text.contains("DRY-RUN  manual"), "{text}");
-    assert!(
-        text.contains("  Authorization: Bearer manual-dry-token\n"),
-        "{text}"
-    );
+    assert!(text.contains("  Authorization: Bearer ***\n"), "{text}");
     assert_eq!(
         text.lines()
             .filter(|line| line.trim_start().starts_with("Authorization:"))
@@ -7747,10 +7737,7 @@ Authorization: Bearer manual-dry-token\n",
     assert!(text.contains("DRY-RUN  refresh-dry"), "{text}");
     assert!(text.contains("DRY-RUN  code-dry"), "{text}");
     assert!(text.contains("DRY-RUN  manual-dry"), "{text}");
-    assert!(
-        text.contains("  Authorization: Bearer manual-dry-token\n"),
-        "{text}"
-    );
+    assert!(text.contains("  Authorization: Bearer ***\n"), "{text}");
     assert_eq!(
         text.lines()
             .filter(|line| line.trim_start().starts_with("Authorization:"))
@@ -7921,12 +7908,7 @@ GET {{{{base}}}}/oauth/protected?flow=code\n"
         assert!(!name.contains("token"), "{name}");
         assert_eq!(value["method"], "GET");
         assert_eq!(value["status"], 200);
-        assert!(
-            value["headers"]["x-oauth-seen"]
-                .as_str()
-                .unwrap()
-                .contains(token)
-        );
+        assert!(!value.to_string().contains(token), "{value}");
         names.push(name);
     }
     names.sort();
@@ -8321,13 +8303,21 @@ GET {{{{base}}}}/session-me?token={{{{token}}}}
     }
     let login = &parsed["login"];
     assert_eq!(login["method"], "POST");
-    assert!(login["body"].as_str().unwrap().contains(cookie));
+    let set_cookie = login["headers"]["set-cookie"].as_str().unwrap();
+    let placeholder = &set_cookie[4..4 + cookie.len()];
+    assert!(placeholder.starts_with("REDACTED"), "{set_cookie}");
+    assert!(login["body"].as_str().unwrap().contains(placeholder));
+    assert_eq!(set_cookie, format!("sid={placeholder}; Path=/; HttpOnly"));
     assert!(
-        login["headers"]["set-cookie"]
+        parsed["me"]["url"]
             .as_str()
             .unwrap()
-            .contains(cookie)
+            .ends_with(&format!("?token={placeholder}"))
     );
+    for bytes in first.values() {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(secret) && !text.contains(cookie), "{text}");
+    }
     assert_eq!(parsed["me"]["method"], "GET");
 
     let out = suzi_with_env(dir.path(), &record_args, &[("SUZI_SECRET_API_KEY", secret)]);
@@ -8678,13 +8668,7 @@ GET {{{{base}}}}/oauth/protected?n=1
     assert_eq!(value["name"], "protected");
     assert_eq!(value["method"], "GET");
     assert_eq!(value["status"], 200);
-    assert!(
-        value["headers"]["x-oauth-seen"]
-            .as_str()
-            .unwrap()
-            .contains(token)
-    );
-    assert!(value["body"].as_str().unwrap().contains(token));
+    assert!(!value.to_string().contains(token), "{value}");
 
     let requests = server.requests();
     assert_eq!(
@@ -9045,7 +9029,14 @@ fn record_then_replay_preserves_entropy_and_base64_response_redaction() {
 
     let record = suzi(
         dir.path(),
-        &["run", "scan.http", "--record", "fixtures", "--json"],
+        &[
+            "run",
+            "scan.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+        ],
     );
     assert_eq!(record.status.code(), Some(1), "stderr: {}", stderr(&record));
     assert_eq!(server.request_count(), 2);
@@ -12697,7 +12688,10 @@ GET {base}/final\n"
     assert_eq!(fixture["name"], "final-only");
     assert_eq!(fixture["status"], 200);
     let fixture_body = fixture["body"].as_str().unwrap();
-    assert!(fixture_body.contains(token), "{fixture_body}");
+    assert_eq!(
+        fixture_body,
+        r#"{"token":"REDACTED1xxxxxxxxxxxxxxx","ok":true}"#
+    );
     assert!(
         !fixture_body.contains("first-attempt-token"),
         "{fixture_body}"
@@ -13596,12 +13590,22 @@ content-type: text/plain\n"
         assert!(result.get("response").is_none(), "{doc}");
         assert!(result.get("dry_run_request").is_none(), "{doc}");
         assert!(result.get("body").is_none(), "{doc}");
+        assert_eq!(result["request"]["truncated"], false, "{doc}");
     }
+    assert_eq!(
+        results[0]["request"]["body"],
+        format!("@body-file payload.bin ({} bytes)", payload.len())
+    );
+    assert_eq!(
+        results[1]["request"]["body"],
+        format!(
+            "@form-field label=visible\n@form-field token=***\n\
+             @form-field fallback=fallback-val\n\
+             @form-file upload=files/upload.bin ({} bytes)",
+            upload.len()
+        )
+    );
     assert!(!json_text.contains(secret), "{json_text}");
-    assert!(!json_text.contains("payload.bin"), "{json_text}");
-    assert!(!json_text.contains("files/upload.bin"), "{json_text}");
-    assert!(!json_text.contains("label=visible"), "{json_text}");
-    assert!(!json_text.contains("fallback-val"), "{json_text}");
     assert!(!json_text.contains("dry-body-file-marker"), "{json_text}");
     assert!(!json_text.contains("dry-form-file-marker"), "{json_text}");
 
@@ -13788,10 +13792,7 @@ POST {base}/redact-echo?token={{{{secret:REPLAY_TOKEN}}}}\n"
         fixture_text.push_str(&fs::read_to_string(&path).unwrap());
     }
     assert_eq!(fixture_count, 3);
-    assert!(
-        fixture_text.contains(secret),
-        "fixture retains raw response body for replay redaction"
-    );
+    assert!(!fixture_text.contains(secret), "{fixture_text}");
 
     fs::remove_file(dir.path().join("payload.bin")).unwrap();
     fs::remove_file(dir.path().join("asset.bin")).unwrap();
@@ -14357,7 +14358,14 @@ GET {base}/download-binary\n"
 
     let record = suzi(
         dir.path(),
-        &["run", "replay.http", "--record", "fixtures", "--json"],
+        &[
+            "run",
+            "replay.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+        ],
     );
     assert_eq!(
         record.status.code(),
@@ -14504,7 +14512,14 @@ GET {base}/login\n"
     dir.write("legacy.http", &original);
     let record = suzi(
         dir.path(),
-        &["run", "legacy.http", "--record", "fixtures", "--json"],
+        &[
+            "run",
+            "legacy.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+        ],
     );
     assert_eq!(
         record.status.code(),
@@ -18419,8 +18434,9 @@ hello
         );
     }
     let fixture: Value = serde_json::from_str(&fixture_text).unwrap();
-    assert!(fixture["body"].as_str().unwrap().contains("***"));
-    assert_eq!(fixture["headers"]["x-echo-custom"], "***");
+    let user = fixture["headers"]["x-echo-custom"].as_str().unwrap();
+    assert!(user.starts_with("REDACTED"), "{fixture}");
+    assert!(fixture["body"].as_str().unwrap().contains(user));
 
     let out = suzi(
         dir.path(),
@@ -18441,13 +18457,24 @@ hello
     assert_no_leaks(&out, &leaks, "replay");
     assert_eq!(server.request_count(), 1);
 
+    // Dry runs skip `@auth`, so the literal username in `X-Custom` is ordinary text there.
+    let dry_leaks: Vec<&str> = leaks
+        .iter()
+        .copied()
+        .filter(|value| *value != "alice")
+        .collect();
     let out = suzi(dir.path(), &["run", "auth.http", "--dry-run", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(doc["results"][0]["status"], Value::Null);
     assert!(doc["results"][0].get("response").is_none(), "{doc}");
     assert!(doc["results"][0].get("dry_run_request").is_none(), "{doc}");
-    assert_no_leaks(&out, &leaks, "dry-run-json");
+    assert_eq!(
+        doc["results"][0]["request"]["headers"],
+        serde_json::json!({"x-custom": "alice", "content-type": "text/plain"}),
+        "{doc}"
+    );
+    assert_no_leaks(&out, &dry_leaks, "dry-run-json");
 
     let out = suzi(dir.path(), &["run", "auth.http", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -18456,11 +18483,6 @@ hello
         !text.to_ascii_lowercase().contains("authorization"),
         "{text}"
     );
-    let dry_leaks: Vec<&str> = leaks
-        .iter()
-        .copied()
-        .filter(|value| *value != "alice")
-        .collect();
     assert_no_leaks(&out, &dry_leaks, "dry-run-human");
     assert_eq!(server.request_count(), 1);
 }
@@ -19567,8 +19589,10 @@ fn structured_errors_cli_envelope_context_redaction_and_compatibility() {
     let opt_value = json(&opt_json);
     let mut plain_compare = plain_value.clone();
     let mut opt_compare = opt_value.clone();
-    plain_compare["results"][0]["duration_ms"] = 0.into();
-    opt_compare["results"][0]["duration_ms"] = 0.into();
+    for key in ["duration_ms", "timing"] {
+        plain_compare["results"][0][key] = 0.into();
+        opt_compare["results"][0][key] = 0.into();
+    }
     assert_eq!(plain_compare, opt_compare);
     assert!(opt_value.get("error").is_none(), "{opt_value}");
     assert_eq!(stderr(&opt_json), "");
@@ -20373,6 +20397,23 @@ fn import_curl_strips_credentials_and_runs() {
     assert!(sent[0].body.contains("k-value-4"));
     assert!(sent[1].headers["content-type"].starts_with("multipart/form-data"));
 
+    // A user with an empty password is commonly an API key.
+    let command = format!("curl -u key-leak-6: {}/me", server.base());
+    let out = suzi_piped(dir.path(), &["import", "curl", "-"], &command);
+    let source = stdout(&out);
+    assert!(!format!("{source}{}", stderr(&out)).contains("-leak-"));
+    dir.write("key.http", &source);
+    suzi_with_env(
+        dir.path(),
+        &["run", "key.http"],
+        &[("SUZI_SECRET_BASIC_AUTH_USER", "k-value-6")],
+    );
+    let sent = server.requests();
+    assert_eq!(
+        sent.last().unwrap().headers["authorization"],
+        format!("Basic {}", STANDARD.encode("k-value-6:"))
+    );
+
     let empty = suzi_piped(dir.path(), &["import", "curl", "-"], "echo hi\n");
     assert_eq!(empty.status.code(), Some(2));
 }
@@ -20438,9 +20479,15 @@ fn watch_reruns_after_a_file_changes() {
     });
     let first = rx.recv_timeout(Duration::from_secs(10));
     dir.write("b.http", "# @name second\nGET http://127.0.0.1:1/\n");
-    let second = rx.recv_timeout(Duration::from_secs(10));
     assert!(!first.unwrap().contains("second"));
-    assert!(second.unwrap().contains("second"));
+    // A run may start between creating the file and writing it, so an earlier rerun can miss it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rerun = String::new();
+    while !rerun.contains("second") {
+        rerun = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("no rerun included the new file");
+    }
 }
 
 #[test]

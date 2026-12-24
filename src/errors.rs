@@ -62,6 +62,8 @@ pub struct ErrorContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
@@ -72,6 +74,9 @@ pub struct ErrorContext {
 pub struct SuziError {
     pub code: ErrorCode,
     pub message: String,
+    /// How to fix the problem. Never repeats rejected input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     pub context: Box<ErrorContext>,
 }
 
@@ -80,6 +85,7 @@ impl SuziError {
         Self {
             code,
             message: message.into(),
+            hint: None,
             context: Box::default(),
         }
     }
@@ -89,7 +95,7 @@ impl SuziError {
         let mut err = Self::new(ErrorCode::Parse, message);
         err.context.file = Some(error.file);
         err.context.line = Some(error.line);
-        err
+        err.with_hint(error.hint)
     }
 
     pub fn config(message: impl Into<String>) -> Self {
@@ -123,6 +129,7 @@ impl SuziError {
         Self {
             code,
             message,
+            hint: None,
             context: Box::new(context),
         }
     }
@@ -136,6 +143,11 @@ impl SuziError {
 
     pub fn with_context(mut self, context: ErrorContext) -> Self {
         self.context = Box::new(context);
+        self
+    }
+
+    pub fn with_hint(mut self, hint: Option<String>) -> Self {
+        self.hint = hint;
         self
     }
 
@@ -177,6 +189,7 @@ impl SuziError {
     /// Redact all rendered strings (message and context) with the run's known values.
     pub fn redacted(mut self, redactor: &Redactor) -> Self {
         self.message = redactor.redact(&self.message);
+        self.hint = self.hint.as_deref().map(|hint| redactor.redact(hint));
         if let Some(value) = &self.context.command {
             self.context.command = Some(redactor.redact(value));
         }
@@ -215,6 +228,7 @@ impl SuziError {
         match failure {
             RunFailure::Parse(err) => Self::parse(err),
             RunFailure::Config(message) => Self::classify(message),
+            RunFailure::Hinted { message, hint } => Self::classify(message).with_hint(Some(hint)),
         }
     }
 
@@ -230,7 +244,7 @@ impl SuziError {
             let failed: Vec<_> = result.assertions.iter().filter(|a| !a.passed).collect();
             let details = failed
                 .iter()
-                .map(|a| format!("{} (actual: {})", a.expr, a.actual))
+                .map(|a| format!("{} {}", a.expr, a.outcome()))
                 .collect::<Vec<_>>()
                 .join("; ");
             let message = if failed.len() == 1 {
@@ -265,6 +279,7 @@ impl SuziError {
         let mut err = Self::new(code, message);
         err.context.file = file;
         err.context.request = Some(result.name.clone());
+        err.context.row = result.row;
         err.context.variable = variable;
         Some(err.redacted(redactor))
     }
@@ -357,6 +372,9 @@ fn classify_message(message: &str) -> ErrorCode {
 
 fn classify_result_error(message: &str) -> ErrorCode {
     let message = message.trim();
+    if message.starts_with(crate::run::INVALID_ASSERT_VALUE) {
+        return ErrorCode::Assertion;
+    }
     if message.starts_with("missing variable ")
         || message.starts_with("missing secret ")
         || message.contains("missing variable `")
