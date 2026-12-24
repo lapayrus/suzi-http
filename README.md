@@ -179,7 +179,7 @@ Fixtures, downloaded files, and persisted session directories are intentionally 
 | `src/output.rs`, `src/redact.rs` | Human, JSON, and JUnit renderers |
 | `src/config.rs`, `src/session.rs` | `suzi.toml` loading and persisted session state |
 | `src/cli.rs`, `src/schema.rs` | Command parsing, reports, exit codes, `.http`/`suzi.toml` schema |
-| `src/skill.rs`, `src/skill/skill.md`, `src/install.rs`, `src/mcp.rs`, `src/ui.rs` | Agent skill, harness installer, MCP server, loopback UI |
+| `src/skill.rs`, `src/skill/`, `src/install.rs`, `src/mcp.rs`, `src/ui.rs` | Agent skill, harness installer, MCP server, loopback UI |
 | `tests/integration.rs` | Offline end-to-end tests using in-process loopback servers |
 
 ## Contributing
@@ -207,7 +207,7 @@ cargo test --locked
 - [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and project layout.
 - [CHANGELOG.md](CHANGELOG.md): release history.
 - [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
-- [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing syntax and workflow contract. Install it into your harnesses with `suzi install`.
+- [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing workflow and safety rules, with topic files in [src/skill/references](src/skill/references) (`--reference <name>`). Install it into your harnesses with `suzi install`.
 - Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags.
 
 ## License

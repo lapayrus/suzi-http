@@ -51,7 +51,7 @@ cargo run -- --help
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
 | `src/check.rs` | `suzi check` and MCP `validate` reports |
-| `src/skill.rs`, `src/skill/skill.md` | Embedded agent skill |
+| `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
 | `src/mcp.rs` | Stdio MCP server |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |
 | `src/curl.rs`, `src/import.rs` | curl command parser and importers |
@@ -72,7 +72,7 @@ Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 4. Update documentation when user-visible behavior changes:
    - `docs/REFERENCE.md` for CLI flags, config, directives, transport, output, and redaction details.
    - `docs-src/*.md` for guides, examples, agent integration, UI, and version notes; rebuild the site with `npm --prefix docs-src ci && npm --prefix docs-src run build`. See `docs-src/README.md` for previewing and adding pages.
-   - `src/skill/skill.md` for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by `suzi skill` and checked with `suzi skill --check`.
+   - `src/skill/references/*.md` for grammar, directives, flags, and limits; `src/skill/skill.md` (under 8 KB) only for the common path and safety rules. The embedded skill is installed by `suzi skill` and checked with `suzi skill --check`.
    - `README.md` for high-level positioning and examples.
    - `CHANGELOG.md` when preparing a release.
 5. Run formatting, clippy, and tests locally before opening a pull request, and rebuild the docs site if you changed documentation.

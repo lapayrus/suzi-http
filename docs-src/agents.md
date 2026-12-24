@@ -93,17 +93,19 @@ Each installed item prints `installed <component> for <harness>: <path>`. Failur
 `suzi skill` manages the embedded agent contract on its own, without the installer:
 
 ```bash
-suzi skill            # write .claude/skills/suzi/SKILL.md (overwrites stale copies)
-suzi skill --stdout   # print the embedded skill
+suzi skill            # write .claude/skills/suzi/ (overwrites stale copies)
+suzi skill --stdout   # print the core skill
+suzi skill --stdout --reference auth  # print one reference file
 suzi skill --check    # compare installed copy with embedded skill
 suzi skill --check --harness codex  # check Codex's .agents/skills/suzi/SKILL.md
 ```
 
-- `suzi skill` writes `SKILL.md` under `.claude/skills/suzi/` in the working directory, creating directories as needed. Use `suzi install` to target other harnesses or global scope.
-- `--stdout` prints the embedded Markdown to stdout and is useful for piping into custom agents or prompts.
-- `--check` defaults to Claude Code's `.claude/skills/suzi/SKILL.md`: exit `0` when the installed file matches the embedded skill, `1` when missing or stale (stderr names the path and says to run `suzi skill`), and `2` for usage errors such as `--stdout --check`, `--harness` without `--check`, or read/config errors. Pass repeatable or comma-separated `--harness <NAME>` (aliases accepted) to check each selected harness's project skill path instead; errors for non-Claude harnesses suggest `suzi install --harness <harness> --skill`.
-- The embedded skill carries portable frontmatter (`name: suzi`, `description: ...`), the `.http` syntax and directive reference, command rules, redaction limits, and the agent workflow.
-- The canonical source is [`src/skill/skill.md`](https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md). `suzi skill --stdout` is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.
+- The skill is a small core, `SKILL.md`, plus topic files in `references/` next to it (`run`, `syntax`, `assertions`, `auth`, `config`, `fixtures`, `mcp`, `commands`, `redaction`). An agent loads the core and opens a reference only when the task needs it. All ten harnesses get the same layout.
+- `suzi skill` writes those files under `.claude/skills/suzi/` in the working directory, creating directories as needed. Each file is replaced atomically, `SKILL.md` last, and symlinks are refused. Use `suzi install` to target other harnesses or global scope.
+- `--stdout` prints the core Markdown, which is useful for piping into custom agents or prompts. Add `--reference <NAME>` to print a reference; the core tells agents to use this command when the files are not installed.
+- `--check` defaults to Claude Code's `.claude/skills/suzi/SKILL.md`: exit `0` when `SKILL.md` and every reference match the embedded skill, `1` when any is missing or stale (stderr names the first such file and says to run `suzi skill`), and `2` for usage errors such as `--stdout --check`, `--harness` without `--check`, or read/config errors. Pass repeatable or comma-separated `--harness <NAME>` (aliases accepted) to check each selected harness's project skill path instead; errors for non-Claude harnesses suggest `suzi install --harness <harness> --skill`.
+- The embedded skill carries portable frontmatter (`name: suzi`, `description: ...`), the agent workflow, and the safety rules. Its references hold the `.http` syntax, command details, and redaction limits.
+- The canonical source is [`src/skill/skill.md`](https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md) and `src/skill/references/`. `suzi skill --stdout` is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.
 
 ## MCP server
 
