@@ -26,6 +26,14 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
   - Checks: `assertions` (`[{expr}]`) and `captures` (`[{name,kind,expr}]`).
   - Settings: `auth`, `oauth`, `graphql`, `form`, `download`, `body_file`, `stream`, `timeout`, `redirects`, `retry`. OAuth secrets, tokens, and codes always show as `***`.
 
+## check
+
+`suzi check [PATH|-] [--json] [--no-ignore]` reports every parse error in one pass, with file, line, message, and expected syntax. It sends nothing and never resolves secrets.
+
+- Warnings cover requests without assertions, undefined variables, and duplicate names. A variable you only pass with `--var` or `--env-file` is reported too; ignore that one.
+- Exit `2` with errors, `0` with only warnings.
+- `--json` prints `{ok, files, requests, errors: [{code, file, line, message, expected}], warnings: [{code, file, line, request, message}]}`.
+
 ## schema
 
 `suzi schema [--json]` prints the supported directives and `suzi.toml` settings. `--json` gives one deterministic document with `schema_version`, `http.directives`, and `config.tables`. Use it as the contract for authoring and validation.
