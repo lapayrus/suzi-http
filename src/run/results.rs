@@ -72,6 +72,17 @@ impl StreamSink {
         Self(Arc::new(handler))
     }
 
+    /// The same sink, with the `--data` row added to request names.
+    pub(super) fn for_row(&self, row: usize) -> Self {
+        let inner = self.clone();
+        Self::new(move |event| {
+            inner.emit(&EmittedStreamEvent {
+                request: format!("{}{}", event.request, row_suffix(Some(row))),
+                ..event.clone()
+            });
+        })
+    }
+
     pub(super) fn emit(&self, event: &EmittedStreamEvent) {
         (self.0)(event);
     }
@@ -109,6 +120,8 @@ pub struct RequestTiming {
 pub struct RequestResult {
     pub file: String,
     pub name: String,
+    /// 1-based `--data` row this request ran for.
+    pub row: Option<usize>,
     pub method: String,
     pub url: String,
     pub status: Option<u16>,
@@ -128,6 +141,11 @@ impl RequestResult {
     pub fn passed(&self) -> bool {
         self.error.is_none() && self.assertions.iter().all(|a| a.passed)
     }
+}
+
+/// What follows a request name wherever it is shown, to tell the rows of a `--data` run apart.
+pub(crate) fn row_suffix(row: Option<usize>) -> String {
+    row.map_or_else(String::new, |row| format!(" [row {row}]"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

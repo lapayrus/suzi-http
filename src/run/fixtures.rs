@@ -508,6 +508,7 @@ pub(super) fn replay_response(
     RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
+        row: None,
         method: request.method.clone(),
         url: resolved.url,
         status: Some(fixture.status),

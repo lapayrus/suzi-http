@@ -45,6 +45,7 @@ cargo run -- --help
 | `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
 | `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
+| `src/run/data.rs` | `--data` files: CSV, JSON, and NDJSON rows |
 | `src/run/timing.rs` | DNS and connection timing inside the HTTP client |
 | `src/run/assertions.rs`, `src/run/fixtures.rs`, `src/run/scrub.rs` | Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures |
 | `src/run/snapshot.rs` | `@snapshot` files, comparison, and diffs |

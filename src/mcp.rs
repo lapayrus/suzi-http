@@ -138,6 +138,9 @@ struct ValidateArgs {
     /// Inline .http source to check instead of files; cannot combine with pattern, and relative file directives resolve from the server root
     #[serde(default)]
     source: Option<String>,
+    /// CSV, JSON, or NDJSON file you will pass to run_requests as data; its columns count as defined variables
+    #[serde(default)]
+    data: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
@@ -151,6 +154,9 @@ struct RunRequestsArgs {
     /// Plain variable overrides as a name-to-value object; they beat file and environment values (never pass secrets)
     #[serde(default)]
     vars: Option<std::collections::BTreeMap<String, String>>,
+    /// CSV file with a header row, JSON array of objects, or NDJSON file inside the server root: run the selection once per row with its columns as variables. Results carry the 1-based `row`. Cells are not redacted (never put secrets there). Cannot combine with session, record, replay, or @download
+    #[serde(default)]
+    data: Option<String>,
     /// Resolve variables and print requests without sending HTTP (default false)
     #[serde(default)]
     dry_run: Option<bool>,
@@ -529,7 +535,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay/spec paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, compact (recommended: passing requests omit headers, body, and assertion details, failures keep full detail; leave it off when you need a passing response), TLS (cacert/client_cert/client_key), record/replay, update_snapshots (save responses of requests with @snapshot instead of comparing them; needs allow_mutating=true), spec (check responses against an OpenAPI document), vars (plain variable overrides), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; with jobs greater than 1 a request waits for the earlier requests whose captures it uses and starts with only their cookies (none when it uses no capture), everything else runs in parallel, and results keep file order; jobs greater than 1 rejects sessions, @oauth, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything, and each result has the redacted request (headers, body), also with compact. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay/spec/data paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, compact (recommended: passing requests omit headers, body, and assertion details, failures keep full detail; leave it off when you need a passing response), TLS (cacert/client_cert/client_key), record/replay, update_snapshots (save responses of requests with @snapshot instead of comparing them; needs allow_mutating=true), spec (check responses against an OpenAPI document), vars (plain variable overrides), data (run once per row of a CSV or JSON file), fail_fast, fail_on_status (fail 4xx/5xx from requests without assertions; recommended), stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; with jobs greater than 1 a request waits for the earlier requests whose captures it uses and starts with only their cookies (none when it uses no capture), everything else runs in parallel, and results keep file order; jobs greater than 1 rejects sessions, @oauth, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything, and each result has the redacted request (headers, body), also with compact. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -770,9 +776,10 @@ fn requested_files(
 
 fn validate_impl(args: &ValidateArgs, root: &Path) -> Result<serde_json::Value, SuziError> {
     let files = requested_files(args.pattern.as_deref(), args.source.is_some(), root)?;
+    let data = args.data.as_deref().map(Path::new);
     let report = match &args.source {
-        Some(source) => crate::check::check_source(source, root, true),
-        None => crate::check::check_files(&files, root, true),
+        Some(source) => crate::check::check_source(source, root, true, data),
+        None => crate::check::check_files(&files, root, true, data),
     };
     Ok(json!(report))
 }
@@ -853,6 +860,7 @@ fn run_requests_impl_with_cancel(
     options.mutation_guard = !args.allow_mutating.unwrap_or(false);
     options.confine_paths_to_root = true;
     options.var_overrides = var_overrides;
+    options.data = args.data.as_ref().map(PathBuf::from);
     options.inline_source = args.source.clone();
     let outcome = if options.inline_source.is_some() {
         run::run_inline(&options, is_cancelled)

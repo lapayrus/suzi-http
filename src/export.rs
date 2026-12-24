@@ -154,7 +154,8 @@ fn export_selected(
         .collect();
     let mut options = RunOptions::new(root.to_path_buf());
     options.request_names = vec![name.to_string()];
-    run::select_requests(&mut files, &options, env_file).map_err(SuziError::from_run_failure)?;
+    run::select_requests(&mut files, &options, env_file, &Default::default())
+        .map_err(SuziError::from_run_failure)?;
     let matches: Vec<(&RequestFile, &Request)> = files
         .iter()
         .flat_map(|file| file.requests.iter().map(move |request| (file, request)))

@@ -36,7 +36,10 @@ pub enum Command {
         /// Set a plain variable, overriding file and environment values (repeatable; not for secrets)
         #[arg(long = "var", value_name = "NAME=VALUE", value_parser = run::parse_var_override)]
         vars: Vec<(String, String)>,
-        /// Re-run whenever a .http file, suzi.toml, the --env-file, or the --spec changes, until interrupted
+        /// Run once per row of a .csv (with a header row), .json (array of objects), or .ndjson file; columns become variables
+        #[arg(long, value_name = "FILE")]
+        data: Option<std::path::PathBuf>,
+        /// Re-run whenever a .http file, suzi.toml, the --env-file, the --spec, or the --data file changes, until interrupted
         #[arg(long)]
         watch: bool,
         /// Also run .http files in hidden folders, node_modules, target, and .gitignore matches
@@ -159,6 +162,9 @@ pub enum Command {
         /// Also check .http files in hidden folders, node_modules, target, and .gitignore matches
         #[arg(long)]
         no_ignore: bool,
+        /// Data file you will pass to `suzi run --data`: check it, and count its columns as defined variables
+        #[arg(long, value_name = "FILE")]
+        data: Option<std::path::PathBuf>,
         /// Print the report as a single JSON document
         #[arg(long)]
         json: bool,
@@ -422,6 +428,7 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Run {
             path,
             vars,
+            data,
             watch,
             no_ignore,
             dry_run,
@@ -456,6 +463,7 @@ pub fn execute(cli: Cli) -> i32 {
         } => run_command(
             &path,
             vars,
+            data,
             watch,
             no_ignore,
             dry_run,
@@ -500,8 +508,9 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Check {
             path,
             no_ignore,
+            data,
             json,
-        } => check_command(&path, no_ignore, json, error_json),
+        } => check_command(&path, no_ignore, data.as_deref(), json, error_json),
         Command::Coverage(args) => coverage_command(&args, error_json),
         Command::Init { json } => init_command(json, error_json),
         Command::Doctor { json } => doctor_command(json, error_json),
@@ -764,6 +773,7 @@ fn current_root(error_json: bool, command: &str) -> Result<std::path::PathBuf, i
 fn run_command(
     path: &str,
     vars: Vec<(String, String)>,
+    data: Option<std::path::PathBuf>,
     watch: bool,
     no_ignore: bool,
     dry_run: bool,
@@ -845,6 +855,7 @@ fn run_command(
         oauth_login_timeout.unwrap_or(run::DEFAULT_OAUTH_LOGIN_TIMEOUT_SECS);
     options.session_override = session;
     options.var_overrides = vars.into_iter().collect();
+    options.data = data;
     if path == "-" {
         if watch {
             let error = SuziError::usage("--watch cannot read requests from stdin (`-`)")
@@ -879,6 +890,7 @@ fn run_command(
     watched.extend(options.config.clone());
     watched.extend(options.env_file_override.clone());
     watched.extend(options.spec.clone());
+    watched.extend(options.data.clone());
     loop {
         // Snapshot before running so an edit made during the run triggers another one.
         let before = watch_snapshot(&watched, no_ignore);
@@ -1029,14 +1041,20 @@ fn list_command(
     }
 }
 
-fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i32 {
+fn check_command(
+    path: &str,
+    no_ignore: bool,
+    data: Option<&std::path::Path>,
+    json: bool,
+    error_json: bool,
+) -> i32 {
     let root = match current_root(error_json, "check") {
         Ok(root) => root,
         Err(code) => return code,
     };
     let report = if path == "-" {
         match std::io::read_to_string(std::io::stdin().lock()) {
-            Ok(source) => crate::check::check_source(&source, &root, false),
+            Ok(source) => crate::check::check_source(&source, &root, false, data),
             Err(err) => {
                 let error =
                     SuziError::io(format!("failed to read stdin: {err}")).with_command("check");
@@ -1050,7 +1068,7 @@ fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i
                     .into_iter()
                     .map(|path| (run::normalize_display_path(&path), path))
                     .collect();
-                crate::check::check_files(&files, &root, false)
+                crate::check::check_files(&files, &root, false, data)
             }
             Err(err) => {
                 let mut error = SuziError::from_run_failure(err).with_command("check");
@@ -1563,6 +1581,7 @@ mod tests {
             Command::Run {
                 path,
                 vars,
+                data,
                 watch,
                 no_ignore,
                 dry_run,
@@ -1598,6 +1617,7 @@ mod tests {
                 assert_eq!(path, ".");
                 assert!(vars.is_empty());
                 assert!(!watch);
+                assert_eq!(data, None);
                 assert!(!no_ignore);
                 assert!(!dry_run);
                 assert!(!json);
@@ -1688,6 +1708,7 @@ mod tests {
             Command::Run {
                 path,
                 vars,
+                data,
                 watch,
                 no_ignore,
                 dry_run,
@@ -1723,6 +1744,7 @@ mod tests {
                 assert_eq!(path, "dir");
                 assert!(vars.is_empty());
                 assert!(!watch);
+                assert_eq!(data, None);
                 assert!(!no_ignore);
                 assert!(dry_run);
                 assert!(json);

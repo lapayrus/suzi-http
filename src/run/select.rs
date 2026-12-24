@@ -87,6 +87,7 @@ fn expand_file_dependencies(
     parsed_files: &[RequestFile],
     file_idx: usize,
     selected: &BTreeSet<usize>,
+    columns: &BTreeSet<String>,
 ) -> Result<BTreeSet<usize>, String> {
     let file = &parsed_files[file_idx];
     let mut needed = selected.clone();
@@ -98,6 +99,9 @@ fn expand_file_dependencies(
         }
         let request = &file.requests[index - 1];
         for name in request_requires(request, &file.file_vars) {
+            if columns.contains(&name) {
+                continue;
+            }
             let providers: Vec<usize> = file
                 .requests
                 .iter()
@@ -150,10 +154,13 @@ fn expand_file_dependencies(
     Ok(needed)
 }
 
+/// Keep only the selected requests. `columns` are `--data` columns, which like file variables are not
+/// dependencies.
 pub(crate) fn select_requests(
     parsed_files: &mut [RequestFile],
     options: &RunOptions,
     env_file: &BTreeMap<String, String>,
+    columns: &BTreeSet<String>,
 ) -> Result<Vec<String>, RunFailure> {
     let filters_active = !options.tags.is_empty()
         || !options.request_names.is_empty()
@@ -198,7 +205,7 @@ pub(crate) fn select_requests(
     if options.with_deps {
         for file_idx in 0..parsed_files.len() {
             expanded[file_idx] =
-                expand_file_dependencies(parsed_files, file_idx, &selected[file_idx])
+                expand_file_dependencies(parsed_files, file_idx, &selected[file_idx], columns)
                     .map_err(RunFailure::Config)?;
         }
         for (file_idx, file) in parsed_files.iter().enumerate() {

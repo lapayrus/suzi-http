@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::redact::Redactor;
 use crate::run::{
     DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, RequestTiming, ResponseResult,
-    RunOutput,
+    RunOutput, row_suffix,
 };
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
@@ -118,7 +118,7 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
     for result in &output.results {
         if output.dry_run && result.error.is_none() {
-            lines.push(format!("DRY-RUN  {}", redactor.redact(&result.name)));
+            lines.push(format!("DRY-RUN  {}", shown_name(result, &redactor)));
             lines.push(format!(
                 "  {} {}",
                 redactor.redact(&result.method),
@@ -204,6 +204,11 @@ pub fn render_list_human(entries: &[ListedRequest]) -> String {
     rendered
 }
 
+/// The redacted request name, with its row in a `--data` run.
+fn shown_name(result: &RequestResult, redactor: &Redactor) -> String {
+    redactor.redact(&result.name) + &row_suffix(result.row)
+}
+
 fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: &Redactor) {
     let label = if result.passed() { "PASS" } else { "FAIL" };
     let status_or_error = match (&result.status, &result.error) {
@@ -213,7 +218,7 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
     };
     lines.push(format!(
         "{label}  {}  {}  {}ms{}",
-        redactor.redact(&result.name),
+        shown_name(result, redactor),
         status_or_error,
         result.duration_ms,
         if result.unasserted {
@@ -373,6 +378,9 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
             let mut obj = serde_json::Map::new();
             obj.insert("file".into(), json!(redactor.redact(&result.file)));
             obj.insert("name".into(), json!(redactor.redact(&result.name)));
+            if let Some(row) = result.row {
+                obj.insert("row".into(), json!(row));
+            }
             obj.insert("method".into(), json!(redactor.redact(&result.method)));
             obj.insert("url".into(), json!(redactor.redact(&result.url)));
             obj.insert(
@@ -565,7 +573,7 @@ pub fn render_junit(output: &RunOutput) -> String {
         format_seconds(total_ms)
     ));
     for result in &output.results {
-        let name = xml_escape(&redactor.redact(&result.name));
+        let name = xml_escape(&shown_name(result, &redactor));
         let classname = xml_escape(&redactor.redact(&result.file));
         let time = format_seconds(result.duration_ms);
         if result.passed() && !result.unasserted {
@@ -675,6 +683,7 @@ mod tests {
         RequestResult {
             file: "demo.http".into(),
             name: "ping".into(),
+            row: None,
             method: "GET".into(),
             url: "http://127.0.0.1/x".into(),
             status: Some(200),
