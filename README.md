@@ -58,6 +58,15 @@ Requires stable Rust with edition 2024 support. The binary uses rustls, so OpenS
 
 ## Quick start
 
+In a new project, two commands reach a passing request, offline:
+
+```bash
+suzi init                                        # example request, suzi.toml, .gitignore entry; overwrites nothing
+suzi run example.http --replay example-fixtures
+```
+
+`suzi doctor` lists every setup problem at once, with a fix for each. For your own API:
+
 ```bash
 # Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)
 suzi secret set api_token
@@ -101,6 +110,7 @@ suzi run api.http                     # live run with assertions and captures
 suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending
 suzi list api.http --detailed --json  # masked request metadata
+suzi doctor                           # every setup problem at once: config, secrets, gitignore, skill
 suzi check api.http                   # every parse error and likely mistake at once
 suzi schema --json                    # deterministic directive/config schema
 suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR/curl
@@ -122,7 +132,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Area | Capabilities |
 |---|---|
 | Import | `suzi import <format> <FILE> [--out DIR]` (OpenAPI, Postman, HAR, curl) bootstraps `.http` files with names, variables, example bodies, and status assertions; secrets are emitted only as `{{secret:NAME}}` placeholders and unsupported constructs warn |
-| Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi check` (all parse errors and lint warnings at once), `suzi schema --json`, shell completions |
+| Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi check` (all parse errors and lint warnings at once), `suzi init` and `suzi doctor` (project setup), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
 | Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |

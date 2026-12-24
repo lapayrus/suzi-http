@@ -48,6 +48,15 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 
 ## Start in a minute
 
+In a new project, two commands reach a passing request, offline:
+
+```bash
+suzi init
+suzi run example.http --replay example-fixtures
+```
+
+[`suzi doctor`](cli.html#suzi-doctor) lists every setup problem at once. For your own API:
+
 Store a secret, install the agent integration, and run a file:
 
 ```bash

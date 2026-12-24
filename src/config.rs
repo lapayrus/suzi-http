@@ -296,7 +296,7 @@ fn line_column(content: &str, byte_index: usize) -> (usize, usize) {
     (line, column)
 }
 
-fn read_raw_with_options(
+fn parse_with_options(
     explicit: Option<&Path>,
     root: &Path,
     discover: bool,
@@ -317,37 +317,67 @@ fn read_raw_with_options(
         }
         None => RawConfig::default(),
     };
+    Ok((raw, location))
+}
+
+/// Every invalid value in a config that parsed.
+fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
+    let mut problems = Vec::new();
     if raw.defaults.timeout_secs == Some(0) {
-        return Err(format!(
+        problems.push(format!(
             "config `{display}`: [defaults] timeout_secs must be greater than 0 seconds"
         ));
     }
-    let _ = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display)?;
-    if let Some(backend) = raw.secrets.backend.as_ref() {
-        SecretBackend::parse(backend, display)?;
+    if let Err(problem) = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display) {
+        problems.push(problem);
+    }
+    if let Some(backend) = raw.secrets.backend.as_ref()
+        && let Err(problem) = SecretBackend::parse(backend, display)
+    {
+        problems.push(problem);
     }
     if let Some(session) = raw.defaults.session.as_deref()
         && !crate::session::is_valid_name(session)
     {
-        return Err(format!(
+        problems.push(format!(
             "config `{display}`: [defaults] invalid session name (must match [A-Za-z0-9_.-]+)"
         ));
     }
     for (name, env) in &raw.environments {
         for (key, value) in &env.vars {
             if !is_valid_ident(key) {
-                return Err(format!(
+                problems.push(format!(
                     "config `{display}`: environment `{name}` key `{key}` is not a valid variable name (must match [A-Za-z_][A-Za-z0-9_]*)"
                 ));
-            }
-            if !matches!(value, toml::Value::String(_)) {
-                return Err(format!(
+            } else if !matches!(value, toml::Value::String(_)) {
+                problems.push(format!(
                     "config `{display}`: environment `{name}` value for `{key}` must be a string"
                 ));
             }
         }
     }
-    Ok((raw, location))
+    problems
+}
+
+/// Every problem in the implicit project config; `load` stops at the first one.
+pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
+    match parse_with_options(None, root, false, confine_to_root) {
+        Ok((raw, location)) => invalid_values(&raw, &location.display),
+        Err(problem) => vec![problem],
+    }
+}
+
+fn read_raw_with_options(
+    explicit: Option<&Path>,
+    root: &Path,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<(RawConfig, ConfigLocation), String> {
+    let (raw, location) = parse_with_options(explicit, root, discover, confine_to_root)?;
+    match invalid_values(&raw, &location.display).into_iter().next() {
+        Some(problem) => Err(problem),
+        None => Ok((raw, location)),
+    }
 }
 
 fn load_with_options(

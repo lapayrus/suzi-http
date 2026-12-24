@@ -53,6 +53,7 @@ cargo run -- --help
 | `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `src/mcp.rs` | Stdio MCP server |
+| `src/init.rs`, `src/doctor.rs` | `suzi init` example files; `suzi doctor` setup report |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |
 | `src/curl.rs`, `src/import.rs` | curl command parser and importers |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
