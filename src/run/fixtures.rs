@@ -16,9 +16,10 @@ use super::body::{ResolvedRequest, sanitize_fixture_bytes};
 use super::charset::{decode_body, redact_encoded};
 use super::discovery::normalize_display_path;
 use super::execute::failure_result;
-use super::results::{DownloadResult, RequestResult, ResponseResult, RunFailure};
+use super::results::{AssertionResult, DownloadResult, RequestResult, ResponseResult, RunFailure};
+use super::scrub::{MIN_LEARNED_CHARS, Scrubber};
 use super::transport::add_set_cookie_value;
-use crate::parser::{Request, RequestFile};
+use crate::parser::{AssertTarget, Request, RequestFile};
 use crate::redact::Redactor;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,20 @@ pub(crate) struct Fixture {
     /// Exact bytes, for downloads and bodies whose text is not their UTF-8 view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_base64: Option<String>,
+    /// Size of a binary body that was left out because it cannot be checked for secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_omitted: Option<usize>,
+    /// Every placeholder in this fixture that stands for a secret or captured value.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) redacted: BTreeSet<String>,
+}
+
+/// A response waiting to be saved. It stays in memory until the end of the run, when every secret
+/// and captured value is known.
+pub(super) struct Recording<'a> {
+    request: &'a Request,
+    fixture: Fixture,
+    auth_values: Vec<String>,
 }
 
 impl Fixture {
@@ -48,52 +63,167 @@ impl Fixture {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fixture_from_result(
+/// Body fields for `raw`: text when that is exact, otherwise Base64.
+fn body_fields(
     request: &Request,
-    result: &RequestResult,
-    raw_body: Option<&[u8]>,
-    recorded_auth_values: &[String],
-    record_fixtures: bool,
-) -> Option<Fixture> {
-    if !record_fixtures {
-        return None;
-    }
-    let response = result.response.as_ref()?;
-    let raw = raw_body?;
-    let sanitized_raw;
-    let raw = if recorded_auth_values.is_empty() {
-        raw
-    } else {
-        sanitized_raw = redact_encoded(raw, &response.headers, recorded_auth_values)
-            .unwrap_or_else(|| sanitize_fixture_bytes(raw, recorded_auth_values));
-        &sanitized_raw
-    };
-    let text = decode_body(raw, &response.headers, []);
-    let needs_base64 = request.directives.download.is_some() || text.as_bytes() != raw;
-    let (body, body_base64) = if needs_base64 {
+    raw: &[u8],
+    headers: &BTreeMap<String, String>,
+) -> (String, Option<String>) {
+    let text = decode_body(raw, headers, []);
+    if request.directives.download.is_some() || text.as_bytes() != raw {
         (String::new(), Some(STANDARD.encode(raw)))
     } else {
         (text, None)
+    }
+}
+
+/// `raw_body` is `None` unless the run records.
+pub(super) fn recording_from_result<'a>(
+    request: &'a Request,
+    result: &RequestResult,
+    raw_body: Option<&[u8]>,
+    auth_values: Vec<String>,
+) -> Option<Recording<'a>> {
+    let response = result.response.as_ref()?;
+    let (body, body_base64) = body_fields(request, raw_body?, &response.headers);
+    Some(Recording {
+        request,
+        fixture: Fixture {
+            file: result.file.clone(),
+            name: result.name.clone(),
+            method: result.method.clone(),
+            url: result.url.clone(),
+            status: response.status,
+            headers: response.headers.clone(),
+            body,
+            body_base64,
+            body_omitted: None,
+            redacted: BTreeSet::new(),
+        },
+        auth_values,
+    })
+}
+
+/// Fixtures for `--record-raw`: only the values of `@auth` are removed, each from its own request.
+pub(super) fn raw_fixtures(recordings: Vec<Recording<'_>>) -> Result<Vec<Fixture>, RunFailure> {
+    recordings.into_iter().map(raw_fixture).collect()
+}
+
+fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
+    let Recording {
+        request,
+        mut fixture,
+        auth_values,
+    } = recording;
+    if auth_values.is_empty() {
+        return Ok(fixture);
+    }
+    let raw = fixture.raw_body().map_err(RunFailure::Config)?;
+    let raw = redact_encoded(&raw, &fixture.headers, &auth_values)
+        .unwrap_or_else(|| sanitize_fixture_bytes(&raw, &auth_values));
+    (fixture.body, fixture.body_base64) = body_fields(request, &raw, &fixture.headers);
+    let redactor = Redactor::new(auth_values);
+    fixture.url = redactor.redact(&fixture.url);
+    for value in fixture.headers.values_mut() {
+        *value = redactor.redact(value);
+    }
+    Ok(fixture)
+}
+
+/// Fixtures with a placeholder for every known value, and a warning for each one that will not
+/// replay like the live response. `known` and `secrets` must be complete: a value captured by the
+/// last request can be part of the first response.
+pub(super) fn scrubbed_fixtures(
+    recordings: Vec<Recording<'_>>,
+    known: &BTreeSet<String>,
+    mut secrets: BTreeSet<String>,
+) -> Result<(Vec<Fixture>, Vec<String>), RunFailure> {
+    for recording in &recordings {
+        secrets.extend(recording.auth_values.iter().cloned());
+    }
+    let mut scrubber = Scrubber::new(known, &secrets);
+    let mut fixtures = Vec::with_capacity(recordings.len());
+    let mut warnings = Vec::new();
+    for Recording {
+        request, fixture, ..
+    } in recordings
+    {
+        let raw = fixture.raw_body().map_err(RunFailure::Config)?;
+        let mut used = BTreeSet::new();
+        let url = scrubber.url(&fixture.url, &mut used);
+        let headers: BTreeMap<String, String> = fixture
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), scrubber.text(value, &mut used)))
+            .collect();
+        let body = scrubber.body(&raw, &fixture.headers, &mut used);
+        let body_omitted = body.is_none().then_some(raw.len());
+        let (body, body_base64) = body_fields(request, &body.unwrap_or_default(), &headers);
+        let scrubbed = Fixture {
+            url,
+            headers,
+            body,
+            body_base64: body_base64.filter(|_| body_omitted.is_none()),
+            body_omitted,
+            redacted: used,
+            ..fixture.clone()
+        };
+        if let Some(size) = body_omitted {
+            warnings.push(format!(
+                "fixture for `{}` has no body: a binary body ({size} bytes) cannot be checked for secrets; `--record-raw` keeps it",
+                request.name
+            ));
+        } else {
+            let changed = replay_differences(request, &fixture, &scrubbed, &mut scrubber)?;
+            if !changed.is_empty() {
+                warnings.push(format!(
+                    "fixture for `{}` will replay differently, because it has placeholders for secrets and captured values: {}; `--record-raw` keeps the real values",
+                    request.name,
+                    changed.join(", ")
+                ));
+            }
+        }
+        fixtures.push(scrubbed);
+    }
+    Ok((fixtures, warnings))
+}
+
+/// Assertions and captures that no longer give the live result.
+fn replay_differences(
+    request: &Request,
+    live: &Fixture,
+    scrubbed: &Fixture,
+    scrubber: &mut Scrubber,
+) -> Result<Vec<String>, RunFailure> {
+    let evaluate = |fixture: &Fixture| -> Result<_, RunFailure> {
+        let raw = fixture.raw_body().map_err(RunFailure::Config)?;
+        let mut captures = BTreeMap::new();
+        let (assertions, _) = evaluate_response(
+            fixture.status,
+            &decode_body(&raw, &fixture.headers, []),
+            &fixture.headers,
+            0,
+            &request.directives,
+            &mut captures,
+            &mut BTreeSet::new(),
+        );
+        Ok((assertions, captures))
     };
-    let mut fixture = Fixture {
-        file: result.file.clone(),
-        name: result.name.clone(),
-        method: result.method.clone(),
-        url: result.url.clone(),
-        status: response.status,
-        headers: response.headers.clone(),
-        body,
-        body_base64,
-    };
-    if !recorded_auth_values.is_empty() {
-        let redactor = Redactor::new(recorded_auth_values.iter().cloned());
-        fixture.url = redactor.redact(&fixture.url);
-        for value in fixture.headers.values_mut() {
-            *value = redactor.redact(value);
+    let (live_assertions, live_captures) = evaluate(live)?;
+    let (assertions, captures) = evaluate(scrubbed)?;
+    let mut changed: Vec<String> = live_assertions
+        .iter()
+        .zip(&assertions)
+        .filter(|(live, scrubbed)| live.passed != scrubbed.passed)
+        .map(|(live, _)| format!("`@assert {}`", live.expr))
+        .collect();
+    for (name, value) in &live_captures {
+        let expected = scrubber.text(value, &mut BTreeSet::new());
+        if captures.get(name) != Some(&expected) {
+            changed.push(format!("`@capture {name}`"));
         }
     }
-    Some(fixture)
+    Ok(changed)
 }
 
 pub(super) fn validate_replay_dir(dir: &Path) -> Result<(), RunFailure> {
@@ -264,6 +394,28 @@ pub(crate) fn load_fixtures(dir: &Path) -> Result<Vec<(String, Fixture)>, RunFai
         .collect()
 }
 
+/// A live run hides a value spelled out in an assertion because the response has it too. On replay
+/// the response has a placeholder, so learn the value from the assertion that expects it.
+fn hide_expected_values(
+    request: &Request,
+    results: &[AssertionResult],
+    placeholders: &BTreeSet<String>,
+    known_values: &mut BTreeSet<String>,
+) {
+    for (assertion, result) in request.directives.assertions.iter().zip(results) {
+        if let AssertTarget::Jsonpath { literal, .. } | AssertTarget::Header { literal, .. } =
+            &assertion.target
+            && !result.passed
+            && placeholders
+                .iter()
+                .any(|placeholder| result.actual.contains(placeholder.as_str()))
+            && literal.chars().count() >= MIN_LEARNED_CHARS
+        {
+            known_values.insert(literal.clone());
+        }
+    }
+}
+
 pub(super) fn replay_response(
     file: &RequestFile,
     request: &Request,
@@ -318,6 +470,8 @@ pub(super) fn replay_response(
             );
         }
     };
+    // Placeholders are hidden like the values they stand for, so output matches the live run.
+    known_values.extend(fixture.redacted.iter().cloned());
     for (name, value) in &fixture.headers {
         if name.eq_ignore_ascii_case("set-cookie") {
             add_set_cookie_value(value, known_values);
@@ -337,13 +491,14 @@ pub(super) fn replay_response(
         captures,
         known_values,
     );
+    hide_expected_values(request, &assertions, &fixture.redacted, known_values);
     let download = request
         .directives
         .download
         .as_deref()
         .map(|path| DownloadResult {
             path: normalize_display_path(Path::new(path)),
-            bytes: raw_body.len(),
+            bytes: fixture.body_omitted.unwrap_or(raw_body.len()),
         });
     let body = if download.is_some() {
         String::new()

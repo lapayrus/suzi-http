@@ -90,6 +90,9 @@ pub enum Command {
         /// Save completed HTTP responses as JSON fixtures under DIR after a live run
         #[arg(long, value_name = "DIR", conflicts_with = "replay")]
         record: Option<std::path::PathBuf>,
+        /// With --record, keep secrets and captured values instead of saving placeholders
+        #[arg(long, requires = "record")]
+        record_raw: bool,
         /// Replay saved response fixtures from DIR without network calls
         #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "dry_run"])]
         replay: Option<std::path::PathBuf>,
@@ -434,6 +437,7 @@ pub fn execute(cli: Cli) -> i32 {
             junit,
             env_file,
             record,
+            record_raw,
             replay,
             spec,
             config,
@@ -466,6 +470,7 @@ pub fn execute(cli: Cli) -> i32 {
             junit,
             env_file,
             record,
+            record_raw,
             replay,
             spec,
             config,
@@ -772,6 +777,7 @@ fn run_command(
     junit: Option<std::path::PathBuf>,
     env_file: Option<std::path::PathBuf>,
     record: Option<std::path::PathBuf>,
+    record_raw: bool,
     replay: Option<std::path::PathBuf>,
     spec: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
@@ -818,6 +824,7 @@ fn run_command(
     options.client_key_override = client_key;
     options.env_file_override = env_file;
     options.record = record;
+    options.record_raw = record_raw;
     options.replay = replay;
     options.spec = spec;
     options.config = config;
@@ -1567,6 +1574,7 @@ mod tests {
                 junit,
                 env_file,
                 record,
+                record_raw,
                 replay,
                 spec,
                 config,
@@ -1599,6 +1607,7 @@ mod tests {
                 assert_eq!(junit, None);
                 assert_eq!(env_file, None);
                 assert_eq!(record, None);
+                assert!(!record_raw);
                 assert_eq!(replay, None);
                 assert_eq!(spec, None);
                 assert_eq!(config, None);
@@ -1644,6 +1653,7 @@ mod tests {
             "vars.env",
             "--record",
             "fixtures",
+            "--record-raw",
             "--config",
             "suzi.toml",
             "--discover-config",
@@ -1687,6 +1697,7 @@ mod tests {
                 junit,
                 env_file,
                 record,
+                record_raw,
                 replay,
                 spec,
                 config,
@@ -1719,6 +1730,7 @@ mod tests {
                 assert_eq!(junit, Some(std::path::PathBuf::from("report.xml")));
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));
                 assert_eq!(record, Some(std::path::PathBuf::from("fixtures")));
+                assert!(record_raw);
                 assert_eq!(replay, None);
                 assert_eq!(spec, Some(std::path::PathBuf::from("api.yaml")));
                 assert_eq!(config, Some(std::path::PathBuf::from("suzi.toml")));
@@ -1737,11 +1749,13 @@ mod tests {
         match cli.command {
             Command::Run {
                 record,
+                record_raw,
                 replay,
                 dry_run,
                 ..
             } => {
                 assert_eq!(record, None);
+                assert!(!record_raw);
                 assert_eq!(replay, Some(std::path::PathBuf::from("fixtures")));
                 assert!(!dry_run);
             }
@@ -1750,6 +1764,7 @@ mod tests {
         let err =
             Cli::try_parse_from(["suzi", "run", "--record", "a", "--replay", "b"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+        assert!(Cli::try_parse_from(["suzi", "run", "--record-raw"]).is_err());
         let err = Cli::try_parse_from(["suzi", "run", "--replay", "a", "--dry-run"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let help = Cli::try_parse_from(["suzi", "run", "--help"]).unwrap_err();

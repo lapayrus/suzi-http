@@ -37,4 +37,4 @@ Do not edit `docs/*.html`, `docs/llms.txt`, or `docs/*.md` other than `docs/REFE
 
 - Use only obviously fake values in tests, examples, and docs.
 - Never read, print, or commit real secret stores, tokens, or keys, including `.suzi/`.
-- Fixtures (`--record`), downloads, and session files can hold raw secrets. Do not commit or print them.
+- Downloads, session files, and `--record-raw` fixtures can hold raw secrets, and `--record` fixtures personal data. Do not commit or print them.

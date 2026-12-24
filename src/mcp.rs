@@ -208,7 +208,7 @@ struct RunRequestsArgs {
     /// Client private key path (requires client_cert)
     #[serde(default)]
     client_key: Option<String>,
-    /// Record completed responses as fixtures under this directory
+    /// Record completed responses as fixtures under this directory, with placeholders for known secrets and captured values
     #[serde(default)]
     record: Option<String>,
     /// Replay saved fixtures from this directory without network calls

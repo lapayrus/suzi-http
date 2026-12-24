@@ -21,7 +21,7 @@ Reports are handled on a best-effort basis. There is no bug bounty program.
 - Known values are found raw and in common encodings (percent, JSON, HTML, hex, and Base64, including inside larger Base64 text). Hashes, compression, Base64 of Base64, deeper nesting, parts of a value, and values split across stream events are not detected.
 - Unknown credentials are found only by the documented rules. Low-entropy tokens, hex strings, and UUIDs under ordinary keys are shown.
 - Redaction protects readers of the output. It does not stop someone who can run suzi or edit `.http` files from sending a secret to a server they control.
-- `# @download` files, `--record` fixtures, and persisted `--session` directories contain raw bytes or values and are intentionally not redacted. Treat them as sensitive material.
+- `# @download` files, `--record-raw` fixtures, and persisted `--session` directories contain raw bytes or values and are intentionally not redacted. Treat them as sensitive material. `--record` fixtures have placeholders for known values, with the same limits as output, and can hold personal data.
 - The local `suzi ui` server binds only `127.0.0.1`, validates `Host`/`Origin`, and has no authentication. Do not expose it beyond the local machine.
 - `suzi` does not provide an option to disable TLS certificate verification. Use `--cacert` for local or private CA bundles.
 

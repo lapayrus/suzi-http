@@ -10,7 +10,7 @@
 `# @auth basic user=<template> password=<template>` adds `Authorization: Basic <base64(user:password)>`.
 
 - Both fields are required and support variables, secrets, captures, built-ins, defaults, and transforms.
-- The user, password, and token are redacted everywhere. `--record` also redacts them in the saved URL, headers, and body.
+- The user, password, and token are redacted everywhere, also in saved fixtures.
 
 ## Token in a JSON login
 

@@ -14,6 +14,7 @@ mod options;
 mod queue;
 mod results;
 mod retry;
+mod scrub;
 mod select;
 mod stream;
 mod transport;

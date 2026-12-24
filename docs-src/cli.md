@@ -6,7 +6,7 @@
 suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
-         [--env-file <path>] [--record <dir>] [--replay <dir>] [--spec <file>]
+         [--env-file <path>] [--record <dir>] [--record-raw] [--replay <dir>] [--spec <file>]
          [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
@@ -133,7 +133,8 @@ suzi run api.http --tag smoke --request get-users
 | `--var <NAME=VALUE>` | Overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, `suzi.toml`, and env files; only captures beat it. Values are not redacted, so never pass secrets this way. |
 | `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, or `--spec` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
 | `--session <NAME>` | Persist cookies and OAuth tokens across live runs under `.suzi/sessions/<NAME>/`. Name must match `[A-Za-z0-9_.-]+`; CLI overrides `[defaults] session`. State loads before any request; corrupt state exits `2`; updated state is saved even when requests fail or `--fail-fast` stops. Concurrent live runs sharing a session serialize load through save; distinct sessions remain concurrent. See [Sessions](configuration.html#sessions). |
-| `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
+| `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Known secrets and captured values become placeholders, and binary bodies are left out; see [What fixtures hide](configuration.html#what-fixtures-hide). Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
+| `--record-raw` | With `--record`, save exact responses, including secrets and binary bodies. Never commit or share the result. Without `--record` it exits `2`. |
 | `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
 | `--spec <file>` | Check each live or replayed response against an OpenAPI 3.x document (YAML or JSON). See [response checks](#response-checks). An unusable document exits `2` before any request. |
 | `--tag <tag>` | Repeatable tag selection (see above). |
@@ -433,7 +434,7 @@ File paths are relative to the current directory. Exit `0` on success; `2` when 
 
 ## suzi mock
 
-`suzi mock <DIR> [--port <PORT>]` serves fixtures written by `suzi run --record` on `127.0.0.1` and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return `404`, and recorded paths with another method return `405`. Fixtures load once at startup, `Host` must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits `2`.
+`suzi mock <DIR> [--port <PORT>]` serves fixtures written by `suzi run --record` on `127.0.0.1` and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return `404`, and recorded paths with another method return `405`. Where a fixture has a [placeholder](configuration.html#what-fixtures-hide) in its path or query, any value matches, after exact matches. Fixtures load once at startup, `Host` must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits `2`.
 
 ```bash
 suzi run api.http --record fixtures
