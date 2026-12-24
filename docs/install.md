@@ -1,0 +1,110 @@
+# Install suzi
+
+`suzi` ships as a single self-contained binary for Linux, macOS, and Windows. Prebuilt archives are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest) together with a `SHA256SUMS` file. The binary uses `rustls`, so OpenSSL is not required.
+
+## Prebuilt binaries
+
+| Platform | Rust target | Archive (v2.2.0) |
+| --- | --- | --- |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `suzi-2.2.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.2.0-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.2.0-x86_64-pc-windows-msvc.zip` |
+
+Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. Download the archive and `SHA256SUMS` from the same release, verify the checksum, then put the binary on your `PATH`.
+
+### Linux
+
+```bash
+version=2.2.0
+target=x86_64-unknown-linux-gnu
+curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
+curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf "suzi-${version}-${target}.tar.gz"
+install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
+suzi --version
+```
+
+`sha256sum -c --ignore-missing` reports `OK` for the archive you downloaded and ignores the other platform entries in `SHA256SUMS`. Make sure `~/.local/bin` is on your `PATH`.
+
+### macOS
+
+```bash
+version=2.2.0
+# Use x86_64-apple-darwin on Intel Macs.
+target=aarch64-apple-darwin
+curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
+curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
+grep "suzi-${version}-${target}.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf "suzi-${version}-${target}.tar.gz"
+install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
+suzi --version
+```
+
+On macOS, verify with `shasum -a 256` against the matching line in `SHA256SUMS` rather than `sha256sum`.
+
+### Windows (PowerShell)
+
+```powershell
+$version = "2.2.0"
+$target = "x86_64-pc-windows-msvc"
+$zip = "suzi-$version-$target.zip"
+Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
+Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS" -OutFile SHA256SUMS
+$expected = ((Get-Content SHA256SUMS | Where-Object { $_ -like "*$zip" }) -split '\s+')[0]
+$actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+if ($actual -ne $expected) { throw "SHA-256 mismatch" }
+Expand-Archive $zip -DestinationPath .
+# Move suzi-$version-$target\suzi.exe into a directory on PATH.
+suzi --version
+```
+
+## Build from source
+
+You need a stable Rust toolchain with edition 2024 support and `git`:
+
+```bash
+git clone https://github.com/lapayrus/suzi-http.git
+cd suzi-http
+cargo build --release --locked
+# binary: target/release/suzi (target\release\suzi.exe on Windows)
+```
+
+Copy `target/release/suzi` to a directory on your `PATH`, or run it directly with `cargo run -- --help`. The test suite and release build work offline against loopback servers; see [Contributing](contributing.html) for the full check list.
+
+Package-manager publishing (Homebrew, AUR, crates.io) and code signing/notarization are not set up yet.
+
+## Shell completions
+
+`suzi completions <SHELL>` prints a completion script to stdout and exits. Supported shells are `bash`, `zsh`, `fish`, `powershell`, and `elvish` (exact lowercase):
+
+```bash
+# bash: install for future shells
+mkdir -p ~/.local/share/bash-completion/completions
+suzi completions bash > ~/.local/share/bash-completion/completions/suzi
+# or enable in the current shell only
+source <(suzi completions bash)
+
+# zsh (ensure ~/.zfunc is in your fpath)
+mkdir -p ~/.zfunc
+suzi completions zsh > ~/.zfunc/_suzi
+
+# fish
+mkdir -p ~/.config/fish/completions
+suzi completions fish > ~/.config/fish/completions/suzi.fish
+```
+
+PowerShell and Elvish users can write the output of `suzi completions powershell` or `suzi completions elvish` to their shell's completion location.
+
+## Update or remove
+
+- **Update:** download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.html) and `CHANGELOG.md` for user-visible changes.
+- **Uninstall:** remove the `suzi` binary and any completion script you installed. Remove `.suzi/` directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.
+
+## Next steps
+
+- [Coding agents](agents.html): run `suzi install` to add the skill and MCP server to your harness.
+- [.http files](http-files.html): write requests, assertions, captures, and auth flows.
+- [CLI](cli.html): run, select, list, record, and report results.
+- [Reference](reference.html): the complete command, format, and redaction contract.

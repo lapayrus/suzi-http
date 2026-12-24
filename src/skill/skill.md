@@ -16,8 +16,8 @@ description: Run, author, and debug .http API requests with suzi, keeping secret
    printf '# @assert status == 200\nGET http://localhost:3000/health\n' | suzi run - --json --fail-on-status
    ```
 4. **Dry-run first when it mutates:** `suzi run api.http --request create-user --dry-run --json`.
-5. **Run it:** `suzi run api.http --request create-user --json --fail-on-status`. Use `--tag smoke` for a group, and `--with-deps` to also run the requests whose captures it needs.
-6. **Read the result:** exit `0` all passed, `1` a request failed, `2` usage, parse, or config error (read stderr before retrying). In the JSON, check `summary`, then each result's `error` and `assertions`.
+5. **Run it:** `suzi run api.http --request create-user --json --compact --fail-on-status`. Use `--tag smoke` for a group, and `--with-deps` to also run the requests whose captures it needs.
+6. **Read the result:** exit `0` all passed, `1` a request failed, `2` usage, parse, or config error (read stderr before retrying). In the JSON, check `summary`, then each result's `error` and `assertions`. `--compact` (MCP `compact: true`) shortens passing results and keeps failures whole; drop it when you need a passing response.
 
 With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `validate`, and `run_requests` (the last two take one-off `.http` text as `source`).
 
