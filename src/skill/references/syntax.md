@@ -84,7 +84,7 @@ query GetUser($id: ID!) { user(id: $id) { name } }
 - Paths are relative to the `.http` file's directory and cannot leave it. Empty, absolute, or escaping paths are parse errors.
 - Use only one body kind: literal, `@body-file`, or form.
 - Missing, unreadable, or non-regular files, or ones that escape through a link, fail the request before HTTP (exit `1`) and name the path.
-- File contents are never printed. `--dry-run` shows placeholders such as `@body-file <path> (<N> bytes)`, checking the path and size but not reading the file. JSON output never includes request bodies.
+- File contents are never printed. `--dry-run` shows placeholders such as `@body-file <path> (<N> bytes)`, checking the path and size but not reading the file. `--dry-run --json` has the same text in `request.body`.
 - `--replay` does not read these files, but still resolves URLs, headers, and form fields so secrets stay redacted.
 
 ## Streaming
@@ -104,7 +104,7 @@ query GetUser($id: ID!) { user(id: $id) { name } }
 `# @download <path>` saves the raw response bytes to a literal path (no templates). Relative paths resolve from the working directory; absolute paths are allowed.
 
 - Parent directories are created and the file is replaced atomically. New files use mode `0600` on Unix; a restrictive existing mode is kept.
-- Downloads may exceed 4 MiB. Assertions, captures, and credential scanning see only the first 4 MiB as lossy UTF-8. Sensitive headers are always scanned.
+- Downloads may exceed 4 MiB. Assertions, captures, and credential scanning see only the first 4 MiB, decoded as text; the file holds the raw bytes. Sensitive headers are always scanned.
 - JSON shows `body: ""`, `truncated: false`, and `"download":{"path","bytes"}`. Human output adds `  download: <path> (<N> bytes)`.
 - A write error fails the request (exit `1`), names the path, and happens after the request was sent.
 - `--dry-run` and `--replay` write no file; replay reports the metadata from the fixture.

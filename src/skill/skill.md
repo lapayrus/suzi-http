@@ -25,7 +25,7 @@ With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `va
 
 - **ALWAYS pass `--json` when parsing results.** It prints exactly one JSON document on stdout.
 - **ALWAYS pass `--fail-on-status`** (MCP `fail_on_status: true`). Without it, a request with no `# @assert` passes on any status, even `500`, and is marked `"unasserted": true`: nothing was checked. Requests with assertions are judged only by them.
-- **Prefer `--dry-run` before the first mutating (non-GET) request in a session.** It resolves variables and prints the request without sending; missing variables still fail. It skips `@auth` and `@oauth`.
+- **Prefer `--dry-run` before the first mutating (non-GET) request in a session.** It resolves variables and prints the request without sending; with `--json`, check `request.headers` and `request.body` in each result. Missing variables still fail. It skips `@auth` and `@oauth`.
 - **Do not add features outside the `.http` grammar.** Requests, directives, variables, asserts, and captures are the whole model.
 - Wait for async work with `# @poll`, not sleeps or re-run loops. Never use `--watch`; it does not exit.
 
