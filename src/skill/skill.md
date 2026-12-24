@@ -78,5 +78,5 @@ Open one only when the task needs it. If the file is not next to this skill, run
 | [config](references/config.md) | `suzi.toml`, environments, env files, precedence, secret backends, sessions, TLS certificates |
 | [fixtures](references/fixtures.md) | `--record`, `--replay`, `suzi mock` |
 | [mcp](references/mcp.md) | MCP tools, arguments, mutation guard, path confinement |
-| [commands](references/commands.md) | `import`, `list`, `check`, `schema`, `secret`, `session`, `env`, `config`, `skill`, `install`, `ui`, `completions` |
+| [commands](references/commands.md) | `import`, `export`, `list`, `check`, `schema`, `secret`, `session`, `env`, `config`, `skill`, `install`, `ui`, `completions` |
 | [redaction](references/redaction.md) | What is redacted, response scanning, and the limits |

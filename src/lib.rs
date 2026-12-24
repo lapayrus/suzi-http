@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod curl;
 pub mod errors;
+pub mod export;
 #[cfg(unix)]
 mod fs_secure;
 mod hints;

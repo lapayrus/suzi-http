@@ -150,7 +150,7 @@ fn expand_file_dependencies(
     Ok(needed)
 }
 
-pub(super) fn select_requests(
+pub(crate) fn select_requests(
     parsed_files: &mut [RequestFile],
     options: &RunOptions,
     env_file: &BTreeMap<String, String>,

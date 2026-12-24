@@ -51,6 +51,7 @@ cargo run -- --help
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
 | `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
+| `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `src/mcp.rs` | Stdio MCP server |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |

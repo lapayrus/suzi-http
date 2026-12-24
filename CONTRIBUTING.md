@@ -57,6 +57,7 @@ cargo run -- --help
 | `src/mock.rs` | Loopback mock server for recorded fixtures |
 | `src/curl.rs`, `src/import.rs` | curl command parser and importers |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
+| `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
