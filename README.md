@@ -125,7 +125,7 @@ suzi export curl api.http --request login  # share a request; secrets become she
 suzi env list --json                  # environment names from suzi.toml
 suzi config show --json               # effective redacted settings (env_vars are ***)
 suzi run service.http --discover-config  # opt in to closest parent suzi.toml
-suzi run api.http --record fixtures   # save responses for offline replay
+suzi run api.http --record fixtures   # save responses, without known secrets
 suzi run api.http --replay fixtures   # replay with no network
 suzi mock fixtures --port 4000        # serve recorded responses as a local API
 suzi run api.http --var base=http://localhost:4000  # override a variable
@@ -186,7 +186,7 @@ flowchart LR
 5. **Redact before rendering.** Known values (resolved secrets, captures, cookies, OAuth tokens, downloaded/response-scanned credentials) are replaced in URL, headers, bodies, errors, JSON, JUnit, and dry-run output. The raw, URL-percent-encoded, JSON-escaped, and Base64 variants are covered.
 6. **Share one core.** The CLI, `suzi mcp`, and `suzi ui` call the same parsing, execution, and output pipeline, so redaction and semantics do not drift between surfaces.
 
-Fixtures, downloaded files, and persisted session directories are intentionally raw opt-in artifacts. They are documented as sensitive material and are not scrubbed. Fixture and download temp files are created with mode `0600` on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request to bound memory. For `@download` responses, assertions/captures and response credential body scanning cover only the buffered first 4 MiB (sensitive response headers are always scanned). The MCP server confines matched `.http` files, run path options, config-derived paths, and `@download` destinations to its working-directory root, blocks live non-GET/`@download`/OAuth-token-exchange requests unless `allow_mutating=true`, and refuses interactive browser OAuth unless `no_browser=false` and `allow_mutating=true`.
+`--record` fixtures get placeholders for known secrets and captured values and still replay; review them for personal data before you commit them. Downloaded files, session directories, and `--record-raw` fixtures are intentionally raw opt-in artifacts and are not scrubbed. Fixture and download temp files are created with mode `0600` on Unix (preserving restrictive existing modes), and non-download response bodies over 4 MiB fail per request to bound memory. For `@download` responses, assertions/captures and response credential body scanning cover only the buffered first 4 MiB (sensitive response headers are always scanned). The MCP server confines matched `.http` files, run path options, config-derived paths, and `@download` destinations to its working-directory root, blocks live non-GET/`@download`/OAuth-token-exchange requests unless `allow_mutating=true`, and refuses interactive browser OAuth unless `no_browser=false` and `allow_mutating=true`.
 
 ### Code layout
 

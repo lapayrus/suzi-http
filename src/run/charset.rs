@@ -37,8 +37,20 @@ pub(super) fn redact_encoded(
     headers: &BTreeMap<String, String>,
     values: &[String],
 ) -> Option<Vec<u8>> {
-    let transcoded = transcode(raw, headers, values)?;
-    let redacted = Redactor::new(values.iter().cloned()).redact(&transcoded.text);
+    rewrite_encoded(raw, headers, values, |text| {
+        Redactor::new(values.iter().cloned()).redact(text)
+    })
+}
+
+/// Like [`redact_encoded`], with `rewrite` changing the text that may hold the `known` values.
+pub(super) fn rewrite_encoded(
+    raw: &[u8],
+    headers: &BTreeMap<String, String>,
+    known: &[String],
+    rewrite: impl FnOnce(&str) -> String,
+) -> Option<Vec<u8>> {
+    let transcoded = transcode(raw, headers, known)?;
+    let redacted = rewrite(&transcoded.text);
     if redacted == transcoded.text {
         return Some(raw.to_vec());
     }

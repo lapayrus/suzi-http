@@ -53,7 +53,7 @@
 - `--update-snapshots` saves the responses of requests with `# @snapshot` instead of comparing them: see [assertions](assertions.md#snapshots). It cannot combine with `--dry-run`.
 - `--spec <file>` checks each response against an OpenAPI 3.x document. Status, content type, and JSON body become ordinary assertions named `spec GET /users/{id} ...`, and failures give the path in the body.
   - **Read `warnings`:** whatever could not be checked (no matching operation, unsupported schema keywords, external `$ref`, non-JSON bodies, `format`) is listed there and does not fail.
-- `--record <dir>`, `--replay <dir>`: see [fixtures](fixtures.md).
+- `--record <dir>`, `--record-raw`, `--replay <dir>`: see [fixtures](fixtures.md).
 
 ## Data-driven runs
 
