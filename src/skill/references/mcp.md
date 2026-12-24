@@ -1,6 +1,6 @@
 # MCP server
 
-`suzi mcp` runs a stdio MCP server. Tools return the same JSON in text content and in `structuredContent`.
+`suzi mcp` runs a stdio MCP server. Tools return the same JSON in text content and in `structuredContent`. Tool descriptions are short; the details are here and in error hints.
 
 | Tool | Returns |
 |---|---|
@@ -14,12 +14,18 @@
 - Everything except `run_requests` is read-only and sends nothing. `run_requests` is marked destructive and open-world.
 - `tags` matches any listed tag; `request` matches exact names; with both, a request must match both. Empty or omitted means no filter.
 - Secret placeholders show as `***`; other placeholders stay literal.
+- The default `pattern`, `**/*.http`, skips hidden folders, `node_modules`, `target`, and `.gitignore` matches. Name such a folder in the pattern to include it.
+- `validate` counts the columns of `data` as defined variables. File directives in inline `source` resolve from the server root.
 
 ## run_requests
 
 - `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there. `data` is a CSV, JSON, or NDJSON file to run [once per row](run.md#data-driven-runs).
 - Always set `fail_on_status: true`. Set `compact: true` unless you need a passing response.
 - `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `update_snapshots`, `spec`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
+- These cannot be combined: `source` with `pattern`; `record` with `replay`; `dry_run` with `replay` or `update_snapshots`; `data` with `session`, `record`, `replay`, or `@download`. `client_cert` and `client_key` need each other.
+- `jobs` (default 1) above 1 rejects sessions, `@oauth`, and `@download` paths that overlap each other or a `@body-file`/`@form-file` input. `fail_fast` runs sequentially, so it skips these checks.
+- `stream: true` returns recognized SSE and NDJSON responses as redacted events in `response.stream`.
+- `timeout` and `oauth_login_timeout` are seconds, at least 1. `body_limit` is a string: bytes or `full`.
 - `with_deps: true` returns a tool error without running if a dependency is cyclic, produced only later, or in another file.
 
 ## Safety guard
@@ -36,7 +42,7 @@
 
 ## Errors and limits
 
-- Tool errors (`isError: true`) carry the `{"error":{...}}` envelope with `context.tool`. Codes are in [run](run.md#exit-codes-and-structured-errors); invalid argument values show as `***`.
+- Tool errors (`isError: true`) carry the `{"error":{...}}` envelope with `context.tool`, and `hint` says how to fix the call when suzi knows. Codes are in [run](run.md#exit-codes-and-structured-errors); invalid argument values show as `***`, and an unknown argument name is an error that lists the accepted ones.
 - Bad config, unknown `env`, invalid arguments, an empty selection, and dependency errors fail before any request runs.
 - Per-request failures (missing variable, transport, assertion, capture, fixture) stay inside a successful result with `isError: false`. For per-request codes use the CLI with `--error-json`.
 - Cancellation takes effect between requests; HTTP already in flight is not aborted. Tool calls can run in parallel.
