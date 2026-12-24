@@ -35,7 +35,7 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 
 ## Install
 
-Prebuilt archives for Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64 are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest), along with `SHA256SUMS`. Linux x86_64:
+Prebuilt archives for Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64 are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest), along with `SHA256SUMS`. Releases from v2.3.0 on add Linux ARM64 and static musl (Alpine) archives. Linux x86_64:
 
 ```bash
 version=2.2.0
