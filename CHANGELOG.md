@@ -79,7 +79,7 @@ Read the entries marked **Behavior change** before upgrading. The [upgrade notes
 
 ### Internal
 
-- `src/run.rs` is split into modules under `src/run/`. CI checks dependencies with cargo-deny, a weekly job fuzzes the parser, curl importer, and redaction, and `evals/` measures how well agents use suzi.
+- `src/run.rs` is split into modules under `src/run/`. CI checks dependencies with cargo-deny, pull requests are checked for large slowdowns, a weekly job fuzzes the parser, curl importer, and redaction, and `evals/` measures how well agents use suzi.
 
 ## [2.2.0] - 2026-12-24
 
