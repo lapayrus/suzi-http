@@ -1018,7 +1018,7 @@
     fixtureDir.removeAttribute("aria-invalid");
     fixtureNote.className = mode === "record" ? "note warn" : "note";
     if (mode === "record") {
-      fixtureNote.textContent = "Record sends the requests and saves each response in this folder, overwriting earlier recordings of the same requests. The files can hold raw secrets: do not commit or share them.";
+      fixtureNote.textContent = "Record sends the requests and saves each response in this folder, overwriting earlier recordings of the same requests. Known secrets are saved as placeholders, but review the files for personal data before you share them.";
     } else if (mode === "replay") {
       fixtureNote.textContent = "Replay reads responses saved in this folder and sends nothing. Dry-run is off while replaying.";
     } else {

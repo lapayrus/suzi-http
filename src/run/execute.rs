@@ -16,8 +16,8 @@ use super::describe::{for_each_request_template, request_provides, request_requi
 use super::discovery::{collect_http_files_with, confine_path_to_root, normalize_display_path};
 use super::download::{download_destination, resolved_path_key};
 use super::fixtures::{
-    Fixture, ensure_fixture_dir, fixture_from_result, replay_response, validate_fixture_keys,
-    validate_replay_dir, write_fixtures,
+    Recording, ensure_fixture_dir, raw_fixtures, recording_from_result, replay_response,
+    scrubbed_fixtures, validate_fixture_keys, validate_replay_dir, write_fixtures,
 };
 use super::oauth::{
     CachedOAuthGrant, CachedOAuthToken, apply_oauth, cached_grant_from_session,
@@ -884,7 +884,10 @@ pub fn run_file_groups_with_cancel(
     let stream_sink = (!suppress_incremental_stream)
         .then_some(options.stream_sink.as_ref())
         .flatten();
-    if (options.stream
+    let scrub_record = record.is_some() && !options.record_raw;
+    let mut secret_values: BTreeSet<String> = BTreeSet::new();
+    if (scrub_record
+        || options.stream
         || parsed_files
             .iter()
             .flat_map(|file| &file.requests)
@@ -893,7 +896,8 @@ pub fn run_file_groups_with_cancel(
         && replay_dir.is_none()
     {
         // Preload secrets referenced anywhere in the selected requests so an early
-        // stream event cannot print a value that a later request resolves.
+        // stream event cannot print a value that a later request resolves, and a fixture has
+        // no secret of a request that `--fail-fast` skipped.
         let empty_captures: BTreeMap<String, String> = BTreeMap::new();
         let passes = rows
             .iter()
@@ -916,7 +920,7 @@ pub fn run_file_groups_with_cancel(
                         if !refs.iter().any(|(_, secret)| *secret) {
                             continue;
                         }
-                        let _ = vars.resolve(expr, &mut known_values);
+                        let _ = vars.resolve(expr, &mut secret_values);
                         for (name, secret) in refs {
                             if secret {
                                 let _ = secrets::resolve_secret_with_backend(
@@ -924,7 +928,7 @@ pub fn run_file_groups_with_cancel(
                                     store,
                                     Some(&env_file),
                                     keyring_root,
-                                    &mut known_values,
+                                    &mut secret_values,
                                 );
                             }
                         }
@@ -932,6 +936,7 @@ pub fn run_file_groups_with_cancel(
                 });
             }
         }
+        known_values.extend(secret_values.iter().cloned());
     }
     let mut state = RequestState {
         captures,
@@ -957,7 +962,7 @@ pub fn run_file_groups_with_cancel(
         is_cancelled: &is_cancelled,
     };
     let mut results: Vec<RequestResult> = Vec::new();
-    let mut fixtures: Vec<Fixture> = Vec::new();
+    let mut recordings: Vec<Recording<'_>> = Vec::new();
     let mut stopped = false;
 
     if parallel {
@@ -999,13 +1004,8 @@ pub fn run_file_groups_with_cancel(
                     .retain(|name, _| requires.contains(name) || !provides.contains(name));
                 let (result, raw_body, auth_values) =
                     execute_request(&ctx, file, request, row, &mut state)?;
-                let fixture = fixture_from_result(
-                    request,
-                    &result,
-                    raw_body.as_deref(),
-                    &auth_values,
-                    ctx.record_fixtures,
-                );
+                let recording =
+                    recording_from_result(request, &result, raw_body.as_deref(), auth_values);
                 let mut captures = std::mem::take(&mut state.captures);
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
@@ -1016,12 +1016,12 @@ pub fn run_file_groups_with_cancel(
                 if result.response.is_some() {
                     *reuse = Some(state);
                 }
-                Ok((result, fixture, known))
+                Ok((result, recording, known))
             },
         )?;
-        for (result, fixture, known) in outcomes {
+        for (result, recording, known) in outcomes {
             state.known_values.extend(known);
-            fixtures.extend(fixture);
+            recordings.extend(recording);
             results.push(result);
         }
     } else {
@@ -1038,18 +1038,15 @@ pub fn run_file_groups_with_cancel(
                 if is_cancelled() {
                     return Err(RunFailure::Config("run cancelled".to_string()));
                 }
-                let (result, raw_body, recorded_auth_values) =
+                let (result, raw_body, auth_values) =
                     execute_request(&ctx, file, request, *row, &mut state)?;
                 row_answered &= result.response.is_some();
-                if let Some(fixture) = fixture_from_result(
+                recordings.extend(recording_from_result(
                     request,
                     &result,
                     raw_body.as_deref(),
-                    &recorded_auth_values,
-                    ctx.record_fixtures,
-                ) {
-                    fixtures.push(fixture);
-                }
+                    auth_values,
+                ));
                 let failed = !result.passed()
                     || (options.fail_fast && snapshot::fails(options, file, request, &result));
                 results.push(result);
@@ -1089,6 +1086,14 @@ pub fn run_file_groups_with_cancel(
     }
     drop(session_lock);
     if let (Some(dir), false) = (&record, options.dry_run) {
+        let fixtures = if scrub_record {
+            let (fixtures, changed) =
+                scrubbed_fixtures(recordings, &state.known_values, secret_values)?;
+            warnings.extend(changed);
+            fixtures
+        } else {
+            raw_fixtures(recordings)?
+        };
         write_fixtures(dir, &fixtures)?;
     }
 

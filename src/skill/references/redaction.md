@@ -36,4 +36,4 @@ These are **not scanned** or not detected:
 - Entropy and Base64 in bodies that are not valid JSON.
 - Hashes, compression, Base64 of Base64, or part of a known value.
 - A secret split across two stream events.
-- Raw files: fixtures, downloads, and sessions. Do not print or share them.
+- Raw files: downloads, sessions, and `--record-raw` fixtures. Do not print or share them. Other [fixtures](fixtures.md) have placeholders for known values.

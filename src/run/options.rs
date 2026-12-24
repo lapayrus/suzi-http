@@ -44,6 +44,8 @@ pub struct RunOptions {
     pub env_file: Option<PathBuf>,
     /// Record completed HTTP responses as JSON fixtures under this directory.
     pub record: Option<PathBuf>,
+    /// Keep secrets and captured values in recorded fixtures instead of placeholders.
+    pub record_raw: bool,
     /// Replay saved response fixtures from this directory without network calls.
     pub replay: Option<PathBuf>,
     /// Write `@snapshot` files instead of comparing with them.
@@ -115,6 +117,7 @@ impl RunOptions {
             cacert: None,
             env_file: None,
             record: None,
+            record_raw: false,
             replay: None,
             update_snapshots: false,
             spec: None,
