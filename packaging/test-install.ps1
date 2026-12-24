@@ -122,3 +122,5 @@ try {
 
 if ($script:fails) { throw "$script:fails failed" }
 Write-Host 'all passed'
+# Otherwise the exit code is that of the last program a cut-off script ran.
+exit 0

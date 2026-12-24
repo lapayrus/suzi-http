@@ -121,7 +121,7 @@ fn route_from_fixture(fixture: Fixture, display: &str) -> Result<Route, RunFailu
     let invalid = |reason: String| {
         RunFailure::Config(format!("failed to load fixture `{display}`: {reason}"))
     };
-    let body = fixture.raw_body().map_err(&invalid)?;
+    let body = fixture.raw_body().map_err(invalid)?;
     // Do not echo the URL: it can hold a recorded credential.
     let url = url::Url::parse(&fixture.url)
         .map_err(|err| invalid(format!("invalid recorded URL: {err}")))?;

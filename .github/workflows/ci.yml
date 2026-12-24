@@ -41,7 +41,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   install:
     name: Install scripts / ${{ matrix.os }}

@@ -968,8 +968,8 @@ fn form_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
+    #[cfg(target_os = "linux")]
+    use std::{fs, path::PathBuf};
 
     #[test]
     fn oauth_form_encode_escapes_reserved_bytes() {

@@ -226,6 +226,7 @@ fn fixture_folders_are_confined_to_the_project() {
     let (base, hits) = start_server();
     dir.write("a.http", &format!("# @name one\nGET {base}/one\n"));
     dir.write("inside/keep.txt", "x");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut paths = vec![
         String::new(),
         "..".to_string(),

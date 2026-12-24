@@ -1,11 +1,15 @@
 //! `suzi export curl`: the printed command must send what `suzi run` sends, without secret values.
 
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);

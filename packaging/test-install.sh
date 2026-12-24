@@ -41,7 +41,7 @@ for v in 9.9.4 9.9.5 9.9.6 9.9.7 9.9.8 9.9.9; do
 done
 
 cat >"$root/server.py" <<'PY'
-import functools, http.server, os, sys
+import functools, http.server, os, socketserver, sys
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self):
@@ -58,8 +58,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer looks up the host name here, which can take many seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 www, port_file = sys.argv[1:]
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=www))
+server = Server(("127.0.0.1", 0), functools.partial(Handler, directory=www))
 with open(port_file + ".tmp", "w") as f:
     f.write(str(server.server_port))
 os.rename(port_file + ".tmp", port_file)
