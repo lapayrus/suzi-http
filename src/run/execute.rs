@@ -1033,22 +1033,30 @@ fn run_dry(
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
-        Ok(resolved) => RequestResult {
-            file: file.path.clone(),
-            name: request.name.clone(),
-            method: request.method.clone(),
-            url: resolved.url,
-            status: None,
-            duration_ms: 0,
-            assertions: Vec::new(),
-            error: None,
-            response: None,
-            unasserted: false,
-            dry_run_request: Some(DryRunRequest {
-                headers: resolved.headers,
-                body: resolved.dry_body,
-            }),
-        },
+        Ok(resolved) => {
+            crate::redact::collect_request_credentials(
+                &resolved.url,
+                &resolved.headers,
+                resolved.dry_body.as_deref(),
+                known,
+            );
+            RequestResult {
+                file: file.path.clone(),
+                name: request.name.clone(),
+                method: request.method.clone(),
+                url: resolved.url,
+                status: None,
+                duration_ms: 0,
+                assertions: Vec::new(),
+                error: None,
+                response: None,
+                unasserted: false,
+                dry_run_request: Some(DryRunRequest {
+                    headers: resolved.headers,
+                    body: resolved.dry_body,
+                }),
+            }
+        }
         Err((err, url)) => failure_result(&file.path, request, url, err),
     }
 }
