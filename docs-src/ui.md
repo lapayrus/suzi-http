@@ -17,8 +17,12 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 - Targets individual rows and filtered selections by exact request identity (`file` + 1-based `index`), so duplicate request names across files stay distinct.
 - Filters by text and by tag, and provides Dry-run and Run actions for an individual request or for the current filtered selection.
 - Opt-in **With deps** checkbox (default off) sends `with_deps: true` so selected requests prepend their earlier same-file capture dependencies transitively; unresolved dependency errors and warnings appear in the result panel.
+- **Fail on 4xx/5xx** checkbox (default off) sends `fail_on_status: true`, like `suzi run --fail-on-status`.
+- **Variables** overrides plain variables for each run, like `--var`. They are not for secrets: values are plain text and can appear in results. The page keeps them only in memory, never in the URL or browser storage, so a reload clears them.
+- **Fixtures** records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files can hold raw secrets, so do not commit or share them. While it is on, the Run buttons read **Record** or **Replay**. Dry-run is off while replaying.
+- Requests with `# @poll` show their attempts and interval.
 - Environment selector populated from the working directory's `suzi.toml` via `/api/environments`.
-- Redacted JSON result panel using the same output document as `suzi run --json`.
+- A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as `suzi run --json`.
 - Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.
 - Runs use the normal parser, runner, config, secrets, assertions, captures, and redaction pipeline. `--dry-run` behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server.
 
@@ -43,7 +47,7 @@ Returns the requests under the configured path as a JSON array:
 ]
 ```
 
-`index` is the request's 1-based position within its file, even when names repeat across files. Use `file` and `index` together to target an exact request. `tags` is `[]` for untagged requests. `{{secret:NAME}}` placeholders are shown as `***`; other placeholders stay literal. The file paths returned are the display paths for the configured `PATH`.
+`index` is the request's 1-based position within its file, even when names repeat across files. Use `file` and `index` together to target an exact request. `tags` is `[]` for untagged requests. Requests with `# @poll` also have `"poll": {"attempts": 5, "interval_ms": 2000}`. `{{secret:NAME}}` placeholders are shown as `***`; other placeholders stay literal. The file paths returned are the display paths for the configured `PATH`.
 
 ### `GET /api/environments`
 
@@ -71,6 +75,12 @@ The optional JSON body accepts:
 | `targets` | array of `{"file": string, "index": positive integer}` objects | OR within the list; each pair selects the exact request at that 1-based index within its file; empty or omitted means no target filter. |
 | `env` | string | Environment from `suzi.toml`. |
 | `with_deps` | boolean, default `false` | Prepend earlier same-file capture producers needed by selected requests, transitively, preserving order and deduplicating. Fails closed with `400` for self/later-order cycles or cross-file producers; added potentially mutating requests produce redacted top-level `warnings` in the result document. |
+| `fail_on_status` | boolean, default `false` | Fail 4xx/5xx responses of requests without assertions. |
+| `vars` | object of string values | Plain variable overrides, like `--var`. Names must match `[A-Za-z_][A-Za-z0-9_]*`. Values are literal and not redacted, so never send secrets. |
+| `record` | string | Folder to save fixtures in, like `--record`. Created if missing; overwrites earlier recordings of the same requests. |
+| `replay` | string | Folder to replay fixtures from, like `--replay`. Cannot be combined with `record` or `dry_run`. |
+
+`record` and `replay` take a path relative to the working directory. Absolute paths, `..`, symlinks, and a replay folder containing symlinks are refused with `400`.
 
 When multiple selection fields (`tags`, `request`, `targets`) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.
 
@@ -95,7 +105,8 @@ If an `Origin` header is present, its scheme and host must match `http://127.0.0
 
 ## Errors and limits
 
-- Top-level errors are JSON objects `{"error": "..."}` with an appropriate 4xx/5xx status.
+- Top-level errors are JSON objects `{"error": "..."}` with an appropriate 4xx/5xx status, plus a `hint` string when suzi can suggest a fix.
+- Request bodies over 1 MiB return `413` JSON.
 - Unknown routes return `404`. Wrong methods return `405` with an `Allow` header.
 - There are no CORS headers.
 - Every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Content-Security-Policy: frame-ancestors 'none'` to block framing.
