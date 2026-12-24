@@ -172,6 +172,8 @@ CLI commands accept global `--error-json` (alias `--json-errors`) to emit the sa
 
 Peers negotiating an MCP protocol version before `2026-07-28` do not receive `structuredContent` for `list_requests` or `describe_requests`, because the SDK strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the array. Peers using `2026-07-28` or newer receive the arrays in `structuredContent` too. `run_requests` and the names-only list tools return objects (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), so their `structuredContent` is available to both legacy and newer peers.
 
+`run_requests`, `validate`, and the names-only list tools declare an `outputSchema` with their main fields. No field is required, because tool errors return `{"error":{...}}` instead. When a call breaks a rule, such as combining `record` with `replay`, the error's `hint` says how to fix it.
+
 ## Security model for agents
 
 - **Same core, same redaction.** The MCP server and installed skill direct agents to run suzi, not to reimplement HTTP calls. Known secret values are redacted from list results, run results, JSON, human output, JUnit, and errors; response credential scanning adds discovered credentials to the known set before rendering.
