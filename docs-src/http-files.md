@@ -88,8 +88,11 @@ Assertions run in order against each response. A failed assertion marks the requ
 
 | Form | Behavior |
 | --- | --- |
-| `# @assert status == <int>` / `!=` | Compares the HTTP status. Works on non-JSON responses. |
+| `# @assert status <op> <int>` | Compares the HTTP status. `<op>` is `==`, `!=`, `<`, `<=`, `>`, or `>=`. Works on non-JSON responses. |
+| `# @assert status == 2xx` / `!=` | Checks the status class, `1xx` to `5xx`. Actual is the status. |
 | `# @assert jsonpath <expr> == <literal>` / `!=` / `contains` | Compares the first JSONPath match. Strings are compared raw; numbers/booleans use JSON text; arrays/objects compact JSON. Missing path fails with actual `"<missing>"`; non-JSON fails with `"not JSON"`. |
+| `# @assert jsonpath <expr> <op> <number>` | With `<`, `<=`, `>`, or `>=`, compares the first match numerically. Any other JSON type, including a numeric string, fails with `not a number (<type>)`. Integers up to 64 bits compare exactly, other numbers as doubles. |
+| `# @assert jsonpath <expr> length <op> <int>` | Compares the number of array items, string characters, or object keys. `<op>` is `==`, `!=`, `<`, `<=`, `>`, or `>=`. Actual is the length, or `no length (<type>)` for other types. |
 | `# @assert jsonpath <expr> matches <regex>` | Regex match against the same scalar rendering. Actual is `"match"` or `"no match"`; regex compiles at parse time. |
 | `# @assert jsonpath <expr> exists` | Passes when the JSONPath matches a value (including `null`). Actual is `"present"`, `"<missing>"`, or `"not JSON"`. |
 | `# @assert jsonpath <expr> type <type>` | Checks the matched JSON value's type: `string`, `number`, `boolean`, `array`, `object`, or `null`. Actual is the matched type name, `"<missing>"`, or `"not JSON"`. |
@@ -99,6 +102,8 @@ Assertions run in order against each response. A failed assertion marks the requ
 | `# @assert body contains <literal>` | Substring match against the body. Actual is `"match"`/`"no match"`, never echoes the body. |
 | `# @assert body matches <regex>` | Regex match against the body. Actual is `"match"`/`"no match"`, never echoes the body. |
 | `# @assert duration <op> <ms>` | Compares reported `duration_ms` with a non-negative integer threshold. `<op>` is `<`, `<=`, `>`, or `>=`. Actual is `<N>ms`. |
+
+A JSONPath may contain spaces and operators inside `[...]`, such as `# @assert jsonpath $.items[?(@.price > 10)].qty >= 1`.
 
 An invalid regex in `body`, `jsonpath`, or `header` `matches` is a parse error (`file:line`, exit `2`).
 
