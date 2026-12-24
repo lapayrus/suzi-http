@@ -46,6 +46,7 @@ cargo run -- --help
 | `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
 | `src/run/assertions.rs`, `src/run/fixtures.rs` | Assertions and captures; fixture recording and replay |
+| `src/run/snapshot.rs` | `@snapshot` files, comparison, and diffs |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |
 | `src/session.rs` | Persisted cookie/OAuth session storage |

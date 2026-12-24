@@ -15,6 +15,7 @@ mod queue;
 mod results;
 mod retry;
 mod select;
+mod snapshot;
 mod stream;
 mod timing;
 mod transport;
