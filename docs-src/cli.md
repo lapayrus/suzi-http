@@ -182,6 +182,7 @@ A request without assertions passes whatever status the server returns. Its resu
 
 - `status` and `error` are `null` when absent.
 - `response` is omitted unless the HTTP call completed.
+- An assertion has `expected` only when it failed and its value uses [variables](http-files.html#variables-in-assertions).
 - `row` is present only in a [`--data`](#data-driven-runs) run.
 - `timing` shows where the time of the last send went. A phase that was not measured is `null`, never estimated. The field is omitted when no response headers arrived, and with `--replay` and `--dry-run`.
   - `dns_ms` and `connect_ms` (TCP, proxy tunnel, and TLS) describe the connection that carried the response. Both are `null` when it was reused, and `dns_ms` is `null` for an IP address.

@@ -583,7 +583,7 @@ The value on the right of an `@assert` can use `{{...}}` templates, with the sam
 
 - This works for `status`, `duration`, `body contains`, `header` and `jsonpath` with `==`, `!=`, or `contains`, and `jsonpath` with `<`, `<=`, `>`, `>=`, or `length`. JSONPaths, header names, `matches`, `type`, `schema`, and `@snapshot` stay literal.
 - Values are resolved once, before the request is sent, so they cannot use what the same request captures. An undefined variable fails the request without sending it. So does a value that is not a number, status, or class (such as `2xx`) where one is needed; the error does not show the value.
-- Results show the expression as written. Secrets and captures used in it are redacted everywhere.
+- Results show the expression as written. A failure also shows the resolved value: `(actual: Bob, expected: Alice)`, and `expected` in JSON. Secrets and captures used in it are redacted everywhere. `expected` is left out when the value looks like a credential by the response scanning rules, such as one compared with `$.token`.
 - Text is compared exactly as resolved: quotes in a variable are part of its value, and `contains` with an empty value always passes.
 - To compare with literal `{{name}}` text, put it in a file variable, which is never expanded: `@raw = {{name}}`, then `== {{raw}}`.
 

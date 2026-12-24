@@ -723,6 +723,7 @@ impl Contract {
                 expr: format!("{label} {what}"),
                 passed,
                 actual,
+                expected: None,
             });
         };
 

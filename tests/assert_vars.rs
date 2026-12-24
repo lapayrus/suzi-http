@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::Value;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
 
 const SECRET: &str = "assert-dummy-secret-3904";
 
@@ -263,6 +265,104 @@ fn secrets_and_captures_used_in_a_comparison_stay_hidden() {
             out.contains("jsonpath $.word == x{{secret:IT_WORD}}"),
             "{out}"
         );
+    }
+}
+
+#[test]
+fn a_failure_shows_the_resolved_value() {
+    let dir = TestDir::new("expected");
+    let server = serve(|_, _| {
+        let body = r#"{"name":"Bob","n":4,"token":"response-dummy-token"}"#;
+        (200, body.to_string())
+    });
+    let base = &server.base;
+    dir.write(
+        "a.http",
+        &format!(
+            "# @assert jsonpath $.name == {{{{who}}}}\n# @assert jsonpath $.n > {{{{min}}}}\n\
+             # @assert jsonpath $.name == Carol\n# @assert jsonpath $.name != {{{{who}}}}\n\
+             # @assert jsonpath $.token == {{{{old}}}}\nGET {base}/\n"
+        ),
+    );
+    let vars = [
+        "--var",
+        "who=Alice",
+        "--var",
+        "min= 7",
+        "--var",
+        "old=plain-dummy-token",
+    ];
+    let human = dir.run(
+        &[&["run", "a.http", "--junit", "r.xml"][..], &vars].concat(),
+        1,
+    );
+    let junit = fs::read_to_string(dir.0.join("r.xml")).unwrap();
+    let error = dir.run(&[&["run", "a.http", "--error-json"][..], &vars].concat(), 1);
+    for text in [&human, &junit, &error] {
+        for shown in [
+            "jsonpath $.name == {{who}} (actual: Bob, expected: Alice)",
+            "{{min}} (actual: 4, expected:  7)",
+            "jsonpath $.name == Carol (actual: Bob)",
+            // Named like a credential, so the value is not shown.
+            "jsonpath $.token == {{old}} (actual: ***)",
+        ] {
+            assert!(text.contains(shown), "{shown}: {text}");
+        }
+        assert!(!text.contains("dummy-token"), "{text}");
+    }
+    let json = dir.json(&[&["run", "a.http", "--json"][..], &vars].concat(), 1);
+    let assertions = json["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(
+        assertions[0],
+        json!({"expr": "jsonpath $.name == {{who}}", "passed": false, "actual": "Bob", "expected": "Alice"})
+    );
+    assert_eq!(
+        assertions[2],
+        json!({"expr": "jsonpath $.name == Carol", "passed": false, "actual": "Bob"})
+    );
+    for without in &assertions[2..] {
+        assert!(without.get("expected").is_none(), "{without}");
+    }
+}
+
+#[test]
+fn a_shown_expected_value_hides_secrets_and_captures() {
+    let dir = TestDir::new("expected-hidden");
+    let server = serve(|_, _| (200, r#"{"id":"cap-77120","n":1,"code":"88e2"}"#.to_string()));
+    let base = &server.base;
+    dir.write(
+        "a.http",
+        &format!(
+            "# @name login\n# @capture id = jsonpath $.id\n# @capture code = jsonpath $.code\nGET {base}/\n\n\
+             ###\n# @name use\n\
+             # @assert jsonpath $.n == {{{{secret:IT_WORD}}}}\n\
+             # @assert jsonpath $.n == a{{{{base64:{{{{secret:IT_WORD}}}}}}}}\n\
+             # @assert jsonpath $.n > {{{{secret:IT_NUMBER}}}}\n\
+             # @assert jsonpath $.n > {{{{code}}}}1\n\
+             # @assert jsonpath $.n == b{{{{id}}}}\n\
+             # @assert body contains {{{{who}}}}\n\
+             GET {base}/\n"
+        ),
+    );
+    // A plain variable can hold the same number in another spelling.
+    let vars = ["--var", "who=7391500"];
+    for flags in [&["--json"][..], &["--verbose"], &["--error-json"]] {
+        let args = [&["run", "a.http", "--junit", "r.xml"], flags, &vars].concat();
+        let out = dir.run(&args, 1);
+        let junit = fs::read_to_string(dir.0.join("r.xml")).unwrap();
+        for text in [&out, &junit] {
+            assert!(text.contains("expected"), "{text}");
+            for hidden in [
+                SECRET,
+                &STANDARD.encode(SECRET),
+                "73915e2",
+                "7391500",
+                "88e2",
+                "cap-77120",
+            ] {
+                assert!(!text.contains(hidden), "{hidden}: {text}");
+            }
+        }
     }
 }
 

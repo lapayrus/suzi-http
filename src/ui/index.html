@@ -1405,7 +1405,8 @@
       addLine(node, "problem", result.error);
     }
     failed.forEach(function (assertion) {
-      addLine(node, "problem", "Assertion failed: " + assertion.expr + " (actual: " + assertion.actual + ")");
+      addLine(node, "problem", "Assertion failed: " + assertion.expr + " (actual: " + assertion.actual +
+        (assertion.expected == null ? "" : ", expected: " + assertion.expected) + ")");
     });
     if (result.unasserted && passed) {
       addLine(node, "detail", "This request has no assertions, so nothing about the response was checked.");

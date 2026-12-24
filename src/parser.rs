@@ -136,6 +136,8 @@ pub struct Assertion {
     /// Directive text after `@assert `, trimmed, as written.
     pub expr: String,
     pub target: AssertTarget,
+    /// Set when a value with templates is resolved, to show if the assertion fails.
+    pub expected: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1763,6 +1765,7 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
     Ok(Assertion {
         expr: expr.to_string(),
         target,
+        expected: None,
     })
 }
 

@@ -8,7 +8,8 @@ use serde_json::{Number, Value};
 
 use super::results::AssertionResult;
 use crate::parser::{
-    AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp, JsonType, Request,
+    AssertSubject, AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp,
+    JsonType, Request,
 };
 use crate::redact::collect_response_credentials;
 use crate::vars::Vars;
@@ -46,9 +47,30 @@ pub(super) fn resolve_assertions<'a>(
             }
         };
         let target = target.expect("text subjects accept any value");
-        request.to_mut().directives.assertions[index].target = target;
+        let expected = shown_expected(subject, &value);
+        let assertion = &mut request.to_mut().directives.assertions[index];
+        assertion.target = target;
+        assertion.expected = expected;
     }
     Ok(request)
+}
+
+/// The resolved value as a failure shows it. Secrets and captures in it are known values by now.
+/// `None` for a plain variable that would count as a credential if the response had it there.
+fn shown_expected(subject: &AssertSubject, value: &str) -> Option<String> {
+    let place = match subject {
+        AssertSubject::Jsonpath { expr, .. } => expr
+            .rsplit(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '-'))
+            .find(|part| !part.is_empty() && !part.bytes().all(|byte| byte.is_ascii_digit()))
+            .unwrap_or_default(),
+        AssertSubject::Header { name, .. } => name,
+        _ => "",
+    };
+    let mut found = BTreeSet::new();
+    let body = Value::from_iter([(place, value)]).to_string();
+    let headers = BTreeMap::from([(place.to_string(), value.to_string())]);
+    collect_response_credentials(&body, &headers, &mut found);
+    found.is_empty().then(|| value.to_string())
 }
 
 /// How `actual` could spell the number an assertion compares with, which can differ from how a
@@ -136,6 +158,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let Some(value) = query_first(json, expr) else {
@@ -143,6 +166,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let actual = render_json_value(value);
@@ -159,6 +183,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let Some(value) = query_first(json, expr) else {
@@ -166,6 +191,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let passed = regex.is_match(&render_json_value(value));
@@ -183,6 +209,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     match query_first(json, expr) {
@@ -196,6 +223,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let Some(value) = query_first(json, expr) else {
@@ -203,6 +231,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let actual_type = JsonType::of(value);
@@ -214,6 +243,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "not JSON".to_string(),
+                            expected: None,
                         };
                     };
                     let errors = crate::jsonschema::validate(schema, json);
@@ -229,6 +259,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let passed = match op {
@@ -244,6 +275,7 @@ pub fn evaluate_assertions(
                             expr: assertion.expr.clone(),
                             passed: false,
                             actual: "<missing>".to_string(),
+                            expected: None,
                         };
                     };
                     let passed = regex.is_match(&value);
@@ -267,7 +299,15 @@ pub fn evaluate_assertions(
                 expr: assertion.expr.clone(),
                 passed,
                 actual,
+                expected: None,
             }
+        })
+        .zip(assertions)
+        .map(|(mut result, assertion)| {
+            if !result.passed {
+                result.expected.clone_from(&assertion.expected);
+            }
+            result
         })
         .collect()
 }
