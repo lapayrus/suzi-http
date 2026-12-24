@@ -63,6 +63,8 @@ cargo run -- --help
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script (`build.mjs`), and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo video/poster, `REFERENCE.md`, and `.nojekyll` for GitHub Pages |
+| `docs/install.sh`, `docs/install.ps1` | Install scripts, served by GitHub Pages |
+| `packaging/` | Homebrew and AUR file generator; tests for it and for the install scripts |
 
 Module-level unit tests live next to their implementations under `#[cfg(test)]`.
 
@@ -83,6 +85,30 @@ npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
 - **Never commit** `docs-src/node_modules/` or local build output outside the expected `docs/` files.
 
 See [`docs-src/README.md`](https://github.com/lapayrus/suzi-http/blob/master/docs-src/README.md) for the full docs-source workflow and page-addition steps.
+
+## Install scripts and packages
+
+```bash
+packaging/test-install.sh    # docs/install.sh against a loopback server; needs curl and python3
+packaging/test-generate.sh   # Homebrew and AUR files
+packaging/test-install.ps1   # docs/install.ps1; runs on Windows in CI
+```
+
+## Publishing setup
+
+For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. All three are off, and none has been run yet. For each one, add the account and the secret first, then the variable, under **Settings > Secrets and variables > Actions**. Remove the variable to turn it off again.
+
+| Route | Account | Secret | Variable |
+| --- | --- | --- | --- |
+| crates.io (`suzi-http`) | A [crates.io](https://crates.io) account with a verified email address | `CARGO_REGISTRY_TOKEN`: an API token with the `publish-new` and `publish-update` scopes, limited to the crate `suzi-http` | `PUBLISH_CRATES_IO` = `true` |
+| Homebrew (`lapayrus/tap/suzi`) | A public GitHub repository `lapayrus/homebrew-tap` with at least one commit | `HOMEBREW_TAP_TOKEN`: a fine-grained personal access token for that repository only, with **Contents: Read and write** | `PUBLISH_HOMEBREW` = `true` |
+| AUR (`suzi-http-bin`) | An [AUR](https://aur.archlinux.org) account with the public half of a new SSH key | `AUR_SSH_KEY`: the private half, without a passphrase | `PUBLISH_AUR` = `true` |
+
+- The jobs run only for a pushed `vX.Y.Z` tag, not for a pre-release tag or a manual run.
+- A crates.io version is permanent: it can be yanked, but not replaced.
+- If a job fails, the GitHub Release stays as it is. Fix the cause and rerun the failed job.
+- Tokens expire. Note the date, or the next release will not reach that package manager.
+- After the first successful run, install from that route once, then add it to `docs-src/install.md`, `docs/REFERENCE.md`, and `README.md`. crates.io also enables `cargo binstall suzi-http`, which downloads the release archives.
 
 ## Change checklist
 

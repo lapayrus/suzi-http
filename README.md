@@ -35,17 +35,21 @@ Use a GUI client when you want a click-first workspace and team collaboration su
 
 ## Install
 
-Prebuilt archives for Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64 are attached to every [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest), along with `SHA256SUMS`. Releases from v2.3.0 on add Linux ARM64 and static musl (Alpine) archives. Linux x86_64:
+Linux and macOS:
 
 ```bash
-version=2.2.0
-target=x86_64-unknown-linux-gnu
-curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
-curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf "suzi-${version}-${target}.tar.gz"
-install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
+curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | sh
 ```
+
+Windows (PowerShell):
+
+```powershell
+irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
+```
+
+The script verifies the download against the release's `SHA256SUMS` and installs to `~/.local/bin` (`%LOCALAPPDATA%\Programs\suzi` on Windows) without `sudo`. Set `SUZI_VERSION` or `SUZI_INSTALL_DIR` to change the version or directory. See [Install](https://lapayrus.github.io/suzi-http/install.html) for details.
+
+To install by hand, take an archive and `SHA256SUMS` from the [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest): Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64, plus Linux ARM64 and static musl (Alpine) from v2.3.0 on.
 
 Or build from source with a stable Rust toolchain:
 
@@ -224,7 +228,7 @@ cargo test --locked
 - [CHANGELOG.md](CHANGELOG.md): release history.
 - [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
 - [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing workflow and safety rules, with topic files in [src/skill/references](src/skill/references) (`--reference <name>`). Install it into your harnesses with `suzi install`.
-- Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags.
+- Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags. `packaging/` holds the Homebrew and AUR file generator and the install script tests.
 
 ## License
 
