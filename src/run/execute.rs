@@ -1,12 +1,15 @@
 //! Run entry points, per-request execution, and dry runs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use super::assertions::{evaluate_response, resolve_assertions};
 use super::body::{BodyMode, resolve_request};
+use super::charset::decode_body;
 use super::client::{
     ClientIdentity, DEFAULT_REDIRECTS, build_client, load_cacerts, load_client_identity,
     resolve_client_identity_paths,
@@ -16,7 +19,7 @@ use super::describe::{for_each_request_template, request_provides, request_requi
 use super::discovery::{collect_http_files_with, confine_path_to_root, normalize_display_path};
 use super::download::{download_destination, resolved_path_key};
 use super::fixtures::{
-    Recording, ensure_fixture_dir, raw_fixtures, recording_from_result, replay_response,
+    Fixture, Recording, ensure_fixture_dir, raw_fixtures, recording_from_result, replay_response,
     scrubbed_fixtures, validate_fixture_keys, validate_replay_dir, write_fixtures,
 };
 use super::oauth::{
@@ -123,6 +126,59 @@ impl RequestState {
 struct Handoff {
     captures: BTreeMap<String, String>,
     cookies: Vec<crate::session::ReceivedCookie>,
+}
+
+/// Warnings for assertions with variables that will not replay like the live response. They are
+/// resolved and evaluated as a replay does: with captures taken from the scrubbed fixtures.
+fn template_replay_warnings<'a>(
+    ctx: &ExecutionContext<'_>,
+    replays: impl Iterator<Item = (&'a RequestFile, &'a Request, &'a RequestResult, &'a Fixture)>,
+) -> Result<Vec<String>, RunFailure> {
+    let mut captures = BTreeMap::new();
+    let mut warnings = Vec::new();
+    for (file, request, live, fixture) in replays {
+        let resolved = {
+            let vars = Vars::new(&captures, &file.file_vars, ctx.store)
+                .with_config_vars(ctx.config_vars)
+                .with_env_file(ctx.env_file);
+            let vars = match ctx.keyring_root {
+                Some(root) => vars.with_keyring_root(root),
+                None => vars,
+            };
+            // Left unresolved, for example without a capture, they fail, as the request then does.
+            resolve_assertions(request, &vars, &mut BTreeSet::new())
+                .unwrap_or(Cow::Borrowed(request))
+        };
+        let raw = fixture.raw_body().map_err(RunFailure::Config)?;
+        let (replayed, _) = evaluate_response(
+            fixture.status,
+            &decode_body(&raw, &fixture.headers, []),
+            &fixture.headers,
+            // A replay has no real duration, which says nothing about placeholders.
+            live.duration_ms,
+            &resolved.directives,
+            &mut captures,
+            &mut BTreeSet::new(),
+        );
+        let changed: Vec<String> = request
+            .directives
+            .assertions
+            .iter()
+            .zip(live.assertions.iter().zip(&replayed))
+            .filter(|(assertion, (live, replayed))| {
+                assertion.template().is_some() && live.passed != replayed.passed
+            })
+            .map(|(assertion, _)| format!("`@assert {}`", assertion.expr))
+            .collect();
+        if !changed.is_empty() {
+            warnings.push(format!(
+                "fixture for `{}` will replay differently, because it has placeholders for secrets and captured values: {}; `--record-raw` keeps the real values",
+                request.name,
+                changed.join(", ")
+            ));
+        }
+    }
+    Ok(warnings)
 }
 
 /// For each request, every earlier request it depends on, directly or through another one.
@@ -238,10 +294,10 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match resolved {
-            Ok(resolved) => (
+            Ok((resolved, request)) => (
                 replay_response(
                     file,
-                    request,
+                    &request,
                     resolved,
                     replay_dir,
                     &mut state.captures,
@@ -283,7 +339,7 @@ fn execute_request(
                 &mut state.known_values,
                 BodyMode::Live,
             ) {
-                Ok(mut resolved) => {
+                Ok((mut resolved, request)) => {
                     let oauth_result = match request.directives.oauth.as_ref() {
                         Some(oauth) => {
                             ensure_client(
@@ -313,7 +369,7 @@ fn execute_request(
                         None => Ok(None),
                     };
                     match oauth_result {
-                        Ok(oauth) => Ok((resolved, oauth)),
+                        Ok(oauth) => Ok((resolved, oauth, request)),
                         Err(err) => Err((err, resolved.url)),
                     }
                 }
@@ -325,7 +381,7 @@ fn execute_request(
             return Err(RunFailure::Config(message));
         }
         match prepared {
-            Ok((resolved, oauth)) => {
+            Ok((resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                 ensure_client(
@@ -363,7 +419,7 @@ fn execute_request(
                 };
                 run_live_resolved(
                     file,
-                    request,
+                    &request,
                     resolved,
                     target_client,
                     oauth_client,
@@ -963,6 +1019,8 @@ pub fn run_file_groups_with_cancel(
     };
     let mut results: Vec<RequestResult> = Vec::new();
     let mut recordings: Vec<Recording<'_>> = Vec::new();
+    // Position in the run of each recording.
+    let mut recorded: Vec<usize> = Vec::new();
     let mut stopped = false;
 
     if parallel {
@@ -1021,7 +1079,10 @@ pub fn run_file_groups_with_cancel(
         )?;
         for (result, recording, known) in outcomes {
             state.known_values.extend(known);
-            recordings.extend(recording);
+            if let Some(recording) = recording {
+                recorded.push(results.len());
+                recordings.push(recording);
+            }
             results.push(result);
         }
     } else {
@@ -1041,12 +1102,12 @@ pub fn run_file_groups_with_cancel(
                 let (result, raw_body, auth_values) =
                     execute_request(&ctx, file, request, *row, &mut state)?;
                 row_answered &= result.response.is_some();
-                recordings.extend(recording_from_result(
-                    request,
-                    &result,
-                    raw_body.as_deref(),
-                    auth_values,
-                ));
+                if let Some(recording) =
+                    recording_from_result(request, &result, raw_body.as_deref(), auth_values)
+                {
+                    recorded.push(results.len());
+                    recordings.push(recording);
+                }
                 let failed = !result.passed()
                     || (options.fail_fast && snapshot::fails(options, file, request, &result));
                 results.push(result);
@@ -1090,6 +1151,16 @@ pub fn run_file_groups_with_cancel(
             let (fixtures, changed) =
                 scrubbed_fixtures(recordings, &state.known_values, secret_values)?;
             warnings.extend(changed);
+            // A recording run has one pass, so positions in the run are positions in the files.
+            let requests: Vec<_> = parsed_files
+                .iter()
+                .flat_map(|file| file.requests.iter().map(move |request| (file, request)))
+                .collect();
+            let replays = recorded.iter().zip(&fixtures).map(|(index, fixture)| {
+                let (file, request) = requests[*index];
+                (file, request, &results[*index], fixture)
+            });
+            warnings.extend(template_replay_warnings(&ctx, replays)?);
             fixtures
         } else {
             raw_fixtures(recordings)?
@@ -1152,7 +1223,7 @@ fn run_dry(
     known: &mut BTreeSet<String>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
-        Ok(resolved) => {
+        Ok((resolved, _)) => {
             crate::redact::collect_request_credentials(
                 &resolved.url,
                 &resolved.headers,

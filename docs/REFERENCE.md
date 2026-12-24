@@ -446,6 +446,23 @@ suzi check api.http --data users.csv   # count the columns as defined variables
 - Precedence is captures > `--var` > columns > file variables > the rest. For `--with-deps`, columns count like file variables.
 - Cells are literal text: `{{name}}` or `{{secret:NAME}}` in a cell is sent as written. Cells are not redacted, so keep secrets in the secret store and reference them from the `.http` file.
 
+**Expected values**
+
+A column can also hold what to expect, because [assertion values take variables](#assertion-values):
+
+```csv
+id,expected
+1,200
+999,404
+abc,4xx
+```
+
+```http
+# @name get-user
+# @assert status == {{expected}}
+GET {{base}}/users/{{id}}
+```
+
 **Rows**
 
 - Each row is a separate pass: captures, cookies, and OAuth tokens never reach another row, so a browser login is repeated for each row. Open connections are reused.
@@ -554,6 +571,22 @@ GET {{base}}/jobs/{{job_id}}
 
 It needs at least one `# @assert` and cannot combine with `# @stream` or `# @download` (parse errors, exit `2`). Transport errors also poll again. Only the last attempt is reported, captured, and recorded, and `duration_ms` and `duration` assertions cover that attempt alone. `# @retry` still applies inside each attempt. Every attempt really sends the request, so be careful polling a mutating one. `--dry-run` and `--replay` never poll.
 
+## Assertion values
+
+The value on the right of an `@assert` can use `{{...}}` templates, with the same precedence, defaults, and built-ins as the request:
+
+```http
+# @assert status == {{expected}}
+# @assert jsonpath $.id == {{user_id}}
+# @assert jsonpath $.items length >= {{min ?? 1}}
+```
+
+- This works for `status`, `duration`, `body contains`, `header` and `jsonpath` with `==`, `!=`, or `contains`, and `jsonpath` with `<`, `<=`, `>`, `>=`, or `length`. JSONPaths, header names, `matches`, `type`, `schema`, and `@snapshot` stay literal.
+- Values are resolved once, before the request is sent, so they cannot use what the same request captures. An undefined variable fails the request without sending it. So does a value that is not a number, status, or class (such as `2xx`) where one is needed; the error does not show the value.
+- Results show the expression as written. Secrets and captures used in it are redacted everywhere.
+- Text is compared exactly as resolved: quotes in a variable are part of its value, and `contains` with an empty value always passes.
+- To compare with literal `{{name}}` text, put it in a file variable, which is never expanded: `@raw = {{name}}`, then `== {{raw}}`.
+
 ## Snapshots
 
 `# @snapshot` compares the whole response with a copy saved earlier, instead of one assertion per field:
@@ -588,7 +621,7 @@ FAIL  get-user  200  12ms
 
 See `src/skill/references/syntax.md` (or `suzi skill --stdout --reference syntax`) for the directive reference, or run `suzi schema --json` for the machine-readable directive/config schema: file-level `@name = value` variables (top of file, before the first request and any `###`; literal values, duplicates last wins), `###` request separators, `# @name`, `# @tag <name>` (repeatable, `[A-Za-z0-9_.-]+`, duplicates deduplicated, invalid/empty values are parse errors), `# @assert status`/`jsonpath`/`header`/`body`/`duration` (including `matches` regex operators, duration `<`/`<=`/`>`/`>=` ms thresholds, jsonpath `exists` and `type <string|number|boolean|array|object|null>`, and `schema <file-or-inline-json>` JSON Schema validation), `# @capture ... = status`/`body regex`/`jsonpath`/`header`, `# @timeout <secs>`, `# @retry <attempts> [delay=<duration>] [backoff=<factor>]`, `# @auth basic user=<template> password=<template>`, `# @oauth client_credentials|refresh_token|authorization_code|browser ...`, `# @graphql`, `# @graphql-variables <json>`, `# @graphql-operation <name>`, `# @body-file`/`# @form-field`/`# @form-file`, `# @download <path>`, `{{name}}`, `{{secret:NAME}}`, and template transforms `{{base64:...}}`/`{{urlencode:...}}`/`{{json:...}}`. `@assert schema` resolves relative schema files inside the `.http` file directory (regular files up to 1 MiB) and parses/shape-checks inline or file schemas at parse time; validation reports path-only errors capped at eight with known-value redaction, and supports a practical JSON Schema subset (see `docs-src/http-files.md`). Request lines use an uppercase RFC token method (e.g. `M-SEARCH`); header names are RFC tokens and header values are visible ASCII plus tab. Malformed request lines, methods, or headers are parse errors (`file:line`, exit `2`) before any request is sent. Header lookups are case-insensitive and duplicate header values are joined with `, `.
 
-Variables support built-ins, defaults, and nested template transforms wherever `{{name}}` resolves (URLs, header values, bodies, basic-auth/OAuth directive values, and GraphQL elements): `{{$uuid}}` (lowercase hyphenated UUID v4), `{{$timestamp}}` (Unix epoch seconds as decimal text), `{{$isoTimestamp}}` (UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`), `{{$randomInt <min> <max>}}` (inclusive range; bounds are non-negative decimal integers with `min <= max`), and plain defaults `{{name ?? <fallback>}}` (spaces around `??` optional; used only when `name` is unavailable from captures/file/process/config/env-file; trimmed literal fallback may be empty and cannot contain nested templates). Repeated identical built-in expressions in one request share one value; the next request gets fresh values and different expressions resolve independently. Unknown `$name`, malformed built-ins, invalid bounds, or `{{secret:NAME ?? ...}}` fail the request before any HTTP call with an error naming the expression (exit `1`). Built-in values and defaults are not known secrets and are not redacted unless captured; `--dry-run` shows generated/resolved values as with normal variables.
+Variables support built-ins, defaults, and nested template transforms wherever `{{name}}` resolves (URLs, header values, bodies, basic-auth/OAuth directive values, GraphQL elements, and [assertion values](#assertion-values)): `{{$uuid}}` (lowercase hyphenated UUID v4), `{{$timestamp}}` (Unix epoch seconds as decimal text), `{{$isoTimestamp}}` (UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`), `{{$randomInt <min> <max>}}` (inclusive range; bounds are non-negative decimal integers with `min <= max`), and plain defaults `{{name ?? <fallback>}}` (spaces around `??` optional; used only when `name` is unavailable from captures/file/process/config/env-file; trimmed literal fallback may be empty and cannot contain nested templates). Repeated identical built-in expressions in one request share one value; the next request gets fresh values and different expressions resolve independently. Unknown `$name`, malformed built-ins, invalid bounds, or `{{secret:NAME ?? ...}}` fail the request before any HTTP call with an error naming the expression (exit `1`). Built-in values and defaults are not known secrets and are not redacted unless captured; `--dry-run` shows generated/resolved values as with normal variables.
 
 Template transforms nest any resolvable template: `{{base64:<template>}}` emits standard Base64 with `=` padding of the UTF-8 value; `{{urlencode:<template>}}` emits RFC 3986 percent encoding of UTF-8 bytes (unreserved `A-Za-z0-9-_.~` literal, others uppercase `%XX`); `{{json:<template>}}` emits the JSON string contents without surrounding quotes (quotes, backslashes, and control characters escaped, Unicode preserved). Empty operands produce empty output. Unknown transforms or malformed transform syntax fail before any HTTP call without echoing resolved values (exit `1`). Outputs derived from a secret or captured value are known values and redacted everywhere, including when echoed in response bodies.
 

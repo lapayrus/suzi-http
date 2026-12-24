@@ -199,6 +199,107 @@ pub enum AssertTarget {
         op: CmpOp,
         ms: u64,
     },
+    /// An assertion whose value has `{{...}}` templates. A run resolves them into one of the other
+    /// targets before it sends the request.
+    Template {
+        subject: AssertSubject,
+        value: String,
+    },
+}
+
+/// The part of an assertion before its value, for the forms whose value may have templates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssertSubject {
+    Status(CmpOp),
+    Jsonpath { expr: String, op: JsonOp },
+    JsonpathNumber { expr: String, op: CmpOp },
+    JsonpathLength { expr: String, op: CmpOp },
+    Header { name: String, op: JsonOp },
+    BodyContains,
+    Duration(CmpOp),
+}
+
+impl AssertSubject {
+    /// What the value must be, or `None` when any text will do.
+    pub(crate) fn needs(&self) -> Option<&'static str> {
+        match self {
+            Self::Status(op) if op.is_ordering() => Some("a status code"),
+            Self::Status(_) => Some("a status code or a class such as 2xx"),
+            Self::JsonpathNumber { .. } => Some("a number"),
+            Self::JsonpathLength { .. } | Self::Duration(_) => Some("a non-negative integer"),
+            Self::Jsonpath { .. } | Self::Header { .. } | Self::BodyContains => None,
+        }
+    }
+
+    /// The assertion for a value without templates; `None` if it is not what the subject needs.
+    pub(crate) fn target(&self, value: &str) -> Option<AssertTarget> {
+        let count = || {
+            let digits = value.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| value.parse::<u64>().ok()).flatten()
+        };
+        let literal = || value.to_string();
+        Some(match self.clone() {
+            Self::Status(op) => match value.as_bytes() {
+                [digit @ b'1'..=b'5', b'x', b'x'] if !op.is_ordering() => {
+                    AssertTarget::StatusClass {
+                        op,
+                        class: u16::from(digit - b'0'),
+                    }
+                }
+                _ => AssertTarget::Status {
+                    op,
+                    code: value.parse().ok()?,
+                },
+            },
+            Self::Jsonpath { expr, op } => AssertTarget::Jsonpath {
+                expr,
+                op,
+                literal: literal(),
+            },
+            Self::JsonpathNumber { expr, op } => AssertTarget::JsonpathNumber {
+                expr,
+                op,
+                number: serde_json::from_str(value).ok()?,
+            },
+            Self::JsonpathLength { expr, op } => AssertTarget::JsonpathLength {
+                expr,
+                op,
+                length: count()?,
+            },
+            Self::Header { name, op } => AssertTarget::Header {
+                name,
+                op,
+                literal: literal(),
+            },
+            Self::BodyContains => AssertTarget::BodyContains { literal: literal() },
+            Self::Duration(op) => AssertTarget::Duration { op, ms: count()? },
+        })
+    }
+
+    /// The assertion for a value as written in the file.
+    fn parse_value(self, raw: &str) -> Option<AssertTarget> {
+        let value = match self.needs() {
+            Some(_) => raw,
+            None => strip_one_pair_of_quotes(raw),
+        };
+        if template_ranges(value).is_empty() {
+            return self.target(value);
+        }
+        Some(AssertTarget::Template {
+            subject: self,
+            value: value.to_string(),
+        })
+    }
+}
+
+impl Assertion {
+    /// The value, if it has templates to resolve.
+    pub(crate) fn template(&self) -> Option<&str> {
+        match &self.target {
+            AssertTarget::Template { value, .. } => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1533,37 +1634,21 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
         if !status_rest.starts_with(char::is_whitespace) {
             return Err(malformed());
         }
-        let tokens: Vec<&str> = status_rest.split_whitespace().collect();
-        if tokens.len() != 2 {
-            return Err(malformed());
-        }
-        let op = CmpOp::parse(tokens[0]).ok_or_else(malformed)?;
-        match tokens[1].as_bytes() {
-            [digit @ b'1'..=b'5', b'x', b'x'] if !op.is_ordering() => AssertTarget::StatusClass {
-                op,
-                class: u16::from(digit - b'0'),
-            },
-            _ => AssertTarget::Status {
-                op,
-                code: tokens[1].parse().map_err(|_| malformed())?,
-            },
-        }
+        let (op, value) = split_first_token(status_rest).ok_or_else(malformed)?;
+        AssertSubject::Status(CmpOp::parse(op).ok_or_else(malformed)?)
+            .parse_value(value.trim())
+            .ok_or_else(malformed)?
     } else if let Some(duration_rest) = expr.strip_prefix("duration") {
         if !duration_rest.starts_with(char::is_whitespace) {
             return Err(malformed());
         }
-        let tokens: Vec<&str> = duration_rest.split_whitespace().collect();
-        if tokens.len() != 2 {
-            return Err(malformed());
-        }
-        let op = CmpOp::parse(tokens[0])
+        let (op, value) = split_first_token(duration_rest).ok_or_else(malformed)?;
+        let op = CmpOp::parse(op)
             .filter(|op| op.is_ordering())
             .ok_or_else(malformed)?;
-        if !tokens[1].bytes().all(|b| b.is_ascii_digit()) {
-            return Err(malformed());
-        }
-        let ms: u64 = tokens[1].parse().map_err(|_| malformed())?;
-        AssertTarget::Duration { op, ms }
+        AssertSubject::Duration(op)
+            .parse_value(value.trim())
+            .ok_or_else(malformed)?
     } else if let Some(body_rest) = expr.strip_prefix("body") {
         if !body_rest.starts_with(char::is_whitespace) {
             return Err(malformed());
@@ -1575,9 +1660,9 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
             return Err(malformed());
         }
         match op_token {
-            "contains" => AssertTarget::BodyContains {
-                literal: strip_one_pair_of_quotes(arg).to_string(),
-            },
+            "contains" => AssertSubject::BodyContains
+                .parse_value(arg)
+                .ok_or_else(malformed)?,
             "matches" => AssertTarget::BodyMatches {
                 regex: compile(arg)?,
             },
@@ -1626,29 +1711,22 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
                 }
             } else if op_token == "length" {
                 let (op_token, count) = split_first_token(literal_raw).ok_or_else(malformed)?;
-                let count = count.trim();
-                if !count.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(malformed());
-                }
-                AssertTarget::JsonpathLength {
+                AssertSubject::JsonpathLength {
                     expr: path_expr.to_string(),
                     op: CmpOp::parse(op_token).ok_or_else(malformed)?,
-                    length: count.parse().map_err(|_| malformed())?,
                 }
-            } else if let Some(op) = CmpOp::parse(op_token).filter(|op| op.is_ordering()) {
-                AssertTarget::JsonpathNumber {
-                    expr: path_expr.to_string(),
-                    op,
-                    number: serde_json::from_str(literal_raw).map_err(|_| malformed())?,
-                }
+                .parse_value(count.trim())
+                .ok_or_else(malformed)?
             } else {
-                let op = parse_op(op_token).ok_or_else(malformed)?;
-                let literal = strip_one_pair_of_quotes(literal_raw).to_string();
-                AssertTarget::Jsonpath {
-                    expr: path_expr.to_string(),
-                    op,
-                    literal,
-                }
+                let expr = path_expr.to_string();
+                let subject = match CmpOp::parse(op_token).filter(|op| op.is_ordering()) {
+                    Some(op) => AssertSubject::JsonpathNumber { expr, op },
+                    None => AssertSubject::Jsonpath {
+                        expr,
+                        op: parse_op(op_token).ok_or_else(malformed)?,
+                    },
+                };
+                subject.parse_value(literal_raw).ok_or_else(malformed)?
             }
         }
     } else if let Some(header_rest) = expr.strip_prefix("header") {
@@ -1672,13 +1750,12 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
                 regex: compile(literal_raw)?,
             }
         } else {
-            let op = parse_op(op_token).ok_or_else(malformed)?;
-            let literal = strip_one_pair_of_quotes(literal_raw).to_string();
-            AssertTarget::Header {
+            AssertSubject::Header {
                 name: name.to_string(),
-                op,
-                literal,
+                op: parse_op(op_token).ok_or_else(malformed)?,
             }
+            .parse_value(literal_raw)
+            .ok_or_else(malformed)?
         }
     } else {
         return Err(malformed());

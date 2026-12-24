@@ -278,7 +278,8 @@ impl<'a> Vars<'a> {
         self.resolve_inner(input, known).map(|(value, _)| value)
     }
 
-    fn resolve_inner(
+    /// Like [`Self::resolve`]; also returns whether a secret or capture went into the value.
+    pub(crate) fn resolve_inner(
         &self,
         input: &str,
         known: &mut BTreeSet<String>,

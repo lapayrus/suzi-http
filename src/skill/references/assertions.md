@@ -24,6 +24,9 @@ Each form is followed by the `actual` it reports.
 A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema` assertion on a non-JSON body gives `"not JSON"`.
 
 - A literal is the rest of the line, trimmed, with one surrounding pair of double quotes removed.
+- A value can use `{{name}}`, `{{secret:NAME}}`, defaults, and built-ins: `status == {{expected}}`. Not in JSONPaths, header names, `matches`, `type`, or `schema`.
+  - It resolves before the request is sent. An undefined variable, or a value that is not a number or status where one is needed, fails the request unsent.
+  - It cannot use a capture of the same request. For literal `{{name}}` text, use a file variable: `@raw = {{name}}`, then `== {{raw}}`.
 - `<`, `<=`, `>`, `>=` compare numerically and need a JSON number: the string `"10"` fails. `==` and `!=` compare text, so `1.0` is not `1`.
 - `length` counts array items, string characters, or object keys. Its operand is a non-negative integer.
 - A JSONPath may contain spaces and operators inside `[...]`: `jsonpath $.items[?(@.price > 10)].qty >= 1`. Only the first match is checked.

@@ -372,6 +372,9 @@ fn classify_message(message: &str) -> ErrorCode {
 
 fn classify_result_error(message: &str) -> ErrorCode {
     let message = message.trim();
+    if message.starts_with(crate::run::INVALID_ASSERT_VALUE) {
+        return ErrorCode::Assertion;
+    }
     if message.starts_with("missing variable ")
         || message.starts_with("missing secret ")
         || message.contains("missing variable `")
