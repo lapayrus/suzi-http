@@ -208,7 +208,10 @@ impl Checker {
                     message,
                 });
             };
-            if request.directives.assertions.is_empty() && !span.broken_assert {
+            if request.directives.assertions.is_empty()
+                && request.directives.snapshot.is_none()
+                && !span.broken_assert
+            {
                 warn(
                     WarningCode::UnassertedRequest,
                     format!(

@@ -40,6 +40,12 @@ pub fn schema_value() -> Value {
                     "description": "Assertion evaluated in order against the response; jsonpath matches/body matches values are regular expressions, jsonpath/header literals compare after scalar rendering, jsonpath ordering operators compare JSON numbers numerically and fail on any other type, length counts array items, string characters, or object keys, schema validates JSON with redacted path errors, and missing/non-JSON values report <missing>/not JSON.",
                 },
                 {
+                    "name": "snapshot",
+                    "syntax": "# @snapshot [ignore <jsonpath>...]",
+                    "repeatable": false,
+                    "description": "Compare the response status and body with a redacted copy in <file>.http.snapshots/, written only by --update-snapshots; a missing copy fails; values at ignored paths may change but must exist; needs a unique request name and cannot combine with @download.",
+                },
+                {
                     "name": "capture",
                     "syntax": "# @capture <ident> = status | jsonpath <expr> | header <name> | body regex <pattern>",
                     "repeatable": true,

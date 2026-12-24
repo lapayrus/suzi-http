@@ -114,6 +114,7 @@ suzi doctor                           # every setup problem at once: config, sec
 suzi check api.http                   # every parse error and likely mistake at once
 suzi coverage --spec openapi.yaml     # operations that no request tests
 suzi run api.http --spec openapi.yaml # check responses against the OpenAPI document
+suzi run api.http --update-snapshots  # save responses that `# @snapshot` compares with
 suzi schema --json                    # deterministic directive/config schema
 suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR/curl
 suzi export curl api.http --request login  # share a request; secrets become shell variables
@@ -138,7 +139,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Export | `suzi export curl [PATH] --request NAME` prints a request as a `curl` command for POSIX shells; secrets become shell variables, never values |
 | Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi check` (all parse errors and lint warnings at once), `suzi init` and `suzi doctor` (project setup), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
-| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
+| Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration, whole-response `# @snapshot` with redacted files and diffs; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries, `# @poll` until assertions pass |
 | Streaming | Opt-in SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) via `--stream` (auto-detect) or `# @stream` (required): incremental redacted events with timestamps and 1-based indexes, aggregated `response.stream` JSON, timeout/disconnect keeps completed events and fails the request |

@@ -16,7 +16,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 `suzi export curl [PATH|-] --request <NAME> [--env <NAME>] [--config <path>] [--discover-config]` prints one request as a curl command for POSIX `sh`. It sends nothing and never resolves a secret.
 
 - `{{secret:NAME}}` becomes `${NAME}`. Captures, process variables, and env-file values also stay shell variables. Values from the file, `suzi.toml`, or a `??` fallback are copied, except ones that look like credentials.
-- Read the warnings on stderr and pass them on: they name variables to set and what curl does differently (`@oauth`, `@retry`, `@poll`, `@assert`, `@capture`, `@download`).
+- Read the warnings on stderr and pass them on: they name variables to set and what curl does differently (`@oauth`, `@retry`, `@poll`, `@assert`, `@snapshot`, `@capture`, `@download`).
 - To send a request yourself, use `suzi run`, not the exported command: its output is not redacted.
 
 ## list
@@ -52,7 +52,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 `suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]` lists which operations of an OpenAPI document the requests test. It sends nothing and resolves no secrets.
 
-- Groups: `tested`, `untested`, `unmatched` (requests that fit no operation, with a `reason`), and `unasserted` (matching requests without `# @assert`). `summary` has the counts and `percent`.
+- Groups: `tested`, `untested`, `unmatched` (requests that fit no operation, with a `reason`), and `unasserted` (matching requests without `# @assert` or `# @snapshot`). `summary` has the counts and `percent`.
 - `/users/{{id}}` matches a path parameter. File variables use their values, and base paths from `servers` are optional.
 - Exit `1` only below `--fail-under`; `2` for usage, spec, or parse errors.
 - To check responses against the document, use `suzi run --spec <FILE>`: see [run](run.md#flags).

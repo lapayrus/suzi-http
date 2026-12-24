@@ -53,6 +53,7 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @retry <attempts> [delay=<duration>] [backoff=<factor>]` | Retries transient failures. Attempts `2..=10` total including the first; duration is positive integer plus `ms` or `s` (default `250ms`); backoff factor is integer `1..=10` (default `1`). |
 | `# @poll <attempts> [interval=<duration>]` | Re-sends until every `# @assert` passes. Attempts `2..=100` total; interval default `1s`, max `60s`. See [Polling](#polling). |
 | `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
+| `# @snapshot [ignore <jsonpath>...]` | Compares status and body with a saved, redacted copy. See [Snapshots](#snapshots). |
 | `# @stream` | Require a live streaming response (`text/event-stream` or `application/x-ndjson`) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with `@download`. |
 
 ### Retries
@@ -112,6 +113,36 @@ An invalid regex in `body`, `jsonpath`, or `header` `matches` is a parse error (
 `# @assert schema <spec>` accepts inline JSON when `<spec>` starts with `{` or `[` or is exactly `true`/`false`; otherwise `<spec>` is a file path relative to the `.http` file's directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit `2` before any request is sent). Validation error paths use `$.key`, `$["special-key"]`, and `$.items[0]` notation and never include response values; the run's known-value redaction applies to the paths shown in assertion results.
 
 Supported JSON Schema keywords: boolean schemas; `type` (including `integer` and type arrays); `enum`; `const`; `properties`; `patternProperties`; `required`; `additionalProperties`; `items` (schema or tuple), `prefixItems`, `additionalItems`; `minItems`; `maxItems`; `uniqueItems`; `contains`; `minLength`; `maxLength`; `pattern`; `minimum`; `maximum`; `exclusiveMinimum`; `exclusiveMaximum`; `multipleOf`; `minProperties`; `maxProperties`; `allOf`; `anyOf`; `oneOf`; `not`; `if`/`then`/`else`; and local `$ref` pointers (`#` or `#/...` into `$defs`/`definitions`). Other vocabulary keywords are ignored; remote or unresolved `$ref` values are parse errors. Validation depth is capped at 64 and each assertion reports at most eight errors.
+
+### Snapshots
+
+`# @snapshot` compares the whole response with a copy saved earlier, instead of one assertion per field:
+
+```http
+# @name get-user
+# @snapshot ignore $.updated_at $.items[*].id
+GET {{base}}/users/1
+```
+
+```bash
+suzi run api.http --update-snapshots  # save the current responses; review and commit the files
+suzi run api.http                     # compare; a difference fails the request
+```
+
+```text
+FAIL  get-user  200  12ms
+  snapshot (actual: 2 differences from `api.http.snapshots/get-user.json`:
+    ~ $.name: "Ada" -> "Bob"
+    - $.role: "admin")
+```
+
+- **Files:** `<file>.http.snapshots/<request>.json`, next to the `.http` file. A name that is not all lowercase letters, digits, `.`, `_`, and `-` gets a readable form plus a short hash. Two `@snapshot` requests with the same name in one file are a parse error. Give the request a `# @name`: default names change when requests move. Files of removed or renamed requests are not deleted.
+- **Updates:** only `--update-snapshots` (MCP `update_snapshots`, which needs `allow_mutating=true`) writes files; add `--request` to limit it. A missing or invalid snapshot fails a normal run. Each written file is listed as a warning. A response that fails another check is not saved. Without other assertions any response is saved, so add `--fail-on-status` to refuse 4xx and 5xx. It cannot combine with `--dry-run`, and works with `--replay`.
+- **Compared:** the status and the body, not headers or timing. JSON is compared by structure: key order and formatting do not matter, array order does. Other text is compared exactly and shown by line. Binary bodies and bodies or snapshots over 1 MiB fail the assertion.
+- **Ignored paths:** everything after `ignore` is a list of JSONPaths, applied to every match. The value and its type may change, but the field must still exist. They have no effect on a body that is not JSON.
+- **Redaction:** known secrets, captured values, and detected credentials are saved as `***`, or as `<redacted number>` and similar when they are not strings. Such a value may differ in the next run, but it must be there, not empty, and of the same type. Capturing a very short value such as `1` hides every number that contains it. If a captured value covers several JSON fields, the snapshot is refused. Diffs are redacted, and limited to 20 lines. [Undetected secrets](configuration.html#limits-and-raw-artifacts) are saved as they are, so review new files before committing.
+- **Output:** a snapshot is one more assertion, `snapshot`, in every output format. `actual` is `match` or the differences; after an update it is `created`, `updated`, or `unchanged`.
+- **Other directives:** `# @poll` waits only for `# @assert`; the last response is compared. A `# @stream` body is compared as text. `# @download` cannot be combined (parse error), and inline source (stdin or MCP `source`) fails the assertion because it has no file to keep a snapshot next to. Symlinked snapshot files and folders are refused.
 
 ## Captures
 
