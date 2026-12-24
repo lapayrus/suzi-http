@@ -17,8 +17,8 @@
 ## run_requests
 
 - `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there.
-- Always set `fail_on_status: true`.
-- `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
+- Always set `fail_on_status: true`. Set `compact: true` unless you need a passing response.
+- `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
 - `with_deps: true` returns a tool error without running if a dependency is cyclic, produced only later, or in another file.
 
 ## Safety guard
