@@ -3,17 +3,19 @@
 `suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
-suzi run [PATH] [--dry-run] [--json] [--fail-fast] [--jobs <N>] [--timeout <secs>] [--verbose]
+suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
          [--config <path>] [--discover-config] [--env <name>] [--session <NAME>]
          [--no-browser] [--oauth-login-timeout <secs>]
          [--tag <tag>]... [--request <name>]... [--with-deps]
+         [--var <NAME=VALUE>]... [--watch]
 
-suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
+suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed]
 suzi schema [--json]
-suzi import <openapi|postman|har> <FILE> [--out <DIR>]
+suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
+suzi mock <DIR> [--port <PORT>]
 
 suzi secret set NAME
 suzi secret list
@@ -110,6 +112,8 @@ suzi run api.http --tag smoke --request get-users
 | `--config <path>` | Load project config from `<path>` instead of `./suzi.toml`. Relative paths resolve from the current directory. Always wins over discovery. |
 | `--discover-config` | Opt in to searching the current directory and its parents for the closest `suzi.toml` (monorepo service runs). Discovery stops after checking the nearest ancestor containing `.git` or the filesystem root. Default off: only `./suzi.toml` is considered. |
 | `--env <name>` | Select `[environments.<name>]` from the project config. Unknown environment exits `2` before any request. |
+| `--var <NAME=VALUE>` | Overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, `suzi.toml`, and env files; only captures beat it. Values are not redacted, so never pass secrets this way. |
+| `--watch` | Re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`). |
 | `--session <NAME>` | Persist cookies and OAuth tokens across live runs under `.suzi/sessions/<NAME>/`. Name must match `[A-Za-z0-9_.-]+`; CLI overrides `[defaults] session`. State loads before any request; corrupt state exits `2`; updated state is saved even when requests fail or `--fail-fast` stops. Concurrent live runs sharing a session serialize load through save; distinct sessions remain concurrent. See [Sessions](configuration.html#sessions). |
 | `--record <dir>` | Run live requests and save each completed response (including failed assertions/captures) as an atomic JSON fixture under `<dir>`, creating it if needed. Fixtures are written via a random `create_new(true)` temp file with mode `0600` on Unix, preserving a restrictive existing mode. Responses over the 4 MiB in-memory cap are rejected per request. Conflicts with `--replay` (exit `2`). `--dry-run --record` sends nothing and writes no fixtures. |
 | `--replay <dir>` | Evaluate saved fixtures with no network calls, including assertions, captures, cookie handling, response credential scanning, and known-value redaction. Skips OAuth token acquisition. Conflicts with `--record` and `--dry-run` (exit `2`). Missing/malformed fixture fails that request naming the path (exit `1`); other requests still run unless `--fail-fast`. |
@@ -168,6 +172,10 @@ suzi run api.http --tag smoke --junit report.xml
 suzi run api.http --replay fixtures --json
 ```
 
+### Requests from stdin
+
+`suzi run -` (and `suzi list -`) reads `.http` source from stdin. Results use the file name `stdin.http`, and relative file directives resolve from the current directory.
+
 ### Common run examples
 
 ```bash
@@ -182,6 +190,9 @@ suzi run api.http --record fixtures
 suzi run api.http --replay fixtures
 suzi run api.http --oauth-login-timeout 120 --no-browser
 suzi run api.http --stream --json
+suzi run api.http --var base=http://localhost:4000
+suzi run api.http --tag smoke --watch       # re-run on every save
+printf 'GET http://localhost:3000/health\n' | suzi run -  # one-off request, no file
 ```
 
 ## suzi list
@@ -214,18 +225,31 @@ suzi list . --detailed --json | jq '.[0]'
 
 ## suzi import
 
-`suzi import <openapi|postman|har> <FILE> [--out <DIR>]` bootstraps `.http` files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without `--out`, the generated source is written to stdout; with `--out DIR`, the directory is created if needed and the file is written to `<sanitized-input-stem>.http`. Existing files are never overwritten (exit `2`).
+`suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]` bootstraps `.http` files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without `--out`, the generated source is written to stdout; with `--out DIR`, the directory is created if needed and the file is written to `<sanitized-input-stem>.http`. Existing files are never overwritten (exit `2`).
 
 ```bash
 suzi import openapi spec.yaml --out requests
 suzi import postman collection.json
 suzi import har session.har --out requests
+pbpaste | suzi import curl - > login.http   # or: wl-paste, xclip -o
 ```
 
 - Generated files contain `# @name`, tags, headers, example bodies, status assertions (`# @assert status == N`), and file variables such as `@base`; output is validated by the normal parser before anything is written and works with `suzi list` and `suzi run --dry-run` once referenced `{{secret:NAME}}` values are configured.
 - Secrets are never copied. Sensitive headers, auth schemes, URL userinfo and sensitive query values, Postman variables, and sensitive JSON/form body fields become deterministic `{{secret:NAME}}` placeholders; set them with `suzi secret set NAME` or `SUZI_SECRET_<NAME>`.
 - Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with `warning: ...` lines on stderr.
 - Exit `0` on success; `2` for malformed input, no importable requests, invalid generated output, or output-path errors. With `--error-json`, structured errors include `context.command = "import"`.
+
+`curl` reads one or more pasted curl commands (terminal history, API docs, browser "Copy as cURL"). Shell `$NAME` references outside single quotes become `{{NAME}}`; `-u` becomes `# @auth basic`, `-F` becomes form directives, `-d @file` becomes `# @body-file`, and `-m` becomes `# @timeout`. Credentials become `{{secret:NAME}}` placeholders, and ignored options warn by name only.
+
+## suzi mock
+
+`suzi mock <DIR> [--port <PORT>]` serves fixtures written by `suzi run --record` on `127.0.0.1` and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return `404`, and recorded paths with another method return `405`. Fixtures load once at startup, `Host` must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits `2`.
+
+```bash
+suzi run api.http --record fixtures
+suzi mock fixtures --port 4000
+suzi run api.http --var base=http://127.0.0.1:4000
+```
 
 ## suzi env and config
 

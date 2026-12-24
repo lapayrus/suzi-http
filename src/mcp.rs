@@ -135,6 +135,12 @@ struct RunRequestsArgs {
     /// Glob pattern for .http files (default `**/*.http` over the current directory)
     #[serde(default)]
     pattern: Option<String>,
+    /// Inline .http source to run instead of files; cannot combine with pattern, and relative file directives resolve from the server root
+    #[serde(default)]
+    source: Option<String>,
+    /// Plain variable overrides as a name-to-value object; they beat file and environment values (never pass secrets)
+    #[serde(default)]
+    vars: Option<std::collections::BTreeMap<String, String>>,
     /// Resolve variables and print requests without sending HTTP (default false)
     #[serde(default)]
     dry_run: Option<bool>,
@@ -211,6 +217,9 @@ struct ListSecretsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct ListSessionsArgs {}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct GetSchemaArgs {}
 
 #[derive(Debug, Clone)]
 pub struct SuziServer {
@@ -439,8 +448,28 @@ impl SuziServer {
     }
 
     #[tool(
+        name = "get_schema",
+        description = "Return the supported .http directives and suzi.toml settings with exact syntax, the same document as `suzi schema --json`. Call this before authoring .http source.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_schema(
+        &self,
+        Parameters(args): Parameters<Lenient<GetSchemaArgs>>,
+    ) -> Result<CallToolResult, String> {
+        Ok(match args.0 {
+            Ok(_) => CallToolResult::structured(crate::schema::schema_value()),
+            Err(problem) => tool_error("get_schema", argument_error("get_schema", problem)),
+        })
+    }
+
+    #[tool(
         name = "run_requests",
-        description = "Run .http files matching a glob pattern and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, fail_fast, stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
+        description = "Run .http files matching a glob pattern, or inline .http text passed as source, and return the same JSON document as `suzi run --json`. Matched files, config/env_file/TLS/record/replay paths, and @download destinations must stay inside the server working-directory root. Supports env/config/discover_config/env_file, session, timeout, body_limit, TLS (cacert/client_cert/client_key), record/replay, vars (plain variable overrides), fail_fast, stream (redacted SSE/NDJSON aggregates), jobs, oauth controls, and with_deps to prepend earlier same-file capture producers for selected requests (transitive; fails closed on unresolvable or cross-file dependencies; returned warnings list any added potentially mutating requests). jobs defaults to 1; jobs greater than 1 rejects sessions, @oauth, @capture, duplicate/overlapping or symlink-aliased @download destinations, and @download destinations overlapping @body-file/@form-file inputs; fail_fast runs sequentially and skips parallel-only rejections. discover_config searches parent directories for suzi.toml when config is omitted, confined to the server root (default false). With dry_run=true it resolves variables without sending HTTP or mutating anything. Live requests are GET-only and cannot use @download or acquire OAuth tokens unless allow_mutating=true; browser OAuth is disabled unless no_browser=false, otherwise the tool errors instead of blocking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -652,10 +681,25 @@ fn run_requests_impl_with_cancel(
     root: PathBuf,
     is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<serde_json::Value, SuziError> {
-    let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
-    let files = matching_files(pattern, &root)?;
-    if files.is_empty() {
-        return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
+    let files = if args.source.is_some() {
+        if args.pattern.is_some() {
+            return Err(
+                SuziError::usage("source cannot be combined with pattern").with_argument("source")
+            );
+        }
+        Vec::new()
+    } else {
+        let pattern = args.pattern.as_deref().unwrap_or(DEFAULT_PATTERN);
+        let files = matching_files(pattern, &root)?;
+        if files.is_empty() {
+            return Err(SuziError::no_match("no .http files match `***`").with_argument("pattern"));
+        }
+        files
+    };
+    let var_overrides = args.vars.clone().unwrap_or_default();
+    for name in var_overrides.keys() {
+        run::validate_var_name(name)
+            .map_err(|message| SuziError::usage(message).with_argument("vars"))?;
     }
     if args
         .session
@@ -710,7 +754,14 @@ fn run_requests_impl_with_cancel(
     options.oauth_login_timeout_secs = oauth_login_timeout;
     options.mutation_guard = !args.allow_mutating.unwrap_or(false);
     options.confine_paths_to_root = true;
-    match run::run_file_groups_with_cancel(files, &options, is_cancelled) {
+    options.var_overrides = var_overrides;
+    options.inline_source = args.source.clone();
+    let outcome = if options.inline_source.is_some() {
+        run::run_inline(&options, is_cancelled)
+    } else {
+        run::run_file_groups_with_cancel(files, &options, is_cancelled)
+    };
+    match outcome {
         Ok(output) => Ok(crate::output::to_json_value(&output)),
         Err(err) => {
             let err = SuziError::from_run_failure(err);

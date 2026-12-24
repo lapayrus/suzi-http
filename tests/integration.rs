@@ -5738,6 +5738,7 @@ fn assert_tool_annotations(tools: &[Value]) {
             "openWorldHint": false
         })
     );
+    assert_eq!(annotations("get_schema"), annotations("list_requests"));
     assert_eq!(
         annotations("run_requests"),
         serde_json::json!({
@@ -5814,6 +5815,7 @@ fn mcp_stdio_protocol_and_tools() {
         names,
         [
             "describe_requests",
+            "get_schema",
             "list_environments",
             "list_requests",
             "list_secrets",
@@ -6085,6 +6087,7 @@ GET {{base}}/other
             "timeout": null,
             "redirects": null,
             "retry": null,
+            "poll": null,
             "mutating": true
         }])
     );
@@ -10663,6 +10666,7 @@ GET {{base}}/plain?access={{ secret:api_token }}
             "timeout": 12,
             "redirects": 3,
             "retry": {"attempts": 3, "delay_ms": 2000, "backoff": 2},
+            "poll": null,
             "mutating": true
         })
     );
@@ -20144,4 +20148,331 @@ fn closed_stdout_pipe_preserves_failed_run_exit_and_error_json() {
     );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("\"command\":\"run\""), "stderr: {err}");
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn json_reply(status: u16, body: &str) -> ScriptReply {
+    delayed_response(status, body, 0)
+}
+
+#[test]
+fn poll_repeats_until_assertions_pass_and_captures_only_the_final_response() {
+    let dir = TestDir::new("poll-pass");
+    let server = ScriptServer::start(vec![
+        ScriptReply::Close,
+        json_reply(202, r#"{"state":"queued","id":"early"}"#),
+        json_reply(200, r#"{"state":"running","id":"mid"}"#),
+        json_reply(200, r#"{"state":"done","id":"final"}"#),
+        json_reply(200, "{}"),
+    ]);
+    dir.write(
+        "a.http",
+        &format!(
+            "@base = {}\n# @name job\n# @poll 10 interval=1ms\n# @assert status == 200\n# @assert jsonpath $.state == done\n# @capture id = jsonpath $.id\nGET {{{{base}}}}/job\n###\n# @name next\nGET {{{{base}}}}/next/{{{{id}}}}\n",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "a.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(server.connection_count(), 5);
+    assert_eq!(server.requests()[4].target, "/next/final");
+}
+
+#[test]
+fn poll_exhaustion_reports_last_response_and_dry_run_sends_nothing() {
+    let dir = TestDir::new("poll-fail");
+    let server = ScriptServer::start(vec![
+        json_reply(200, r#"{"n":1}"#),
+        json_reply(200, r#"{"n":2}"#),
+        json_reply(200, r#"{"n":3}"#),
+        json_reply(200, r#"{"n":4}"#),
+    ]);
+    dir.write(
+        "a.http",
+        &format!(
+            "# @poll 3 interval=1ms\n# @assert jsonpath $.n == 4\nGET {}/n\n",
+            server.base()
+        ),
+    );
+    let dry = suzi(dir.path(), &["run", "a.http", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0));
+    assert_eq!(server.connection_count(), 0);
+    let out = suzi(dir.path(), &["run", "a.http", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(server.connection_count(), 3);
+    assert_eq!(json(&out)["results"][0]["assertions"][0]["actual"], "3");
+}
+
+#[test]
+fn poll_parse_errors_exit_2() {
+    let dir = TestDir::new("poll-parse");
+    for (directives, expected) in [
+        ("# @poll 5", "requires at least one @assert"),
+        ("# @assert status == 200\n# @poll 1", "malformed @poll"),
+        ("# @assert status == 200\n# @poll 101", "malformed @poll"),
+        (
+            "# @assert status == 200\n# @poll 5 interval=61s",
+            "malformed @poll",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5 every=1s",
+            "malformed @poll",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5\n# @poll 5",
+            "duplicate @poll",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5\n# @stream",
+            "cannot be combined",
+        ),
+        (
+            "# @assert status == 200\n# @poll 5\n# @download x",
+            "cannot be combined",
+        ),
+    ] {
+        dir.write(
+            "a.http",
+            &format!("{directives}\nGET http://127.0.0.1:1/\n"),
+        );
+        let out = suzi(dir.path(), &["run", "a.http"]);
+        assert_eq!(out.status.code(), Some(2), "{directives}");
+        assert!(
+            stderr(&out).contains(expected),
+            "{directives}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn var_overrides_beat_file_and_env_but_not_captures() {
+    let dir = TestDir::new("var");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        "@base = http://127.0.0.1:1\n# @name login\n# @capture other = jsonpath $.other\nPOST {{base}}/login\n###\n# @name me\nGET {{base}}/me?p={{plain}}&o={{other}}\n",
+    );
+    let base = format!("base={}", server.base());
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "run",
+            "a.http",
+            "--var",
+            &base,
+            "--var",
+            "plain=a=b",
+            "--var",
+            "other=cli",
+        ],
+        &[("plain", "from-env")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(server.requests()[1].target, "/me?p=a=b&o=unknown-cred-777");
+
+    let bad = suzi(dir.path(), &["run", "a.http", "--var", "1bad=hunter2"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("variable name must match"));
+}
+
+#[test]
+fn run_and_list_read_http_source_from_stdin() {
+    let dir = TestDir::new("stdin");
+    let server = TestServer::start();
+    dir.write("payload.json", r#"{"from":"file"}"#);
+    let source = format!(
+        "# @name adhoc\n# @assert status == 200\n# @body-file payload.json\nPOST {}/login\n",
+        server.base()
+    );
+    let out = suzi_piped(dir.path(), &["run", "-", "--json"], &source);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(json(&out)["results"][0]["file"], "stdin.http");
+    assert_eq!(server.requests()[0].body, r#"{"from":"file"}"#);
+
+    let listed = suzi_piped(dir.path(), &["list", "-", "--json"], &source);
+    assert_eq!(json(&listed)[0]["name"], "adhoc");
+    let bad = suzi_piped(dir.path(), &["run", "-"], "get lower\n");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("stdin.http:1"), "{}", stderr(&bad));
+    let watch = suzi_piped(dir.path(), &["run", "-", "--watch"], &source);
+    assert_eq!(watch.status.code(), Some(2));
+}
+
+#[test]
+fn import_curl_strips_credentials_and_runs() {
+    let dir = TestDir::new("import-curl");
+    let server = TestServer::start();
+    let command = format!(
+        "curl -s '{}/login?api_key=qk-leak-1' -H 'Authorization: Bearer tk-leak-2' -b 'sid=ck-leak-3' \\\n  --json '{{\"user\":\"me\",\"password\":\"pw-leak-4\"}}' && curl -u me:pw-leak-5 -F note=hi {}/me",
+        server.base(),
+        server.base()
+    );
+    let out = suzi_piped(dir.path(), &["import", "curl", "-"], &command);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let source = stdout(&out);
+    assert!(
+        !format!("{source}{}", stderr(&out)).contains("-leak-"),
+        "{source}"
+    );
+    for expected in [
+        "POST ",
+        "Authorization: Bearer {{secret:AUTHORIZATION}}",
+        "Cookie: {{secret:COOKIE}}",
+        "{{secret:PASSWORD}}",
+        "Content-Type: application/json",
+        "# @auth basic user=me password={{secret:BASIC_AUTH_PASSWORD}}",
+        "# @form-field note=hi",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?} in {source}"
+        );
+    }
+    dir.write("imported.http", &source);
+    let run = suzi_with_env(
+        dir.path(),
+        &["run", "imported.http"],
+        &[
+            ("SUZI_SECRET_API_KEY", "k-value-1"),
+            ("SUZI_SECRET_AUTHORIZATION", "k-value-2"),
+            ("SUZI_SECRET_COOKIE", "sid=k-value-3"),
+            ("SUZI_SECRET_PASSWORD", "k-value-4"),
+            ("SUZI_SECRET_BASIC_AUTH_PASSWORD", "k-value-5"),
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&run),
+        stderr(&run)
+    );
+    let sent = server.requests();
+    assert_eq!(sent[0].target, "/login?api_key=k-value-1");
+    assert!(sent[0].body.contains("k-value-4"));
+    assert!(sent[1].headers["content-type"].starts_with("multipart/form-data"));
+
+    let empty = suzi_piped(dir.path(), &["import", "curl", "-"], "echo hi\n");
+    assert_eq!(empty.status.code(), Some(2));
+}
+
+#[test]
+fn mock_serves_recorded_fixtures_on_loopback() {
+    let dir = TestDir::new("mock");
+    let server = TestServer::start();
+    dir.write(
+        "a.http",
+        "# @name login\n# @assert status == 200\n# @assert jsonpath $.other == unknown-cred-777\nPOST {{base}}/login?x=1\n",
+    );
+    let live = format!("base={}", server.base());
+    let recorded = suzi(
+        dir.path(),
+        &["run", "a.http", "--var", &live, "--record", "fixtures"],
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{}", stderr(&recorded));
+
+    let mut child = KillOnDrop(spawn_suzi_with_env(dir.path(), &["mock", "fixtures"], &[]));
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let base = line.trim().to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+    let addr = &base[7..];
+    let mocked = suzi(
+        dir.path(),
+        &["run", "a.http", "--var", &format!("base={base}")],
+    );
+    assert_eq!(mocked.status.code(), Some(0), "{}", stdout(&mocked));
+    assert_eq!(server.request_count(), 1);
+    let get = |path: &str, host: &str| {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        http_call(addr, &request).0
+    };
+    assert_eq!(get("/missing", addr), 404);
+    assert_eq!(get("/login", addr), 405);
+    assert_eq!(get("/login", "evil.example"), 403);
+
+    dir.write("empty/readme.txt", "x");
+    let empty = suzi(dir.path(), &["mock", "empty"]);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(stderr(&empty).contains("no fixtures found"));
+}
+
+#[test]
+fn watch_reruns_after_a_file_changes() {
+    let dir = TestDir::new("watch");
+    dir.write("a.http", "# @name first\nGET http://127.0.0.1:1/\n");
+    let mut child = KillOnDrop(spawn_suzi_with_env(
+        dir.path(),
+        &["run", ".", "--dry-run", "--json", "--watch"],
+        &[],
+    ));
+    let (tx, rx) = mpsc::channel();
+    let reader = BufReader::new(child.0.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(10));
+    dir.write("b.http", "# @name second\nGET http://127.0.0.1:1/\n");
+    let second = rx.recv_timeout(Duration::from_secs(10));
+    assert!(!first.unwrap().contains("second"));
+    assert!(second.unwrap().contains("second"));
+}
+
+#[test]
+fn mcp_runs_inline_source_with_vars_and_exposes_schema() {
+    let dir = TestDir::new("mcp-inline");
+    let server = TestServer::start();
+    let call = |id: i64, name: &str, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let source = "# @assert status == 200\nGET {{base}}/me\n";
+    let vars = serde_json::json!({"base": server.base()});
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, "run_requests", serde_json::json!({"source": source, "vars": vars})),
+        call(3, "run_requests", serde_json::json!({"source": "POST {{base}}/login\n", "vars": vars})),
+        call(4, "run_requests", serde_json::json!({"source": source, "pattern": "*.http"})),
+        call(5, "run_requests", serde_json::json!({"source": source, "vars": {"bad-name": "x"}})),
+        call(6, "get_schema", serde_json::json!({})),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect::<String>();
+    let (status, out, err) = run_mcp_session(&dir, &[], &input);
+    assert_eq!(status.code(), Some(0), "{err}");
+    let responses = parse_mcp_responses(&out, &err);
+    let result = |id: i64| &responses[&id]["result"];
+    assert_eq!(result(2)["isError"], false, "{}", result(2));
+    assert_eq!(result(2)["structuredContent"]["summary"]["passed"], 1);
+    for id in [3, 4, 5] {
+        assert_eq!(result(id)["isError"], true, "{}", result(id));
+    }
+    assert!(result(3).to_string().contains("allow_mutating"));
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(result(6)["structuredContent"]["schema_version"], 1);
+    assert!(result(6).to_string().contains("# @poll"));
 }

@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `# @poll <attempts> [interval=<N>ms|<N>s]` re-sends a request until every assertion passes, for async jobs and waiting for a server to start. `list --detailed --json` and `describe_requests` gain an additive `poll` field.
+- `suzi run -` and `suzi list -` read `.http` source from stdin.
+- `suzi run --var NAME=VALUE` overrides plain variables; only captures take precedence.
+- `suzi run --watch` re-runs when `.http` files, `suzi.toml`, or the env file change.
+- `suzi import curl <FILE|->` converts pasted curl commands, replacing credentials with `{{secret:NAME}}` placeholders. All import formats accept `-` for stdin.
+- `suzi mock <DIR>` serves recorded fixtures on `127.0.0.1`.
+- MCP: `run_requests` accepts inline `source` and `vars`, and the read-only `get_schema` tool returns the directive and config schema.
+
+### Changed
+
+- Release builds use thin LTO, one codegen unit, and stripped symbols.
+
 ## [2.2.0] - 2026-12-24
 
 ### Added

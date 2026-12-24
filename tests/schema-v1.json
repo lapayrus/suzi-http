@@ -124,6 +124,12 @@
         "syntax": "# @retry <attempts> [delay=<N>ms|<N>s] [backoff=<1..10>]"
       },
       {
+        "description": "Re-send until every @assert passes, 2..=100 total attempts with a fixed interval (default 1s, max 60s); transport errors also poll again, only the final attempt is reported and captured, duration_ms covers that attempt, and it cannot combine with @stream or @download.",
+        "name": "poll",
+        "repeatable": false,
+        "syntax": "# @poll <attempts> [interval=<N>ms|<N>s]"
+      },
+      {
         "description": "Acquire a bearer token before the request via the selected OAuth grant; values support {{name}} and {{secret:NAME}}.",
         "name": "oauth",
         "repeatable": false,

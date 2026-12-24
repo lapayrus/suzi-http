@@ -127,17 +127,28 @@ pub struct ResponseResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Fixture {
+pub(crate) struct Fixture {
     file: String,
     name: String,
-    method: String,
-    url: String,
-    status: u16,
-    headers: BTreeMap<String, String>,
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
     #[serde(default)]
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_base64: Option<String>,
+}
+
+impl Fixture {
+    pub(crate) fn raw_body(&self) -> Result<Vec<u8>, String> {
+        match self.body_base64.as_deref() {
+            Some(encoded) => STANDARD
+                .decode(encoded)
+                .map_err(|err| format!("invalid body_base64: {err}")),
+            None => Ok(self.body.as_bytes().to_vec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +273,11 @@ pub struct RunOptions {
     pub stream: bool,
     /// Optional callback receiving redacted stream events incrementally.
     pub stream_sink: Option<StreamSink>,
+    /// Literal variable overrides from `--var`; they replace same-named file variables, and only
+    /// captures take precedence over them.
+    pub var_overrides: BTreeMap<String, String>,
+    /// `.http` source used instead of reading the listed files from disk (stdin or inline MCP source).
+    pub inline_source: Option<String>,
 }
 
 impl RunOptions {
@@ -297,8 +313,43 @@ impl RunOptions {
             with_deps: false,
             stream: false,
             stream_sink: None,
+            var_overrides: BTreeMap::new(),
+            inline_source: None,
         }
     }
+}
+
+/// Display name for requests supplied through stdin or MCP `source`.
+pub const INLINE_FILE_NAME: &str = "stdin.http";
+
+/// Parse one `NAME=VALUE` override. Errors never echo the value.
+pub fn parse_var_override(raw: &str) -> Result<(String, String), String> {
+    let (name, value) = raw
+        .split_once('=')
+        .ok_or_else(|| "expected NAME=VALUE".to_string())?;
+    validate_var_name(name)?;
+    Ok((name.to_string(), value.to_string()))
+}
+
+pub fn validate_var_name(name: &str) -> Result<(), String> {
+    if crate::parser::is_valid_ident(name) {
+        Ok(())
+    } else {
+        Err("variable name must match [A-Za-z_][A-Za-z0-9_]*".to_string())
+    }
+}
+
+/// Run `.http` source held in `options.inline_source`; relative file directives resolve from the root.
+pub fn run_inline(
+    options: &RunOptions,
+    is_cancelled: impl Fn() -> bool + Sync,
+) -> Result<RunOutput, RunFailure> {
+    let path = options.root.join(INLINE_FILE_NAME);
+    run_file_groups_with_cancel(
+        vec![(INLINE_FILE_NAME.to_string(), path)],
+        options,
+        is_cancelled,
+    )
 }
 
 /// Exact 1-based request identity within a parsed `.http` file.
@@ -487,11 +538,20 @@ fn visit_selected(
     request_names: &[String],
     mut visit: impl FnMut(&str, usize, &BTreeMap<String, String>, &Request),
 ) -> Result<(), RunFailure> {
-    let paths = collect_http_files(path)?;
-    for path in paths {
-        let display = normalize_display_path(&path);
-        let content = fs::read_to_string(&path)
-            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
+    let sources = if path == Path::new("-") {
+        vec![(INLINE_FILE_NAME.to_string(), None)]
+    } else {
+        collect_http_files(path)?
+            .into_iter()
+            .map(|path| (normalize_display_path(&path), Some(path)))
+            .collect()
+    };
+    for (display, path) in sources {
+        let content = match path {
+            Some(path) => fs::read_to_string(&path),
+            None => std::io::read_to_string(std::io::stdin().lock()),
+        }
+        .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
         let file = crate::parser::parse_str(&display, &content)?;
         for (offset, request) in file.requests.iter().enumerate() {
             if selection_matches(request, tags, request_names) {
@@ -876,6 +936,10 @@ pub fn request_detail(
             "attempts": retry.attempts,
             "delay_ms": retry.delay_ms,
             "backoff": retry.backoff,
+        })),
+        "poll": directives.poll.as_ref().map(|poll| json!({
+            "attempts": poll.attempts,
+            "interval_ms": poll.interval_ms,
         })),
         "mutating": mutating,
     })
@@ -1438,14 +1502,18 @@ pub fn run_file_groups_with_cancel(
     // Read and parse all files up front so parse errors abort before any request is sent.
     let mut parsed_files = Vec::with_capacity(files.len());
     for (display, path) in files {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?;
+        let content = match &options.inline_source {
+            Some(source) => source.clone(),
+            None => fs::read_to_string(&path)
+                .map_err(|e| RunFailure::Config(format!("failed to read `{display}`: {e}")))?,
+        };
         let base_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let file = crate::parser::parse_str_at(&display, &base_dir, &content)?;
+        let mut file = crate::parser::parse_str_at(&display, &base_dir, &content)?;
+        file.file_vars.extend(options.var_overrides.clone());
         parsed_files.push(file);
     }
 
@@ -2072,6 +2140,33 @@ fn write_fixtures(dir: &Path, fixtures: &[Fixture]) -> Result<(), RunFailure> {
     Ok(())
 }
 
+/// Load every `*.json` fixture in `dir`, sorted by file name, as `(display path, fixture)`.
+pub(crate) fn load_fixtures(dir: &Path) -> Result<Vec<(String, Fixture)>, RunFailure> {
+    validate_replay_dir(dir)?;
+    let failed = |path: &Path, err: &dyn std::fmt::Display| {
+        RunFailure::Config(format!(
+            "failed to load fixture `{}`: {err}",
+            normalize_display_path(path)
+        ))
+    };
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|err| failed(dir, &err))? {
+        let path = entry.map_err(|err| failed(dir, &err))?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let content = fs::read_to_string(&path).map_err(|err| failed(&path, &err))?;
+            let fixture = serde_json::from_str(&content).map_err(|err| failed(&path, &err))?;
+            Ok((normalize_display_path(&path), fixture))
+        })
+        .collect()
+}
+
 fn replay_response(
     file: &RequestFile,
     request: &Request,
@@ -2115,19 +2210,16 @@ fn replay_response(
             ),
         );
     }
-    let raw_body = match fixture.body_base64.as_deref() {
-        Some(encoded) => match STANDARD.decode(encoded) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return failure_result(
-                    &file.path,
-                    request,
-                    resolved.url,
-                    format!("failed to parse fixture `{display}`: invalid body_base64: {err}"),
-                );
-            }
-        },
-        None => fixture.body.as_bytes().to_vec(),
+    let raw_body = match fixture.raw_body() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return failure_result(
+                &file.path,
+                request,
+                resolved.url,
+                format!("failed to parse fixture `{display}`: {err}"),
+            );
+        }
     };
     let lossy_body = String::from_utf8_lossy(&raw_body).into_owned();
     for (name, value) in &fixture.headers {
@@ -4320,6 +4412,9 @@ fn run_live_resolved(
     let request_timeout = request.directives.timeout.map(Duration::from_secs);
     let mut elapsed = Duration::ZERO;
     let mut retried_after_401 = false;
+    let poll = request.directives.poll.as_ref();
+    let mut polls_left = poll.map_or(0, |poll| poll.attempts - 1);
+    let poll_interval = Duration::from_millis(poll.map_or(0, |poll| poll.interval_ms));
 
     loop {
         let pass_start = Instant::now();
@@ -4364,6 +4459,12 @@ fn run_live_resolved(
             Ok(response) => response,
             Err(TargetSendError::Build(err)) => {
                 return Ok((failure_result(&file.path, request, resolved.url, err), None));
+            }
+            Err(TargetSendError::Final { .. }) if polls_left > 0 => {
+                polls_left -= 1;
+                poll_wait(poll_interval, is_cancelled)?;
+                elapsed = Duration::ZERO;
+                continue;
             }
             Err(TargetSendError::Final { status, message }) => {
                 let mut result = base(resolved.url);
@@ -4425,6 +4526,25 @@ fn run_live_resolved(
             return Ok((result, None));
         }
         let body = String::from_utf8_lossy(&response.bytes).into_owned();
+        if polls_left > 0 {
+            let json: Option<Value> = serde_json::from_str(&body).ok();
+            let ready = evaluate_assertions(
+                response.status,
+                &body,
+                json.as_ref(),
+                &response.headers,
+                duration_ms,
+                &request.directives.assertions,
+            )
+            .iter()
+            .all(|assertion| assertion.passed);
+            if !ready {
+                polls_left -= 1;
+                poll_wait(poll_interval, is_cancelled)?;
+                elapsed = Duration::ZERO;
+                continue;
+            }
+        }
 
         let (assertions, capture_error) = evaluate_response(
             response.status,
@@ -4478,6 +4598,24 @@ fn run_live_resolved(
             stream: stream_result,
         });
         return Ok((result, record_body));
+    }
+}
+
+/// Sleep between polls in short slices so cancellation stays responsive.
+fn poll_wait(
+    interval: Duration,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), RunFailure> {
+    let deadline = Instant::now() + interval;
+    loop {
+        if is_cancelled() {
+            return Err(RunFailure::Config("run cancelled".to_string()));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 

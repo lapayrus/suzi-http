@@ -122,6 +122,10 @@ X-CSRF-Token: {{csrf}}
 <td>Retries transient failures. Attempts <code>2..=10</code> total including the first; duration is positive integer plus <code>ms</code> or <code>s</code> (default <code>250ms</code>); backoff factor is integer <code>1..=10</code> (default <code>1</code>).</td>
 </tr>
 <tr>
+<td><code># @poll &lt;attempts&gt; [interval=&lt;duration&gt;]</code></td>
+<td>Re-sends until every <code># @assert</code> passes. Attempts <code>2..=100</code> total; interval default <code>1s</code>, max <code>60s</code>. See <a href="#polling">Polling</a>.</td>
+</tr>
+<tr>
 <td><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code></td>
 <td>Adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> unless an explicit <code>Authorization</code> header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors.</td>
 </tr>
@@ -137,6 +141,16 @@ X-CSRF-Token: {{csrf}}
 GET {{base}}/flaky
 </code></pre>
 <p><code>suzi</code> retries only transport errors and HTTP statuses <code>429</code>, <code>500</code>, <code>502</code>, <code>503</code>, and <code>504</code>. Other statuses are final immediately. Attempts reuse the resolved request and OAuth token. Intermediate responses are discarded — not evaluated for assertions/captures, rendered, scanned for redaction, or recorded. Only the final attempt produces the result. <code>--dry-run</code> and <code>--replay</code> perform no retries; <code>--record</code> stores only the final target response. Transport errors use the backoff-plus-jitter delay; <code>Retry-After</code> applies only to retryable HTTP responses.</p>
+<h3 id="polling">Polling</h3>
+<p><code># @poll &lt;attempts&gt; [interval=&lt;duration&gt;]</code> re-sends the request until every <code># @assert</code> passes, for async jobs, eventually consistent reads, and waiting for a server to start. <code>&lt;attempts&gt;</code> is the total (<code>2..=100</code>); <code>&lt;duration&gt;</code> is a positive integer with <code>ms</code> or <code>s</code> (default <code>1s</code>, at most <code>60s</code>).</p>
+<pre><code class="language-http"># @name wait-for-job
+# @poll 30 interval=2s
+# @assert status == 200
+# @assert jsonpath $.state == done
+# @capture result = jsonpath $.result_url
+GET {{base}}/jobs/{{job_id}}
+</code></pre>
+<p>It needs at least one <code># @assert</code> and cannot combine with <code># @stream</code> or <code># @download</code> (parse errors, exit <code>2</code>). Transport errors also poll again. Only the last attempt is reported, captured, and recorded, and <code>duration_ms</code> and <code>duration</code> assertions cover that attempt alone. <code># @retry</code> still applies inside each attempt. Every attempt really sends the request, so be careful polling a mutating one. <code>--dry-run</code> and <code>--replay</code> never poll.</p>
 <h2 id="assertions">Assertions</h2>
 <p>Assertions run in order against each response. A failed assertion marks the request failed (exit <code>1</code>) and appears in human, JSON, and JUnit output. Literals are the trimmed rest of the line, with one surrounding pair of double quotes stripped if present.</p>
 <table>
@@ -227,6 +241,7 @@ GET {{base}}/flaky
 <h3 id="plain-variable-precedence">Plain variable precedence</h3>
 <ol>
 <li>Earlier captures from the current run</li>
+<li><code>--var NAME=VALUE</code> (or MCP <code>vars</code>)</li>
 <li>File-level <code>@name = value</code> variables</li>
 <li>Process environment</li>
 <li>Variables from the selected <code>suzi.toml</code> environment</li>

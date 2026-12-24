@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod curl;
 pub mod errors;
 #[cfg(unix)]
 mod fs_secure;
@@ -7,6 +8,7 @@ pub mod import;
 pub mod install;
 pub mod jsonschema;
 pub mod mcp;
+pub mod mock;
 pub mod output;
 pub mod parser;
 pub mod redact;

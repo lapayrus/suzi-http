@@ -102,12 +102,16 @@ suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending
 suzi list api.http --detailed --json  # masked request metadata
 suzi schema --json                    # deterministic directive/config schema
-suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR
+suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR/curl
 suzi env list --json                  # environment names from suzi.toml
 suzi config show --json               # effective redacted settings (env_vars are ***)
 suzi run service.http --discover-config  # opt in to closest parent suzi.toml
 suzi run api.http --record fixtures   # save responses for offline replay
 suzi run api.http --replay fixtures   # replay with no network
+suzi mock fixtures --port 4000        # serve recorded responses as a local API
+suzi run api.http --var base=http://localhost:4000  # override a variable
+suzi run api.http --watch             # re-run on every save
+printf 'GET http://localhost:3000/health\n' | suzi run -  # one-off request, no file
 ```
 
 The login response's `access_token` is captured locally, sent to the next request in the `Authorization` header, and redacted from output. The value never appears in the `.http` file or in `suzi`'s printed results.
@@ -116,18 +120,18 @@ The login response's `access_token` is captured locally, sent to the next reques
 
 | Area | Capabilities |
 |---|---|
-| Import | `suzi import <format> <FILE> [--out DIR]` (OpenAPI, Postman, HAR) bootstraps `.http` files with names, variables, example bodies, and status assertions; secrets are emitted only as `{{secret:NAME}}` placeholders and unsupported constructs warn |
+| Import | `suzi import <format> <FILE> [--out DIR]` (OpenAPI, Postman, HAR, curl) bootstraps `.http` files with names, variables, example bodies, and status assertions; secrets are emitted only as `{{secret:NAME}}` placeholders and unsupported constructs warn |
 | Files and selection | Plain `.http` files, file variables, `###` request separators, `# @name`, `# @tag`, `--tag`/`--request` filters, opt-in same-file dependency selection (`--with-deps`), `suzi list` (including masked `--detailed --json` metadata with `requires`/`provides`), `suzi schema --json`, shell completions |
 | Variables | Captures, file variables, process environment, `suzi.toml` environments, dotenv-style `--env-file`, built-ins (`$uuid`, `$timestamp`, `$isoTimestamp`, `$randomInt`), `{{name ?? fallback}}` defaults |
 | Assertions and captures | Status, JSONPath comparisons/existence/type checks, JSON Schema validation with redacted error paths, header, body regex, duration; captures from status, JSONPath, header, and body regex; sequential capture chaining; cookie jar |
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
-| Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
+| Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries, `# @poll` until assertions pass |
 | Streaming | Opt-in SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) via `--stream` (auto-detect) or `# @stream` (required): incremental redacted events with timestamps and 1-based indexes, aggregated `response.stream` JSON, timeout/disconnect keeps completed events and fails the request |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
 | Output and CI | Human output, `--json`, `--verbose`, `--junit`, body limits, `--fail-fast`, opt-in parallel independent requests (`--jobs N`, ordered output, isolated cookies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
-| Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
+| Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls; `suzi mock` serves the same fixtures over loopback HTTP |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
-| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (with opt-in With deps control) |
+| Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (with opt-in With deps control) |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
 

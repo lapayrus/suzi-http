@@ -145,6 +145,7 @@ EMPTY=
 <h3 id="plain-name-variables">Plain <code>{{name}}</code> variables</h3>
 <ol>
 <li>Captures from earlier requests in the current run</li>
+<li><code>--var NAME=VALUE</code> (or MCP <code>vars</code>)</li>
 <li>File-level <code>@name = value</code> variables</li>
 <li>Process environment</li>
 <li>Selected <code>[environments.&lt;name&gt;]</code> variables in <code>suzi.toml</code></li>
@@ -262,6 +263,7 @@ suzi run api.http --replay fixtures
 suzi run api.http --tag smoke --record fixtures/smoke
 suzi run api.http --tag smoke --replay fixtures/smoke --json
 </code></pre>
+<p>To serve the same fixtures to an app or another tool, use <a href="cli.html#suzi-mock"><code>suzi mock</code></a>.</p>
 <blockquote>
 <p><strong>Warning:</strong> Fixtures contain raw responses and resolved request metadata that may include secrets, captured tokens, cookies, or sensitive response content. Do not commit, publish, or paste fixtures from production or authenticated runs. Normal suzi output still redacts known values while replaying.</p>
 </blockquote>
