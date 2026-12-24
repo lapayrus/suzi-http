@@ -3,7 +3,7 @@
  "date": "2026-12-25",
  "model": "claude-haiku-5-5",
  "claude_code": "2.1.358",
- "suzi_commit": "c85eb31f7e98b3f09fd421de84aca8d3e8a22846",
+ "suzi_commit": "fa7d2f77a9cfab875e6366046ffd877550e80428",
  "suzi_version": "suzi 2.2.0",
  "tasks_and_rules": "6aa5628ee02d",
  "max_turns": 25,
