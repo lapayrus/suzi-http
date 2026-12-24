@@ -585,6 +585,8 @@ fn setup_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str,
     [
         ("doctor", &["doctor"][..]),
         ("doctor json", &["doctor", "--json", "--error-json"]),
+        ("check", &["check", "."]),
+        ("check json", &["check", ".", "--json", "--error-json"]),
         ("init", &["init"]),
         ("init json", &["init", "--json", "--error-json"]),
     ]
@@ -596,7 +598,7 @@ fn setup_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str,
     .collect()
 }
 
-/// `init` and `doctor` know secrets from the environment and from env files. Each value is put
+/// `init`, `doctor`, and `check` know secrets from the environment and from env files. Each value is put
 /// where a finding quotes the project: names, paths, settings, and broken lines.
 #[test]
 fn setup_commands_hide_secrets() {

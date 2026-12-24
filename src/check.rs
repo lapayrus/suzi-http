@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::Serialize;
 
 use crate::errors::ErrorCode;
@@ -129,6 +131,9 @@ impl Checker {
             Ok(sources) => sources,
             Err(_) => {
                 checker.sources_failed = true;
+                checker
+                    .known_values
+                    .extend(broken_config_secrets(root, confine));
                 let problems = crate::config::problems(root, confine);
                 checker
                     .report
@@ -155,13 +160,25 @@ impl Checker {
                         checker.defined.insert(name);
                     }
                 }
-                Err(reason) => checker.unreadable.push(CheckWarning {
-                    code: WarningCode::UnreadableEnvFile,
-                    file: display,
-                    line: None,
-                    request: None,
-                    message: format!("{reason}; undefined variables were not checked"),
-                }),
+                Err(reason) => {
+                    let confined = if confine {
+                        confine_path_to_root(root, &path, "env file")
+                    } else {
+                        Ok(path)
+                    };
+                    if let Ok(path) = confined {
+                        checker
+                            .known_values
+                            .extend(unusable_env_file_secrets(&path));
+                    }
+                    checker.unreadable.push(CheckWarning {
+                        code: WarningCode::UnreadableEnvFile,
+                        file: display,
+                        line: None,
+                        request: None,
+                        message: format!("{reason}; undefined variables were not checked"),
+                    });
+                }
             }
         }
         checker
@@ -345,6 +362,60 @@ impl Checker {
         }
         self.report
     }
+}
+
+/// Secret values in an env file that a run would reject for a broken line, for redaction only: other
+/// files may quote them.
+pub(crate) fn unusable_env_file_secrets(path: &Path) -> Vec<String> {
+    let content = fs::read(path).unwrap_or_default();
+    let mut values = Vec::new();
+    for line in String::from_utf8_lossy(&content).lines() {
+        let Some((_, assignment)) = line.split_once(SECRET_ENV_PREFIX) else {
+            continue;
+        };
+        match crate::vars::parse_env_file("", line) {
+            Ok(vars) => values.extend(
+                vars.into_iter()
+                    .filter(|(name, _)| name.starts_with(SECRET_ENV_PREFIX))
+                    .map(|(_, value)| value),
+            ),
+            Err(_) => values.extend(assignment.split_once('=').map(|(_, value)| {
+                value
+                    .trim()
+                    .trim_matches(|ch| matches!(ch, '"' | '\''))
+                    .to_string()
+            })),
+        }
+    }
+    values
+}
+
+/// Like [`unusable_env_file_secrets`], for the env files named in a suzi.toml that does not load.
+pub(crate) fn broken_config_secrets(root: &Path, confine: bool) -> Vec<String> {
+    static ENV_FILE_SETTING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\benv_file["']?\s*=\s*["']([^"'\n]+)["']"#).unwrap());
+    let config = root.join(crate::config::CONFIG_FILE);
+    let config = if confine {
+        confine_path_to_root(root, &config, "config")
+    } else {
+        Ok(config)
+    };
+    let content = config
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    ENV_FILE_SETTING
+        .captures_iter(&content)
+        .map(|setting| root.join(&setting[1]))
+        .filter_map(|path| {
+            if confine {
+                confine_path_to_root(root, &path, "env file").ok()
+            } else {
+                Some(path)
+            }
+        })
+        .flat_map(|path| unusable_env_file_secrets(&path))
+        .collect()
 }
 
 fn read_env_file(
