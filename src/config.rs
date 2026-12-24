@@ -460,6 +460,43 @@ pub fn environment_names_with_options(
     Ok(raw.environments.into_keys().collect())
 }
 
+/// Every place project config can define plain variables, whichever environment is selected.
+#[derive(Debug, Default)]
+pub(crate) struct VariableSources {
+    pub names: std::collections::BTreeSet<String>,
+    /// `(filesystem path, display path)` of each configured env file.
+    pub env_files: Vec<(PathBuf, String)>,
+}
+
+pub(crate) fn variable_sources(
+    root: &Path,
+    confine_to_root: bool,
+) -> Result<VariableSources, String> {
+    let (raw, location) = read_raw_with_options(None, root, false, confine_to_root)?;
+    let base_dir = location
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(root);
+    let mut sources = VariableSources::default();
+    let mut env_files: Vec<String> = raw.defaults.env_file.into_iter().collect();
+    for environment in raw.environments.into_values() {
+        sources.names.extend(environment.vars.into_keys());
+        env_files.extend(environment.env_file);
+    }
+    env_files.sort();
+    env_files.dedup();
+    sources.env_files = env_files
+        .iter()
+        .map(|value| {
+            let path = resolve_relative(base_dir, value);
+            let display = display_path(&path, root);
+            (path, display)
+        })
+        .collect();
+    Ok(sources)
+}
+
 fn display_option(path: Option<&Path>, root: &Path) -> serde_json::Value {
     match path {
         Some(path) => serde_json::Value::String(display_path(path, root)),

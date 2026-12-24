@@ -93,6 +93,9 @@ suzi list api.http --tag smoke
 suzi list api.http --json
 suzi list api.http --detailed --json
 
+# Report every parse error and likely mistake at once, without sending HTTP
+suzi check api.http
+
 # Print the deterministic `.http` directive and `suzi.toml` schema
 suzi schema --json
 
@@ -144,6 +147,7 @@ Run with `suzi run api.http`; `@base` resolves from the file header. Plain varia
 ```
 suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose] [--stream] [--body-limit <BYTES|full>] [--cacert <path>] [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>] [--env-file <path>] [--record <dir>] [--replay <dir>] [--config <path>] [--discover-config] [--env <name>] [--session <NAME>] [--no-browser] [--oauth-login-timeout <secs>] [--tag <tag>]... [--request <name>]... [--with-deps] [--var <NAME=VALUE>]... [--watch] [--no-ignore]
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
+suzi check [PATH|-] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
 suzi mock <DIR> [--port <PORT>]
@@ -164,7 +168,7 @@ suzi ui [PATH] [--port <PORT>]
 - `import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]` bootstraps `.http` files from an OpenAPI JSON/YAML document, Postman v2.1 collection, HAR archive, or curl commands; `-` reads stdin. `curl` reads one or more pasted curl commands (terminal history, API docs, browser "Copy as cURL"). Shell `$NAME` references outside single quotes become `{{NAME}}`; `-u` becomes `# @auth basic`, `-F` becomes form directives, `-d @file` becomes `# @body-file`, and `-m` becomes `# @timeout`. Credentials become `{{secret:NAME}}` placeholders, and ignored options warn by name only. Without `--out` writes generated source to stdout; with `--out` creates `DIR` and writes `<sanitized-stem>.http` without overwriting an existing file (exit `2`). Generated requests include `# @name`, tags, headers, example bodies, status assertions, and file variables (`@base`); output is parser-validated before writing. Secret values are never copied: sensitive headers/auth, URL userinfo and sensitive query values, Postman variables, and sensitive JSON/form body fields become deterministic `{{secret:NAME}}` placeholders; unsupported constructs are skipped with `warning:` lines on stderr. Success exits `0`; malformed input, no importable requests, invalid output, or output errors exit `2` with `context.command = "import"` under `--error-json`.
 
 - `run` accepts a single `.http` file or a directory (all `**/*.http` sorted, default `.`).
-- Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. The same rules apply to `run`, `list`, `--watch`, `suzi ui`, and the MCP default pattern. `--no-ignore` on `run` and `list` turns them off. They never apply to the path you name: `suzi run node_modules/pkg/api.http` and `suzi run .hidden` work as given. `.gitignore` files in parent folders count up to the repository root; outside a git repository, a global gitignore, `.git/info/exclude`, and `.ignore` files have no effect. Hidden files such as `.smoke.http` are not skipped.
+- Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. The same rules apply to `run`, `list`, `check`, `--watch`, `suzi ui`, and the MCP default pattern. `--no-ignore` on `run`, `list`, and `check` turns them off. They never apply to the path you name: `suzi run node_modules/pkg/api.http` and `suzi run .hidden` work as given. `.gitignore` files in parent folders count up to the repository root; outside a git repository, a global gitignore, `.git/info/exclude`, and `.ignore` files have no effect. Hidden files such as `.smoke.http` are not skipped.
 - `run -` and `list -`: reads `.http` source from stdin. Results use the file name `stdin.http`, and relative file directives resolve from the current directory.
 - `--var <NAME=VALUE>`: overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, `suzi.toml`, and env files; only captures beat it. Values are not redacted, so never pass secrets this way.
 - `--watch`: re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, or `--env-file` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`).
@@ -220,6 +224,50 @@ suzi ui [PATH] [--port <PORT>]
   `status`/`error` are `null` when absent; `response` is omitted unless the HTTP call completed. Response `headers` are lowercased with duplicates joined by `, `. Response bodies are truncated to the effective body limit (default 4096 bytes) with `truncated: true` iff bytes were removed; bounded redaction stops once the limit is exceeded, and non-download response bodies over 4 MiB fail per request. When the request has `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, and `truncated: false`, and adds `download: {path, bytes}` (display path redacted like all other output and exact raw byte count); raw downloaded bytes are never embedded in JSON or human output. Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB cap; assertions/captures see up to the first 4 MiB.
 - `--compact` (with `--json`): short output for agents; passing results omit `response` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`).
 - `--junit <path>`: writes a JUnit XML report to `<path>` after the run (never to stdout), with one `<testcase>` per request, testsuite pass/fail counts (`tests`, `failures`), request names/files, and durations in seconds. Failed testcases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped like all other output. Unasserted testcases carry `<system-out>unasserted: ...</system-out>`. Works with or without `--json`; existing stdout and exit codes are unchanged. If the file cannot be written, suzi prints a config error to stderr and exits `2` without printing normal output; parse/config errors from the run itself exit `2` and write no report.
+
+## Checking files
+
+`suzi check [PATH|-] [--json] [--no-ignore]` reports every problem in the matching `.http` files at once, where `run` and `list` stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or `###`. Exit `2` when there are errors, `0` when there are none; warnings do not change the exit code.
+
+`--json` prints one document (MCP `validate` returns the same one):
+
+```json
+{
+  "ok": false,
+  "files": 1,
+  "requests": 2,
+  "errors": [
+    {
+      "code": "parse",
+      "file": "api.http",
+      "line": 3,
+      "message": "malformed @timeout directive: `soon`",
+      "expected": "# @timeout <secs>"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "undefined_variable",
+      "file": "api.http",
+      "line": 9,
+      "request": "get-user",
+      "message": "variable `usr_id` is not defined by ..."
+    }
+  ]
+}
+```
+
+- `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
+- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`.
+- Warning `code` is one of:
+  - `unasserted_request`: the request has no `# @assert`.
+  - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
+  - `duplicate_name`: an earlier request in the same file has the same name.
+  - `unreadable_env_file`: a configured env file could not be used, so undefined variables were not checked.
+- `line` is `null` when a problem is not tied to a line; `request` is `null` for `unreadable_env_file`.
+- Messages for malformed `@auth`, `@oauth`, and `@form-field` lines leave out the rejected text, which may hold credentials. `SUZI_SECRET_*` values from the process environment and configured env files are redacted.
+
+With `--error-json`, each error is also written to stderr as an error envelope.
 
 ## Streaming
 
@@ -466,7 +514,7 @@ GET {{base}}/oauth/protected
 
 ## MCP server
 
-`suzi mcp` runs a stdio MCP server with seven tools:
+`suzi mcp` runs a stdio MCP server with eight tools:
 
 - `list_requests(pattern?, tags?, request?)` — returns `[{file,name,method,url,tags}]` for matching `.http` files (default pattern `**/*.http`, which skips the same folders as `suzi run .`; any other pattern matches as written, so `node_modules/pkg/*.http` or `./**/*.http` includes them). Matched files are confined to the server's working-directory root: `../`, absolute paths outside it, and symlinks to outside files are excluded. `tags` matches requests having any listed tag (OR; empty or omitted means no tag filter); `request` matches exact request names (OR; empty or omitted means no name filter). When both are present, a request must match both filters. Requests without tags report `tags: []`. Secret placeholders become `***`; other placeholders stay literal. Annotated read-only, non-destructive, idempotent, and closed-world.
 - `describe_requests(pattern?, tags?, request?)` — returns the same masked structured metadata objects as `suzi list --detailed --json` for matching `.http` files, including 1-based `index`, redacted `url`, headers, body type/template, tags, assertions, captures, required/provided variables, additive `requires`/`provides` dependency lists, auth/OAuth/GraphQL/form/download directives, and `mutating`. Uses the same pattern/filter semantics, root confinement, and cancellation as `list_requests`; never resolves or exposes secrets. Annotated read-only, non-destructive, idempotent, and closed-world.
@@ -474,6 +522,7 @@ GET {{base}}/oauth/protected
 - `list_secrets()` — returns `{"secrets":[...]}` with sorted secret names from the configured backend for the server root's config (default file backend), never values, without creating `.suzi/` or `.gitignore`; malformed config is a tool error. Annotated read-only, non-destructive, idempotent, and closed-world.
 - `list_sessions()` — returns `{"sessions":[...]}` with sorted persisted session names under the server root, never session contents; missing directories return an empty list. Annotated read-only, non-destructive, idempotent, and closed-world.
 - `get_schema()` — returns the same document as `suzi schema --json`, so an agent can check directive syntax before authoring. Annotated read-only, non-destructive, idempotent, and closed-world.
+- `validate(pattern?, source?)` — checks matching files, or inline `source` (not combinable with `pattern`; reported as `stdin.http`), and returns the same document as `suzi check --json`, with every parse error and warning at once. Problems in the files are reported in the document (`ok: false`), not as a tool error. Sends no requests, never resolves secrets, and does not read `.http`, config, or env files outside the server root. Annotated read-only, non-destructive, idempotent, and closed-world.
 - `run_requests(pattern?, source?, vars?, dry_run?, tags?, request?, with_deps?, env?, config?, discover_config?, fail_fast?, fail_on_status?, env_file?, session?, timeout?, body_limit?, compact?, cacert?, client_cert?, client_key?, record?, replay?, no_browser?, oauth_login_timeout?, allow_mutating?)` — returns the same JSON document as `suzi run --json`. `source` runs inline `.http` text instead of files (not combinable with `pattern`; reported as `stdin.http`, same guards and confinement), and `vars` is an object of plain variable overrides like `--var`. `tags`/`request` use the same selection semantics as `list_requests` and `suzi run --tag/--request`; `env` selects `[environments.<name>]` from `suzi.toml`; `with_deps=true` (default `false`) transitively prepends earlier same-file capture producers for selected requests with dependency-aware semantics, fails closed with a tool error on unresolved cycles, later-only producers, or cross-file producers, and returns redacted top-level `warnings` when expansion adds potentially mutating requests; `config` supplies an explicit config path (relative paths resolve from the server's working directory); `discover_config` (default `false`) searches parent directories for the closest `suzi.toml`, confined to the server root so a parent outside the workspace is never read; the remaining fields mirror the corresponding `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `compact` (recommended unless you need a passing response), `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`). All caller-supplied and config-derived paths (`config`, `env_file`, `cacert`, `client_cert`, `client_key`, `record`, `replay`) and `@download` destinations are confined to the server working-directory root; paths outside it (including through symlinks) return an error or fail the request, and an `@download` destination must name a file location (the root directory itself is rejected). Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token are rejected by default unless `allow_mutating=true`; this live mutation guard also applies to dependency-expanded requests, while `dry_run=true` proceeds with warnings. Browser OAuth is non-interactive by default (`no_browser=true`) and returns a tool error instead of blocking, unless `no_browser=false` and `allow_mutating=true` are set. `fail_fast` stops after the first failed request (default `false`). Missing/malformed config, an unknown `env`, invalid argument types, a selection matching no requests, or unresolved dependency selection errors return a tool error without running requests. Cancellation is checked between requests (in-flight HTTP is not aborted) and concurrent tool calls are supported; server shutdown is bounded to 5 seconds. Annotated mutating/destructive and open-world; `dry_run=true` is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.
 
 Example tool arguments:
@@ -500,7 +549,7 @@ Example tool arguments:
 {"name": "list_sessions", "arguments": {}}
 ```
 
-All seven tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests` or `describe_requests`, because rmcp strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the arrays. Peers using the `2026-07-28` inline lifecycle receive the arrays in `structuredContent` too. `run_requests` and the three names-only list tools return objects, so their `structuredContent` is available to both.
+All eight tools return the JSON payload as text content (so existing clients keep working) and carry the same value in `structuredContent`. Protocol note: peers negotiating a version before `2026-07-28` do not receive `structuredContent` for `list_requests` or `describe_requests`, because rmcp strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the arrays. Peers using the `2026-07-28` inline lifecycle receive the arrays in `structuredContent` too. `run_requests` and the three names-only list tools return objects, so their `structuredContent` is available to both.
 
 ## Local browser UI
 

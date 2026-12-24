@@ -145,7 +145,7 @@ fn capture_detail(capture: &Capture) -> Value {
 }
 
 /// Call `visit` with every template-bearing string in a request, including directives.
-pub(super) fn for_each_request_template<'a>(request: &'a Request, mut visit: impl FnMut(&'a str)) {
+pub(crate) fn for_each_request_template<'a>(request: &'a Request, mut visit: impl FnMut(&'a str)) {
     visit(&request.url_template);
     for (_, value) in &request.headers {
         visit(value);

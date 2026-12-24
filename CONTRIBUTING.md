@@ -50,6 +50,7 @@ cargo run -- --help
 | `src/config.rs` | `suzi.toml` loading and environment merge |
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
+| `src/check.rs` | `suzi check` and MCP `validate` reports |
 | `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
 | `src/mcp.rs` | Stdio MCP server |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |

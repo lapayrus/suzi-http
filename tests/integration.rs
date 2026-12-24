@@ -5739,6 +5739,7 @@ fn assert_tool_annotations(tools: &[Value]) {
         })
     );
     assert_eq!(annotations("get_schema"), annotations("list_requests"));
+    assert_eq!(annotations("validate"), annotations("list_requests"));
     assert_eq!(
         annotations("run_requests"),
         serde_json::json!({
@@ -5820,7 +5821,8 @@ fn mcp_stdio_protocol_and_tools() {
             "list_requests",
             "list_secrets",
             "list_sessions",
-            "run_requests"
+            "run_requests",
+            "validate"
         ]
     );
     assert_tool_annotations(tools);

@@ -7,6 +7,7 @@
 | `list_requests(pattern?, tags?, request?)` | `[{file,name,method,url,tags}]` |
 | `describe_requests(pattern?, tags?, request?)` | the same objects as `suzi list --detailed --json` |
 | `run_requests(...)` | the same document as `suzi run --json` |
+| `validate(pattern?, source?)` | the same document as `suzi check --json`; call it before `run_requests` |
 | `get_schema` | directive and config syntax |
 | `list_environments`, `list_secrets`, `list_sessions` | names only, never values or session contents |
 
