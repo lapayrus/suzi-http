@@ -42,4 +42,4 @@ pub(crate) use client::resolve_client_identity_paths;
 pub(crate) use describe::for_each_request_template;
 pub(crate) use discovery::confine_path_to_root;
 pub(crate) use fixtures::{Fixture, load_fixtures};
-pub(crate) use select::select_requests;
+pub(crate) use select::{select_requests, visit_selected};

@@ -575,6 +575,17 @@ pub fn render_junit(output: &RunOutput) -> String {
             xml.push_str("  </testcase>\n");
         }
     }
+    if !output.warnings.is_empty() {
+        let warnings: Vec<String> = output
+            .warnings
+            .iter()
+            .map(|warning| xml_escape(&format!("warning: {}", redactor.redact(warning))))
+            .collect();
+        xml.push_str(&format!(
+            "  <system-out>{}</system-out>\n",
+            warnings.join("\n")
+        ));
+    }
     xml.push_str("</testsuite>\n");
     xml
 }

@@ -46,6 +46,8 @@ pub struct RunOptions {
     pub record: Option<PathBuf>,
     /// Replay saved response fixtures from this directory without network calls.
     pub replay: Option<PathBuf>,
+    /// OpenAPI document from `--spec` that responses are checked against.
+    pub spec: Option<PathBuf>,
     /// Explicit project config path from `--config`; None loads `<root>/suzi.toml` if present.
     pub config: Option<PathBuf>,
     /// Search parent directories for `suzi.toml` when no explicit config is set (opt-in).
@@ -110,6 +112,7 @@ impl RunOptions {
             env_file: None,
             record: None,
             replay: None,
+            spec: None,
             config: None,
             discover_config: false,
             env: None,
