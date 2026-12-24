@@ -38,7 +38,14 @@ cargo run -- --help
 | `src/vars.rs` | Template scanning and variable resolution |
 | `src/secrets.rs` | File/keyring secret backends and precedence |
 | `src/redact.rs` | Known-value redaction and response credential scanning |
-| `src/run.rs` | Execution pipeline: HTTP, OAuth, retries, cookies, assertions, captures, sessions, replay |
+| `src/run/mod.rs` | Module list and public `run::` re-exports |
+| `src/run/execute.rs`, `src/run/queue.rs` | Run entry points, per-request execution, dry runs, parallel queue |
+| `src/run/options.rs`, `src/run/results.rs` | Run options, result and failure types |
+| `src/run/discovery.rs`, `src/run/select.rs`, `src/run/describe.rs` | File discovery, tag/name selection with dependencies, request listing and details |
+| `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
+| `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
+| `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
+| `src/run/assertions.rs`, `src/run/fixtures.rs` | Assertions and captures; fixture recording and replay |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |
 | `src/session.rs` | Persisted cookie/OAuth session storage |
