@@ -46,9 +46,12 @@ cargo run -- --help
 | `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
 | `src/run/assertions.rs`, `src/run/fixtures.rs`, `src/run/scrub.rs` | Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures |
+| `src/run/data.rs`, `src/run/charset.rs`, `src/run/timing.rs` | `--data` rows; response charset decoding; request phase timing |
 | `src/run/snapshot.rs` | `@snapshot` files, comparison, and diffs |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |
+| `src/check.rs`, `src/hints.rs`, `src/schema.rs` | `suzi check` report; "did you mean" hints; directive and settings schema |
+| `src/coverage.rs`, `src/jsonschema.rs` | OpenAPI coverage and response checks; JSON Schema validation |
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
 | `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
@@ -60,6 +63,7 @@ cargo run -- --help
 | `src/curl.rs`, `src/import.rs` | curl command parser and importers |
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
+| `fuzz/`, `evals/` | Fuzz targets; on-demand agent evals |
 | `docs/REFERENCE.md` | Full CLI, config, format, redaction, and integration reference |
 | `docs-src/` | Markdown sources, build script (`build.mjs`), and package manifest for the documentation site |
 | `docs/` | Built documentation site, assets, demo video/poster, `REFERENCE.md`, and `.nojekyll` for GitHub Pages |

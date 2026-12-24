@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.2.0</a>
+<a class="version-pill" href="versions.html">v2.3.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -130,6 +130,10 @@ X-CSRF-Token: {{csrf}}
 <td>Adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> unless an explicit <code>Authorization</code> header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors.</td>
 </tr>
 <tr>
+<td><code># @snapshot [ignore &lt;jsonpath&gt;...]</code></td>
+<td>Compares status and body with a saved, redacted copy. See <a href="#snapshots">Snapshots</a>.</td>
+</tr>
+<tr>
 <td><code># @stream</code></td>
 <td>Require a live streaming response (<code>text/event-stream</code> or <code>application/x-ndjson</code>) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with <code>@download</code>.</td>
 </tr>
@@ -161,12 +165,24 @@ GET {{base}}/jobs/{{job_id}}
 </tr>
 </thead>
 <tbody><tr>
-<td><code># @assert status == &lt;int&gt;</code> / <code>!=</code></td>
-<td>Compares the HTTP status. Works on non-JSON responses.</td>
+<td><code># @assert status &lt;op&gt; &lt;int&gt;</code></td>
+<td>Compares the HTTP status. <code>&lt;op&gt;</code> is <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Works on non-JSON responses.</td>
+</tr>
+<tr>
+<td><code># @assert status == 2xx</code> / <code>!=</code></td>
+<td>Checks the status class, <code>1xx</code> to <code>5xx</code>. Actual is the status.</td>
 </tr>
 <tr>
 <td><code># @assert jsonpath &lt;expr&gt; == &lt;literal&gt;</code> / <code>!=</code> / <code>contains</code></td>
 <td>Compares the first JSONPath match. Strings are compared raw; numbers/booleans use JSON text; arrays/objects compact JSON. Missing path fails with actual <code>&quot;&lt;missing&gt;&quot;</code>; non-JSON fails with <code>&quot;not JSON&quot;</code>.</td>
+</tr>
+<tr>
+<td><code># @assert jsonpath &lt;expr&gt; &lt;op&gt; &lt;number&gt;</code></td>
+<td>With <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>, compares the first match numerically. Any other JSON type, including a numeric string, fails with <code>not a number (&lt;type&gt;)</code>. Integers up to 64 bits compare exactly, other numbers as doubles.</td>
+</tr>
+<tr>
+<td><code># @assert jsonpath &lt;expr&gt; length &lt;op&gt; &lt;int&gt;</code></td>
+<td>Compares the number of array items, string characters, or object keys. <code>&lt;op&gt;</code> is <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Actual is the length, or <code>no length (&lt;type&gt;)</code> for other types.</td>
 </tr>
 <tr>
 <td><code># @assert jsonpath &lt;expr&gt; matches &lt;regex&gt;</code></td>
@@ -205,10 +221,47 @@ GET {{base}}/jobs/{{job_id}}
 <td>Compares reported <code>duration_ms</code> with a non-negative integer threshold. <code>&lt;op&gt;</code> is <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, or <code>&gt;=</code>. Actual is <code>&lt;N&gt;ms</code>.</td>
 </tr>
 </tbody></table>
+<p>A JSONPath may contain spaces and operators inside <code>[...]</code>, such as <code># @assert jsonpath $.items[?(@.price &gt; 10)].qty &gt;= 1</code>.</p>
 <p>An invalid regex in <code>body</code>, <code>jsonpath</code>, or <code>header</code> <code>matches</code> is a parse error (<code>file:line</code>, exit <code>2</code>).</p>
+<h3 id="variables-in-assertions">Variables in assertions</h3>
+<p>The value on the right of an <code>@assert</code> can use <code>{{...}}</code> templates, with the same <a href="#plain-variable-precedence">precedence</a>, defaults, and built-ins as the request:</p>
+<pre><code class="language-http"># @assert status == {{expected}}
+# @assert jsonpath $.id == {{user_id}}
+# @assert jsonpath $.items length &gt;= {{min ?? 1}}
+</code></pre>
+<ul>
+<li>This works for <code>status</code>, <code>duration</code>, <code>body contains</code>, <code>header</code> and <code>jsonpath</code> with <code>==</code>, <code>!=</code>, or <code>contains</code>, and <code>jsonpath</code> with <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, or <code>length</code>. JSONPaths, header names, <code>matches</code>, <code>type</code>, <code>schema</code>, and <code>@snapshot</code> stay literal.</li>
+<li>Values are resolved once, before the request is sent, so they cannot use what the same request captures. An undefined variable fails the request without sending it. So does a value that is not a number, status, or class (such as <code>2xx</code>) where one is needed; the error does not show the value.</li>
+<li>Results show the expression as written. A failure also shows the resolved value: <code>(actual: Bob, expected: Alice)</code>, and <code>expected</code> in JSON. Secrets and captures used in it are redacted everywhere. <code>expected</code> is left out when the value looks like a credential by the response scanning rules, such as one compared with <code>$.token</code>.</li>
+<li>Text is compared exactly as resolved: quotes in a variable are part of its value, and <code>contains</code> with an empty value always passes.</li>
+<li>To compare with literal <code>{{name}}</code> text, put it in a file variable, which is never expanded: <code>@raw = {{name}}</code>, then <code>== {{raw}}</code>.</li>
+</ul>
 <h3 id="json-schema-assertions">JSON Schema assertions</h3>
 <p><code># @assert schema &lt;spec&gt;</code> accepts inline JSON when <code>&lt;spec&gt;</code> starts with <code>{</code> or <code>[</code> or is exactly <code>true</code>/<code>false</code>; otherwise <code>&lt;spec&gt;</code> is a file path relative to the <code>.http</code> file&#39;s directory. Schema files are confined to that directory, must be regular files up to 1 MiB, and are parsed and shape-checked at parse time (errors exit <code>2</code> before any request is sent). Validation error paths use <code>$.key</code>, <code>$[&quot;special-key&quot;]</code>, and <code>$.items[0]</code> notation and never include response values; the run&#39;s known-value redaction applies to the paths shown in assertion results.</p>
 <p>Supported JSON Schema keywords: boolean schemas; <code>type</code> (including <code>integer</code> and type arrays); <code>enum</code>; <code>const</code>; <code>properties</code>; <code>patternProperties</code>; <code>required</code>; <code>additionalProperties</code>; <code>items</code> (schema or tuple), <code>prefixItems</code>, <code>additionalItems</code>; <code>minItems</code>; <code>maxItems</code>; <code>uniqueItems</code>; <code>contains</code>; <code>minLength</code>; <code>maxLength</code>; <code>pattern</code>; <code>minimum</code>; <code>maximum</code>; <code>exclusiveMinimum</code>; <code>exclusiveMaximum</code>; <code>multipleOf</code>; <code>minProperties</code>; <code>maxProperties</code>; <code>allOf</code>; <code>anyOf</code>; <code>oneOf</code>; <code>not</code>; <code>if</code>/<code>then</code>/<code>else</code>; and local <code>$ref</code> pointers (<code>#</code> or <code>#/...</code> into <code>$defs</code>/<code>definitions</code>). Other vocabulary keywords are ignored; remote or unresolved <code>$ref</code> values are parse errors. Validation depth is capped at 64 and each assertion reports at most eight errors.</p>
+<h3 id="snapshots">Snapshots</h3>
+<p><code># @snapshot</code> compares the whole response with a copy saved earlier, instead of one assertion per field:</p>
+<pre><code class="language-http"># @name get-user
+# @snapshot ignore $.updated_at $.items[*].id
+GET {{base}}/users/1
+</code></pre>
+<pre><code class="language-bash">suzi run api.http --update-snapshots  # save the current responses; review and commit the files
+suzi run api.http                     # compare; a difference fails the request
+</code></pre>
+<pre><code class="language-text">FAIL  get-user  200  12ms
+  snapshot (actual: 2 differences from `api.http.snapshots/get-user.json`:
+    ~ $.name: &quot;Ada&quot; -&gt; &quot;Bob&quot;
+    - $.role: &quot;admin&quot;)
+</code></pre>
+<ul>
+<li><strong>Files:</strong> <code>&lt;file&gt;.http.snapshots/&lt;request&gt;.json</code>, next to the <code>.http</code> file. A name that is not all lowercase letters, digits, <code>.</code>, <code>_</code>, and <code>-</code> gets a readable form plus a short hash. A <a href="cli.html#data-driven-runs"><code>--data</code></a> run uses <code>&lt;request&gt;@row-&lt;N&gt;.json</code>. Two <code>@snapshot</code> requests with the same name in one file are a parse error. Give the request a <code># @name</code>: default names change when requests move. Files of removed or renamed requests are not deleted.</li>
+<li><strong>Updates:</strong> only <code>--update-snapshots</code> (MCP <code>update_snapshots</code>, which needs <code>allow_mutating=true</code>) writes files; add <code>--request</code> to limit it. A missing or invalid snapshot fails a normal run. Each written file is listed as a warning. A response that fails another check is not saved. Without other assertions any response is saved, so add <code>--fail-on-status</code> to refuse 4xx and 5xx. It cannot combine with <code>--dry-run</code>, and works with <code>--replay</code>.</li>
+<li><strong>Compared:</strong> the status and the body, not headers or timing. JSON is compared by structure: key order and formatting do not matter, array order does. Other text is compared exactly and shown by line. Binary bodies and bodies or snapshots over 1 MiB fail the assertion.</li>
+<li><strong>Ignored paths:</strong> everything after <code>ignore</code> is a list of JSONPaths, applied to every match. The value and its type may change, but the field must still exist. They have no effect on a body that is not JSON.</li>
+<li><strong>Redaction:</strong> known secrets, captured values, and detected credentials are saved as <code>***</code>, or as <code>&lt;redacted number&gt;</code> and similar when they are not strings. Such a value may differ in the next run, but it must be there, not empty, and of the same type. Capturing a very short value such as <code>1</code> hides every number that contains it. If a captured value covers several JSON fields, the snapshot is refused. Diffs are redacted, and limited to 20 lines. <a href="configuration.html#limits-and-raw-artifacts">Undetected secrets</a> are saved as they are, so review new files before committing.</li>
+<li><strong>Output:</strong> a snapshot is one more assertion, <code>snapshot</code>, in every output format. <code>actual</code> is <code>match</code> or the differences; after an update it is <code>created</code>, <code>updated</code>, or <code>unchanged</code>.</li>
+<li><strong>Other directives:</strong> <code># @poll</code> waits only for <code># @assert</code>; the last response is compared. A <code># @stream</code> body is compared as text. <code># @download</code> cannot be combined (parse error), and inline source (stdin or MCP <code>source</code>) fails the assertion because it has no file to keep a snapshot next to. Symlinked snapshot files and folders are refused.</li>
+</ul>
 <h2 id="captures">Captures</h2>
 <p>Captures store values in a run-scoped map for use as <code>{{name}}</code> in later requests. A capture failure marks the request failed with an <code>error</code>, stops later captures while keeping earlier captures, and never echoes the response body.</p>
 <table>
@@ -237,11 +290,12 @@ GET {{base}}/jobs/{{job_id}}
 </tbody></table>
 <p>Assertions still run when captures fail; failed assertions still allow captures to run.</p>
 <h2 id="variables-and-templates">Variables and templates</h2>
-<p><code>{{name}}</code> (plain variable) and <code>{{secret:NAME}}</code> (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, and form field values.</p>
+<p><code>{{name}}</code> (plain variable) and <code>{{secret:NAME}}</code> (secret reference) are substituted in the URL, header values, body, GraphQL directives, OAuth and basic-auth directive values, form field values, and <a href="#variables-in-assertions">assertion values</a>.</p>
 <h3 id="plain-variable-precedence">Plain variable precedence</h3>
 <ol>
 <li>Earlier captures from the current run</li>
 <li><code>--var NAME=VALUE</code> (or MCP <code>vars</code>)</li>
+<li>Columns of the current <a href="cli.html#data-driven-runs"><code>--data</code></a> row</li>
 <li>File-level <code>@name = value</code> variables</li>
 <li>Process environment</li>
 <li>Variables from the selected <code>suzi.toml</code> environment</li>
@@ -322,7 +376,7 @@ X-Retry: {{retry_token ?? none}}
 <pre><code class="language-http"># @auth basic user={{secret:api_user}} password={{secret:api_password}}
 GET {{base}}/api/profile
 </code></pre>
-<p><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code> requires both fields once; values support variables, secrets, captures, built-ins, defaults, and template transforms. On a live request, unless an explicit <code>Authorization</code> header already exists in any case spelling (which skips resolving the directive&#39;s values), suzi resolves both fields and adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> using standard padded Base64. Missing variables/secrets fail before any HTTP call, naming only the variable/secret and its environment hint, never a resolved value. Resolved user/password and the generated Basic token are known values redacted from every rendered field, including URLs, response headers/bodies, JSON, JUnit, dry-run, fixtures, and errors. <code>--dry-run</code> and <code>--replay</code> skip <code>@auth</code> resolution and automatic header injection like <code>@oauth</code>; explicit headers are kept, and missing auth secrets do not fail dry-run/replay. See <a href="configuration.html#record-and-replay">Record and replay</a> for how <code>@auth</code> fixtures are sanitized.</p>
+<p><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code> requires both fields once; values support variables, secrets, captures, built-ins, defaults, and template transforms. On a live request, unless an explicit <code>Authorization</code> header already exists in any case spelling (which skips resolving the directive&#39;s values), suzi resolves both fields and adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> using standard padded Base64. Missing variables/secrets fail before any HTTP call, naming only the variable/secret and its environment hint, never a resolved value. Resolved user/password and the generated Basic token are known values redacted from every rendered field, including URLs, response headers/bodies, JSON, JUnit, dry-run, fixtures, and errors. <code>--dry-run</code> and <code>--replay</code> skip <code>@auth</code> resolution and automatic header injection like <code>@oauth</code>; explicit headers are kept, and missing auth secrets do not fail dry-run/replay. See <a href="configuration.html#what-fixtures-hide">What fixtures hide</a> for recorded fixtures.</p>
 <h2 id="oauth-2">OAuth 2</h2>
 <p>Declare a grant before the request line. Options may appear in any order after the flow and token URL; values support <code>{{name}}</code> and <code>{{secret:NAME}}</code>. Unless the request already has an explicit <code>Authorization</code> header (case-insensitive), suzi adds <code>Authorization: Bearer &lt;token&gt;</code> and refreshes on expiry or a <code>401</code>.</p>
 <table>
@@ -412,7 +466,7 @@ POST {{base}}/upload
 <li><code># @form-file &lt;name&gt;=&lt;path&gt;</code>: same relative/confined path rules as <code>@body-file</code>; sends raw bytes with <code>filename</code> set to the basename sanitized to <code>[A-Za-z0-9._-]</code> (fallback <code>file</code>).</li>
 <li>Directive order is preserved across fields and files. Form directives cannot combine with a literal body or <code>@body-file</code>; at least one form directive is required.</li>
 <li>Suzi builds standards-compliant <code>multipart/form-data</code> with CRLF endings, per-part <code>Content-Disposition</code>, random boundary regenerated on collision, and sets/overrides <code>Content-Type</code> to <code>multipart/form-data; boundary=&lt;boundary&gt;</code>.</li>
-<li>Missing/unreadable/non-file/escaping files fail before HTTP (exit <code>1</code>) naming the path; contents never print. <code>--dry-run</code> validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (JSON output never includes request bodies). <code>--replay</code> skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.</li>
+<li>Missing/unreadable/non-file/escaping files fail before HTTP (exit <code>1</code>) naming the path; contents never print. <code>--dry-run</code> validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (also as <code>request.body</code> in <code>--dry-run --json</code>). <code>--replay</code> skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.</li>
 </ul>
 <h2 id="streaming">Streaming</h2>
 <p><code># @stream</code> opts a request into live streaming with a required streaming content type. <code>--stream</code> (CLI/MCP) auto-detects streaming content types and runs other responses buffered as usual. Both only affect live HTTP calls: <code>--dry-run</code> and <code>--replay</code> are buffered.</p>
@@ -454,7 +508,7 @@ GET {{base}}/reports/latest
 <ul>
 <li><p><code>&lt;path&gt;</code> is literal (no templates); relative paths resolve from the working directory, absolute paths are allowed. After a completed response, suzi creates missing parent directories and streams the exact raw response bytes to a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing destination mode), syncs, and renames over existing files. Downloads may exceed the 4 MiB in-memory response cap; response credential scanning and assertions/captures inspect only the first 4 MiB of the body (sensitive response headers are always scanned). Write errors are per-request failures naming the path; HTTP has already been sent.</p>
 </li>
-<li><p>Assertions/captures still evaluate status, headers, and up to the first 4 MiB of the lossy UTF-8 body view. Normal output never embeds raw downloaded bytes:</p>
+<li><p>Assertions/captures still evaluate status, headers, and up to the first 4 MiB of the decoded body; the file always holds the raw bytes. Normal output never embeds raw downloaded bytes:</p>
 </li>
 <li><p>JSON response: <code>status</code>, <code>headers</code>, <code>body: &quot;&quot;</code>, <code>truncated: false</code>, plus <code>&quot;download&quot;: {&quot;path&quot;: &quot;...&quot;, &quot;bytes&quot;: N}</code>.</p>
 </li>
@@ -467,9 +521,10 @@ GET {{base}}/reports/latest
 <p>When a response sends <code>Set-Cookie</code>, suzi stores the cookie using standard matching and expiry rules for the rest of the run and sends it automatically to matching later requests; no explicit <code>Cookie</code> header is needed. Without a session, the jar is in-memory only and is not persisted across runs.</p>
 <p>With <code>--session &lt;NAME&gt;</code> or <code>[defaults] session</code>, accepted cookies and OAuth token cache entries persist under <code>.suzi/sessions/&lt;NAME&gt;/</code> and are reused by later live runs. Session directories are <code>0700</code> and files <code>0600</code> on Unix; <code>.suzi/.gitignore</code> is updated to ignore <code>sessions/</code> and <code>session-locks/</code>. Concurrent live runs for the same session serialize load through save; runs on distinct sessions remain concurrent. Session files hold raw tokens and cookies — never commit, copy, or print them. See <a href="configuration.html#sessions">Sessions</a> for lifecycle and commands.</p>
 <h2 id="fixtures-and-replay">Fixtures and replay</h2>
-<p><code>--record &lt;dir&gt;</code> runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. For <code>@auth</code> requests, resolved auth values are redacted from the saved URL, headers, and body (including binary bodies); other fixture content remains raw. <code>--replay &lt;dir&gt;</code> evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition and <code>@auth</code> resolution/injection (explicit headers are kept; missing auth secrets do not fail replay). Missing/malformed fixtures are per-request failures naming the path; other requests still run unless <code>--fail-fast</code>.</p>
+<p><code>--record &lt;dir&gt;</code> runs live requests and saves each completed response as a deterministic JSON fixture (including responses with failed assertions/captures). Fixtures are written atomically via a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing destination mode); responses over the 4 MiB in-memory cap fail per request. Known secrets and captured values are saved as placeholders that still replay, and binary bodies are left out; <code>--record-raw</code> keeps both. <code>--replay &lt;dir&gt;</code> evaluates assertions, captures, cookie handling, response scanning, and known-value redaction against saved fixtures with no network calls and skips OAuth token acquisition and <code>@auth</code> resolution/injection (explicit headers are kept; missing auth secrets do not fail replay). Missing/malformed fixtures are per-request failures naming the path; other requests still run unless <code>--fail-fast</code>.</p>
 <ul>
-<li><strong>Fixtures contain raw responses and resolved request metadata that may hold secrets, captured tokens, cookies, or sensitive content.</strong> Except that fixtures recorded for requests using <code>@auth</code> have resolved auth values redacted from saved URL, headers, and body (including binary bodies), do not commit, share, or print fixtures. See <a href="configuration.html#record-and-replay">Record and replay</a> for the fixture format and rules.</li>
+<li><strong>Fixtures can still hold personal data and unknown credentials</strong>, so review them before you commit them. Never commit fixtures recorded with <code>--record-raw</code> or before v2.3.0. See <a href="configuration.html#what-fixtures-hide">What fixtures hide</a> for the rules.</li>
+<li><strong>Replay still resolves <code>{{secret:NAME}}</code></strong> in URLs, headers, and bodies. Where the real secret is not available, such as in CI, a dummy value works: <code>SUZI_SECRET_NAME=dummy</code>.</li>
 </ul>
 <pre><code class="language-bash">suzi run api.http --record fixtures
 suzi run api.http --replay fixtures
@@ -479,7 +534,7 @@ suzi run api.http --replay fixtures
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

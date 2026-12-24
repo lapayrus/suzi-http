@@ -8,7 +8,7 @@ const root = path.resolve(here, '..');
 const outDir = path.join(root, 'docs');
 const repoUrl = 'https://github.com/lapayrus/suzi-http';
 const siteUrl = 'https://lapayrus.github.io/suzi-http/';
-const version = '2.2.0';
+const version = '2.3.0';
 
 const navGroups = [
   {
@@ -54,7 +54,7 @@ const pageMeta = {
   },
   cli: {
     title: 'CLI',
-    description: 'suzi command-line reference: run, list, secret, session, skill, install, mcp, ui, completions, output formats, and exit codes.',
+    description: 'suzi command-line reference: run, list, check, init, doctor, coverage, import, export, mock, secret, session, skill, install, mcp, ui, output formats, and exit codes.',
   },
   configuration: {
     title: 'Configuration',

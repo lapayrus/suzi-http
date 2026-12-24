@@ -17,21 +17,19 @@ _Watch the [product demo (MP4)](docs/demo.mp4): write, debug, agent MCP, and sec
 
 - **Requests live in git.** No workspace import/export, no account, no cloud sync. Your API workflows are plain `.http` files next to the code they test.
 - **Secrets do not enter your terminal history or agent context.** A request says `{{secret:api_token}}`, never the value. `suzi` resolves the value locally and replaces it with `***` in URLs, headers, bodies, errors, JSON, JUnit, and dry-run output. It also scans responses for common credential shapes.
-- **Built for agents.** `suzi install` interactively adds the embedded agent skill and/or MCP server to the harnesses you choose — Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, and Devin — and `suzi mcp` exposes `list_requests`, `describe_requests`, `run_requests`, `validate`, and names-only `list_environments`, `list_secrets`, and `list_sessions` over stdio. `suzi run --json`, `suzi list --detailed --json`, `suzi check --json`, `suzi schema --json`, `suzi env list --json`, and `suzi config show --json` provide stable machine-readable output; commands without `--json` remain human-oriented.
+- **Built for agents.** `suzi install` interactively adds the embedded agent skill and/or MCP server to the harnesses you choose — Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, and Devin — and `suzi mcp` exposes `list_requests`, `describe_requests`, `run_requests`, `validate`, `get_schema`, and names-only `list_environments`, `list_secrets`, and `list_sessions` over stdio. `suzi run --json`, `suzi list --detailed --json`, `suzi check --json`, `suzi schema --json`, `suzi env list --json`, and `suzi config show --json` provide stable machine-readable output; commands without `--json` remain human-oriented.
 - **Fits CI and local development.** One binary runs assertions, captures, OAuth flows, cookies, GraphQL, multipart uploads, mTLS, retries, JUnit reports, and offline fixture replay.
 - **A local UI when you want one.** `suzi ui` serves a fast, minimalist, light/dark loopback-only page for browsing and running requests. There is no daemon and nothing listens beyond `127.0.0.1`.
 
 ### How it compares
 
-|  | suzi | GUI-first API clients (Postman, Bruno, etc.) |
-|---|---|---|
-| Requests live in | `.http` files in your repository | App-managed collections/workspaces (some can sync or store files in git) |
-| Main interface | CLI, stdio MCP server, embedded agent skill, local browser UI | Desktop GUI; separate CLI/collection runners for CI |
-| Secret handling | Named references resolved locally; known values redacted from all output, with response credential scanning | Environment/variable stores in the app or external secrets managers |
-| Automation | `--json`, `--junit`, exit codes, tags/name selection, offline `--replay` | Collection runner/CLI companion or platform runner |
-| Footprint | One binary, no account, no cloud, no daemon | Desktop app or hosted platform |
+| | suzi | Postman | Bruno |
+| --- | --- | --- | --- |
+| Requests live in | `.http` files in your repository | Collections in a Postman workspace, with Git support | Collection files in your repository |
+| Main interface | CLI, MCP server, agent skill, small local UI | Desktop and web app, CLI for CI | Desktop app, CLI for CI |
+| Good fit when | API checks live beside the code and agents or CI run them | A team shares workspaces, docs, and mocks on one platform | You want a click-first app with files in Git |
 
-Use a GUI client when you want a click-first workspace and team collaboration surface. Use `suzi` when your API workflow should live beside your code, run from a terminal or CI job, and be safe to drive from an agent.
+Use `suzi` when your API workflow should run from a terminal, a CI job, or a coding agent without showing it your secrets. Use Postman or Bruno when you want a full desktop app.
 
 ## Install
 
@@ -49,7 +47,7 @@ irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
 
 The script verifies the download against the release's `SHA256SUMS` and installs to `~/.local/bin` (`%LOCALAPPDATA%\Programs\suzi` on Windows) without `sudo`. Set `SUZI_VERSION` or `SUZI_INSTALL_DIR` to change the version or directory. See [Install](https://lapayrus.github.io/suzi-http/install.html) for details.
 
-To install by hand, take an archive and `SHA256SUMS` from the [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest): Linux x86_64, macOS x86_64/Apple Silicon, and Windows x86_64, plus Linux ARM64 and static musl (Alpine) from v2.3.0 on.
+To install by hand, take an archive and `SHA256SUMS` from the [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest): Linux x86_64 and ARM64 (glibc, or static musl for Alpine), macOS Intel and Apple Silicon, and Windows x86_64.
 
 Or build from source with a stable Rust toolchain:
 
@@ -109,7 +107,7 @@ Then run it:
 
 ```bash
 suzi run api.http --dry-run --request login
-suzi run api.http --dry-run --request me --with-deps  # include earlier same-file capture producers
+suzi run api.http --dry-run --request get-users --with-deps  # include earlier same-file capture producers
 suzi run api.http                     # live run with assertions and captures
 suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending

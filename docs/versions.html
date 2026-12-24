@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.2.0</a>
+<a class="version-pill" href="versions.html">v2.3.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -56,7 +56,7 @@
 </aside>
 <main id="main">
 <h1 id="versions">Versions</h1>
-<p>The current release is <strong>suzi v2.2.0</strong>. This documentation site is built for v2.2.0.</p>
+<p>The current release is <strong>suzi v2.3.0</strong>. This documentation site is built for v2.3.0.</p>
 <h2 id="release-history">Release history</h2>
 <table>
 <thead>
@@ -68,6 +68,12 @@
 </tr>
 </thead>
 <tbody><tr>
+<td><strong>v2.3.0</strong></td>
+<td>2026-12-25</td>
+<td>Faster, safer testing for developers and agents: one-off runs (<code>suzi run -</code>), <code>@poll</code>, <code>--watch</code>, <code>--data</code>, <code>@snapshot</code>, <code>suzi check</code>, <code>init</code>, <code>doctor</code>, <code>mock</code>, <code>coverage</code>, <code>import curl</code>, and <code>export curl</code>; much wider redaction; a small agent skill and MCP definitions; faster <code>--jobs</code>; Linux ARM64 and static builds, install scripts, and build attestations.</td>
+<td><a href="https://github.com/lapayrus/suzi-http/releases/tag/v2.3.0">v2.3.0 release</a></td>
+</tr>
+<tr>
 <td><strong>v2.2.0</strong></td>
 <td>2026-12-24</td>
 <td>Feature release: <code>suzi import</code> for OpenAPI/Postman/HAR, JSONPath exists/type assertions and JSON Schema validation, structured <code>--error-json</code> envelopes, env/config inspection, dependency-aware selection (<code>--with-deps</code>), detailed request metadata, secret-safe <code>@auth basic</code> and template transforms, opt-in parallel requests (<code>--jobs</code>), SSE/NDJSON streaming (<code>--stream</code>/<code>@stream</code>), hardened concurrent sessions/UI, and the GitHub Pages documentation site.</td>
@@ -94,41 +100,56 @@
 <li><strong>Minor</strong> versions add backward-compatible commands, flags, directives, configuration, integrations, and UI improvements.</li>
 <li><strong>Patch</strong> versions ship backward-compatible bug and security fixes.</li>
 </ul>
-<p>Compatibility surfaces include the CLI (<code>run</code>, <code>list</code>, <code>schema</code>, <code>secret</code>, <code>session</code>, <code>skill</code>, <code>install</code>, <code>mcp</code>, <code>ui</code>, <code>completions</code>), <code>.http</code> files and directives, <code>suzi.toml</code>, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including <code>describe_requests</code>), and the <code>/api/*</code> JSON endpoints. Release tags use the <code>vMAJOR.MINOR.PATCH</code> format; pushing a <code>v*</code> tag runs the release workflow, which builds the platform archives, generates <code>SHA256SUMS</code>, and publishes the GitHub Release.</p>
+<p>Compatibility surfaces include the CLI (<code>run</code>, <code>list</code>, <code>check</code>, <code>init</code>, <code>doctor</code>, <code>coverage</code>, <code>import</code>, <code>export</code>, <code>mock</code>, <code>schema</code>, <code>env</code>, <code>config</code>, <code>secret</code>, <code>session</code>, <code>skill</code>, <code>install</code>, <code>mcp</code>, <code>ui</code>, <code>completions</code>), <code>.http</code> files and directives, <code>suzi.toml</code>, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including <code>describe_requests</code>), and the <code>/api/*</code> JSON endpoints. Release tags use the <code>vMAJOR.MINOR.PATCH</code> format; pushing a <code>v*</code> tag runs the release workflow, which builds the platform archives, generates <code>SHA256SUMS</code>, attests the release files, and publishes the GitHub Release.</p>
 <h2 id="supported-platforms-and-release-assets">Supported platforms and release assets</h2>
 <table>
 <thead>
 <tr>
 <th>Platform</th>
 <th>Rust target</th>
-<th>Archive (v2.2.0)</th>
+<th>Archive (v2.3.0)</th>
 </tr>
 </thead>
 <tbody><tr>
 <td>Linux x86_64</td>
 <td><code>x86_64-unknown-linux-gnu</code></td>
-<td><code>suzi-2.2.0-x86_64-unknown-linux-gnu.tar.gz</code></td>
+<td><code>suzi-2.3.0-x86_64-unknown-linux-gnu.tar.gz</code></td>
+</tr>
+<tr>
+<td>Linux ARM64</td>
+<td><code>aarch64-unknown-linux-gnu</code></td>
+<td><code>suzi-2.3.0-aarch64-unknown-linux-gnu.tar.gz</code></td>
+</tr>
+<tr>
+<td>Linux x86_64, static (Alpine)</td>
+<td><code>x86_64-unknown-linux-musl</code></td>
+<td><code>suzi-2.3.0-x86_64-unknown-linux-musl.tar.gz</code></td>
+</tr>
+<tr>
+<td>Linux ARM64, static (Alpine)</td>
+<td><code>aarch64-unknown-linux-musl</code></td>
+<td><code>suzi-2.3.0-aarch64-unknown-linux-musl.tar.gz</code></td>
 </tr>
 <tr>
 <td>macOS Intel</td>
 <td><code>x86_64-apple-darwin</code></td>
-<td><code>suzi-2.2.0-x86_64-apple-darwin.tar.gz</code></td>
+<td><code>suzi-2.3.0-x86_64-apple-darwin.tar.gz</code></td>
 </tr>
 <tr>
 <td>macOS Apple Silicon</td>
 <td><code>aarch64-apple-darwin</code></td>
-<td><code>suzi-2.2.0-aarch64-apple-darwin.tar.gz</code></td>
+<td><code>suzi-2.3.0-aarch64-apple-darwin.tar.gz</code></td>
 </tr>
 <tr>
 <td>Windows x86_64</td>
 <td><code>x86_64-pc-windows-msvc</code></td>
-<td><code>suzi-2.2.0-x86_64-pc-windows-msvc.zip</code></td>
+<td><code>suzi-2.3.0-x86_64-pc-windows-msvc.zip</code></td>
 </tr>
 </tbody></table>
-<p>Each release attaches all four archives plus <code>SHA256SUMS</code>. Every archive contains the <code>suzi</code> binary (or <code>suzi.exe</code>), <code>README.md</code>, and <code>LICENSE</code>. The binary is built with <code>rustls</code>, so OpenSSL is not required. Installation and checksum verification commands are on the <a href="install.html#prebuilt-binaries">Install</a> page.</p>
+<p>Releases from v2.3.0 on attach all seven archives plus <code>SHA256SUMS</code>. The <code>-gnu</code> builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The <code>-musl</code> builds are static and run on any distribution, including Alpine and older glibc systems. Every archive contains the <code>suzi</code> binary (or <code>suzi.exe</code>), <code>README.md</code>, and <code>LICENSE</code>. The binary is built with <code>rustls</code>, so OpenSSL is not required. Installation and checksum verification commands are on the <a href="install.html#prebuilt-binaries">Install</a> page.</p>
 <h2 id="upgrading">Upgrading</h2>
 <ol>
-<li>Download the archive for your platform and <code>SHA256SUMS</code> from the latest <a href="https://github.com/lapayrus/suzi-http/releases/latest">GitHub Release</a>.</li>
+<li>Run the <a href="install.html#install-script">install script</a> again and go to step 3, or download the archive for your platform and <code>SHA256SUMS</code> from the latest <a href="https://github.com/lapayrus/suzi-http/releases/latest">GitHub Release</a>.</li>
 <li>Verify the checksum, extract the archive, and replace the <code>suzi</code> binary on your <code>PATH</code> with the new one.</li>
 <li>Confirm the version:<pre><code class="language-bash">suzi --version
 </code></pre>
@@ -139,13 +160,23 @@ suzi install --harness &lt;NAME&gt;
 </code></pre>
 <code>suzi install</code> overwrites a stale installed skill and merges the MCP entry while preserving your other harness settings. MCP entries point at the <code>suzi</code> command, so replacing the binary updates MCP tool behavior automatically; refreshing the skill keeps its agent instructions in sync with the new binary.</li>
 </ol>
+<h3 id="v220-v230">v2.2.0 → v2.3.0</h3>
+<p>Existing <code>.http</code> files, <code>suzi.toml</code> files, secret stores, sessions, and fixtures keep working. Some defaults changed, so check these first:</p>
+<ul>
+<li><strong>Ignored folders are skipped.</strong> <code>suzi run .</code>, <code>suzi list .</code>, the UI, and the default MCP pattern no longer pick up <code>.http</code> files in hidden folders, <code>node_modules</code>, <code>target</code>, or paths matched by <code>.gitignore</code>. Name the file or folder directly, or pass <code>--no-ignore</code>.</li>
+<li><strong><code>--record</code> hides secrets.</strong> Fixtures now hold placeholders for known secrets and captured values, and leave out binary bodies. Use <code>--record-raw</code> for exact responses, and keep those files private.</li>
+<li><strong>Variables in <code>@assert</code> values resolve.</strong> <code>== {{name}}</code> used to compare with that literal text. For the literal text, put it in a file variable.</li>
+<li><strong>MCP rejects unknown arguments.</strong> A misspelled argument used to be ignored, which could run more requests than intended.</li>
+<li><strong><code>--jobs</code> reuses connections.</strong> A few simple servers that send headers and body separately can answer about 40 ms slower per request; most are faster.</li>
+</ul>
+<p>The agent skill is now a short core with reference files. Run <code>suzi skill --check</code> and reinstall it if it is stale.</p>
 <h3 id="v210-v220">v2.1.0 → v2.2.0</h3>
 <p>No breaking changes. Existing <code>.http</code> files, <code>suzi.toml</code> files, <code>.suzi/secrets.local.toml</code> secret stores, sessions, fixtures, and CLI/JSON/MCP behavior continue to work; new flags, directives, and tools are opt-in. Refresh installed agent assets with <code>suzi skill --check</code> after upgrading to pick up guidance for imports, schema assertions, parallel runs, and streaming.</p>
 <h3 id="v200-v210">v2.0.0 → v2.1.0</h3>
 <p>No breaking changes. Existing <code>.http</code> files, <code>suzi.toml</code> files, <code>.suzi/secrets.local.toml</code> secret stores, sessions, fixtures, and CLI/JSON/MCP behavior continue to work. v2.1.0 adds <code>suzi install</code> and the redesigned local UI. If you installed the skill manually with <code>suzi skill</code>, run <code>suzi skill --check</code> after upgrading and refresh it if stale.</p>
 <h2 id="verifying-and-reporting">Verifying and reporting</h2>
 <ul>
-<li>Compare archives against <code>SHA256SUMS</code> from the same release before installing. Release assets are produced by <code>.github/workflows/release.yml</code>; CI runs formatting, clippy, and tests on Linux, macOS, and Windows.</li>
+<li>Compare archives against <code>SHA256SUMS</code> from the same release before installing. From v2.3.0, <code>gh attestation verify &lt;file&gt; --repo lapayrus/suzi-http</code> also checks who built a file; see <a href="install.html#verify-who-built-it">Verify who built it</a>. Apple and Windows code signing is <a href="install.html#no-apple-or-windows-code-signing">not done</a>. Release assets are produced by <code>.github/workflows/release.yml</code>; CI runs formatting, clippy, and tests on Linux, macOS, and Windows.</li>
 <li>Report bugs or feature requests through <a href="https://github.com/lapayrus/suzi-http/issues">GitHub Issues</a>. Report security vulnerabilities privately as described in <a href="https://github.com/lapayrus/suzi-http/blob/master/SECURITY.md">SECURITY.md</a>; do not open a public issue or paste real secrets.</li>
 <li>Maintainers: update the version in <code>Cargo.toml</code>/<code>Cargo.lock</code>, <code>docs-src/build.mjs</code>, and the docs pages when preparing a release; add a dated entry to <code>CHANGELOG.md</code>, rebuild the docs site, and push an annotated <code>vX.Y.Z</code> tag to trigger the release workflow.</li>
 </ul>
@@ -153,7 +184,7 @@ suzi install --harness &lt;NAME&gt;
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>

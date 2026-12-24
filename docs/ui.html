@@ -17,7 +17,7 @@
 <div class="header-inner">
 <a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
 <div class="header-actions">
-<a class="version-pill" href="versions.html">v2.2.0</a>
+<a class="version-pill" href="versions.html">v2.3.0</a>
 <a class="header-link docs-link" href="reference.html">Reference</a>
 <a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
@@ -68,8 +68,12 @@ suzi ui api/ --port 8080
 <li>Targets individual rows and filtered selections by exact request identity (<code>file</code> + 1-based <code>index</code>), so duplicate request names across files stay distinct.</li>
 <li>Filters by text and by tag, and provides Dry-run and Run actions for an individual request or for the current filtered selection.</li>
 <li>Opt-in <strong>With deps</strong> checkbox (default off) sends <code>with_deps: true</code> so selected requests prepend their earlier same-file capture dependencies transitively; unresolved dependency errors and warnings appear in the result panel.</li>
+<li><strong>Fail on 4xx/5xx</strong> checkbox (default off) sends <code>fail_on_status: true</code>, like <code>suzi run --fail-on-status</code>.</li>
+<li><strong>Variables</strong> overrides plain variables for each run, like <code>--var</code>. They are not for secrets: values are plain text and can appear in results. The page keeps them only in memory, never in the URL or browser storage, so a reload clears them.</li>
+<li><strong>Fixtures</strong> records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have <a href="configuration.html#what-fixtures-hide">placeholders for known secrets</a> but can hold personal data, so review them before you share them. While it is on, the Run buttons read <strong>Record</strong> or <strong>Replay</strong>. Dry-run is off while replaying.</li>
+<li>Requests with <code># @poll</code> show their attempts and interval.</li>
 <li>Environment selector populated from the working directory&#39;s <code>suzi.toml</code> via <code>/api/environments</code>.</li>
-<li>Redacted JSON result panel using the same output document as <code>suzi run --json</code>.</li>
+<li>A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as <code>suzi run --json</code>.</li>
 <li>Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.</li>
 <li>Runs use the normal parser, runner, config, secrets, assertions, captures, and redaction pipeline. <code>--dry-run</code> behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server.</li>
 </ul>
@@ -88,7 +92,7 @@ suzi ui api/ --port 8080
   }
 ]
 </code></pre>
-<p><code>index</code> is the request&#39;s 1-based position within its file, even when names repeat across files. Use <code>file</code> and <code>index</code> together to target an exact request. <code>tags</code> is <code>[]</code> for untagged requests. <code>{{secret:NAME}}</code> placeholders are shown as <code>***</code>; other placeholders stay literal. The file paths returned are the display paths for the configured <code>PATH</code>.</p>
+<p><code>index</code> is the request&#39;s 1-based position within its file, even when names repeat across files. Use <code>file</code> and <code>index</code> together to target an exact request. <code>tags</code> is <code>[]</code> for untagged requests. Requests with <code># @poll</code> also have <code>&quot;poll&quot;: {&quot;attempts&quot;: 5, &quot;interval_ms&quot;: 2000}</code>. <code>{{secret:NAME}}</code> placeholders are shown as <code>***</code>; other placeholders stay literal. The file paths returned are the display paths for the configured <code>PATH</code>.</p>
 <h3 id="get-apienvironments"><code>GET /api/environments</code></h3>
 <p>Returns the sorted <code>[environments.&lt;name&gt;]</code> names from the working directory&#39;s <code>suzi.toml</code>:</p>
 <pre><code class="language-json">{&quot;environments&quot;: [&quot;dev&quot;, &quot;prod&quot;]}
@@ -136,7 +140,28 @@ suzi ui api/ --port 8080
 <td>boolean, default <code>false</code></td>
 <td>Prepend earlier same-file capture producers needed by selected requests, transitively, preserving order and deduplicating. Fails closed with <code>400</code> for self/later-order cycles or cross-file producers; added potentially mutating requests produce redacted top-level <code>warnings</code> in the result document.</td>
 </tr>
+<tr>
+<td><code>fail_on_status</code></td>
+<td>boolean, default <code>false</code></td>
+<td>Fail 4xx/5xx responses of requests without assertions.</td>
+</tr>
+<tr>
+<td><code>vars</code></td>
+<td>object of string values</td>
+<td>Plain variable overrides, like <code>--var</code>. Names must match <code>[A-Za-z_][A-Za-z0-9_]*</code>. Values are literal and not redacted, so never send secrets.</td>
+</tr>
+<tr>
+<td><code>record</code></td>
+<td>string</td>
+<td>Folder to save fixtures in, like <code>--record</code>. Created if missing; overwrites earlier recordings of the same requests.</td>
+</tr>
+<tr>
+<td><code>replay</code></td>
+<td>string</td>
+<td>Folder to replay fixtures from, like <code>--replay</code>. Cannot be combined with <code>record</code> or <code>dry_run</code>.</td>
+</tr>
 </tbody></table>
+<p><code>record</code> and <code>replay</code> take a path relative to the working directory. Absolute paths, <code>..</code>, symlinks, and a replay folder containing symlinks are refused with <code>400</code>.</p>
 <p>When multiple selection fields (<code>tags</code>, <code>request</code>, <code>targets</code>) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.</p>
 <p>Malformed JSON, non-object bodies, wrong field types, an invalid target (<code>file</code> missing/empty or <code>index</code> missing/non-positive), an unknown environment, a selection matching no requests, or unresolved dependencies with <code>with_deps: true</code> return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>, and optional top-level <code>warnings</code> lists redacted dependency-expansion warnings when expansion added a potentially mutating request.</p>
 <p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active. Every UI run includes <code>with_deps</code> from the checkbox state (default <code>false</code>); the UI has no mutation guard and surfaces warnings from the result document.</p>
@@ -152,7 +177,8 @@ curl -sS \
 <p>If an <code>Origin</code> header is present, its scheme and host must match <code>http://127.0.0.1:&lt;port&gt;</code> or <code>http://localhost:&lt;port&gt;</code> (case-insensitive, with no path). Any other origin — including <code>null</code>, another port, <code>https</code>, or a path — returns <code>403</code> JSON. An absent <code>Origin</code> is allowed for same-origin navigation, but the token check still applies. Host/origin checks run before token validation, and rejected requests never start a run.</p>
 <h2 id="errors-and-limits">Errors and limits</h2>
 <ul>
-<li>Top-level errors are JSON objects <code>{&quot;error&quot;: &quot;...&quot;}</code> with an appropriate 4xx/5xx status.</li>
+<li>Top-level errors are JSON objects <code>{&quot;error&quot;: &quot;...&quot;}</code> with an appropriate 4xx/5xx status, plus a <code>hint</code> string when suzi can suggest a fix.</li>
+<li>Request bodies over 1 MiB return <code>413</code> JSON.</li>
 <li>Unknown routes return <code>404</code>. Wrong methods return <code>405</code> with an <code>Allow</code> header.</li>
 <li>There are no CORS headers.</li>
 <li>Every response includes <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code>, and <code>Content-Security-Policy: frame-ancestors &#39;none&#39;</code> to block framing.</li>
@@ -166,7 +192,7 @@ curl -sS \
 </main>
 </div>
 <footer class="site-footer">
-<p>suzi v2.2.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
+<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
 <p>HTTP requests as code. Secrets stay secrets.</p>
 </footer>
 </body>
