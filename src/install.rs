@@ -138,6 +138,8 @@ pub struct Installed {
     pub path: PathBuf,
 }
 
+const SKILL_WHAT: &str = "skill install";
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub installed: Vec<Installed>,
@@ -432,9 +434,7 @@ fn install_selected(
                     global_harness_path(harness, home.expect("checked"), harness.skill_global)
                 }
             };
-            match AtomicTarget::open(base, &path, "skill install")
-                .and_then(|target| target.write_atomic(skill::content().as_bytes()))
-            {
+            match write_skill_files(base, &path) {
                 Ok(()) => report.installed.push(Installed {
                     harness: harness.id,
                     component: "skill",
@@ -465,6 +465,32 @@ fn install_selected(
         }
     }
     Ok(report)
+}
+
+/// Install the core skill at `skill_path` and its references next to it.
+///
+/// Every target is checked before anything is written, and the core goes last:
+/// an interrupted upgrade leaves the previous core in place, and a new core
+/// never points at references that are not there yet.
+pub(crate) fn write_skill_files(base: &Path, skill_path: &Path) -> Result<(), String> {
+    let mut targets = Vec::new();
+    for (relative, content) in skill::files().rev() {
+        let target = AtomicTarget::open(base, &skill_path.with_file_name(relative), SKILL_WHAT)?;
+        target.existing_permissions()?;
+        targets.push((target, content));
+    }
+    for (target, content) in targets {
+        target.write_atomic(content.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Read an installed skill file without following symlinks or creating directories.
+pub(crate) fn read_skill_file(base: &Path, path: &Path) -> Result<Option<String>, String> {
+    match AtomicTarget::open_existing(base, path, SKILL_WHAT)? {
+        Some(target) => target.read_to_string(),
+        None => Ok(None),
+    }
 }
 
 fn resolve_mcp_path(
@@ -551,10 +577,16 @@ struct AtomicTarget {
 }
 
 impl AtomicTarget {
+    /// Open the target for writing, creating missing parent directories.
     fn open(base: &Path, path: &Path, what: &str) -> Result<Self, String> {
         #[cfg(unix)]
         {
-            Self::open_unix(base, path, what)
+            Self::open_unix(base, path, what, true)?.ok_or_else(|| {
+                format!(
+                    "failed to create {what} `{}`",
+                    crate::run::normalize_display_path(path)
+                )
+            })
         }
         #[cfg(not(unix))]
         {
@@ -565,12 +597,29 @@ impl AtomicTarget {
         }
     }
 
+    /// Open the target for reading. `None` means a parent directory is missing.
+    fn open_existing(base: &Path, path: &Path, what: &str) -> Result<Option<Self>, String> {
+        #[cfg(unix)]
+        {
+            Self::open_unix(base, path, what, false)
+        }
+        #[cfg(not(unix))]
+        {
+            Self::open(base, path, what).map(Some)
+        }
+    }
+
     fn path(&self) -> &Path {
         &self.path
     }
 
     #[cfg(unix)]
-    fn open_unix(base: &Path, path: &Path, what: &str) -> Result<Self, String> {
+    fn open_unix(
+        base: &Path,
+        path: &Path,
+        what: &str,
+        create: bool,
+    ) -> Result<Option<Self>, String> {
         let relative = path.strip_prefix(base).ok().and_then(|rel| {
             let mut values = Vec::new();
             for component in rel.components() {
@@ -631,6 +680,7 @@ impl AtomicTarget {
             display.push(&component);
             parent = match parent.open_child(&component) {
                 Ok(child) => child,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     parent.create_child(&component, 0o755).map_err(|err| {
                         if crate::fs_secure::is_symlink_error(&err) {
@@ -665,12 +715,12 @@ impl AtomicTarget {
                 }
             };
         }
-        Ok(Self {
+        Ok(Some(Self {
             path: path.to_path_buf(),
             what: what.to_string(),
             parent,
             name,
-        })
+        }))
     }
 
     #[cfg(unix)]
@@ -712,9 +762,10 @@ impl AtomicTarget {
         }
     }
 
+    /// Permissions of the existing file; an error if it is a symlink or not a file.
     #[cfg(unix)]
-    fn write_atomic(&self, content: &[u8]) -> Result<(), String> {
-        let existing_permissions = match self.parent.open_file(&self.name, libc::O_RDONLY, 0) {
+    fn existing_permissions(&self) -> Result<Option<fs::Permissions>, String> {
+        match self.parent.open_file(&self.name, libc::O_RDONLY, 0) {
             Ok(file) => {
                 let meta = file.metadata().map_err(|err| self.map_io(err))?;
                 if !meta.is_file() {
@@ -724,11 +775,22 @@ impl AtomicTarget {
                         crate::run::normalize_display_path(&self.path)
                     ));
                 }
-                Some(meta.permissions())
+                Ok(Some(meta.permissions()))
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(self.map_io(err)),
-        };
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(self.map_io(err)),
+        }
+    }
+
+    /// `open` already rejected symlinks and non-files here.
+    #[cfg(not(unix))]
+    fn existing_permissions(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn write_atomic(&self, content: &[u8]) -> Result<(), String> {
+        let existing_permissions = self.existing_permissions()?;
         let mut random = [0u8; 8];
         getrandom::fill(&mut random)
             .map_err(|err| format!("failed to generate install temp name: {err}"))?;

@@ -27,7 +27,7 @@ suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]
 suzi session list
 suzi session rm NAME
 
-suzi skill [--stdout] [--check] [--harness <NAME>]...
+suzi skill [--stdout [--reference <NAME>]] [--check] [--harness <NAME>]...
 suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
 suzi completions <SHELL>
 suzi mcp
@@ -291,13 +291,14 @@ See [Configuration](configuration.html#secrets-and-redaction) for backends and r
 ## suzi skill
 
 ```bash
-suzi skill              # write embedded skill to .claude/skills/suzi/SKILL.md
-suzi skill --stdout     # print the skill instead
+suzi skill              # write SKILL.md and references/ to .claude/skills/suzi/
+suzi skill --stdout     # print the core skill instead
+suzi skill --stdout --reference auth  # print one reference file
 suzi skill --check      # exit 0 if installed copy matches embedded skill
 suzi skill --check --harness codex  # check Codex project skill path
 ```
 
-`suzi skill` creates directories and overwrites a stale copy. `--check` defaults to comparing the installed `.claude/skills/suzi/SKILL.md` with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable or non-file installed path). Pass repeatable or comma-separated `--harness <NAME>` names (aliases accepted) with `--check` to check each selected harness's project skill path instead (for example `.agents/skills/suzi/SKILL.md` for Codex); for non-Claude harnesses the fix hint is `suzi install --harness <name> --skill`. `--harness` requires `--check`. Use `suzi skill --check` in CI to detect a stale installed skill.
+`suzi skill` creates directories, overwrites stale files atomically, and refuses to follow symlinks. `--reference <NAME>` requires `--stdout`; an unknown name exits `2` and lists the valid ones. `--check` defaults to comparing the installed `.claude/skills/suzi/SKILL.md` and its `references/*.md` with the embedded skill: exit `0` when identical, `1` when any file is missing or stale (stderr names the first one and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable, symlinked, or non-file installed path). Pass repeatable or comma-separated `--harness <NAME>` names (aliases accepted) with `--check` to check each selected harness's project skill path instead (for example `.agents/skills/suzi/SKILL.md` for Codex); for non-Claude harnesses the fix hint is `suzi install --harness <name> --skill`. `--harness` requires `--check`. Use `suzi skill --check` in CI to detect a stale installed skill.
 
 ## suzi install
 
