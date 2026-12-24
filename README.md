@@ -112,6 +112,8 @@ suzi list api.http --tag smoke        # inspect matching requests without sendin
 suzi list api.http --detailed --json  # masked request metadata
 suzi doctor                           # every setup problem at once: config, secrets, gitignore, skill
 suzi check api.http                   # every parse error and likely mistake at once
+suzi coverage --spec openapi.yaml     # operations that no request tests
+suzi run api.http --spec openapi.yaml # check responses against the OpenAPI document
 suzi schema --json                    # deterministic directive/config schema
 suzi import openapi spec.yaml --out requests  # bootstrap .http files from OpenAPI/Postman/HAR/curl
 suzi env list --json                  # environment names from suzi.toml
@@ -141,6 +143,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
 | Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls; `suzi mock` serves the same fixtures over loopback HTTP |
+| OpenAPI checks | `suzi coverage --spec <FILE>` lists tested and untested operations without sending anything; `suzi run --spec <FILE>` checks response status, content type, and JSON body, and reports what it could not check |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`, `validate`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (with opt-in With deps control) |
 

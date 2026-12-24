@@ -1,6 +1,7 @@
 pub mod check;
 pub mod cli;
 pub mod config;
+pub mod coverage;
 pub mod curl;
 pub mod doctor;
 pub mod errors;

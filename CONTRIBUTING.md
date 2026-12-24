@@ -51,6 +51,7 @@ cargo run -- --help
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
 | `src/check.rs` | `suzi check` and MCP `validate` reports |
+| `src/coverage.rs` | `suzi coverage` reports and `suzi run --spec` response checks |
 | `src/init.rs`, `src/doctor.rs` | `suzi init` example files; `suzi doctor` setup report |
 | `src/hints.rs` | "Did you mean" suggestions and expected syntax for error messages |
 | `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |

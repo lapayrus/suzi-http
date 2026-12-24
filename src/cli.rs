@@ -36,7 +36,7 @@ pub enum Command {
         /// Set a plain variable, overriding file and environment values (repeatable; not for secrets)
         #[arg(long = "var", value_name = "NAME=VALUE", value_parser = run::parse_var_override)]
         vars: Vec<(String, String)>,
-        /// Re-run whenever a .http file, suzi.toml, or the --env-file changes, until interrupted
+        /// Re-run whenever a .http file, suzi.toml, the --env-file, or the --spec changes, until interrupted
         #[arg(long)]
         watch: bool,
         /// Also run .http files in hidden folders, node_modules, target, and .gitignore matches
@@ -93,6 +93,9 @@ pub enum Command {
         /// Replay saved response fixtures from DIR without network calls
         #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "dry_run"])]
         replay: Option<std::path::PathBuf>,
+        /// Check each response against this OpenAPI document (YAML or JSON)
+        #[arg(long, value_name = "FILE")]
+        spec: Option<std::path::PathBuf>,
         /// Load project config from PATH instead of ./suzi.toml
         #[arg(long, value_name = "PATH")]
         config: Option<std::path::PathBuf>,
@@ -154,6 +157,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report which OpenAPI operations .http files test, without sending HTTP
+    Coverage(crate::coverage::CoverageArgs),
     /// Add a small working example to this project, without overwriting anything
     Init {
         /// Print the created, updated, and skipped files as a single JSON document
@@ -413,6 +418,7 @@ pub fn execute(cli: Cli) -> i32 {
             env_file,
             record,
             replay,
+            spec,
             config,
             discover_config,
             env,
@@ -444,6 +450,7 @@ pub fn execute(cli: Cli) -> i32 {
             env_file,
             record,
             replay,
+            spec,
             config,
             discover_config,
             env,
@@ -468,6 +475,7 @@ pub fn execute(cli: Cli) -> i32 {
             no_ignore,
             json,
         } => check_command(&path, no_ignore, json, error_json),
+        Command::Coverage(args) => coverage_command(&args, error_json),
         Command::Init { json } => init_command(json, error_json),
         Command::Doctor { json } => doctor_command(json, error_json),
         Command::Schema { json } => schema_command(json, error_json),
@@ -613,6 +621,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                 "run"
                     | "list"
                     | "check"
+                    | "coverage"
                     | "schema"
                     | "import"
                     | "mock"
@@ -701,6 +710,7 @@ fn run_command(
     env_file: Option<std::path::PathBuf>,
     record: Option<std::path::PathBuf>,
     replay: Option<std::path::PathBuf>,
+    spec: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
     discover_config: bool,
     env: Option<String>,
@@ -746,6 +756,7 @@ fn run_command(
     options.env_file_override = env_file;
     options.record = record;
     options.replay = replay;
+    options.spec = spec;
     options.config = config;
     options.discover_config = discover_config;
     options.env = env;
@@ -790,6 +801,7 @@ fn run_command(
     ];
     watched.extend(options.config.clone());
     watched.extend(options.env_file_override.clone());
+    watched.extend(options.spec.clone());
     loop {
         // Snapshot before running so an edit made during the run triggers another one.
         let before = watch_snapshot(&watched, no_ignore);
@@ -989,6 +1001,27 @@ fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i
         }
     }
     if report.ok { 0 } else { 2 }
+}
+
+fn coverage_command(args: &crate::coverage::CoverageArgs, error_json: bool) -> i32 {
+    let fail =
+        |error: SuziError, code| report_error(error_json, error.with_command("coverage"), code);
+    let report = match crate::coverage::report(args) {
+        Ok(report) => report,
+        Err(error) => return fail(error, 2),
+    };
+    let text = if args.json {
+        format!("{}\n", serde_json::json!(report))
+    } else {
+        crate::coverage::render_human(&report)
+    };
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "coverage") {
+        return code;
+    }
+    match args.shortfall(&report) {
+        Some(message) => fail(SuziError::new(ErrorCode::Assertion, message), 1),
+        None => 0,
+    }
 }
 
 fn init_command(json: bool, error_json: bool) -> i32 {
@@ -1472,6 +1505,7 @@ mod tests {
                 env_file,
                 record,
                 replay,
+                spec,
                 config,
                 discover_config,
                 env,
@@ -1503,6 +1537,7 @@ mod tests {
                 assert_eq!(env_file, None);
                 assert_eq!(record, None);
                 assert_eq!(replay, None);
+                assert_eq!(spec, None);
                 assert_eq!(config, None);
                 assert!(!discover_config);
                 assert_eq!(env, None);
@@ -1524,6 +1559,8 @@ mod tests {
             "--compact",
             "--fail-fast",
             "--fail-on-status",
+            "--spec",
+            "api.yaml",
             "--jobs",
             "4",
             "--verbose",
@@ -1588,6 +1625,7 @@ mod tests {
                 env_file,
                 record,
                 replay,
+                spec,
                 config,
                 discover_config,
                 env,
@@ -1619,6 +1657,7 @@ mod tests {
                 assert_eq!(env_file, Some(std::path::PathBuf::from("vars.env")));
                 assert_eq!(record, Some(std::path::PathBuf::from("fixtures")));
                 assert_eq!(replay, None);
+                assert_eq!(spec, Some(std::path::PathBuf::from("api.yaml")));
                 assert_eq!(config, Some(std::path::PathBuf::from("suzi.toml")));
                 assert!(discover_config);
                 assert_eq!(env.as_deref(), Some("dev"));
