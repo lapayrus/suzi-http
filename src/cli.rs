@@ -185,6 +185,9 @@ pub enum Command {
     },
     /// Print the supported .http directive and suzi.toml setting schema
     Schema {
+        /// Print only these directives, such as `assert capture`, without the suzi.toml settings
+        #[arg(value_name = "DIRECTIVE")]
+        directives: Vec<String>,
         /// Print the schema as a single JSON document
         #[arg(long)]
         json: bool,
@@ -349,7 +352,11 @@ pub enum SecretCommand {
     /// Store a secret value (hidden prompt on TTY, one line on stdin otherwise)
     Set { name: String },
     /// List stored secret names
-    List,
+    List {
+        /// Print the names as a single JSON document
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a stored secret
     Rm { name: String },
 }
@@ -514,7 +521,7 @@ pub fn execute(cli: Cli) -> i32 {
         Command::Coverage(args) => coverage_command(&args, error_json),
         Command::Init { json } => init_command(json, error_json),
         Command::Doctor { json } => doctor_command(json, error_json),
-        Command::Schema { json } => schema_command(json, error_json),
+        Command::Schema { directives, json } => schema_command(&directives, json, error_json),
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
         }
@@ -559,7 +566,7 @@ pub fn execute(cli: Cli) -> i32 {
         },
         Command::Secret { command } => match command {
             SecretCommand::Set { name } => secret_set_command(&name, error_json),
-            SecretCommand::List => secret_list_command(error_json),
+            SecretCommand::List { json } => secret_list_command(json, error_json),
             SecretCommand::Rm { name } => secret_rm_command(&name, error_json),
         },
         Command::Session { command } => match command {
@@ -1169,11 +1176,15 @@ fn doctor_command(json: bool, error_json: bool) -> i32 {
     if report.ok { 0 } else { 2 }
 }
 
-fn schema_command(json: bool, error_json: bool) -> i32 {
+fn schema_command(directives: &[String], json: bool, error_json: bool) -> i32 {
+    let schema = match crate::schema::schema_for(directives) {
+        Ok(schema) => schema,
+        Err(error) => return report_error(error_json, error.with_command("schema"), 2),
+    };
     let text = if json {
-        format!("{}\n", crate::schema::schema_json())
+        format!("{schema}\n")
     } else {
-        crate::schema::render_schema_human()
+        crate::schema::render_schema_human(&schema)
     };
     if let Some(code) = write_stdout_or_exit(&text, error_json, "schema") {
         return code;
@@ -1396,7 +1407,7 @@ fn secret_rm_command(name: &str, error_json: bool) -> i32 {
     }
 }
 
-fn secret_list_command(error_json: bool) -> i32 {
+fn secret_list_command(json: bool, error_json: bool) -> i32 {
     let root = match current_root(error_json, "secret list") {
         Ok(root) => root,
         Err(code) => return code,
@@ -1407,7 +1418,11 @@ fn secret_list_command(error_json: bool) -> i32 {
     };
     match secrets::list_secret_names_for_backend(&root, backend) {
         Ok(names) => {
-            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
+            let text = if json {
+                format!("{}\n", serde_json::json!({ "secrets": names }))
+            } else {
+                names.iter().map(|name| format!("{name}\n")).collect()
+            };
             if let Some(code) = write_stdout_or_exit(&text, error_json, "secret list") {
                 return code;
             }
@@ -1870,9 +1885,9 @@ mod tests {
         assert!(help.to_string().contains("--json"));
         assert!(help.to_string().contains("--detailed"));
         let cli = Cli::try_parse_from(["suzi", "schema", "--json"]).unwrap();
-        assert!(matches!(cli.command, Command::Schema { json: true }));
+        assert!(matches!(cli.command, Command::Schema { json: true, .. }));
         let cli = Cli::try_parse_from(["suzi", "schema"]).unwrap();
-        assert!(matches!(cli.command, Command::Schema { json: false }));
+        assert!(matches!(cli.command, Command::Schema { json: false, .. }));
         let help = Cli::try_parse_from(["suzi", "schema", "--help"]).unwrap_err();
         assert!(help.to_string().contains("--json"));
         let cli = Cli::try_parse_from(["suzi", "skill", "--stdout"]).unwrap();

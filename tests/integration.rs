@@ -2499,6 +2499,23 @@ fn assert_no_tricky_leak(stdout_js: &str, stderr_js: &str, context: &str) {
 }
 
 #[test]
+fn secret_list_json_has_names_only() {
+    let dir = TestDir::new("secretlistjson");
+    let list = || {
+        let out = suzi(dir.path(), &["secret", "list", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("dummy-listed-value"));
+        json(&out)
+    };
+    assert_eq!(list(), serde_json::json!({"secrets": []}));
+    dir.write(
+        ".suzi/secrets.local.toml",
+        "[secrets]\nbeta = \"dummy-listed-value-1\"\nalpha = \"dummy-listed-value-2\"\n",
+    );
+    assert_eq!(list(), serde_json::json!({"secrets": ["alpha", "beta"]}));
+}
+
+#[test]
 fn malformed_store_error_hides_secret_value() {
     let dir = TestDir::new("malformedstore");
     dir.write(

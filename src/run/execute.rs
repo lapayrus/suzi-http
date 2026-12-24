@@ -1122,6 +1122,14 @@ pub fn run_file_groups_with_cancel(
         }
     }
 
+    if options.dry_run {
+        let tasks: Vec<&Request> = parsed_files
+            .iter()
+            .flat_map(|file| &file.requests)
+            .collect();
+        explain_uncaptured(&mut results, &tasks);
+    }
+
     if let (Some(name), true) = (&session_name, live_session) {
         let oauth = state
             .token_cache
@@ -1191,6 +1199,25 @@ pub fn run_file_groups_with_cancel(
         body_limit,
         warnings,
     })
+}
+
+/// Name the earlier request that captures the variable a dry run is missing. `results` follow the
+/// order of `tasks`, repeated for each `--data` row.
+fn explain_uncaptured(results: &mut [RequestResult], tasks: &[&Request]) {
+    if tasks.is_empty() {
+        return;
+    }
+    for (index, result) in results.iter_mut().enumerate() {
+        let Some(error) = &mut result.error else {
+            continue;
+        };
+        // The nearest producer comes first, and its value is the one a live run uses.
+        for producer in tasks[..index % tasks.len()].iter().rev() {
+            for name in request_provides(producer) {
+                *error = crate::vars::explain_dry_run_capture(error, &name, &producer.name);
+            }
+        }
+    }
 }
 
 pub(super) fn failure_result(

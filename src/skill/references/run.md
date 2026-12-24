@@ -26,7 +26,7 @@
 
 ## Flags
 
-- `--dry-run` resolves variables and prints requests without sending HTTP. It skips `@auth`/`@oauth`, so missing auth secrets do not fail it.
+- `--dry-run` resolves variables and prints requests without sending HTTP. It skips `@auth`/`@oauth`, so missing auth secrets do not fail it. Nothing is captured, so a request that uses an earlier capture fails with exit `1` and an error naming the request that captures it; that is expected.
 - `--var <NAME=VALUE>` (repeatable) overrides a plain variable for this run. The value is literal and beats everything except captures. It is not redacted, so never pass a secret.
 - `--data <file>` runs the selection once per row: see "Data-driven runs" below.
 - `--fail-fast` stops after the first failure. `--fail-on-status` fails requests without assertions on a 4xx or 5xx status.
@@ -35,7 +35,7 @@
   - With `--fail-fast` it runs sequentially, and the rejections below do not apply.
   - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
 - `--body-limit <BYTES|full>` caps bodies in JSON and `--verbose` output. Default `4096`, or `[defaults] body_limit`; the CLI wins. `full` disables truncation. Invalid values exit `2`.
-- `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and `timing` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`.
+- `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and `timing` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`. Use it only when you do not need a value from a passing response.
   - Failed results, `warnings`, `summary`, and `"unasserted": true` are unchanged. `--body-limit` still caps failure bodies.
   - A passing download or stream keeps only `response.download` or `response.stream` (`content_type`, `event_count`).
   - With `--dry-run`, results keep their full `request` object (`headers`, `body`, `truncated`).

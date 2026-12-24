@@ -289,7 +289,7 @@ fn compact_requires_json_and_changes_nothing_else() {
 }
 
 #[test]
-fn mcp_compact_argument_matches_the_cli_and_is_recommended() {
+fn mcp_compact_argument_matches_the_cli_and_warns_about_omitted_responses() {
     let dir = TestDir::new("mcp");
     let base = serve();
     let source = format!(
@@ -342,7 +342,7 @@ fn mcp_compact_argument_matches_the_cli_and_is_recommended() {
         tool["description"]
             .as_str()
             .unwrap()
-            .contains("compact (recommended")
+            .contains("compact omits passing responses: leave it off if you may need a value")
     );
     assert!(tool["inputSchema"]["properties"]["compact"].is_object());
 

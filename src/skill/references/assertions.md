@@ -61,7 +61,7 @@ A path or header that is not there gives `"<missing>"`. A `jsonpath` or `schema`
 
 ## Captures
 
-Captured values are available as `{{ident}}` to later requests in the run and are redacted in output.
+Captured values are available as `{{ident}}` to later requests in the run and show as `***` in all output, including the response they came from. Capture only what a later request needs; read other values from the response.
 
 - `# @capture <ident> = status`: the status code as text. No JSON needed.
 - `# @capture <ident> = header <name>`: case-insensitive; duplicates joined with `, `.

@@ -269,3 +269,58 @@ fn mcp_hints_name_only_what_the_caller_can_list() {
     assert_eq!(errors[4]["hint"], "did you mean environment `prod`?");
     assert_eq!(errors[5]["hint"], "did you mean `# @assert`?");
 }
+
+#[test]
+fn a_directory_without_http_files_says_how_to_start() {
+    let dir = TestDir::new(&[("notes/readme.txt", "none\n")]);
+    for command in ["list", "run", "check"] {
+        let (code, out, err) = dir.suzi(&[command, "--json"], &[], "");
+        assert_eq!((code, out.as_str()), (2, ""), "{command}");
+        assert!(
+            err.contains("no .http files found in directory `.`"),
+            "{err}"
+        );
+        assert!(err.contains("hint: `suzi init`"), "{err}");
+        assert!(err.contains("`suzi run -`"), "{err}");
+    }
+    let (_, _, err) = dir.suzi(&["list", "--error-json"], &[], "");
+    let error = serde_json::from_str::<Value>(&err).unwrap()["error"].take();
+    assert_eq!(error["code"], "no_match");
+    assert!(error["hint"].as_str().unwrap().contains("suzi init"));
+}
+
+#[test]
+fn schema_prints_only_the_named_directives() {
+    let dir = TestDir::new(&[("a.http", API)]);
+    let schema = |args: &[&str]| -> Value {
+        let (code, out, err) = dir.suzi(&[&["schema", "--json"], args].concat(), &[], "");
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let full = schema(&[]);
+    let some = schema(&["capture", "@assert", "assert"]);
+    let entry = |name: &str| {
+        let directives = full["http"]["directives"].as_array().unwrap();
+        directives
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        some["http"]["directives"],
+        json!([entry("assert"), entry("capture")])
+    );
+    assert_eq!(some["http"]["request_line"], full["http"]["request_line"]);
+    assert!(some.get("config").is_none());
+
+    let (code, out, _) = dir.suzi(&["schema", "poll"], &[], "");
+    assert_eq!(code, 0);
+    assert!(out.contains("# @poll") && !out.contains("# @assert") && !out.contains("suzi.toml"));
+
+    let (code, out, err) = dir.suzi(&["schema", "assert", "asert"], &[], "");
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert!(err.contains("did you mean directive `assert`?"), "{err}");
+    let (code, _, err) = dir.suzi(&["schema", SECRET], &[], "");
+    assert_eq!(code, 2);
+    assert!(!err.contains(SECRET), "{err}");
+}

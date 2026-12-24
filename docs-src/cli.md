@@ -17,13 +17,13 @@ suzi init [--json]
 suzi doctor [--json]
 suzi check [PATH|-] [--data <FILE>] [--json] [--no-ignore]
 suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]
-suzi schema [--json]
+suzi schema [DIRECTIVE]... [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
 suzi export curl [PATH|-] --request <NAME> [--env <NAME>] [--config <PATH>] [--discover-config]
 suzi mock <DIR> [--port <PORT>]
 
 suzi secret set NAME
-suzi secret list
+suzi secret list [--json]
 suzi secret rm NAME
 
 suzi env list [--json] [--config <path>] [--discover-config]
@@ -111,9 +111,9 @@ suzi run api.http --tag smoke --request get-users
 
 | Flag | Behavior |
 | --- | --- |
-| `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. With `--json`, each result has a redacted [`request`](#json-output) object. |
+| `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. A request that uses a value an earlier request captures also fails, because a dry run captures nothing; the error names the request that captures it. No downloads, fixtures, retries, token acquisition, or browser flow. With `--json`, each result has a redacted [`request`](#json-output) object. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
-| `--compact` | With `--json`: passing results omit `response` and `timing` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). The dry-run `request` object is kept whole. An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`). |
+| `--compact` | With `--json`: passing results omit `response` and `timing` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). The dry-run `request` object is kept whole. An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Leave it off when you need a value from a passing response: getting it later means sending the request again. Without `--json` it is a usage error (exit `2`). |
 | `--fail-fast` | Stop after the first failed request. |
 | `--fail-on-status` | Fail a request that has no `# @assert` or `# @snapshot` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
 | `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
@@ -447,7 +447,7 @@ In OpenAPI 3.0, `nullable: true` allows `null` wherever it is written, also next
 
 ## suzi schema
 
-`suzi schema [--json]` prints the supported `.http` directives and `suzi.toml` settings. `--json` emits one deterministic JSON document (`schema_version: 1`) with `http` directive entries (`name`, `syntax`, `repeatable`, `description`) and `config.tables`/settings (`name`, `type`, `default`, `description`). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without `--json`, the same schema prints as human-readable text.
+`suzi schema [DIRECTIVE]... [--json]` prints the supported `.http` directives and `suzi.toml` settings. `--json` emits one deterministic JSON document (`schema_version: 1`) with `http` directive entries (`name`, `syntax`, `repeatable`, `description`) and `config.tables`/settings (`name`, `type`, `default`, `description`). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without `--json`, the same schema prints as human-readable text. Directive names, such as `suzi schema assert capture --json`, limit it to those directives and leave out `config`; an unknown name is a usage error (exit `2`).
 
 ## suzi import
 
@@ -524,7 +524,7 @@ suzi config show --discover-config     # opt in to closest parent suzi.toml
 
 ```bash
 suzi secret set api_token       # hidden TTY prompt, or one line from piped stdin
-suzi secret list                # names sorted, never values
+suzi secret list                # names sorted, never values; --json for {"secrets":[...]}
 suzi secret rm api_token        # idempotent; prints only the name
 suzi session list               # persisted session names, never contents
 suzi session rm dev             # removes session dir; missing name succeeds

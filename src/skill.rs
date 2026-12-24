@@ -193,8 +193,7 @@ mod tests {
             assert!(all.contains(needle), "skill is missing `{needle}`");
         }
         // Every directive in the schema is documented somewhere in the skill.
-        let schema: serde_json::Value =
-            serde_json::from_str(&crate::schema::schema_json()).unwrap();
+        let schema: serde_json::Value = crate::schema::schema_value();
         for directive in schema["http"]["directives"].as_array().unwrap() {
             let name = directive["name"].as_str().unwrap();
             assert!(all.contains(name), "skill is missing `{name}`");
