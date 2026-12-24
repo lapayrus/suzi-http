@@ -6,55 +6,92 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use regex::Regex;
 use serde_json::Value;
 
-const MAX_MATCH_LENGTHS: usize = 8;
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
+/// Longest accepted spelling of one ASCII character, such as `&amp;#x0000027;`.
+const MAX_ESCAPED_LEN: usize = 16;
+/// Leading characters that do not count as repeated work when a comparison fails.
+const FREE_COMPARISONS: usize = 8;
+/// Values of at least this many bytes are also found as hex.
+const MIN_HEX_LEN: usize = 4;
+/// Values of at least this many bytes are also found inside larger Base64 payloads.
+const MIN_EMBEDDED_BASE64_LEN: usize = 5;
+/// Lines of a multi-line value of at least this many bytes are also redacted on their own.
+const MIN_LINE_LEN: usize = 8;
+/// A value cut off by the end of a broken body is redacted from this many characters on.
+const MIN_PARTIAL_CHARS: usize = 4;
 
 fn truncate_utf8(input: &str, max: usize) -> (String, bool) {
     if input.len() <= max {
         return (input.to_string(), false);
     }
-    let mut end = max;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (input[..end].to_string(), true)
+    (input[..input.floor_char_boundary(max)].to_string(), true)
 }
 
 fn truncate_owned_utf8(output: &mut String, max: usize) {
-    let mut end = max;
-    while end > 0 && !output.is_char_boundary(end) {
-        end -= 1;
-    }
-    output.truncate(end);
+    output.truncate(output.floor_char_boundary(max));
 }
 
-/// Known-value redactor: replaces known secrets and captured values with `***`,
-/// longest value first, including standard/URL-safe Base64 forms, skipping empty values.
+/// Known-value redactor: replaces known secrets and captured values with `***`, in every
+/// spelling listed on [`add_encodings`], as hex, and as (or inside) Base64. Overlapping
+/// matches become one marker; empty values are skipped.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
     matchers: Vec<ValueMatcher>,
+    /// Matchers that can start at an unescaped byte, with the unescaped spellings of their
+    /// second byte.
+    by_byte: Vec<Vec<(usize, [u8; 2])>>,
+    /// Matchers by first character, for escaped starts.
+    by_char: BTreeMap<char, Vec<usize>>,
 }
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let mut unique: BTreeSet<String> = BTreeSet::new();
+        let mut forms: BTreeSet<(String, Form)> = BTreeSet::new();
         for value in values {
-            if value.is_empty() {
-                continue;
+            add_value_forms(&value, &mut forms);
+            let trimmed = value.trim();
+            if trimmed.len() != value.len() {
+                add_value_forms(trimmed, &mut forms);
             }
-            let bytes = value.as_bytes();
-            unique.insert(STANDARD.encode(bytes));
-            unique.insert(STANDARD_NO_PAD.encode(bytes));
-            unique.insert(URL_SAFE.encode(bytes));
-            unique.insert(URL_SAFE_NO_PAD.encode(bytes));
-            unique.insert(value);
+            if trimmed.contains('\n') {
+                // Indented, re-wrapped, or line-prefixed copies only keep the single lines.
+                for line in trimmed.lines().map(str::trim) {
+                    if line.len() >= MIN_LINE_LEN
+                        && !line.starts_with("-----")
+                        && line.bytes().any(|byte| byte.is_ascii_alphanumeric())
+                    {
+                        add_value_forms(line, &mut forms);
+                    }
+                }
+            }
         }
-        let matchers = unique
-            .iter()
-            .map(|value| ValueMatcher::new(value))
+        let matchers: Vec<ValueMatcher> = forms
+            .into_iter()
+            .map(|(value, form)| ValueMatcher::new(&value, form))
             .collect();
-        Self { matchers }
+        let mut by_byte: Vec<Vec<(usize, [u8; 2])>> = vec![Vec::new(); 256];
+        let mut by_char: BTreeMap<char, Vec<usize>> = BTreeMap::new();
+        for (index, matcher) in matchers.iter().enumerate() {
+            let first = matcher.chars[0];
+            by_char.entry(first).or_default().push(index);
+            let byte = first.encode_utf8(&mut [0u8; 4]).as_bytes()[0];
+            let second = matcher.second_bytes();
+            by_byte[byte as usize].push((index, second));
+            let other = match first {
+                '\\' => b'/',
+                _ if matcher.form == Form::Hex => byte.to_ascii_uppercase(),
+                _ => byte,
+            };
+            if other != byte {
+                by_byte[other as usize].push((index, second));
+            }
+        }
+        Self {
+            matchers,
+            by_byte,
+            by_char,
+        }
     }
 
     pub fn redact(&self, input: &str) -> String {
@@ -66,10 +103,26 @@ impl Redactor {
         self.redact_impl(input, Some(max_bytes))
     }
 
-    fn redact_impl(&self, input: &str, max_bytes: Option<usize>) -> (String, bool) {
-        if input.is_empty() {
-            return (String::new(), false);
+    /// Replace the start of a known value that ends `input` early, for bodies cut off midway.
+    pub fn redact_cut_tail(&self, input: &str) -> String {
+        let longest = self
+            .matchers
+            .iter()
+            .map(|matcher| matcher.suffix_max[0])
+            .max()
+            .unwrap_or(0);
+        let first = input.ceil_char_boundary(input.len().saturating_sub(longest));
+        for (offset, _) in input[first..].char_indices() {
+            let start = first + offset;
+            let tail = &input.as_bytes()[start..];
+            if self.matchers.iter().any(|matcher| matcher.is_cut_by(tail)) {
+                return format!("{}***", &input[..start]);
+            }
         }
+        input.to_string()
+    }
+
+    fn redact_impl(&self, input: &str, max_bytes: Option<usize>) -> (String, bool) {
         if self.matchers.is_empty() {
             return match max_bytes {
                 Some(max) => truncate_utf8(input, max),
@@ -77,125 +130,44 @@ impl Redactor {
             };
         }
         let bytes = input.as_bytes();
-        // Bounded rendering stops once output exceeds the limit, so build anchors
-        // up front only when the whole input will be scanned anyway. A long match
-        // encountered under a cap builds them lazily so overlap extension cannot
-        // degrade into repeated full scans of each interior start position.
-        let mut anchors_ready = !max_bytes.is_some_and(|max| max < input.len());
-        let mut anchors: Vec<Option<Anchor>> = if anchors_ready {
-            self.matchers
-                .iter()
-                .map(|matcher| matcher.anchor_for(bytes))
-                .collect()
-        } else {
-            vec![None; self.matchers.len()]
-        };
+        let starts = self.start_bytes(|_| true);
         let capacity = max_bytes.map_or(input.len(), |max| max.min(input.len()).saturating_add(3));
         let mut out = String::with_capacity(capacity);
+        let mut scan = Scan {
+            bytes,
+            anchors: None,
+            inner_starts: starts,
+            work: 0,
+        };
         let mut pos = 0;
-        while pos < input.len() {
-            let rest = &input[pos..];
-            let ch = rest.chars().next().unwrap();
-            let step = ch.len_utf8();
-            let mut matched = 0;
-            for (index, matcher) in self.matchers.iter().enumerate() {
-                if let Some(anchor) = &anchors[index]
-                    && !anchor.may_match(pos)
-                {
-                    continue;
-                }
-                matched = matched.max(matcher.match_at(rest));
-            }
-            if matched == 0 {
-                out.push(ch);
-                pos += step;
+        while pos < bytes.len() {
+            let found = if starts[bytes[pos] as usize] {
+                self.best_match(&mut scan, pos, true)
             } else {
-                if let Some(max) = max_bytes
-                    && out.len() + 3 > max
+                Match::default()
+            };
+            if found.len == 0 {
+                // Copy up to the next possible start, but not far past the limit.
+                let stop = max_bytes.map_or(bytes.len(), |max| {
+                    bytes.len().min(pos + (max - out.len()).saturating_add(1))
+                });
+                let mut end = pos + 1;
+                while end < bytes.len()
+                    && (!input.is_char_boundary(end)
+                        || (end < stop && !starts[bytes[end] as usize]))
                 {
-                    out.push_str("***");
-                    truncate_owned_utf8(&mut out, max);
-                    return (out, true);
+                    end += 1;
                 }
-                if !anchors_ready && matched >= ANCHOR_MIN_RAW_LEN {
-                    anchors = self
-                        .matchers
-                        .iter()
-                        .map(|matcher| matcher.anchor_for(bytes))
-                        .collect();
-                    anchors_ready = true;
-                }
-                let mut has_unanchored = anchors.iter().any(Option::is_none);
-                let mut span_end = pos + matched;
-                let mut ranges: Vec<(usize, usize)> = Vec::new();
-                if has_unanchored && pos + step < span_end {
-                    ranges.push((pos + step, span_end));
-                }
-                loop {
-                    let mut pending_extended = false;
-                    if has_unanchored {
-                        while let Some((lo, hi)) = ranges.pop() {
-                            let mut cursor = hi;
-                            while cursor > lo {
-                                let prev = input[..cursor].chars().next_back().unwrap();
-                                cursor -= prev.len_utf8();
-                                if cursor < lo {
-                                    break;
-                                }
-                                let mut candidate = 0;
-                                for (index, matcher) in self.matchers.iter().enumerate() {
-                                    if anchors[index].is_some() {
-                                        continue;
-                                    }
-                                    candidate = candidate.max(matcher.match_at(&input[cursor..]));
-                                }
-                                if candidate > 0 {
-                                    if !anchors_ready && candidate >= ANCHOR_MIN_RAW_LEN {
-                                        anchors = self
-                                            .matchers
-                                            .iter()
-                                            .map(|matcher| matcher.anchor_for(bytes))
-                                            .collect();
-                                        anchors_ready = true;
-                                        has_unanchored = anchors.iter().any(Option::is_none);
-                                    }
-                                    let extended = cursor + candidate;
-                                    if extended > span_end {
-                                        let old_end = span_end;
-                                        span_end = extended;
-                                        if lo < cursor {
-                                            ranges.push((lo, cursor));
-                                        }
-                                        ranges.push((old_end, span_end));
-                                        pending_extended = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if pending_extended {
-                                break;
-                            }
-                        }
-                    }
-                    if pending_extended {
-                        continue;
-                    }
-                    let old_end = span_end;
-                    let mut best = span_end;
-                    if anchors_ready {
-                        self.extend_anchored(&anchors, input, pos, span_end, &mut best);
-                    }
-                    if best > span_end {
-                        span_end = best;
-                        if has_unanchored && old_end < span_end {
-                            ranges.push((old_end, span_end));
-                        }
-                        continue;
-                    }
-                    break;
+                out.push_str(&input[pos..end]);
+                pos = end;
+            } else {
+                let start = pos;
+                pos = self.extend_span(&mut scan, input, start, start + found.len);
+                if found.lead && out.bytes().next_back().is_some_and(is_base64_byte) {
+                    // This character mixes bits of the value with bits of its neighbor.
+                    out.pop();
                 }
                 out.push_str("***");
-                pos = span_end;
             }
             if let Some(max) = max_bytes
                 && out.len() > max
@@ -205,6 +177,98 @@ impl Redactor {
             }
         }
         (out, false)
+    }
+
+    /// Which bytes can start one of the `included` matchers, raw or escaped.
+    fn start_bytes(&self, included: impl Fn(usize) -> bool) -> [bool; 256] {
+        let mut starts = [false; 256];
+        for (byte, entries) in self.by_byte.iter().enumerate() {
+            if entries.iter().any(|&(index, _)| included(index)) {
+                starts[byte] = true;
+                for &escape in b"%\\&" {
+                    starts[escape as usize] = true;
+                }
+            }
+        }
+        starts[b'+' as usize] |= self.by_char.contains_key(&' ');
+        starts
+    }
+
+    /// Longest known value starting at `pos`. Without `anchored`, values that have an anchor
+    /// are left to `extend_anchored`.
+    fn best_match(&self, scan: &mut Scan<'_>, pos: usize, anchored: bool) -> Match {
+        let byte = scan.bytes[pos];
+        let next = scan.bytes.get(pos + 1).copied().unwrap_or(0);
+        let mut best = Match::default();
+        let mut attempt = |scan: &mut Scan<'_>, index: usize| {
+            if let Some(anchor) = scan.anchors.as_ref().and_then(|all| all[index].as_ref())
+                && !(anchored && anchor.may_match(pos))
+            {
+                return;
+            }
+            let matcher = &self.matchers[index];
+            let len = matcher.match_at(&scan.bytes[pos..], &mut scan.work);
+            if len > best.len || (len == best.len && !matcher.lead) {
+                best = Match {
+                    len,
+                    lead: matcher.lead && len > 0,
+                };
+            }
+        };
+        if is_escape_byte(byte) || (byte == b'+' && self.by_char.contains_key(&' ')) {
+            for (&first, indexes) in &self.by_char {
+                if may_spell(&scan.bytes[pos..], first)
+                    && !matching_lengths(scan.bytes, pos, first, true)
+                        .as_slice()
+                        .is_empty()
+                {
+                    for &index in indexes {
+                        attempt(scan, index);
+                    }
+                }
+            }
+        } else {
+            // Letters and digits only ever spell themselves, so most candidates end here.
+            let literal = next.is_ascii_alphanumeric();
+            for &(index, second) in &self.by_byte[byte as usize] {
+                if !literal || second.contains(&next) || second[0] == 0 {
+                    attempt(scan, index);
+                }
+            }
+        }
+        // Repetitive input makes long values expensive to compare at every position; index
+        // where their rarest character occurs once that costs more than the index.
+        if scan.anchors.is_none() && scan.work > scan.bytes.len() * 2 + 16_384 {
+            let anchors: Vec<Option<Anchor>> = self
+                .matchers
+                .iter()
+                .map(|matcher| matcher.anchor_for(scan.bytes))
+                .collect();
+            scan.inner_starts = self.start_bytes(|index| anchors[index].is_none());
+            scan.anchors = Some(anchors);
+        }
+        best
+    }
+
+    /// Grow a match over every known value that overlaps it.
+    fn extend_span(&self, scan: &mut Scan<'_>, input: &str, start: usize, mut end: usize) -> usize {
+        let mut cursor = start + 1;
+        loop {
+            while cursor < end {
+                if scan.inner_starts[scan.bytes[cursor] as usize] {
+                    end = end.max(cursor + self.best_match(scan, cursor, false).len);
+                }
+                cursor += 1;
+            }
+            let mut best = end;
+            if let Some(anchors) = &scan.anchors {
+                self.extend_anchored(anchors, input, start, end, &mut best);
+            }
+            if best == end {
+                return end;
+            }
+            end = best;
+        }
     }
 
     fn extend_anchored(
@@ -227,7 +291,7 @@ impl Redactor {
             let upper = anchor.ends.partition_point(|&end| {
                 end < span_end
                     .saturating_add(anchor.prefix_before_max)
-                    .saturating_add(max_encoded_len(anchor_char))
+                    .saturating_add(matcher.max_char_len(anchor_char))
             });
             if candidate_start >= upper {
                 continue;
@@ -236,11 +300,10 @@ impl Redactor {
                 if anchor_end.saturating_add(anchor.suffix_max_after) <= *best {
                     break;
                 }
-                let ending_lengths = matching_lengths_ending(bytes, anchor_end, anchor_char);
-                for &anchor_len in ending_lengths.iter() {
-                    if anchor_len == 0 {
-                        continue;
-                    }
+                for &anchor_len in matcher
+                    .lengths_ending(bytes, anchor_end, anchor_char, anchor.escapes)
+                    .as_slice()
+                {
                     let Some(anchor_start) = anchor_end.checked_sub(anchor_len) else {
                         continue;
                     };
@@ -251,15 +314,14 @@ impl Redactor {
                     }
                     let starts = matcher.backward_prefix_starts(
                         bytes,
-                        anchor.char_index,
+                        anchor,
                         anchor_start,
                         span_start,
                         span_end,
                     );
                     for start in starts {
-                        let matched = matcher.match_at(&input[start..]);
-                        if matched > 0 {
-                            *best = (*best).max(start + matched);
+                        if input.is_char_boundary(start) {
+                            *best = (*best).max(start + matcher.match_at(&bytes[start..], &mut 0));
                         }
                     }
                 }
@@ -277,6 +339,8 @@ struct Anchor {
     prefix_before_max: usize,
     suffix_max_after: usize,
     ends: Vec<usize>,
+    /// Whether the input has any byte that could begin an escape or a line break.
+    escapes: bool,
 }
 
 impl Anchor {
@@ -293,9 +357,78 @@ impl Anchor {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Match {
+    len: usize,
+    /// The preceding character carries a few bits of the value.
+    lead: bool,
+}
+
+struct Scan<'a> {
+    bytes: &'a [u8],
+    anchors: Option<Vec<Option<Anchor>>>,
+    /// Bytes where a value without an anchor can start.
+    inner_starts: [bool; 256],
+    /// Characters compared so far.
+    work: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    Text,
+    /// Lowercase hex, matched in either case.
+    Hex,
+    /// A complete Base64 encoding, possibly wrapped over lines.
+    Base64,
+    /// The characters of a larger Base64 text that the value decides completely.
+    Base64Inner {
+        lead: bool,
+        trail: bool,
+    },
+}
+
+/// Add a value and its whole-value encodings. Per-character escapes are left to the matcher.
+fn add_value_forms(value: &str, forms: &mut BTreeSet<(String, Form)>) {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    forms.insert((value.to_string(), Form::Text));
+    if bytes.len() >= MIN_HEX_LEN {
+        let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        forms.insert((hex, Form::Hex));
+    }
+    for encoded in [
+        STANDARD.encode(bytes),
+        STANDARD_NO_PAD.encode(bytes),
+        URL_SAFE.encode(bytes),
+        URL_SAFE_NO_PAD.encode(bytes),
+    ] {
+        forms.insert((encoded, Form::Base64));
+    }
+    if bytes.len() < MIN_EMBEDDED_BASE64_LEN {
+        return;
+    }
+    for offset in 0..3 {
+        let mut padded = vec![0u8; offset];
+        padded.extend_from_slice(bytes);
+        let start = (offset * 8).div_ceil(6);
+        let end = padded.len() * 8 / 6;
+        let form = Form::Base64Inner {
+            lead: offset > 0,
+            trail: !padded.len().is_multiple_of(3),
+        };
+        for encoded in [STANDARD.encode(&padded), URL_SAFE.encode(&padded)] {
+            forms.insert((encoded[start..end].to_string(), form));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ValueMatcher {
     chars: Vec<char>,
+    form: Form,
+    lead: bool,
     suffix_min: Vec<usize>,
     suffix_max: Vec<usize>,
 }
@@ -321,25 +454,29 @@ impl ValueMatcher {
             }
         }
         let anchor_char = self.chars[index];
-        let mut raw_buf = [0u8; 4];
-        let raw = anchor_char.encode_utf8(&mut raw_buf).as_bytes();
-        let raw_first = raw[0];
+        let mut can_start = [false; 256];
+        for &byte in b"%\\&" {
+            can_start[byte as usize] = true;
+        }
+        for &byte in b"\r\n" {
+            can_start[byte as usize] = self.is_base64();
+        }
+        let raw = anchor_char.encode_utf8(&mut [0u8; 4]).as_bytes()[0];
+        for byte in [raw, raw.to_ascii_uppercase()] {
+            can_start[byte as usize] = true;
+        }
+        can_start[b'+' as usize] |= anchor_char == ' ';
+        can_start[b'/' as usize] |= anchor_char == '\\';
         let mut ends = Vec::new();
-        for start in 0..bytes.len() {
-            let byte = bytes[start];
-            if byte == raw_first && bytes.get(start..start + raw.len()) == Some(raw) {
-                ends.push(start + raw.len());
+        for (start, &byte) in bytes.iter().enumerate() {
+            if !can_start[byte as usize] {
+                continue;
             }
-            if byte == b'%'
-                || byte == b'\\'
-                || (anchor_char == ' ' && byte == b'+')
-                || (anchor_char == '\\' && byte == b'/')
+            for &len in self
+                .lengths(bytes, start, anchor_char, index > 0)
+                .as_slice()
             {
-                for len in matching_lengths(bytes, start, anchor_char) {
-                    if len > 0 && start + len <= bytes.len() {
-                        ends.push(start + len);
-                    }
-                }
+                ends.push(start + len);
             }
         }
         ends.sort_unstable();
@@ -349,47 +486,166 @@ impl ValueMatcher {
         Some(Anchor {
             char_index: index,
             end_min_offset: prefix_before_min + anchor_char.len_utf8(),
-            end_max_offset: prefix_before_max + max_encoded_len(anchor_char),
+            end_max_offset: prefix_before_max + self.max_char_len(anchor_char),
             prefix_before_min,
             prefix_before_max,
             suffix_max_after: self.suffix_max[index + 1],
             ends,
+            escapes: bytes.iter().any(|&byte| is_break_byte(byte)),
         })
     }
 
-    fn new(value: &str) -> Self {
+    fn new(value: &str, form: Form) -> Self {
         let chars: Vec<char> = value.chars().collect();
-        let mut suffix_min = vec![0usize; chars.len() + 1];
-        let mut suffix_max = vec![0usize; chars.len() + 1];
-        for index in (0..chars.len()).rev() {
-            let ch = chars[index];
-            suffix_min[index] = suffix_min[index + 1] + ch.len_utf8();
-            suffix_max[index] = suffix_max[index + 1] + max_encoded_len(ch);
-        }
-        Self {
+        let mut matcher = Self {
+            form,
+            lead: matches!(form, Form::Base64Inner { lead: true, .. }),
+            suffix_min: vec![0usize; chars.len() + 1],
+            suffix_max: vec![0usize; chars.len() + 1],
             chars,
-            suffix_min,
-            suffix_max,
+        };
+        for index in (0..matcher.chars.len()).rev() {
+            let ch = matcher.chars[index];
+            matcher.suffix_min[index] = matcher.suffix_min[index + 1] + ch.len_utf8();
+            matcher.suffix_max[index] = matcher.suffix_max[index + 1] + matcher.max_char_len(ch);
+        }
+        matcher
+    }
+
+    /// The unescaped spellings of the second character, or zeros when there is none in ASCII.
+    fn second_bytes(&self) -> [u8; 2] {
+        match self.chars.get(1) {
+            Some(ch) if ch.is_ascii() => [*ch as u8, ch.to_ascii_uppercase() as u8],
+            _ => [0; 2],
         }
     }
 
-    /// Longest byte length of an encoded form of the known value matching at the
-    /// start of `input`; 0 when none matches.
-    fn match_at(&self, input: &str) -> usize {
-        let bytes = input.as_bytes();
-        let Some(&first) = self.chars.first() else {
-            return 0;
+    fn is_base64(&self) -> bool {
+        matches!(self.form, Form::Base64 | Form::Base64Inner { .. })
+    }
+
+    fn max_char_len(&self, ch: char) -> usize {
+        max_encoded_len(ch)
+            + if self.is_base64() {
+                MAX_LINE_BREAK_LEN
+            } else {
+                0
+            }
+    }
+
+    /// Lengths of every spelling of `ch` at `pos`; `inner` characters may follow a line break.
+    fn lengths(&self, bytes: &[u8], pos: usize, ch: char, inner: bool) -> Lengths {
+        let mut lengths = matching_lengths(bytes, pos, ch, self.form == Form::Hex);
+        if inner && self.is_base64() {
+            let skip = line_break_len(&bytes[pos..]);
+            if skip > 0 && bytes.get(pos + skip) == Some(&(ch as u8)) {
+                lengths.push(skip + 1);
+            }
+        }
+        lengths
+    }
+
+    /// Lengths of every spelling of `ch` that ends at `end`.
+    fn lengths_ending(&self, bytes: &[u8], end: usize, ch: char, escapes: bool) -> Lengths {
+        let mut lengths = Lengths::default();
+        if end == 0 {
+            return lengths;
+        }
+        let try_from = |lengths: &mut Lengths, start: usize| {
+            let len = end - start;
+            if self
+                .lengths(bytes, start, ch, true)
+                .as_slice()
+                .contains(&len)
+            {
+                lengths.push(len);
+            }
         };
-        if bytes.len() < self.suffix_min[0] {
-            return 0;
+        let raw_len = ch.len_utf8();
+        if ch.is_ascii() && bytes[end - 1] == ch as u8 && !is_escape_byte(ch as u8) {
+            lengths.push(1);
+        } else {
+            try_from(&mut lengths, end - 1);
+            if raw_len > 1 && end >= raw_len {
+                try_from(&mut lengths, end - raw_len);
+            }
         }
-        if !matching_lengths(bytes, 0, first)
-            .iter()
-            .any(|&len| len > 0 && len + self.suffix_min[1] <= bytes.len())
-        {
-            return 0;
+        if !escapes {
+            return lengths;
         }
-        let max_len = self.suffix_max[0].min(bytes.len());
+        let first = end.saturating_sub(self.max_char_len(ch));
+        for (offset, &byte) in bytes[first..end - 1].iter().enumerate() {
+            if is_break_byte(byte) {
+                try_from(&mut lengths, first + offset);
+            }
+        }
+        lengths
+    }
+
+    /// Longest byte length of an encoded form of the known value matching at the
+    /// start of `bytes`; 0 when none matches.
+    fn match_at(&self, bytes: &[u8], work: &mut usize) -> usize {
+        let len = self.match_chars(bytes, work);
+        let trail = matches!(self.form, Form::Base64Inner { trail: true, .. });
+        if len > 0 && trail && bytes.get(len).copied().is_some_and(is_base64_byte) {
+            len + 1
+        } else {
+            len
+        }
+    }
+
+    fn match_chars(&self, bytes: &[u8], work: &mut usize) -> usize {
+        // Follow the characters while there is one way to read them, which is nearly always.
+        let mut pos = 0;
+        for (index, &ch) in self.chars.iter().enumerate() {
+            *work += usize::from(index >= FREE_COMPARISONS);
+            if pos + self.suffix_min[index] > bytes.len() {
+                return 0;
+            }
+            if ch.is_ascii() && bytes[pos] == ch as u8 && !is_escape_byte(bytes[pos]) {
+                pos += 1;
+                continue;
+            }
+            match self.lengths(bytes, pos, ch, index > 0).as_slice() {
+                [] => return 0,
+                [len] => pos += len,
+                _ => {
+                    let len = self.match_ambiguous(&bytes[pos..], index, work);
+                    return if len > 0 { pos + len } else { 0 };
+                }
+            }
+        }
+        pos
+    }
+
+    /// Whether `bytes` runs out partway through the value.
+    fn is_cut_by(&self, bytes: &[u8]) -> bool {
+        let mut positions = BTreeSet::from([0usize]);
+        for (index, &ch) in self.chars.iter().enumerate() {
+            if positions.contains(&bytes.len()) {
+                return index >= MIN_PARTIAL_CHARS;
+            }
+            positions = positions
+                .into_iter()
+                .flat_map(|pos| {
+                    let lengths = self.lengths(bytes, pos, ch, index > 0);
+                    lengths
+                        .as_slice()
+                        .iter()
+                        .map(|len| pos + len)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            if positions.is_empty() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Follow every reading of the characters from `first` on at once.
+    fn match_ambiguous(&self, bytes: &[u8], first: usize, work: &mut usize) -> usize {
+        let max_len = self.suffix_max[first].min(bytes.len());
         let words = max_len / 64 + 1;
         let mut cur = vec![0u64; words];
         let mut next = vec![0u64; words];
@@ -398,11 +654,15 @@ impl ValueMatcher {
         let mut cur_end = 0usize;
         let mut masks: HashMap<char, Vec<(usize, Vec<u64>)>> = HashMap::new();
 
-        for (index, &ch) in self.chars.iter().enumerate() {
-            let popcount: usize = cur[cur_start..=cur_end]
-                .iter()
-                .map(|word| word.count_ones() as usize)
-                .sum();
+        for (index, &ch) in self.chars.iter().enumerate().skip(first) {
+            let mut popcount = 0;
+            for word in &cur[cur_start..=cur_end] {
+                popcount += word.count_ones() as usize;
+                if popcount > SPARSE_POPCOUNT {
+                    break;
+                }
+            }
+            *work += popcount * 8 + cur_end - cur_start;
             let next_limit = bytes
                 .len()
                 .saturating_sub(self.suffix_min[index + 1])
@@ -418,10 +678,10 @@ impl ValueMatcher {
                         let bit = word.trailing_zeros() as usize;
                         word &= word - 1;
                         let pos = word_index * 64 + bit;
-                        for len in matching_lengths(bytes, pos, ch) {
-                            if len == 0 {
-                                continue;
-                            }
+                        if pos >= bytes.len() {
+                            continue;
+                        }
+                        for &len in self.lengths(bytes, pos, ch, index > 0).as_slice() {
                             let next_pos = pos + len;
                             if next_pos > next_limit {
                                 continue;
@@ -440,60 +700,43 @@ impl ValueMatcher {
                     }
                 }
             } else {
-                let char_masks = masks
-                    .entry(ch)
-                    .or_insert_with(|| build_masks(bytes, ch, max_len, words));
+                let char_masks = masks.entry(ch).or_insert_with(|| {
+                    *work += max_len;
+                    self.build_masks(bytes, ch, max_len, words)
+                });
+                // Every spelling is shorter than one word, so a shift reaches at most the next.
                 for (len, mask) in char_masks.iter() {
-                    let shift = *len;
-                    let word_shift = shift / 64;
-                    let bit_shift = shift % 64;
-                    for word_index in cur_start..=cur_end {
-                        let value = cur[word_index] & mask[word_index];
-                        if value == 0 {
-                            continue;
-                        }
-                        let target = word_index + word_shift;
-                        if target >= words {
-                            continue;
-                        }
-                        next[target] |= value << bit_shift;
-                        let mut high = target;
-                        if bit_shift != 0 && target + 1 < words {
-                            let carried = value >> (64 - bit_shift);
-                            next[target + 1] |= carried;
-                            if carried != 0 {
-                                high = target + 1;
-                            }
-                        }
-                        if !any_next {
-                            any_next = true;
-                            next_start = target;
-                            next_end = high;
-                        } else {
-                            next_start = next_start.min(target);
-                            next_end = next_end.max(high);
-                        }
+                    let mut carried = 0;
+                    let words = cur[cur_start..=cur_end].iter().zip(&mask[cur_start..]);
+                    for ((word, allowed), out) in words.zip(&mut next[cur_start..]) {
+                        let value = word & allowed;
+                        *out |= (value << len) | carried;
+                        carried = value >> (64 - len);
+                    }
+                    if let Some(out) = next.get_mut(cur_end + 1) {
+                        *out |= carried;
                     }
                 }
-                if any_next {
-                    let limit_word = next_limit / 64;
-                    if next_start > limit_word {
+                any_next = true;
+                next_start = cur_start;
+                next_end = (cur_end + 1).min(words - 1);
+                let limit_word = next_limit / 64;
+                if next_start > limit_word {
+                    any_next = false;
+                } else {
+                    next[limit_word] &= tail_mask(next_limit);
+                    if next_end > limit_word {
+                        next[(limit_word + 1)..=next_end].fill(0);
+                        next_end = limit_word;
+                    }
+                    while next_start < next_end && next[next_start] == 0 {
+                        next_start += 1;
+                    }
+                    while next_end > next_start && next[next_end] == 0 {
+                        next_end -= 1;
+                    }
+                    if next[next_start] == 0 {
                         any_next = false;
-                    } else {
-                        next[limit_word] &= tail_mask(next_limit);
-                        if next_end > limit_word {
-                            next[(limit_word + 1)..=next_end].fill(0);
-                            next_end = limit_word;
-                        }
-                        while next_start < next_end && next[next_start] == 0 {
-                            next_start += 1;
-                        }
-                        while next_end > next_start && next[next_end] == 0 {
-                            next_end -= 1;
-                        }
-                        if next[next_start] == 0 {
-                            any_next = false;
-                        }
                     }
                 }
             }
@@ -519,24 +762,23 @@ impl ValueMatcher {
     fn backward_prefix_starts(
         &self,
         bytes: &[u8],
-        anchor_index: usize,
+        anchor: &Anchor,
         anchor_start: usize,
         span_start: usize,
         span_end: usize,
     ) -> Vec<usize> {
         let mut positions = vec![anchor_start];
         let mut next = Vec::new();
-        for index in (0..anchor_index).rev() {
+        for index in (0..anchor.char_index).rev() {
             let ch = self.chars[index];
             let remaining_min = self.suffix_min[0] - self.suffix_min[index];
             let remaining_max = self.suffix_max[0] - self.suffix_max[index];
             next.clear();
             for &end in &positions {
-                let lengths = matching_lengths_ending(bytes, end, ch);
-                for &len in lengths.iter() {
-                    if len == 0 {
-                        continue;
-                    }
+                for &len in self
+                    .lengths_ending(bytes, end, ch, anchor.escapes)
+                    .as_slice()
+                {
                     let Some(start) = end.checked_sub(len) else {
                         continue;
                     };
@@ -560,12 +802,110 @@ impl ValueMatcher {
         positions.retain(|&start| start > span_start && start < span_end);
         positions
     }
+
+    fn build_masks(
+        &self,
+        bytes: &[u8],
+        ch: char,
+        max_len: usize,
+        words: usize,
+    ) -> Vec<(usize, Vec<u64>)> {
+        let mut by_len: Vec<(usize, Vec<u64>)> = Vec::new();
+        for pos in 0..max_len {
+            for &len in self.lengths(bytes, pos, ch, true).as_slice() {
+                if pos + len > max_len {
+                    continue;
+                }
+                let entry = match by_len.iter().position(|(known, _)| *known == len) {
+                    Some(index) => index,
+                    None => {
+                        by_len.push((len, vec![0u64; words]));
+                        by_len.len() - 1
+                    }
+                };
+                by_len[entry].1[pos / 64] |= 1u64 << (pos % 64);
+            }
+        }
+        by_len
+    }
+}
+
+/// Longest accepted line break inside Base64: an escaped `\r\n`.
+const MAX_LINE_BREAK_LEN: usize = 4;
+
+fn line_break_len(bytes: &[u8]) -> usize {
+    ["\r\n", "\n", "\\r\\n", "\\n"]
+        .iter()
+        .find(|text| bytes.starts_with(text.as_bytes()))
+        .map_or(0, |text| text.len())
+}
+
+fn is_escape_byte(byte: u8) -> bool {
+    matches!(byte, b'%' | b'\\' | b'&')
+}
+
+/// Cheap check whether the escape at the start of `bytes` can stand for `ch`.
+fn may_spell(bytes: &[u8], ch: char) -> bool {
+    let next = bytes.get(1).copied().unwrap_or(0);
+    match bytes[0] {
+        b'%' => {
+            let high = hex_value(next);
+            let low = bytes.get(2).copied().and_then(hex_value);
+            let first = ch.encode_utf8(&mut [0u8; 4]).as_bytes()[0];
+            ch == '%'
+                || high.zip(low).is_some_and(|(high, low)| {
+                    let byte = high * 16 + low;
+                    matches!(byte, b'%' | b'\\' | b'/') || byte.eq_ignore_ascii_case(&first)
+                })
+        }
+        b'\\' => {
+            ch == '\\' || matches!(next, b'u' | b'x' | b'\\') || short_escape_byte(ch) == Some(next)
+        }
+        b'&' => ch == '&' || matches!(next, b'#' | b'a' | b'g' | b'l' | b'q'),
+        _ => true,
+    }
+}
+
+/// Bytes that can begin an escape, or a line break inside Base64.
+fn is_break_byte(byte: u8) -> bool {
+    is_escape_byte(byte) || matches!(byte, b'\r' | b'\n')
+}
+
+fn is_base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_')
+}
+
+/// A small set of match lengths.
+#[derive(Debug, Clone, Copy, Default)]
+struct Lengths {
+    items: [usize; 8],
+    count: usize,
+}
+
+impl Lengths {
+    fn push(&mut self, len: usize) {
+        if self.count < self.items.len() && !self.as_slice().contains(&len) {
+            self.items[self.count] = len;
+            self.count += 1;
+        }
+    }
+
+    /// Add a length unless it is 0, which means no match.
+    fn push_match(&mut self, len: usize) {
+        if len > 0 {
+            self.push(len);
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        &self.items[..self.count]
+    }
 }
 
 fn max_encoded_len(ch: char) -> usize {
-    let mut buf = [0u16; 2];
-    let units = ch.encode_utf16(&mut buf).len();
-    (3 * ch.len_utf8()).max(6 * units)
+    // Twice percent-encoded bytes, or JSON escapes escaped once more.
+    let units = ch.len_utf16();
+    (5 * ch.len_utf8()).max(8 * units).max(MAX_ESCAPED_LEN)
 }
 
 fn tail_mask(limit: usize) -> u64 {
@@ -577,74 +917,44 @@ fn tail_mask(limit: usize) -> u64 {
     }
 }
 
-fn build_masks(bytes: &[u8], ch: char, max_len: usize, words: usize) -> Vec<(usize, Vec<u64>)> {
-    let mut by_len: Vec<(usize, Vec<u64>)> = Vec::new();
-    for pos in 0..=max_len {
-        for len in matching_lengths(bytes, pos, ch) {
-            if len == 0 || pos + len > max_len {
-                continue;
-            }
-            let entry = match by_len.iter().position(|(known, _)| *known == len) {
-                Some(index) => index,
-                None => {
-                    by_len.push((len, vec![0u64; words]));
-                    by_len.len() - 1
-                }
-            };
-            by_len[entry].1[pos / 64] |= 1u64 << (pos % 64);
-        }
-    }
-    by_len.retain(|(_, mask)| mask.iter().any(|&word| word != 0));
-    by_len
-}
-
 fn hex_matches(actual: u8, nibble: u8) -> bool {
-    let lower = if nibble < 10 {
-        b'0' + nibble
-    } else {
-        b'a' + nibble - 10
-    };
-    actual.to_ascii_lowercase() == lower
+    hex_value(actual) == Some(nibble)
 }
 
-fn matches_percent(bytes: &[u8], pos: usize, raw: &[u8]) -> bool {
-    let Some(slice) = bytes.get(pos..pos.saturating_add(3 * raw.len())) else {
-        return false;
-    };
-    for (index, &byte) in raw.iter().enumerate() {
-        let offset = index * 3;
-        if slice[offset] != b'%'
-            || !hex_matches(slice[offset + 1], byte >> 4)
-            || !hex_matches(slice[offset + 2], byte & 0x0f)
-        {
-            return false;
-        }
-    }
-    true
+/// Match `raw` with every byte written as two hex digits after `prefix`.
+fn matches_hex_bytes(bytes: &[u8], prefix: &[u8], raw: &[u8]) -> bool {
+    let width = prefix.len() + 2;
+    bytes.len() >= width * raw.len()
+        && raw
+            .iter()
+            .zip(bytes.chunks_exact(width))
+            .all(|(&byte, chunk)| {
+                chunk.starts_with(prefix)
+                    && hex_matches(chunk[width - 2], byte >> 4)
+                    && hex_matches(chunk[width - 1], byte & 0x0f)
+            })
 }
 
-fn matches_unicode_escape(bytes: &[u8], pos: usize, units: &[u16]) -> bool {
-    let Some(slice) = bytes.get(pos..pos.saturating_add(6 * units.len())) else {
-        return false;
-    };
-    let mut offset = 0;
-    for &unit in units {
-        if slice[offset] != b'\\' || slice[offset + 1] != b'u' {
-            return false;
-        }
-        for (digit, shift) in [12, 8, 4, 0].iter().enumerate() {
-            if !hex_matches(slice[offset + 2 + digit], ((unit >> shift) & 0x0f) as u8) {
-                return false;
-            }
-        }
-        offset += 6;
-    }
-    true
+/// Match the four hex digits of each UTF-16 unit after `prefix`, such as `\u`.
+fn matches_unicode_escape(bytes: &[u8], prefix: &[u8], units: &[u16]) -> bool {
+    let width = prefix.len() + 4;
+    bytes.len() >= width * units.len()
+        && units
+            .iter()
+            .zip(bytes.chunks_exact(width))
+            .all(|(&unit, chunk)| {
+                chunk.starts_with(prefix)
+                    && (0..4).all(|digit| {
+                        let nibble = (unit >> (12 - 4 * digit)) & 0x0f;
+                        hex_matches(chunk[prefix.len() + digit as usize], nibble as u8)
+                    })
+            })
 }
 
 fn short_escape_byte(ch: char) -> Option<u8> {
     match ch {
         '"' => Some(b'"'),
+        '\'' => Some(b'\''),
         '\\' => Some(b'\\'),
         '/' => Some(b'/'),
         '\u{08}' => Some(b'b'),
@@ -656,140 +966,209 @@ fn short_escape_byte(ch: char) -> Option<u8> {
     }
 }
 
-fn add_encodings(
-    lengths: &mut [usize; MAX_MATCH_LENGTHS],
-    count: &mut usize,
-    bytes: &[u8],
-    pos: usize,
-    ch: char,
-) {
+/// Length of an HTML character reference for `ch` at the start of `bytes`, or 0.
+fn html_entity_len(bytes: &[u8], ch: char) -> usize {
+    let lead = ["&amp;", "&", "\\u0026"]
+        .iter()
+        .find(|lead| bytes.starts_with(lead.as_bytes()))
+        .map_or(0, |lead| lead.len());
+    let rest = &bytes[lead..];
+    if lead == 0 {
+        return 0;
+    }
+    let named: &[&str] = match ch {
+        '&' => &["amp;"],
+        '<' => &["lt;"],
+        '>' => &["gt;"],
+        '"' => &["quot;"],
+        '\'' => &["apos;"],
+        _ => &[],
+    };
+    if let Some(name) = named.iter().find(|name| rest.starts_with(name.as_bytes())) {
+        return lead + name.len();
+    }
+    if bytes.starts_with(b"&amp;") && ch == '&' {
+        return b"&amp;".len();
+    }
+    let (radix, skip) = match rest {
+        [b'#', b'x' | b'X', ..] => (16, 2),
+        [b'#', ..] => (10, 1),
+        _ => return 0,
+    };
+    let digits = rest[skip..]
+        .iter()
+        .take(MAX_ESCAPED_LEN - lead.max(6) - 3)
+        .take_while(|byte| (**byte as char).is_digit(radix))
+        .count();
+    let end = skip + digits;
+    let code = std::str::from_utf8(&rest[skip..end])
+        .ok()
+        .and_then(|text| u32::from_str_radix(text, radix).ok());
+    if code == Some(ch as u32) && rest.get(end) == Some(&b';') {
+        lead + end + 1
+    } else {
+        0
+    }
+}
+
+/// Collect the length of every spelling of `ch` at `pos`: raw, percent-encoded once or twice,
+/// JSON-escaped once or twice, `\xNN`, or an HTML character reference.
+fn add_encodings(lengths: &mut Lengths, bytes: &[u8], pos: usize, ch: char) {
+    let rest = &bytes[pos..];
     let mut raw_buf = [0u8; 4];
     let raw = ch.encode_utf8(&mut raw_buf).as_bytes();
-    if bytes.get(pos..pos.saturating_add(raw.len())) == Some(raw) {
-        lengths[*count] = raw.len();
-        *count += 1;
+    if rest.starts_with(raw) {
+        lengths.push(raw.len());
     }
-    if matches_percent(bytes, pos, raw) {
-        lengths[*count] = 3 * raw.len();
-        *count += 1;
-    }
-    if let Some(code) = short_escape_byte(ch)
-        && bytes.get(pos) == Some(&b'\\')
-        && bytes.get(pos + 1) == Some(&code)
-    {
-        lengths[*count] = 2;
-        *count += 1;
-    }
-    let mut unit_buf = [0u16; 2];
-    let units = ch.encode_utf16(&mut unit_buf);
-    if matches_unicode_escape(bytes, pos, units) {
-        lengths[*count] = 6 * units.len();
-        *count += 1;
-    }
-}
-
-fn push_ending_length(lengths: &mut [usize; MAX_MATCH_LENGTHS], count: &mut usize, len: usize) {
-    if *count < MAX_MATCH_LENGTHS {
-        lengths[*count] = len;
-        *count += 1;
-    }
-}
-
-fn add_encoding_ends(
-    lengths: &mut [usize; MAX_MATCH_LENGTHS],
-    count: &mut usize,
-    bytes: &[u8],
-    end: usize,
-    ch: char,
-) {
-    let mut raw_buf = [0u8; 4];
-    let raw = ch.encode_utf8(&mut raw_buf).as_bytes();
-    if end >= raw.len() && &bytes[end - raw.len()..end] == raw {
-        push_ending_length(lengths, count, raw.len());
-    }
-    let percent_len = 3 * raw.len();
-    if let Some(start) = end.checked_sub(percent_len)
-        && matches_percent(bytes, start, raw)
-    {
-        push_ending_length(lengths, count, percent_len);
-    }
-    if let Some(code) = short_escape_byte(ch)
-        && end >= 2
-        && bytes[end - 2] == b'\\'
-        && bytes[end - 1] == code
-    {
-        push_ending_length(lengths, count, 2);
-    }
-    let mut unit_buf = [0u16; 2];
-    let units = ch.encode_utf16(&mut unit_buf);
-    let unicode_len = 6 * units.len();
-    if let Some(start) = end.checked_sub(unicode_len)
-        && matches_unicode_escape(bytes, start, units)
-    {
-        push_ending_length(lengths, count, unicode_len);
+    match rest.first() {
+        Some(b'%') => {
+            for prefix in [b"%".as_slice(), b"%25"] {
+                if matches_hex_bytes(rest, prefix, raw) {
+                    lengths.push((prefix.len() + 2) * raw.len());
+                }
+            }
+            // A JSON escape that was then percent-encoded.
+            if let Some(code) = short_escape_byte(ch)
+                && matches_hex_bytes(rest, b"%", &[b'\\', code])
+            {
+                lengths.push(6);
+            }
+        }
+        Some(b'\\') => {
+            let slashes = rest
+                .iter()
+                .take(4)
+                .take_while(|&&byte| byte == b'\\')
+                .count();
+            if let Some(code) = short_escape_byte(ch) {
+                for count in 1..=slashes.min(3) {
+                    // A backslash is escaped by one backslash, then by three.
+                    if rest.get(count) == Some(&code) && (ch != '\\' || count != 2) {
+                        lengths.push(count + 1);
+                    }
+                }
+            }
+            let mut unit_buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut unit_buf);
+            for (unicode, byte) in [(r"\u", r"\x"), (r"\\u", r"\\x")] {
+                if matches_unicode_escape(rest, unicode.as_bytes(), units) {
+                    lengths.push((unicode.len() + 4) * units.len());
+                }
+                if matches_hex_bytes(rest, byte.as_bytes(), raw) {
+                    lengths.push((byte.len() + 2) * raw.len());
+                }
+            }
+            lengths.push_match(html_entity_len(rest, ch));
+        }
+        Some(b'&') => lengths.push_match(html_entity_len(rest, ch)),
+        _ => {}
     }
 }
 
-fn matching_lengths_ending(bytes: &[u8], end: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
-    let mut lengths = [0usize; MAX_MATCH_LENGTHS];
-    let mut count = 0;
-    add_encoding_ends(&mut lengths, &mut count, bytes, end, ch);
-    if ch == '\\' {
-        add_encoding_ends(&mut lengths, &mut count, bytes, end, '/');
-    }
-    if ch == ' ' && end >= 1 && bytes[end - 1] == b'+' {
-        push_ending_length(&mut lengths, &mut count, 1);
-    }
-    lengths
-}
-
-fn matching_lengths(bytes: &[u8], pos: usize, ch: char) -> [usize; MAX_MATCH_LENGTHS] {
-    let mut lengths = [0usize; MAX_MATCH_LENGTHS];
-    let mut count = 0;
-    add_encodings(&mut lengths, &mut count, bytes, pos, ch);
-    if ch == '\\' {
-        add_encodings(&mut lengths, &mut count, bytes, pos, '/');
-    }
-    if ch == ' ' && bytes.get(pos) == Some(&b'+') && count < MAX_MATCH_LENGTHS {
-        lengths[count] = 1;
+fn matching_lengths(bytes: &[u8], pos: usize, ch: char, either_case: bool) -> Lengths {
+    let mut lengths = Lengths::default();
+    add_encodings(&mut lengths, bytes, pos, ch);
+    match ch {
+        // URL parsing turns a backslash in a path into a slash.
+        '\\' => add_encodings(&mut lengths, bytes, pos, '/'),
+        ' ' if bytes.get(pos) == Some(&b'+') => lengths.push(1),
+        'a'..='z' if either_case => {
+            add_encodings(&mut lengths, bytes, pos, ch.to_ascii_uppercase());
+        }
+        _ => {}
     }
     lengths
 }
 
 const MIN_GENERIC_SECRET_LEN: usize = 6;
+const MIN_LOWERCASED_LEN: usize = 6;
+const MAX_NESTED_JSON: usize = 3;
 
+/// JSON keys whose string values are credentials, lowercase without `_` and `-`.
 const SENSITIVE_KEYS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "secret",
-    "client_secret",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "api_key",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "authtoken",
+    "xauthtoken",
+    "bearertoken",
     "apikey",
+    "xapikey",
     "authorization",
-    "private_key",
+    "proxyauthorization",
+    "privatekey",
+    "secretkey",
+    "secretaccesskey",
     "token",
+];
+
+/// Response headers whose value is a credential.
+const SENSITIVE_HEADERS: &[&str] = &[
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-refresh-token",
+    "x-session-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-amz-security-token",
 ];
 
 static BEARER_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})").unwrap());
-static GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b").unwrap()
-});
-static AWS_ACCESS_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap());
-static SLACK_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{8,}\b").unwrap());
-static JWT_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}=*").unwrap()
+static BASIC_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBasic\s+([A-Za-z0-9+/_-]{6,}={0,2})").unwrap());
+/// Issuer-specific prefixes. Each needs a body long enough to rule out ordinary words.
+static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        &[
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}",
+            r"|(?:AKIA|ASIA)[A-Z0-9]{16}",
+            r"|xox[abeprs]-[A-Za-z0-9-]{8,}|xapp-[0-9]-[A-Za-z0-9-]{16,}",
+            r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{24,}",
+            r"|sk-(?:proj|svcacct|admin|ant-[a-z0-9]+)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{40,}",
+            r"|AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}",
+            r"|glpat-[A-Za-z0-9_.-]{20,}|npm_[A-Za-z0-9]{36}|pypi-AgEI[A-Za-z0-9_-]{40,}",
+            r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}",
+            r"|do[opr]_v1_[a-f0-9]{64}|hf_[A-Za-z0-9]{30,}",
+            r"|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}=*)",
+        ]
+        .concat(),
+    )
+    .unwrap()
 });
 static SENSITIVE_FORM_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:^|[?&;\s"'])(?:password|passwd|secret|client_secret|access_token|refresh_token|id_token|api_key|apikey|authorization|private_key|token)=([^&\s;"'<>]+)"#,
+        r#"(?i)(?:^|[?&#;\s"']|\\u0026)(?:password|passwd|secret|client_secret|access_token|refresh_token|id_token|api_key|apikey|authorization|private_key|token)=([^&\s;"'<>]+)"#,
     )
     .unwrap()
+});
+/// Signatures that make a URL usable by whoever holds it.
+static URL_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:[?&;]|\\u0026)(?:x-amz-signature|x-amz-security-token|x-goog-signature|signature|sig)=([^&\s;"'<>\\]{16,})"#,
+    )
+    .unwrap()
+});
+static URL_PASSWORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#":(?:\\?/){2}[^\s/:@"'<>\\]*:([^\s/@"'<>\\]+)@"#).unwrap());
+static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----([^"'<>{}]*?)(?:-----|["'<>{}]|$)"#,
+    )
+    .unwrap()
+});
+/// `"key": "value"` in text that is not one JSON document: NDJSON, cut-off JSON, or scripts.
+static QUOTED_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["']([A-Za-z_-]{5,20})["']\s*:\s*(?:("(?:[^"\\]|\\.)*)|'((?:[^'\\]|\\.)*))"#)
+        .unwrap()
 });
 static SET_COOKIE_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|,\s*)[^=;,\s]+=([^;,\r\n]*)").unwrap());
@@ -803,7 +1182,8 @@ pub fn collect_response_credentials(
 ) {
     scan_body_credentials(body, known);
     for (name, value) in headers {
-        match name.to_ascii_lowercase().as_str() {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
             "authorization" | "proxy-authorization" => {
                 let trimmed = value.trim();
                 let credential = trimmed
@@ -812,19 +1192,57 @@ pub fn collect_response_credentials(
                     .unwrap_or(trimmed);
                 insert_generic_secret(credential, known);
             }
-            "x-api-key" | "x-auth-token" => {
-                insert_generic_secret(value, known);
-            }
             "set-cookie" => {
                 for captures in SET_COOKIE_VALUE.captures_iter(value) {
-                    if let Some(captured) = captures.get(1) {
-                        insert_generic_secret(captured.as_str(), known);
+                    let cookie = &captures[1];
+                    if insert_generic_secret(cookie, known) {
+                        insert_cookie_value(cookie, known);
                     }
                 }
             }
+            // Challenges name schemes and parameters, not credentials.
+            "www-authenticate" | "proxy-authenticate" => continue,
+            _ if SENSITIVE_HEADERS.contains(&name.as_str()) => {
+                insert_generic_secret(value, known);
+            }
             _ => {}
         }
+        scan_existing_body_patterns(value, known);
     }
+}
+
+/// Add a cookie value together with its unquoted and percent-decoded forms.
+pub fn insert_cookie_value(value: &str, known: &mut BTreeSet<String>) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    known.insert(value.to_string());
+    let unquoted = value.trim_matches('"');
+    if !unquoted.is_empty() {
+        known.insert(unquoted.to_string());
+        if let Some(decoded) = percent_decode(unquoted) {
+            known.insert(decoded);
+        }
+    }
+}
+
+/// Learn what a transport error reveals: credentials in a redirect target, and known values
+/// that were part of a host name, which URL parsing lowercases.
+pub fn collect_error_credentials(message: &str, known: &mut BTreeSet<String>) {
+    scan_existing_body_patterns(message, known);
+    collect_lowercased_values(message, known);
+}
+
+/// Add the lowercase form of known values that appear lowercased in `text`.
+pub fn collect_lowercased_values(text: &str, known: &mut BTreeSet<String>) {
+    let lowercased: Vec<String> = known
+        .iter()
+        .filter(|value| value.len() >= MIN_LOWERCASED_LEN)
+        .map(|value| value.to_lowercase())
+        .filter(|value| text.contains(value.as_str()))
+        .collect();
+    known.extend(lowercased);
 }
 
 const MIN_ENTROPY_TOKEN_LEN: usize = 24;
@@ -840,89 +1258,160 @@ fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) {
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(value) = serde_json::from_str::<Value>(body)
     {
-        scan_json_value(&value, known);
+        scan_json_value(&value, MAX_NESTED_JSON, known);
+    } else {
+        scan_quoted_pairs(body, known);
+    }
+}
+
+fn scan_quoted_pairs(text: &str, known: &mut BTreeSet<String>) {
+    for captures in QUOTED_PAIR.captures_iter(text) {
+        if !is_sensitive_key(&captures[1]) {
+            continue;
+        }
+        if let Some(quoted) = captures.get(2) {
+            let quoted = quoted.as_str();
+            match serde_json::from_str::<String>(&format!("{quoted}\"")) {
+                Ok(value) => insert_credential(&value, known),
+                Err(_) => insert_credential(&quoted[1..], known),
+            };
+        } else if let Some(quoted) = captures.get(3) {
+            insert_credential(quoted.as_str(), known);
+        }
     }
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
     let mut matched = false;
     for captures in BEARER_TOKEN.captures_iter(text) {
-        if let Some(captured) = captures.get(1) {
-            let token = captured.as_str();
-            if token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
-                known.insert(token.to_string());
-                matched = true;
-            }
-        }
-    }
-    for regex in [&*GITHUB_TOKEN, &*AWS_ACCESS_KEY, &*SLACK_TOKEN, &*JWT_TOKEN] {
-        for found in regex.find_iter(text) {
-            known.insert(found.as_str().to_string());
+        let token = &captures[1];
+        if token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+            known.insert(token.to_string());
             matched = true;
         }
     }
-    for captures in SENSITIVE_FORM_PAIR.captures_iter(text) {
-        if let Some(captured) = captures.get(1) {
-            let raw = captured.as_str();
-            if insert_generic_secret(raw, known) {
-                matched = true;
-            }
-            if let Some(decoded) = percent_decode(raw)
+    for captures in BASIC_TOKEN.captures_iter(text) {
+        matched |= insert_basic_credential(&captures[1], known);
+    }
+    for found in VENDOR_TOKEN.find_iter(text) {
+        known.insert(found.as_str().to_string());
+        matched = true;
+    }
+    for regex in [&*SENSITIVE_FORM_PAIR, &*URL_SIGNATURE, &*URL_PASSWORD] {
+        for captures in regex.captures_iter(text) {
+            let raw = clean_pair_value(&captures[1]);
+            matched |= insert_generic_secret(&raw, known);
+            if let Some(decoded) = percent_decode(&raw)
                 && decoded != raw
-                && insert_generic_secret(&decoded, known)
             {
-                matched = true;
+                matched |= insert_generic_secret(&decoded, known);
             }
         }
+    }
+    for captures in PRIVATE_KEY.captures_iter(text) {
+        // The Redactor also hides each line of a multi-line value.
+        let key = captures[1].replace("\\r", "\r").replace("\\n", "\n");
+        matched |= insert_generic_secret(&key.replace('\\', ""), known);
     }
     matched
 }
 
-fn scan_json_value(value: &Value, known: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, nested) in map {
-                if is_sensitive_key(key)
-                    && let Value::String(text) = nested
-                {
-                    insert_generic_secret(text, known);
-                }
-                scan_json_value(nested, known);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                scan_json_value(item, known);
-            }
-        }
-        Value::String(text) => scan_json_string_candidate(text, known),
-        _ => {}
+/// Cut a value taken from raw JSON text at the first escape that is not an escaped slash.
+fn clean_pair_value(raw: &str) -> String {
+    let value = raw.replace("\\/", "/");
+    match value.find('\\') {
+        Some(end) => value[..end].to_string(),
+        None => value,
     }
 }
 
-fn scan_json_sensitive(value: &Value, known: &mut BTreeSet<String>) -> bool {
+/// Add a `user:password` Basic token and its password; other Base64 is left alone.
+fn insert_basic_credential(token: &str, known: &mut BTreeSet<String>) -> bool {
+    let Some(decoded) = decode_text_base64(token) else {
+        return false;
+    };
+    let Some((_, password)) = decoded.split_once(':') else {
+        return false;
+    };
+    known.insert(token.to_string());
+    insert_generic_secret(password, known);
+    true
+}
+
+/// Add the value of a sensitive key, and the part after an authorization scheme.
+fn insert_credential(value: &str, known: &mut BTreeSet<String>) -> bool {
+    if let Some((scheme, rest)) = value.trim().split_once(' ')
+        && ["basic", "bearer", "token", "apikey"].contains(&scheme.to_ascii_lowercase().as_str())
+    {
+        insert_generic_secret(rest, known);
+    }
+    insert_generic_secret(value, known)
+}
+
+/// Add every string directly under a sensitive key, including in an array.
+fn insert_sensitive_value(value: &Value, known: &mut BTreeSet<String>) -> bool {
     match value {
-        Value::Object(map) => {
-            let mut matched = false;
-            for (key, nested) in map {
-                if is_sensitive_key(key)
-                    && let Value::String(text) = nested
-                {
-                    matched |= insert_generic_secret(text, known);
-                }
-                matched |= scan_json_sensitive(nested, known);
-            }
-            matched
-        }
+        Value::String(text) => insert_credential(text, known),
         Value::Array(items) => {
             let mut matched = false;
             for item in items {
-                matched |= scan_json_sensitive(item, known);
+                if let Value::String(text) = item {
+                    matched |= insert_credential(text, known);
+                }
             }
             matched
         }
         _ => false,
     }
+}
+
+fn scan_json_value(value: &Value, depth: usize, known: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if is_sensitive_key(key) {
+                    insert_sensitive_value(nested, known);
+                }
+                scan_json_value(nested, depth, known);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scan_json_value(item, depth, known);
+            }
+        }
+        Value::String(text) => {
+            scan_json_string_candidate(text, known);
+            if depth > 0
+                && text.starts_with(['{', '['])
+                && let Ok(nested) = serde_json::from_str::<Value>(text)
+            {
+                scan_json_value(&nested, depth - 1, known);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_json_sensitive(value: &Value, known: &mut BTreeSet<String>) -> bool {
+    let mut matched = false;
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if is_sensitive_key(key) {
+                    matched |= insert_sensitive_value(nested, known);
+                }
+                matched |= scan_json_sensitive(nested, known);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                matched |= scan_json_sensitive(item, known);
+            }
+        }
+        _ => {}
+    }
+    matched
 }
 
 fn scan_json_string_candidate(text: &str, known: &mut BTreeSet<String>) {
@@ -957,6 +1446,7 @@ fn is_high_entropy_candidate(text: &str) -> bool {
         && has_digit
         && !text.bytes().all(|byte| byte.is_ascii_hexdigit())
         && !is_canonical_uuid(text)
+        && !is_ulid(text)
         && shannon_entropy(text) >= MIN_ENTROPY_BITS_PER_CHAR
 }
 
@@ -969,6 +1459,16 @@ fn is_canonical_uuid(text: &str) -> bool {
             } else {
                 byte.is_ascii_hexdigit()
             }
+        })
+}
+
+/// A ULID made between 1970 and 2039: 26 Crockford Base32 characters led by a timestamp.
+fn is_ulid(text: &str) -> bool {
+    text.len() == 26
+        && (text.starts_with("00") || text.starts_with("01"))
+        && text.bytes().all(|byte| {
+            byte.is_ascii_digit()
+                || (byte.is_ascii_uppercase() && !matches!(byte, b'I' | b'L' | b'O' | b'U'))
         })
 }
 
@@ -1029,8 +1529,12 @@ fn decode_text_base64(candidate: &str) -> Option<String> {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEYS.contains(&lower.as_str())
+    let plain: String = key
+        .chars()
+        .filter(|ch| !matches!(ch, '_' | '-'))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    SENSITIVE_KEYS.contains(&plain.as_str())
 }
 
 fn insert_generic_secret(value: &str, known: &mut BTreeSet<String>) -> bool {

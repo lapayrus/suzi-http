@@ -26,7 +26,10 @@ use crate::parser::{
     FormPart, JsonOp, JsonType, OAuthDirective, OAuthGrant, ParseError, Request, RequestFile,
     confined_file_metadata, read_confined_file,
 };
-use crate::redact::{Redactor, collect_response_credentials};
+use crate::redact::{
+    Redactor, collect_error_credentials, collect_lowercased_values, collect_response_credentials,
+    insert_cookie_value,
+};
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -3511,6 +3514,7 @@ fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut
     {
         known_values.insert(refresh_token.clone());
     }
+    known_values.extend(response.id_token.clone());
 }
 
 fn request_refreshed_oauth_token(
@@ -3808,6 +3812,7 @@ fn oauth_form_body(grant: &OAuthGrant) -> String {
 
 struct OAuthTokenResponse {
     access_token: String,
+    id_token: Option<String>,
     refresh_token: Option<String>,
     expires_at: Option<u64>,
 }
@@ -3873,6 +3878,10 @@ fn acquire_oauth_token(
     let expires_at = oauth_expires_at(&value);
     Ok(OAuthTokenResponse {
         access_token: token.to_string(),
+        id_token: value
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         refresh_token,
         expires_at,
     })
@@ -4529,6 +4538,9 @@ fn run_live_resolved(
         dry_run_request: None,
     };
 
+    if let Ok(url) = url::Url::parse(&resolved.url) {
+        collect_lowercased_values(url.host_str().unwrap_or_default(), known_values);
+    }
     let request_timeout = request.directives.timeout.map(Duration::from_secs);
     let mut elapsed = Duration::ZERO;
     let mut retried_after_401 = false;
@@ -4590,6 +4602,7 @@ fn run_live_resolved(
                 let mut result = base(resolved.url);
                 result.status = status;
                 result.duration_ms = elapsed.as_millis() as u64;
+                collect_error_credentials(&message, known_values);
                 result.error = Some(message);
                 return Ok((result, None));
             }
@@ -4632,6 +4645,7 @@ fn run_live_resolved(
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
             collect_response_credentials(&body, &response.headers, known_values);
+            let body = Redactor::new(known_values.iter().cloned()).redact_cut_tail(&body);
             let mut result = base(resolved.url);
             result.status = Some(response.status);
             result.duration_ms = duration_ms;
@@ -5293,10 +5307,7 @@ fn header_value(headers: &BTreeMap<String, String>, name: &str) -> Option<String
 fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet<String>) {
     for pair in header_value.split(';') {
         if let Some((_, value)) = pair.split_once('=') {
-            let value = value.trim();
-            if !value.is_empty() {
-                known.insert(value.to_string());
-            }
+            insert_cookie_value(value, known);
         }
     }
 }
@@ -5304,10 +5315,7 @@ fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet<String>) {
 fn add_set_cookie_value(header_value: &str, known: &mut BTreeSet<String>) {
     let first = header_value.split(';').next().unwrap_or(header_value);
     if let Some((_, value)) = first.split_once('=') {
-        let value = value.trim();
-        if !value.is_empty() {
-            known.insert(value.to_string());
-        }
+        insert_cookie_value(value, known);
     }
 }
 
