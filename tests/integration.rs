@@ -4428,35 +4428,9 @@ GET {}/session-me
 }
 
 #[test]
-fn parallel_jobs_reject_captures_oauth_and_sessions() {
+fn parallel_jobs_reject_oauth_and_sessions() {
     let dir = TestDir::new("parallel-reject");
     let server = TestServer::start();
-    dir.write(
-        "capture.http",
-        &format!(
-            "\
-# @name first
-# @capture ctype = header content-type
-GET {}/status/200
-
-###
-# @name second
-GET {}/status/200
-",
-            server.base(),
-            server.base()
-        ),
-    );
-    let out = suzi(
-        dir.path(),
-        &["run", "capture.http", "--jobs", "2", "--json"],
-    );
-    assert_eq!(out.status.code(), Some(2));
-    let err = stderr(&out);
-    assert!(err.contains("--jobs"), "stderr: {err}");
-    assert!(err.contains("@capture"), "stderr: {err}");
-    assert_eq!(server.request_count(), 0);
-
     dir.write(
         "oauth.http",
         &format!(

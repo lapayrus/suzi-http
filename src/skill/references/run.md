@@ -30,9 +30,9 @@
 - `--var <NAME=VALUE>` (repeatable) overrides a plain variable for this run. The value is literal and beats everything except captures. It is not redacted, so never pass a secret.
 - `--fail-fast` stops after the first failure. `--fail-on-status` fails requests without assertions on a 4xx or 5xx status.
 - `--timeout <secs>` sets the request timeout; `# @timeout` overrides it.
-- `--jobs <N>` runs up to `N` independent requests at once (positive integer, default `1`). Output order stays deterministic and cookies are isolated per request.
+- `--jobs <N>` runs up to `N` requests at once (positive integer, default `1`) in stable output order. A request waits for the earlier requests whose captures it uses and gets only their cookies. A login that only sets a cookie therefore needs a `@capture` that later requests use, or a run without `--jobs`.
   - With `--fail-fast` it runs sequentially, and the rejections below do not apply.
-  - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, `@capture`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
+  - `N > 1` is rejected (exit `2`) with sessions, `@oauth`, or `@download` destinations that are duplicate, overlapping, symlink-aliased, or overlap a `@body-file`/`@form-file` input. Run those sequentially.
 - `--body-limit <BYTES|full>` caps bodies in JSON and `--verbose` output. Default `4096`, or `[defaults] body_limit`; the CLI wins. `full` disables truncation. Invalid values exit `2`.
 - `--compact` needs `--json` (otherwise exit `2`). Passing results omit `response` and replace `assertions` with an `assertions_passed` count; the document gains `"compact": true`.
   - Failed results, `warnings`, `summary`, and `"unasserted": true` are unchanged. `--body-limit` still caps failure bodies.
@@ -76,6 +76,7 @@
 
 - `0` all passed. `1` a request failed, an assertion failed, or a variable was missing. `2` usage, parse, or config error.
 - The global `--error-json` (alias `--json-errors`), before or after the subcommand, writes one envelope per stderr line: `{"error":{"code":"...","message":"...","context":{...}}}`.
+- Some errors add `"hint"` (a `hint:` line in human output): the closest request, tag, environment, or directive name, or the expected syntax. Apply it and retry.
 - It changes neither exit codes nor successful stdout. Without it, stderr is human text. Help and version stay human.
 - With `suzi run --error-json`, failed requests keep exit `1` and normal stdout, plus one envelope each. Fatal errors exit `2` with one envelope and no stdout.
 

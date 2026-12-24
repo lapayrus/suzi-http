@@ -32,7 +32,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 - Warnings cover requests without assertions, undefined variables, and duplicate names. A variable you only pass with `--var` or `--env-file` is reported too; ignore that one.
 - Exit `2` with errors, `0` with only warnings.
-- `--json` prints `{ok, files, requests, errors: [{code, file, line, message, expected}], warnings: [{code, file, line, request, message}]}`.
+- `--json` prints `{ok, files, requests, errors: [{code, file, line, message, expected, hint}], warnings: [{code, file, line, request, message}]}`.
 
 ## schema
 

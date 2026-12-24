@@ -680,19 +680,24 @@ pub fn list_secret_names(root: &Path) -> Result<Vec<String>, String> {
     Ok(secrets.into_keys().collect())
 }
 
-/// List stored secret names without creating the store directory or `.gitignore`.
-pub fn list_secret_names_readonly(root: &Path) -> Result<Vec<String>, String> {
+/// Load the local secret store without creating its directory or `.gitignore`.
+pub(crate) fn load_store_readonly(root: &Path) -> Result<BTreeMap<String, String>, String> {
     #[cfg(unix)]
     {
         match open_existing_store_dir(root)? {
-            Some(dir) => Ok(read_store_from_dir(&dir, root)?.into_keys().collect()),
-            None => Ok(Vec::new()),
+            Some(dir) => read_store_from_dir(&dir, root),
+            None => Ok(BTreeMap::new()),
         }
     }
     #[cfg(not(unix))]
     {
-        Ok(read_store_portable_existing(root)?.into_keys().collect())
+        read_store_portable_existing(root)
     }
+}
+
+/// List stored secret names without creating the store directory or `.gitignore`.
+pub fn list_secret_names_readonly(root: &Path) -> Result<Vec<String>, String> {
+    Ok(load_store_readonly(root)?.into_keys().collect())
 }
 
 pub fn remove_secret(root: &Path, name: &str) -> Result<(), String> {

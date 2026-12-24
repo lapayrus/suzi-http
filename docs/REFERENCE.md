@@ -181,7 +181,7 @@ suzi ui [PATH] [--port <PORT>]
 - `--no-browser`: for the browser OAuth grant, print the authorization URL to stderr and wait for the loopback callback without trying to open a browser. `--oauth-login-timeout <secs>`: seconds to wait for that callback (positive integer, default `300`; `0` or non-integers are usage errors, exit `2`). Explicit `Authorization` headers skip browser OAuth entirely, and `--dry-run`/`--replay` skip the flow without binding a listener or printing a URL.
 - `--fail-fast`: stop after the first failed request. Combined with `--jobs > 1`, runs sequentially so no request is sent after the first failure and the parallel-only rejections below are skipped.
 - `--fail-on-status`: fail a request that has no `# @assert` when its final response status is 4xx or 5xx (error code `assertion`, exit `1`). Off by default: a request without assertions passes on any response, and is marked `unasserted` in every output format. A request with assertions is judged only by them, so `# @assert status == 404` still passes. Applies to live and `--replay` runs; `--dry-run` has no response to check.
-- `--jobs <N>`: maximum concurrent independent requests (default `1`, sequential; positive integer, `0` or non-integers are usage errors exit `2` before any request). Parallel execution runs statically independent requests on up to N workers, each starting the next request as soon as it is free, preserves deterministic file/request output order, and starts each request with an empty cookie jar. A worker reuses its open connections across requests, so a run needs about N connections per host. `--jobs > 1` is rejected as a config error (exit `2`) with sessions (`--session` or `[defaults] session`), any selected `@oauth` request, any selected `@capture` directive, duplicate or ancestor/descendant-overlapping or symlink-aliased `@download` destinations, or a `@download` destination overlapping a selected `@body-file`/`@form-file` input; run those sequentially.
+- `--jobs <N>`: maximum concurrent requests (default `1`, sequential; positive integer, `0` or non-integers are usage errors exit `2` before any request). Parallel execution runs requests on up to N workers, each starting the next request that is ready as soon as it is free, and preserves deterministic file/request output order. A request that uses a captured value waits for every earlier request that captures that name, and gets the value a sequential run would give it; if the capture failed, it fails as in a sequential run. It starts with the cookies set by the requests it depends on, directly or through another request, applied in file order. A request that uses no capture starts with an empty cookie jar, so a login that only sets a cookie needs a `@capture` that later requests use, or a sequential run. Captured values are redacted in every result, including requests that finished before the capture. A worker reuses its open connections across requests, so a run needs about N connections per host. `--jobs > 1` is rejected as a config error (exit `2`) with sessions (`--session` or `[defaults] session`), any selected `@oauth` request, duplicate or ancestor/descendant-overlapping or symlink-aliased `@download` destinations, or a `@download` destination overlapping a selected `@body-file`/`@form-file` input; run those sequentially.
 - `--body-limit <BYTES|full>`: response body cap, default 4096 bytes (or `[defaults] body_limit` in `suzi.toml`; the CLI flag overrides config). A non-negative integer limits bytes; `full` disables truncation. Applies to JSON `response.body` and dry-run `request.body`, and to human `--verbose` output; human `--dry-run` output is not truncated. Bodies are redacted, then truncated on a UTF-8 character boundary; `truncated` is `true` iff bytes were removed (`false` for `full`). Bounded rendering stops redacting once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values are usage/config errors (exit `2`) before any request.
 - `--verbose`: increase human output detail; accepted but ignored with `--json`, and `--dry-run` keeps its current rendering. After each completed request line (and any failed assertion details), prints indented redacted response status, lowercased headers, and body subject to `--body-limit`. Error results without a response print no response block.
 - `--timeout <secs>`: request timeout, default 30 seconds (or `[defaults] timeout_secs` from `suzi.toml`); the CLI flag overrides config. A per-request `# @timeout <secs>` directive overrides this for that request, its `@oauth` token acquisition, and OAuth refreshes.
@@ -243,7 +243,8 @@ suzi ui [PATH] [--port <PORT>]
       "file": "api.http",
       "line": 3,
       "message": "malformed @timeout directive: `soon`",
-      "expected": "# @timeout <secs>"
+      "expected": "# @timeout <secs>",
+      "hint": "expected syntax: # @timeout <secs>"
     }
   ],
   "warnings": [
@@ -259,7 +260,7 @@ suzi ui [PATH] [--port <PORT>]
 ```
 
 - `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
-- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`.
+- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`. `hint` suggests a fix, or is `null`.
 - Warning `code` is one of:
   - `unasserted_request`: the request has no `# @assert`.
   - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
@@ -277,11 +278,19 @@ With `--error-json`, each error is also written to stderr as an error envelope.
 
 ## Structured errors
 
-CLI commands accept a global `--error-json` flag (alias `--json-errors`) before or after the subcommand. By default errors remain human-readable `error: ...` lines on stderr and exit codes are unchanged (`0` success, `1` request failure/missing variable, `2` usage/parse/config/no-match). With `--error-json`, errors are emitted as one JSON object per stderr line with the envelope:
+CLI commands accept a global `--error-json` flag (alias `--json-errors`) before or after the subcommand. By default errors remain human-readable `error: ...` lines on stderr (some followed by a `hint:` line) and exit codes are unchanged (`0` success, `1` request failure/missing variable, `2` usage/parse/config/no-match). With `--error-json`, errors are emitted as one JSON object per stderr line with the envelope:
 
 ```json
 {"error":{"code":"parse","message":"bad.http:1: ...","context":{"command":"run","file":"bad.http","line":1}}}
 ```
+
+An error that suzi can suggest a fix for also has a `hint` string, printed as an indented `hint:` line in human output: the closest request, tag, environment, or directive names (or up to five existing ones), or the expected syntax of a malformed line:
+
+```json
+{"error":{"code":"no_match","message":"no requests match selection: --request `aa`","hint":"did you mean request `a`?","context":{"command":"run"}}}
+```
+
+Hints never repeat rejected input and leave out names that contain a known secret. Over MCP they name only requests and environments the list tools already show.
 
 Stable codes: `parse` (malformed `.http`/directive, `file` + `line`), `config` (malformed/invalid config, env file, backend, session, TLS, or fixture; `file`/`line`/`column` when known), `usage` (clap/argument/option/glob/secret-name/guard errors; optional `argument`), `no_match` (empty selection or directory), `missing_var` (missing plain variable or secret per request; `request`, `file`, `variable`), and `transport` (send/response-read or request-build failure; `request`, `file`). Additional coherent codes: `assertion`, `capture`, `io`, `cancelled`, `internal`. Context fields are optional: `command`, `tool`, `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`. Envelopes and context use the run's known-value redaction; resolved secrets/captured values never appear. Fatal exit-`2` errors print one envelope line on stderr and no stdout; `run` exit-`1` failures keep normal stdout (human or `--json` document) and emit one envelope line per failed request on stderr. Help/version output and successful `--json` stdout are unchanged.
 

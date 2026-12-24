@@ -1,0 +1,22 @@
+# suzi
+
+> suzi is a single-binary HTTP client for .http files committed to your repository. Secrets stay named and redacted; run locally, in CI, or from coding agents.
+
+## Guide
+
+- [Overview](https://lapayrus.github.io/suzi-http/index.md): suzi is a single-binary HTTP client for .http files committed to your repository. Secrets stay named and redacted; run locally, in CI, or from coding agents.
+- [Install](https://lapayrus.github.io/suzi-http/install.md): Install prebuilt suzi binaries for Linux, macOS, or Windows, verify checksums, build from source, and set up shell completions.
+- [.http files](https://lapayrus.github.io/suzi-http/http-files.md): Write .http request files with variables, assertions, captures, OAuth, GraphQL, multipart uploads, downloads, retries, and cookies.
+- [CLI](https://lapayrus.github.io/suzi-http/cli.md): suzi command-line reference: run, list, secret, session, skill, install, mcp, ui, completions, output formats, and exit codes.
+- [Configuration](https://lapayrus.github.io/suzi-http/configuration.md): Configure suzi.toml, environments, env files, secret backends, sessions, redaction, transport, TLS, and fixtures.
+
+## Agents & UI
+
+- [Coding agents](https://lapayrus.github.io/suzi-http/agents.md): Install the suzi skill and MCP server into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, Copilot, Cline, and Devin.
+- [Local UI](https://lapayrus.github.io/suzi-http/ui.md): Run the loopback-only suzi browser UI and use its local JSON API with redacted results and environment selection.
+
+## Project
+
+- [Versions](https://lapayrus.github.io/suzi-http/versions.md): suzi release history, versioning policy, supported platforms, release assets, and upgrade notes.
+- [Contributing](https://lapayrus.github.io/suzi-http/contributing.md): Develop suzi locally, run format/clippy/tests, understand the project layout, and update the docs or reference.
+- [Reference](https://lapayrus.github.io/suzi-http/REFERENCE.md): Full suzi reference for CLI, config, .http file format, transport, OAuth, fixtures, secrets and redaction, MCP server, and UI API.
