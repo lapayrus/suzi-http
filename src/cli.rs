@@ -360,6 +360,7 @@ pub fn run() -> i32 {
                     let error = SuziError {
                         code: ErrorCode::Usage,
                         message: err.to_string().trim_end().to_string(),
+                        hint: None,
                         context: Box::new(context),
                     };
                     emit_error(true, &error);
@@ -541,6 +542,9 @@ fn emit_error(error_json: bool, error: &SuziError) {
         eprintln!("{}", error.envelope_string());
     } else {
         eprintln!("error: {}", error.message);
+        if let Some(hint) = &error.hint {
+            eprintln!("  hint: {hint}");
+        }
     }
 }
 
@@ -964,7 +968,8 @@ fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i
         for problem in &report.errors {
             let mut error = SuziError::new(problem.code, problem.message.clone())
                 .with_command("check")
-                .with_file(problem.file.clone());
+                .with_file(problem.file.clone())
+                .with_hint(problem.hint.clone());
             error.context.line = problem.line;
             emit_error(true, &error);
         }
@@ -1040,7 +1045,11 @@ fn config_show_command(
             0
         }
         Err(err) => {
-            let error = SuziError::classify(err).with_command("config show");
+            let hint =
+                crate::config::environment_hint(&err, config, &root, env, discover_config, false);
+            let error = SuziError::classify(err)
+                .with_hint(hint)
+                .with_command("config show");
             report_error(error_json, error, 2)
         }
     }

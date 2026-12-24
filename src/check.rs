@@ -4,12 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use serde::Serialize;
 
 use crate::errors::ErrorCode;
-use crate::parser::{ParseReport, RequestSpan, directive_keyword, parse_all};
+use crate::parser::{ParseReport, RequestSpan, parse_all};
 use crate::redact::Redactor;
 use crate::run::{INLINE_FILE_NAME, confine_path_to_root, for_each_request_template};
 use crate::vars::required_plain_refs;
@@ -25,6 +24,8 @@ pub struct CheckError {
     pub message: String,
     /// Syntax the line should have had, when the line is malformed.
     pub expected: Option<String>,
+    /// How to fix the line, when that can be told.
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -75,6 +76,7 @@ pub fn check_files(files: &[(String, PathBuf)], root: &Path, confine: bool) -> C
                 line: None,
                 message: format!("failed to read `{display}`: {err}"),
                 expected: None,
+                hint: None,
             }),
         }
     }
@@ -113,14 +115,7 @@ impl Checker {
             defined: BTreeSet::new(),
             unreadable: Vec::new(),
             config_failed: false,
-            known_values: std::env::vars_os()
-                .filter_map(|(name, value)| {
-                    name.to_str()?
-                        .starts_with(SECRET_ENV_PREFIX)
-                        .then_some(())?;
-                    value.into_string().ok()
-                })
-                .collect(),
+            known_values: crate::hints::process_secret_values().collect(),
         };
         let sources = match crate::config::variable_sources(root, confine) {
             Ok(sources) => sources,
@@ -132,6 +127,7 @@ impl Checker {
                     line: None,
                     message,
                     expected: None,
+                    hint: None,
                 });
                 return checker;
             }
@@ -171,7 +167,8 @@ impl Checker {
                 file: display.to_string(),
                 line: Some(error.line),
                 message: without_credentials(&error.message),
-                expected: expected_syntax(line, &error.message),
+                expected: crate::hints::expected_syntax(line, &error.message),
+                hint: error.hint.clone(),
             });
         }
         let first_warning = self.report.warnings.len();
@@ -195,6 +192,7 @@ impl Checker {
                         request.name
                     ),
                     expected: None,
+                    hint: None,
                 });
             }
             let mut warn = |code, message: String| {
@@ -300,6 +298,7 @@ impl Checker {
         for error in &mut self.report.errors {
             error.file = redactor.redact(&error.file);
             error.message = redactor.redact(&error.message);
+            error.hint = error.hint.as_deref().map(|hint| redactor.redact(hint));
         }
         for warning in &mut self.report.warnings {
             warning.file = redactor.redact(&warning.file);
@@ -357,30 +356,6 @@ fn without_credentials(message: &str) -> String {
     }
 }
 
-/// Syntax for a line rejected because of how it is written, not where it is or what surrounds it.
-fn expected_syntax(line: &str, message: &str) -> Option<String> {
-    if message.starts_with("malformed request line") {
-        return Some("METHOD URL".to_string());
-    }
-    if message.starts_with("malformed header") {
-        return Some("Name: value".to_string());
-    }
-    if !message.starts_with("malformed") && !message.starts_with("invalid") {
-        return None;
-    }
-    let Some(directive) = line.trim().strip_prefix("# @") else {
-        return Some("@name = value".to_string());
-    };
-    let keyword = directive_keyword(directive);
-    static SCHEMA: LazyLock<serde_json::Value> = LazyLock::new(crate::schema::schema_value);
-    SCHEMA["http"]["directives"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["name"] == keyword)?["syntax"]
-        .as_str()
-        .map(str::to_string)
-}
-
 pub fn render_human(report: &CheckReport) -> String {
     let place = |file: &str, line: Option<usize>| match line {
         Some(line) => format!("{file}:{line}"),
@@ -392,6 +367,8 @@ pub fn render_human(report: &CheckReport) -> String {
         out.push_str(&format!("{place}: error: {}\n", error.message));
         if let Some(expected) = &error.expected {
             out.push_str(&format!("  expected: {expected}\n"));
+        } else if let Some(hint) = &error.hint {
+            out.push_str(&format!("  hint: {hint}\n"));
         }
     }
     for warning in &report.warnings {

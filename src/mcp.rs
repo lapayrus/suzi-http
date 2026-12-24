@@ -865,11 +865,10 @@ fn run_requests_impl_with_cancel(
                 } else {
                     None
                 };
+                let error = SuziError::no_match("no requests match selection").with_hint(err.hint);
                 return Err(match argument {
-                    Some(argument) => {
-                        SuziError::no_match("no requests match selection").with_argument(argument)
-                    }
-                    None => SuziError::no_match("no requests match selection"),
+                    Some(argument) => error.with_argument(argument),
+                    None => error,
                 });
             }
             Err(err)

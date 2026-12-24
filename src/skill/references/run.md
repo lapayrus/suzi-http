@@ -75,6 +75,7 @@
 
 - `0` all passed. `1` a request failed, an assertion failed, or a variable was missing. `2` usage, parse, or config error.
 - The global `--error-json` (alias `--json-errors`), before or after the subcommand, writes one envelope per stderr line: `{"error":{"code":"...","message":"...","context":{...}}}`.
+- Some errors add `"hint"` (a `hint:` line in human output): the closest request, tag, environment, or directive name, or the expected syntax. Apply it and retry.
 - It changes neither exit codes nor successful stdout. Without it, stderr is human text. Help and version stay human.
 - With `suzi run --error-json`, failed requests keep exit `1` and normal stdout, plus one envelope each. Fatal errors exit `2` with one envelope and no stdout.
 

@@ -460,6 +460,35 @@ pub fn environment_names_with_options(
     Ok(raw.environments.into_keys().collect())
 }
 
+/// Suggestion for a `load` error about an environment the config does not define. A confined caller
+/// is only told about the environments that `list_environments` shows.
+pub(crate) fn environment_hint(
+    message: &str,
+    explicit: Option<&Path>,
+    root: &Path,
+    env_name: Option<&str>,
+    discover: bool,
+    confine_to_root: bool,
+) -> Option<String> {
+    let env_name = env_name?;
+    if !message.contains("unknown environment `") {
+        return None;
+    }
+    let mut names =
+        environment_names_with_options(explicit, root, discover, confine_to_root).ok()?;
+    if confine_to_root {
+        let listed = environment_names_with_options(None, root, false, true).ok()?;
+        let defined = names.len();
+        names.retain(|name| listed.contains(name));
+        if names.is_empty() && defined > 0 {
+            return None;
+        }
+    }
+    let redactor = crate::hints::redactor(root, &BTreeMap::new())?;
+    let names = names.iter().map(String::as_str).collect();
+    crate::hints::suggest("environment", &[env_name], &names, &redactor)
+}
+
 /// Every place project config can define plain variables, whichever environment is selected.
 #[derive(Debug, Default)]
 pub(crate) struct VariableSources {

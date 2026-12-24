@@ -144,7 +144,7 @@ Pass global `--error-json` (alias `--json-errors`) to any CLI command to emit st
 {"error":{"code":"missing_var","message":"missing variable `token` ...","context":{"command":"run","file":"api.http","request":"get-users","variable":"token"}}}
 ```
 
-Stable codes cover `parse`, `config`, `usage`, `no_match`, `missing_var`, and `transport` (plus `assertion`, `capture`, `io`, `cancelled`, `internal`). Context is safe metadata (`command`/`tool`, `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`) and is redacted with the run's known secrets and captures. MCP tool errors (`isError: true`) return the same envelope in text content and `structuredContent` while successful payloads stay unchanged. Default human stderr and existing exit codes remain byte-compatible.
+Stable codes cover `parse`, `config`, `usage`, `no_match`, `missing_var`, and `transport` (plus `assertion`, `capture`, `io`, `cancelled`, `internal`). Context is safe metadata (`command`/`tool`, `argument`, `file`, `line`, `column`, `request`, `variable`, `environment`) and is redacted with the run's known secrets and captures. MCP tool errors (`isError: true`) return the same envelope in text content and `structuredContent` while successful payloads stay unchanged. Errors with a likely fix, such as a mistyped request, tag, environment, or directive, add a `hint` field (a `hint:` line in human output). Exit codes are the same with or without the flag.
 
 ## How it works
 
