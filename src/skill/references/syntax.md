@@ -104,7 +104,7 @@ query GetUser($id: ID!) { user(id: $id) { name } }
 `# @download <path>` saves the raw response bytes to a literal path (no templates). Relative paths resolve from the working directory; absolute paths are allowed.
 
 - Parent directories are created and the file is replaced atomically. New files use mode `0600` on Unix; a restrictive existing mode is kept.
-- Downloads may exceed 4 MiB. Assertions, captures, and credential scanning see only the first 4 MiB as lossy UTF-8. Sensitive headers are always scanned.
+- Downloads may exceed 4 MiB. Assertions, captures, and credential scanning see only the first 4 MiB, decoded as text; the file holds the raw bytes. Sensitive headers are always scanned.
 - JSON shows `body: ""`, `truncated: false`, and `"download":{"path","bytes"}`. Human output adds `  download: <path> (<N> bytes)`.
 - A write error fails the request (exit `1`), names the path, and happens after the request was sent.
 - `--dry-run` and `--replay` write no file; replay reports the metadata from the fixture.

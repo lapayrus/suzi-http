@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::assertions::evaluate_response;
 use super::body::{ResolvedRequest, sanitize_fixture_bytes};
+use super::charset::{decode_body, redact_encoded};
 use super::discovery::normalize_display_path;
 use super::execute::failure_result;
 use super::results::{DownloadResult, RequestResult, ResponseResult, RunFailure};
@@ -28,8 +29,10 @@ pub(crate) struct Fixture {
     pub(crate) url: String,
     pub(crate) status: u16,
     pub(crate) headers: BTreeMap<String, String>,
+    /// Text as asserted on: never transcoded on replay.
     #[serde(default)]
     body: String,
+    /// Exact bytes, for downloads and bodies whose text is not their UTF-8 view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_base64: Option<String>,
 }
@@ -62,14 +65,16 @@ pub(super) fn fixture_from_result(
     let raw = if recorded_auth_values.is_empty() {
         raw
     } else {
-        sanitized_raw = sanitize_fixture_bytes(raw, recorded_auth_values);
+        sanitized_raw = redact_encoded(raw, &response.headers, recorded_auth_values)
+            .unwrap_or_else(|| sanitize_fixture_bytes(raw, recorded_auth_values));
         &sanitized_raw
     };
-    let needs_base64 = request.directives.download.is_some() || std::str::from_utf8(raw).is_err();
+    let text = decode_body(raw, &response.headers, []);
+    let needs_base64 = request.directives.download.is_some() || text.as_bytes() != raw;
     let (body, body_base64) = if needs_base64 {
         (String::new(), Some(STANDARD.encode(raw)))
     } else {
-        (String::from_utf8_lossy(raw).into_owned(), None)
+        (text, None)
     };
     let mut fixture = Fixture {
         file: result.file.clone(),
@@ -313,15 +318,19 @@ pub(super) fn replay_response(
             );
         }
     };
-    let lossy_body = String::from_utf8_lossy(&raw_body).into_owned();
     for (name, value) in &fixture.headers {
         if name.eq_ignore_ascii_case("set-cookie") {
             add_set_cookie_value(value, known_values);
         }
     }
+    let text = if fixture.body_base64.is_some() {
+        decode_body(&raw_body, &fixture.headers, &*known_values)
+    } else {
+        fixture.body
+    };
     let (assertions, capture_error) = evaluate_response(
         fixture.status,
-        &lossy_body,
+        &text,
         &fixture.headers,
         0,
         &request.directives,
@@ -339,7 +348,7 @@ pub(super) fn replay_response(
     let body = if download.is_some() {
         String::new()
     } else {
-        lossy_body
+        text
     };
     RequestResult {
         file: file.path.clone(),
