@@ -105,7 +105,7 @@ pub struct RequestResult {
     pub response: Option<ResponseResult>,
     /// A response arrived but the request has no assertions, so nothing about it was checked.
     pub unasserted: bool,
-    /// Request headers/body resolved for human dry-run output; never serialized.
+    /// Request headers/body resolved by a dry run. Raw: renderers must redact them.
     pub dry_run_request: Option<DryRunRequest>,
 }
 

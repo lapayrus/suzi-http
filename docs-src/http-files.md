@@ -281,7 +281,7 @@ POST {{base}}/upload
 - `# @form-file <name>=<path>`: same relative/confined path rules as `@body-file`; sends raw bytes with `filename` set to the basename sanitized to `[A-Za-z0-9._-]` (fallback `file`).
 - Directive order is preserved across fields and files. Form directives cannot combine with a literal body or `@body-file`; at least one form directive is required.
 - Suzi builds standards-compliant `multipart/form-data` with CRLF endings, per-part `Content-Disposition`, random boundary regenerated on collision, and sets/overrides `Content-Type` to `multipart/form-data; boundary=<boundary>`.
-- Missing/unreadable/non-file/escaping files fail before HTTP (exit `1`) naming the path; contents never print. `--dry-run` validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (JSON output never includes request bodies). `--replay` skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.
+- Missing/unreadable/non-file/escaping files fail before HTTP (exit `1`) naming the path; contents never print. `--dry-run` validates confined file metadata (regular file, path confinement, byte size) without reading contents and prints resolved/redacted placeholders (also as `request.body` in `--dry-run --json`). `--replay` skips reading body/form files; saved fixtures still replay after files are deleted, while resolved form field secrets remain known and redacted.
 
 ## Streaming
 
