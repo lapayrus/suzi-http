@@ -148,7 +148,9 @@ fn tool_definitions_stay_small_and_keep_what_agents_need() {
     let run = descriptions("run_requests");
     for needed in [
         "validate, then dry_run",
-        "fail_on_status and compact",
+        "capture only what later requests need",
+        "run with fail_on_status",
+        "compact omits passing responses",
         "need allow_mutating",
         "Secrets are never returned",
         "Conflicts: source with pattern",
@@ -225,6 +227,7 @@ fn input_schemas_accept_the_same_arguments_as_the_server() {
         ("list_requests", filters.clone()),
         ("describe_requests", filters),
         ("validate", check),
+        ("get_schema", vec![("directives", &list)]),
     ] {
         let schema = &find(&tools, tool)["inputSchema"];
         assert_eq!(schema["type"], "object");
@@ -589,5 +592,29 @@ fn broken_rules_say_how_to_fix_the_call() {
     }
     let error = mcp.error("validate", json!({"source": oauth, "pattern": "get.http"}));
     assert_eq!(error["hint"], "pass only one of source and pattern");
+    assert!(!mcp.printed.contains(SECRET));
+}
+
+#[test]
+fn get_schema_returns_only_the_named_directives() {
+    let mut mcp = Mcp::new(&[]);
+    let full = mcp.call("get_schema", json!({}))["structuredContent"].take();
+    assert!(full["config"].is_object());
+    assert_eq!(
+        mcp.call("get_schema", json!({"directives": []}))["structuredContent"],
+        full
+    );
+    let some = mcp.call("get_schema", json!({"directives": ["poll"]}))["structuredContent"].take();
+    assert_eq!(some["http"]["directives"].as_array().unwrap().len(), 1);
+    assert_eq!(some["http"]["directives"][0]["name"], "poll");
+    assert!(some.to_string().len() < 1_500);
+    let error = mcp.error("get_schema", json!({"directives": [SECRET]}));
+    assert_eq!(error["context"]["argument"], "directives");
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains("available directives")
+    );
     assert!(!mcp.printed.contains(SECRET));
 }

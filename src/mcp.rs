@@ -82,7 +82,7 @@ fn rule_hint(message: &str) -> Option<&'static str> {
         ),
         (
             "no .http files match",
-            "pass a pattern relative to the server's directory, such as `api/**/*.http`",
+            "pass a pattern relative to the server's directory, such as `api/**/*.http`, or pass .http text as source",
         ),
         (
             "invalid glob pattern",
@@ -248,7 +248,7 @@ struct ValidateArgs {
     /// Glob; default **/*.http
     pattern: Option<String>,
     source: Option<String>,
-    /// Same as in run_requests
+    /// As in run_requests
     data: Option<String>,
 }
 
@@ -314,7 +314,10 @@ struct ListSessionsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct GetSchemaArgs {}
+struct GetSchemaArgs {
+    /// Such as assert; default all
+    directives: Option<Vec<String>>,
+}
 
 /// Drop generated keywords that agents do not need. The server still rejects unknown arguments, so
 /// `additionalProperties` would only repeat that. `null` stays allowed: strict clients make every
@@ -472,7 +475,7 @@ impl SuziServer {
 
     #[tool(
         name = "list_environments",
-        description = "List environment names for env. Never their values.",
+        description = "List environment names for env. Never values.",
         output_schema = output_schema("list_environments"),
         annotations(
             read_only_hint = true,
@@ -556,7 +559,7 @@ impl SuziServer {
 
     #[tool(
         name = "list_sessions",
-        description = "List saved session names. Never their contents.",
+        description = "List saved session names. Never contents.",
         output_schema = output_schema("list_sessions"),
         annotations(
             read_only_hint = true,
@@ -611,14 +614,19 @@ impl SuziServer {
         Parameters(args): Parameters<Lenient<GetSchemaArgs>>,
     ) -> Result<CallToolResult, String> {
         Ok(match args.0 {
-            Ok(_) => CallToolResult::structured(crate::schema::schema_value()),
+            Ok(args) => {
+                match crate::schema::schema_for(args.directives.as_deref().unwrap_or(&[])) {
+                    Ok(schema) => CallToolResult::structured(schema),
+                    Err(error) => tool_error("get_schema", error.with_argument("directives")),
+                }
+            }
             Err(problem) => tool_error("get_schema", argument_error("get_schema", problem)),
         })
     }
 
     #[tool(
         name = "validate",
-        description = "Report errors and warnings in .http files, or in .http text passed as source. Sends nothing. Call before run_requests.",
+        description = "Report errors and warnings in .http files, or .http text as source. Sends nothing. Call before run_requests.",
         output_schema = output_schema("validate"),
         annotations(
             read_only_hint = true,
@@ -657,7 +665,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files, or .http text passed as source. Secrets are never returned. Call validate, then dry_run (sends nothing, shows redacted requests), then run with fail_on_status and compact (recommended unless you need a passing response; failures keep full detail). Live non-GET, @download, OAuth token requests, and update_snapshots need allow_mutating. Paths must be inside the server's directory. Conflicts: source with pattern; replay with record; dry_run with replay or update_snapshots; data with session, record, replay, or @download; jobs above 1 with session or @oauth.",
+        description = "Run .http files, or .http text as source. Secrets are never returned, nor are captured values: capture only what later requests need. Call validate, then dry_run (sends nothing), then run with fail_on_status. compact omits passing responses: leave it off if you may need a value, instead of re-sending. Live non-GET, @download, OAuth token requests, and update_snapshots need allow_mutating. Conflicts: source with pattern; replay with record; dry_run with replay or update_snapshots.",
         output_schema = output_schema("run_requests"),
         annotations(
             read_only_hint = false,

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use super::results::RunFailure;
 
+const NO_FILES_HINT: &str = "`suzi init` adds an example file, and `suzi run -` runs .http source from stdin without a file";
+
 pub fn normalize_display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
@@ -26,11 +28,17 @@ pub fn collect_http_files_with(path: &Path, no_ignore: bool) -> Result<Vec<PathB
             "no .http files found in directory `{}`",
             normalize_display_path(path)
         );
-        if !no_ignore && find_http_files(path, true).is_ok_and(|skipped| !skipped.is_empty()) {
-            message.push_str(
-                "; files in hidden, node_modules, target, or gitignored paths were skipped (name one directly, or pass --no-ignore to `run` or `list`)",
-            );
+        let skipped =
+            !no_ignore && find_http_files(path, true).is_ok_and(|skipped| !skipped.is_empty());
+        if !skipped {
+            return Err(RunFailure::Hinted {
+                message,
+                hint: NO_FILES_HINT.to_string(),
+            });
         }
+        message.push_str(
+            "; files in hidden, node_modules, target, or gitignored paths were skipped (name one directly, or pass --no-ignore to `run` or `list`)",
+        );
         return Err(RunFailure::Config(message));
     }
     Ok(files)
