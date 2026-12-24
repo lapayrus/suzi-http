@@ -18,7 +18,7 @@ Reports are handled on a best-effort basis. There is no bug bounty program.
 
 `suzi` is designed so that API secrets referenced through `{{secret:NAME}}`, plus values it captures or scans from responses, are redacted from rendered output. Review [docs/REFERENCE.md](docs/REFERENCE.md#secrets-and-redaction) and the [threat model](docs-src/configuration.md#threat-model) for the exact rules and limits before relying on redaction:
 
-- Known values are found raw and in common encodings (percent, JSON, HTML, hex, and Base64, including inside larger Base64 text). Hashes, compression, Base64 of Base64, deeper nesting, parts of a value, and values split across stream events are not detected.
+- Known values are found raw and in common encodings (percent, JSON, HTML, hex, and Base64, including inside larger Base64 text). A value in another letter case or reversed, hashes, compression, Base64 of Base64, deeper nesting, parts of a value, and values split across stream events are not detected.
 - Unknown credentials are found only by the documented rules. Low-entropy tokens, hex strings, and UUIDs under ordinary keys are shown.
 - Redaction protects readers of the output. It does not stop someone who can run suzi or edit `.http` files from sending a secret to a server they control.
 - `# @download` files, `--record-raw` fixtures, and persisted `--session` directories contain raw bytes or values and are intentionally not redacted. Treat them as sensitive material. `--record` fixtures have placeholders for known values, with the same limits as output, and can hold personal data.

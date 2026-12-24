@@ -1227,9 +1227,12 @@ fn documented_limits_are_accurate() {
     let secret = "limit-Secret-0123456789";
     let reversed: String = secret.chars().rev().collect();
     let twice = STANDARD.encode(STANDARD.encode(secret));
+    let (upper, lower) = (secret.to_uppercase(), secret.to_lowercase());
     let start = &secret[..12];
-    let shown = [reversed.as_str(), twice.as_str(), start];
-    let server = Server::one(reply(format!("{reversed} {twice} {start}...")));
+    let shown = [&reversed, &twice, &upper, &lower, start];
+    let server = Server::one(reply(format!(
+        "{reversed} {twice} {upper} {lower} {start}..."
+    )));
     let dir = TestDir::new("limits");
     dir.write(
         "api.http",
