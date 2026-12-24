@@ -42,3 +42,17 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check advisories, licences, bans and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: stable
+          arguments: --all-features --locked

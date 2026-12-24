@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde_json::{Value, json};
 
 use crate::redact::Redactor;
-use crate::run::{EmittedStreamEvent, ListedRequest, RequestResult, ResponseResult, RunOutput};
+use crate::run::{
+    DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, ResponseResult, RunOutput,
+};
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
 
@@ -299,14 +302,56 @@ fn push_verbose_response_lines(
     }
 }
 
+/// JSON form of a dry-run request: the headers and body human output shows, except that names are
+/// lowercased, repeated names are joined with `, `, and the body obeys the limit, as in `response`.
+fn dry_run_request_json(
+    request: &DryRunRequest,
+    redactor: &Redactor,
+    header_redactor: &Redactor,
+    limit: BodyLimit,
+) -> Value {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in &request.headers {
+        let value = redactor.redact(value);
+        headers
+            .entry(header_redactor.redact(&name.to_ascii_lowercase()))
+            .and_modify(|joined| {
+                joined.push_str(", ");
+                joined.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    let (body, truncated) = match &request.body {
+        Some(body) => {
+            let (body, truncated) = render_redacted_body(redactor, body, limit);
+            (Some(body), truncated)
+        }
+        None => (None, false),
+    };
+    json!({"headers": headers, "body": body, "truncated": truncated})
+}
+
 /// Build the JSON document value with all known values redacted and bodies truncated.
 pub fn to_json_value(output: &RunOutput) -> Value {
+    json_document(output, false)
+}
+
+/// Like `to_json_value`, but passing results drop the response (keeping only download and stream
+/// summaries) and replace `assertions`, whose `actual` can hold most of a body, with an
+/// `assertions_passed` count. Failed results and the dry-run `request` are unchanged, and
+/// top-level `compact: true` marks the omission.
+pub fn to_compact_json_value(output: &RunOutput) -> Value {
+    json_document(output, true)
+}
+
+fn json_document(output: &RunOutput, compact: bool) -> Value {
     let redactor = Redactor::new(output.known_values.iter().cloned());
     let header_redactor = header_name_redactor(&output.known_values);
     let results: Vec<Value> = output
         .results
         .iter()
         .map(|result| {
+            let brief = compact && result.passed();
             let mut obj = serde_json::Map::new();
             obj.insert("file".into(), json!(redactor.redact(&result.file)));
             obj.insert("name".into(), json!(redactor.redact(&result.name)));
@@ -320,18 +365,22 @@ pub fn to_json_value(output: &RunOutput) -> Value {
                 },
             );
             obj.insert("duration_ms".into(), json!(result.duration_ms));
-            let assertions: Vec<Value> = result
-                .assertions
-                .iter()
-                .map(|assertion| {
-                    json!({
-                        "expr": redactor.redact(&assertion.expr),
-                        "passed": assertion.passed,
-                        "actual": redactor.redact(&assertion.actual),
+            if brief {
+                obj.insert("assertions_passed".into(), json!(result.assertions.len()));
+            } else {
+                let assertions: Vec<Value> = result
+                    .assertions
+                    .iter()
+                    .map(|assertion| {
+                        json!({
+                            "expr": redactor.redact(&assertion.expr),
+                            "passed": assertion.passed,
+                            "actual": redactor.redact(&assertion.actual),
+                        })
                     })
-                })
-                .collect();
-            obj.insert("assertions".into(), json!(assertions));
+                    .collect();
+                obj.insert("assertions".into(), json!(assertions));
+            }
             obj.insert(
                 "error".into(),
                 match &result.error {
@@ -342,7 +391,21 @@ pub fn to_json_value(output: &RunOutput) -> Value {
             if result.unasserted {
                 obj.insert("unasserted".into(), json!(true));
             }
-            if let Some(response) = &result.response {
+            if let Some(request) = &result.dry_run_request {
+                // Kept when compact: a dry run is asked for precisely to see the request.
+                obj.insert(
+                    "request".into(),
+                    dry_run_request_json(request, &redactor, &header_redactor, output.body_limit),
+                );
+            }
+            if brief {
+                if let Some(response) = &result.response {
+                    let summary = brief_response(response, &redactor);
+                    if !summary.is_empty() {
+                        obj.insert("response".into(), Value::Object(summary));
+                    }
+                }
+            } else if let Some(response) = &result.response {
                 let headers: serde_json::Map<String, Value> = response
                     .headers
                     .iter()
@@ -409,6 +472,9 @@ pub fn to_json_value(output: &RunOutput) -> Value {
             "failed": output.summary.failed,
         }
     });
+    if compact {
+        document["compact"] = json!(true);
+    }
     if !output.warnings.is_empty()
         && let Some(object) = document.as_object_mut()
     {
@@ -426,8 +492,36 @@ pub fn to_json_value(output: &RunOutput) -> Value {
     document
 }
 
+/// Download and stream facts worth keeping when a passing response is omitted.
+fn brief_response(
+    response: &ResponseResult,
+    redactor: &Redactor,
+) -> serde_json::Map<String, Value> {
+    let mut summary = serde_json::Map::new();
+    if let Some(download) = &response.download {
+        summary.insert(
+            "download".into(),
+            json!({"path": redactor.redact(&download.path), "bytes": download.bytes}),
+        );
+    }
+    if let Some(stream) = &response.stream {
+        summary.insert(
+            "stream".into(),
+            json!({
+                "content_type": redactor.redact(&stream.content_type),
+                "event_count": stream.event_count(),
+            }),
+        );
+    }
+    summary
+}
+
 pub fn render_json(output: &RunOutput) -> String {
     to_json_value(output).to_string()
+}
+
+pub fn render_compact_json(output: &RunOutput) -> String {
+    to_compact_json_value(output).to_string()
 }
 
 /// Render a JUnit XML report. Known values are redacted before XML escaping.
@@ -678,6 +772,19 @@ Summary: 1 passed, 1 failed, 2 total
         assert_eq!(human, expected);
         assert!(!human.contains("s3cr3t"));
         assert!(!human.contains("cap123"));
+        for value in [to_json_value(&output), to_compact_json_value(&output)] {
+            assert_eq!(
+                value["results"][0]["request"],
+                json!({
+                    "headers": {"authorization": "Bearer ***"},
+                    "body": "{\"secret\":\"***\",\"line2\":\"***\"}",
+                    "truncated": false
+                })
+            );
+            assert!(value["results"][1].get("request").is_none());
+            assert!(!value.to_string().contains("s3cr3t"));
+            assert!(!value.to_string().contains("cap123"));
+        }
     }
 
     #[test]
@@ -1280,5 +1387,9 @@ Summary: 1 passed, 1 failed, 2 total
         assert!(!dry_human.contains("s3cr3t"));
         assert!(!dry_human.contains("pass+word"));
         assert!(!dry_human.contains("mixedcasetok"));
+        assert_eq!(
+            to_json_value(&dry_output)["results"][0]["request"]["headers"],
+            json!({"x-***-dry": "***, ***"})
+        );
     }
 }

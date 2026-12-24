@@ -469,13 +469,18 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
 pub struct SessionCookieJar {
     store: RwLock<CookieStore>,
     seen: Mutex<BTreeSet<String>>,
+    received: Mutex<Vec<ReceivedCookie>>,
 }
+
+/// A cookie as a server set it, with the URL that set it. Deletions are kept too, as expired cookies.
+pub(crate) type ReceivedCookie = (Cookie<'static>, url::Url);
 
 impl SessionCookieJar {
     pub fn new() -> Self {
         Self {
             store: RwLock::new(CookieStore::new()),
             seen: Mutex::new(BTreeSet::new()),
+            received: Mutex::new(Vec::new()),
         }
     }
 
@@ -493,6 +498,7 @@ impl SessionCookieJar {
         Self {
             store: RwLock::new(store),
             seen: Mutex::new(seen),
+            received: Mutex::new(Vec::new()),
         }
     }
 
@@ -504,6 +510,20 @@ impl SessionCookieJar {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.take_received();
+    }
+
+    /// Take the cookies servers set through this jar, in order, so another jar can `inherit` them.
+    pub(crate) fn take_received(&self) -> Vec<ReceivedCookie> {
+        std::mem::take(&mut *self.received.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Apply cookies another jar received, as if the same servers had set them here.
+    pub(crate) fn inherit(&self, received: &[ReceivedCookie]) {
+        let mut store = self.store.write().unwrap_or_else(PoisonError::into_inner);
+        for (cookie, url) in received {
+            let _ = store.insert(cookie.clone(), url);
+        }
     }
 
     pub fn add_known_values(&self, known: &mut BTreeSet<String>) {
@@ -549,7 +569,12 @@ impl ReqwestCookieStore for SessionCookieJar {
                 continue;
             };
             record_set_cookie_value(raw, &self.seen);
-            let _ = store.parse(raw, url);
+            if let Ok(cookie) = Cookie::parse(raw, url).map(Cookie::into_owned) {
+                if let Ok(mut received) = self.received.lock() {
+                    received.push((cookie.clone(), url.clone()));
+                }
+                let _ = store.insert(cookie, url);
+            }
         }
     }
 

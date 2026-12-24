@@ -73,14 +73,24 @@ pub fn mask_secret_refs(input: &str) -> String {
     out
 }
 
-fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
+struct TemplateRef {
+    name: String,
+    secret: bool,
+    has_default: bool,
+}
+
+fn collect_template_refs(inner: &str, out: &mut Vec<TemplateRef>) {
     if let Some(rest) = inner.strip_prefix("secret:") {
         if inner.contains("??") {
             return;
         }
         let name = rest.trim();
         if !name.is_empty() {
-            out.push((name.to_string(), true));
+            out.push(TemplateRef {
+                name: name.to_string(),
+                secret: true,
+                has_default: false,
+            });
         }
         return;
     }
@@ -88,17 +98,25 @@ fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
         return;
     }
     if let Some((_, operand)) = transform_parts(inner) {
-        for (start, end) in template_ranges(operand) {
-            collect_template_refs(operand[start + 2..end - 2].trim(), out);
-        }
+        collect_refs(operand, out);
         return;
     }
-    let name = inner
-        .split_once("??")
-        .map(|(name, _)| name.trim())
-        .unwrap_or(inner);
+    let (name, has_default) = match inner.split_once("??") {
+        Some((name, _)) => (name.trim(), true),
+        None => (inner, false),
+    };
     if !name.is_empty() {
-        out.push((name.to_string(), false));
+        out.push(TemplateRef {
+            name: name.to_string(),
+            secret: false,
+            has_default,
+        });
+    }
+}
+
+fn collect_refs(input: &str, out: &mut Vec<TemplateRef>) {
+    for (start, end) in template_ranges(input) {
+        collect_template_refs(input[start + 2..end - 2].trim(), out);
     }
 }
 
@@ -106,11 +124,22 @@ fn collect_template_refs(inner: &str, out: &mut Vec<(String, bool)>) {
 /// Built-in `$` variables and empty names are skipped; a plain variable with a `??` fallback
 /// reports the variable name. Transform operands are scanned recursively.
 pub fn template_refs(input: &str) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    for (start, end) in template_ranges(input) {
-        collect_template_refs(input[start + 2..end - 2].trim(), &mut out);
-    }
-    out
+    let mut refs = Vec::new();
+    collect_refs(input, &mut refs);
+    refs.into_iter()
+        .map(|item| (item.name, item.secret))
+        .collect()
+}
+
+/// Plain variables that `input` cannot be resolved without: no secrets, built-ins, or variables
+/// with a `??` fallback.
+pub(crate) fn required_plain_refs(input: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    collect_refs(input, &mut refs);
+    refs.into_iter()
+        .filter(|item| !item.secret && !item.has_default)
+        .map(|item| item.name)
+        .collect()
 }
 
 /// Parse a dotenv-style file into a key/value map. Errors are formatted as `path:line: message`.

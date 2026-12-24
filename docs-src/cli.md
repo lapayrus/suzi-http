@@ -3,7 +3,7 @@
 `suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
-suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
+suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
          [--stream] [--body-limit <BYTES|full>] [--cacert <path>]
          [--client-cert <PEM>] [--client-key <PEM>] [--junit <path>]
          [--env-file <path>] [--record <dir>] [--replay <dir>]
@@ -13,6 +13,7 @@ suzi run [PATH|-] [--dry-run] [--json] [--fail-fast] [--fail-on-status] [--jobs 
          [--var <NAME=VALUE>]... [--watch] [--no-ignore]
 
 suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] [--no-ignore]
+suzi check [PATH|-] [--json] [--no-ignore]
 suzi schema [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
 suzi mock <DIR> [--port <PORT>]
@@ -27,7 +28,7 @@ suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]
 suzi session list
 suzi session rm NAME
 
-suzi skill [--stdout] [--check] [--harness <NAME>]...
+suzi skill [--stdout [--reference <NAME>]] [--check] [--harness <NAME>]...
 suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
 suzi completions <SHELL>
 suzi mcp
@@ -38,7 +39,7 @@ suzi ui [PATH] [--port <PORT>]
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter. |
+| `0` | All requests passed, or the command succeeded. `list` exits `0` even when no request matches a filter, and `check` when it finds only warnings. |
 | `1` | Any request, assertion, capture, or variable/secret lookup failed; a fixture is missing/malformed during replay; or `suzi skill --check` found a missing/stale skill. |
 | `2` | Usage, parse, or config error — unknown flags, invalid values, malformed `.http`/`suzi.toml`/env file/fixtures, unknown environment, bind error, or no requests matched selection. |
 
@@ -46,13 +47,21 @@ suzi ui [PATH] [--port <PORT>]
 
 ## Structured errors
 
-Pass the global `--error-json` flag (alias `--json-errors`) before or after any subcommand to emit machine-readable error envelopes on stderr. Default stderr messages (`error: ...`) and exit codes are unchanged; successful stdout, including `suzi run --json`, is byte-compatible with or without the flag. Help and version output stay human and exit `0`.
+Pass the global `--error-json` flag (alias `--json-errors`) before or after any subcommand to emit machine-readable error envelopes on stderr. Without the flag, stderr stays human (`error: ...`, sometimes followed by a `hint:` line); exit codes are the same either way; successful stdout, including `suzi run --json`, is byte-compatible with or without the flag. Help and version output stay human and exit `0`.
 
 Each error is one JSON object on one line:
 
 ```json
 {"error":{"code":"missing_var","message":"missing variable `token` ...","context":{"command":"run","file":"api.http","request":"get-users","variable":"token"}}}
 ```
+
+An error that suzi can suggest a fix for also has a `hint` string, printed as an indented `hint:` line in human output: the closest request, tag, environment, or directive names (or up to five existing ones), or the expected syntax of a malformed line:
+
+```json
+{"error":{"code":"no_match","message":"no requests match selection: --request `aa`","hint":"did you mean request `a`?","context":{"command":"run"}}}
+```
+
+Hints never repeat rejected input and leave out names that contain a known secret. Over MCP they name only requests and environments the list tools already show.
 
 Stable codes:
 
@@ -73,7 +82,7 @@ Fatal usage/parse/config/no-match errors keep exit `2`, print no stdout, and emi
 
 `PATH` is a single `.http` file or a directory (default `.`). A directory runs all `**/*.http` recursively in sorted order.
 
-Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. `suzi list`, `--watch`, the UI, and the MCP default pattern follow the same rules. Pass `--no-ignore` to `run` or `list` to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository `.gitignore` files have no effect.
+Searching a directory skips hidden folders (names starting with `.`), `node_modules`, `target`, and, inside a git repository, anything matched by a `.gitignore` file, so requests shipped in dependencies never run by accident. `suzi list`, `suzi check`, `--watch`, the UI, and the MCP default pattern follow the same rules. Pass `--no-ignore` to `run`, `list`, or `check` to search everything. A file or folder you name directly is always used, even if it is hidden or ignored. Outside a git repository `.gitignore` files have no effect.
 
 ### Selection
 
@@ -98,16 +107,17 @@ suzi run api.http --tag smoke --request get-users
 
 | Flag | Behavior |
 | --- | --- |
-| `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. |
+| `--dry-run` | Resolve variables and print requests without HTTP calls. Missing variables still fail the request. No downloads, fixtures, retries, token acquisition, or browser flow. With `--json`, each result has a redacted [`request`](#json-output) object. |
 | `--json` | Print one JSON document on stdout (shape below). `--verbose` is ignored with `--json`. |
+| `--compact` | With `--json`: passing results omit `response` and replace `assertions` with an `assertions_passed` count, and the document gains top-level `"compact": true`. Failed results are identical to plain `--json`, and `warnings`, `summary`, and `unasserted` are kept. A passing `@download` or streamed response keeps only `response.download` or `response.stream` (`content_type`, `event_count`). The dry-run `request` object is kept whole. An unasserted response counts as passing, whatever its status, unless `--fail-on-status` fails it. `--body-limit` still caps the bodies of failures; `--verbose` stays ignored with `--json`; `--junit` and incremental `--stream` lines are unchanged. Without `--json` it is a usage error (exit `2`). |
 | `--fail-fast` | Stop after the first failed request. |
 | `--fail-on-status` | Fail a request that has no `# @assert` when its final response status is 4xx or 5xx. Off by default. Requests with assertions are judged only by them. Applies to live and `--replay` runs. |
 | `--no-ignore` | Also run `.http` files in hidden folders, `node_modules`, `target`, and `.gitignore` matches. |
 | `--verbose` | In human output, add an indented redacted response block after each completed request line (and after failed assertion details): status, lowercased headers, and body subject to the body limit. Error results without a response print no response block. Ignored with `--json`; `--dry-run` keeps its own rendering. For streamed responses the body is not repeated; the stream summary and incremental events are shown instead. |
 | `--stream` | Auto-detect SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) live responses and emit redacted events incrementally as they arrive. Other content types run buffered normally. `# @stream` requires streaming and fails the request on other content types. Incremental lines go to stdout in human mode and stderr with `--json`, so stdout stays one JSON document; with `--json --error-json`, incremental lines are omitted so stderr stays newline-delimited JSON; if any selected request in the run has `@capture`, incremental lines are suppressed for the whole run because captured values are only known after response bodies complete (final output still redacts them), and credentials first detected by a later response are redacted in final output but cannot retroactively redact already-emitted lines. `--dry-run` and `--replay` never stream. Cannot combine `@stream` with `@download`. See [Streaming](http-files.html#streaming). |
-| `--jobs <N>` | Maximum concurrent independent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Each of the N workers starts the next request as soon as it is free. Workers reuse their connections, but every request starts with an empty cookie jar, and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth` or has `@capture` directives, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |
+| `--jobs <N>` | Maximum concurrent requests. Default `1` (sequential). Positive integer; `0` or non-integers exit `2` before any request. Each of the N workers starts the next request that is ready as soon as it is free. A request that uses a captured value waits for every earlier request that captures that name, and gets the value a sequential run would give it; if the capture failed, it fails as in a sequential run. It starts with the cookies set by the requests it depends on, directly or through another request, applied in file order. A request that uses no capture starts with an empty cookie jar, so a login that only sets a cookie needs a `@capture` that later requests use, or a sequential run. Captured values are redacted in every result, including requests that finished before the capture. Workers reuse their connections, and output stays in file/request order; `--fail-fast` runs sequentially so no request is sent after the first failure. `--jobs > 1` is rejected (exit `2`) when a session is configured (`--session`/`[defaults] session`), when any selected request uses `@oauth`, when selected requests have duplicate, ancestor/descendant-overlapping, or symlink-aliased resolved `@download` destinations, or when a `@download` destination overlaps a selected `@body-file`/`@form-file` input. When `--fail-fast` makes the run sequential, these parallel-only checks are skipped. |
 | `--timeout <secs>` | Request timeout in seconds. Default `30`; overrides `[defaults] timeout_secs`. A request's `# @timeout` overrides both. |
-| `--body-limit <BYTES\|full>` | Cap response bodies for JSON `response.body` and human `--verbose`. Default `4096` bytes, or `[defaults] body_limit`. Non-negative integer limits bytes; `full` disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. `truncated` is `true` iff bytes were removed (`false` for `full`). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit `2` before any request. |
+| `--body-limit <BYTES\|full>` | Cap bodies in JSON `response.body`, dry-run `request.body`, and human `--verbose`. Human `--dry-run` output is not truncated. Default `4096` bytes, or `[defaults] body_limit`. Non-negative integer limits bytes; `full` disables truncation. Bodies are redacted first, then truncated on a UTF-8 character boundary. `truncated` is `true` iff bytes were removed (`false` for `full`). Redaction stops once the output limit is exceeded; non-download response bodies over 4 MiB fail per request instead of being buffered in memory. Invalid values exit `2` before any request. |
 | `--junit <path>` | Write a JUnit XML report to `<path>` after the run (never stdout). Existing stdout and exit codes are unchanged. One `<testcase>` per request, testsuite `tests`/`failures` counts, durations in seconds, failed cases include the request error and failed assertions (`expr` + actual), redacted and XML-escaped. Works with or without `--json`. Unwritable path exits `2` with no normal output; parse/config errors write no report. |
 | `--cacert <path>` | Trust a custom PEM CA certificate bundle for HTTPS requests. Missing/unreadable/invalid bundle exits `2` before any request (including `--dry-run`). Overrides `[defaults] cacert`. There is **no** `--insecure` flag. |
 | `--client-cert <PEM>` | Present a client certificate chain for mutual TLS on every live request, including OAuth token acquisition/refresh. Must be paired with `--client-key` (CLI pair overrides config pair). Read/validate before any request (including `--dry-run`). |
@@ -167,6 +177,7 @@ A request without assertions passes whatever status the server returns. Its resu
 - Bodies are redacted then truncated to the effective body limit; `truncated` is `true` iff bytes were removed.
 - With `# @download <path>`, the response keeps `status`, `headers`, `body: ""`, `truncated: false`, and adds `"download": {"path": "...", "bytes": N}` (raw bytes are never embedded). Downloads stream to a private random temp file (`0600` on Unix) and may exceed the 4 MiB in-memory cap; assertions/captures and response credential body scanning see up to the first 4 MiB (sensitive response headers are always scanned).
 - With a streamed response (`--stream` auto-detected or `# @stream`), the response adds `"stream": {"content_type": "text/event-stream", "event_count": N, "events": [{"index": 1, "elapsed_ms": 12, "data": "..."}]}`. Event `data` is redacted with the run's known values and response credentials; `content_type` and event data are redacted again at final render. `response.body` remains the aggregated raw body (redacted and truncated to the body limit). Incremental event lines are written to stderr in `--json` mode unless `--error-json` is also set; MCP returns only the aggregated document.
+- With `--dry-run`, each result that resolved has `"request": {"headers": {...}, "body": "...", "truncated": false}`: the redacted headers and body that human dry-run output shows. Header names, the body limit, and `truncated` work as in `response`, and `body` is `null` when there is none. `@body-file` and form requests show placeholder lines such as `@body-file <path> (<N> bytes)`, never file contents; `@graphql` shows the JSON body that would be sent. `@auth` and `@oauth` are skipped, so their headers are absent. Results with an `error` have no `request`.
 - URLs, errors, and warnings use the same redaction as human output.
 - Top-level `warnings` is present only when dependency expansion added a potentially mutating request; it is an array of redacted warning strings. Human output prints matching `WARN  ...` lines before the summary.
 
@@ -223,6 +234,57 @@ suzi list api.http --detailed --json
 suzi list api.http
 suzi list . --tag smoke --json
 suzi list . --detailed --json | jq '.[0]'
+```
+
+## suzi check
+
+`suzi check [PATH|-] [--json] [--no-ignore]` reports every problem in the matching `.http` files at once, where `run` and `list` stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or `###`. Exit `2` when there are errors, `0` when there are none; warnings do not change the exit code.
+
+`--json` prints one document (MCP `validate` returns the same one):
+
+```json
+{
+  "ok": false,
+  "files": 1,
+  "requests": 2,
+  "errors": [
+    {
+      "code": "parse",
+      "file": "api.http",
+      "line": 3,
+      "message": "malformed @timeout directive: `soon`",
+      "expected": "# @timeout <secs>",
+      "hint": "expected syntax: # @timeout <secs>"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "undefined_variable",
+      "file": "api.http",
+      "line": 9,
+      "request": "get-user",
+      "message": "variable `usr_id` is not defined by ..."
+    }
+  ]
+}
+```
+
+- `ok` is `true` when `errors` is empty. `requests` counts requests with errors too.
+- Error `code` is `parse`, `config` (a broken `suzi.toml`, or `@stream` combined with `@download`), or `io` (an unreadable `.http` file). `expected` is the syntax for a malformed line, otherwise `null`. `hint` suggests a fix, or is `null`.
+- Warning `code` is one of:
+  - `unasserted_request`: the request has no `# @assert`.
+  - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`. Each variable is reported once per file.
+  - `duplicate_name`: an earlier request in the same file has the same name.
+  - `unreadable_env_file`: a configured env file could not be used, so undefined variables were not checked.
+- `line` is `null` when a problem is not tied to a line; `request` is `null` for `unreadable_env_file`.
+- Messages for malformed `@auth`, `@oauth`, and `@form-field` lines leave out the rejected text, which may hold credentials. `SUZI_SECRET_*` values from the process environment and configured env files are redacted.
+
+With `--error-json`, each error is also written to stderr as an error envelope.
+
+```bash
+suzi check .
+suzi check api.http --json | jq '.errors'
+printf 'GET http://localhost:3000/health\n' | suzi check -
 ```
 
 ## suzi schema
@@ -291,13 +353,14 @@ See [Configuration](configuration.html#secrets-and-redaction) for backends and r
 ## suzi skill
 
 ```bash
-suzi skill              # write embedded skill to .claude/skills/suzi/SKILL.md
-suzi skill --stdout     # print the skill instead
+suzi skill              # write SKILL.md and references/ to .claude/skills/suzi/
+suzi skill --stdout     # print the core skill instead
+suzi skill --stdout --reference auth  # print one reference file
 suzi skill --check      # exit 0 if installed copy matches embedded skill
 suzi skill --check --harness codex  # check Codex project skill path
 ```
 
-`suzi skill` creates directories and overwrites a stale copy. `--check` defaults to comparing the installed `.claude/skills/suzi/SKILL.md` with the embedded skill: exit `0` when identical, `1` when missing or stale (stderr names the path and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable or non-file installed path). Pass repeatable or comma-separated `--harness <NAME>` names (aliases accepted) with `--check` to check each selected harness's project skill path instead (for example `.agents/skills/suzi/SKILL.md` for Codex); for non-Claude harnesses the fix hint is `suzi install --harness <name> --skill`. `--harness` requires `--check`. Use `suzi skill --check` in CI to detect a stale installed skill.
+`suzi skill` creates directories, overwrites stale files atomically, and refuses to follow symlinks. `--reference <NAME>` requires `--stdout`; an unknown name exits `2` and lists the valid ones. `--check` defaults to comparing the installed `.claude/skills/suzi/SKILL.md` and its `references/*.md` with the embedded skill: exit `0` when identical, `1` when any file is missing or stale (stderr names the first one and the fix), `2` for usage errors such as `--stdout --check` or read/config errors (unreadable, symlinked, or non-file installed path). Pass repeatable or comma-separated `--harness <NAME>` names (aliases accepted) with `--check` to check each selected harness's project skill path instead (for example `.agents/skills/suzi/SKILL.md` for Codex); for non-Claude harnesses the fix hint is `suzi install --harness <name> --skill`. `--harness` requires `--check`. Use `suzi skill --check` in CI to detect a stale installed skill.
 
 ## suzi install
 
@@ -315,11 +378,11 @@ suzi install --harness cursor --skill
 
 ## suzi mcp
 
-`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
+`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, `validate` (the `suzi check --json` document), and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.html#mcp-server) for tool schemas, annotations, and examples.
 
 ### MCP structured errors
 
-MCP tool errors return `isError: true` with the same `{"error":{"code","message","context"}}` envelope as both the text content and `structuredContent` (the envelope is an object, so it is available to legacy and modern peers). Error `context` includes `tool` plus safe fields such as `file`, `line`, `column`, `request`, `variable`, `environment`, or `argument`; resolved secret values are never included, and invalid argument values are replaced with `***`. Invalid tool arguments, invalid globs, and rejected run options map to `usage`; malformed `.http` files map to `parse` with `file`/`line`; malformed/unknown config maps to `config` with `file`/`line`/`column`/`environment`; missing files or empty selections map to `no_match`.
+MCP tool errors return `isError: true` with the same `{"error":{"code","message","hint","context"}}` envelope (`hint` only when there is a suggestion) as both the text content and `structuredContent` (the envelope is an object, so it is available to legacy and modern peers). Error `context` includes `tool` plus safe fields such as `file`, `line`, `column`, `request`, `variable`, `environment`, or `argument`; resolved secret values are never included, and invalid argument values are replaced with `***`. Invalid tool arguments, invalid globs, and rejected run options map to `usage`; malformed `.http` files map to `parse` with `file`/`line`; malformed/unknown config maps to `config` with `file`/`line`/`column`/`environment`; missing files or empty selections map to `no_match`.
 
 Successful MCP `structuredContent` payloads are unchanged. Per-request failures in `run_requests` (`missing_var`, `assertion`, `capture`, `transport`, fixture/download errors) remain in the successful JSON run document with `isError: false` (the same document as `suzi run --json`); use CLI `--error-json` to receive per-request envelopes.
 

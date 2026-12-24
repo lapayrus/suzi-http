@@ -1,0 +1,39 @@
+# Redaction and its limits
+
+Known values are replaced with `***` in everything suzi renders: URLs, headers, bodies, dry runs, JSON, JUnit, and errors. Assertions and captures still see the raw response, and captured values are sent raw to later requests.
+
+## Known values
+
+- Resolved secrets, including env-file `SUZI_SECRET_<NAME>` values.
+- Captured values, including header captures.
+- Cookies from `Set-Cookie`, explicit `Cookie` headers, and loaded sessions.
+- `@auth` users, passwords, and Basic tokens.
+- OAuth client secrets, codes, verifiers, `state`, and all access and refresh tokens. The printed browser authorization URL is the one exception: see [auth](auth.md#browser).
+- Transform output derived from a secret or capture.
+- Credentials written literally in request headers, under sensitive body keys, or in a token format below. Named URL parameters are not.
+
+Each is matched raw, percent-encoded or JSON-escaped (once or twice), as HTML character references, as hex, and as Base64, also inside a larger Base64 text such as a Basic token.
+
+**Not redacted:** plain variables, `--var` values, `suzi.toml` environment variables, other env-file entries, defaults, and built-ins.
+
+## Response scanning
+
+After each response, suzi looks for credentials it was not told about and redacts them too.
+
+- Sensitive headers: `authorization`, `proxy-authorization`, `set-cookie`, `x-api-key`, `x-amz-security-token`, and `x-auth-`, `x-access-`, `x-refresh-`, `x-session-`, `x-csrf-`, and `x-xsrf-token`.
+- Token patterns: `Bearer <token>` of 8 or more characters, `Basic` tokens, JWTs, private key blocks, URL passwords and signatures, and tokens with a known issuer prefix (GitHub, GitLab, AWS, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, and others).
+- JSON strings under sensitive keys, ignoring case, `_`, and `-`: `password`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `session_token`, `api_key`, `authorization`, `private_key`, `token`, and similar. Form pairs use the same common names.
+- Any JSON string of 24 to 512 characters from `[A-Za-z0-9+/=_-]` with a letter, a digit, and entropy of at least 4.0 bits per character.
+- Such strings are also Base64-decoded; if the text matches a rule above, both forms are redacted.
+- For `@stream`, each event and the whole body are scanned. For `@download`, only the first 4 MiB.
+
+## Limits
+
+These are **not scanned** or not detected:
+
+- Unknown low-entropy tokens, pure hex hashes, UUIDs, ULIDs, prose, and Base64 of non-sensitive data.
+- Scanned values that are shorter than 6 characters or have no ASCII letters or digits. Resolved secrets and captures have no minimum.
+- Entropy and Base64 in bodies that are not valid JSON.
+- Hashes, compression, Base64 of Base64, or part of a known value.
+- A secret split across two stream events.
+- Raw files: fixtures, downloads, and sessions. Do not print or share them.

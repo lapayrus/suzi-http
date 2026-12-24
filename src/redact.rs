@@ -1211,6 +1211,32 @@ pub fn collect_response_credentials(
     }
 }
 
+/// Learn credentials written literally in a request, so that dry runs and echoes hide them.
+/// Unlike responses, opaque values under ordinary keys and named URL parameters are left
+/// readable, so that a dry run still shows which plain variables were used.
+pub fn collect_request_credentials(
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    known: &mut BTreeSet<String>,
+) {
+    scan_token_patterns(url, known);
+    for (name, value) in headers {
+        let header = BTreeMap::from([(name.clone(), value.clone())]);
+        collect_response_credentials("", &header, known);
+    }
+    let Some(body) = body else {
+        return;
+    };
+    scan_existing_body_patterns(body, known);
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) => {
+            scan_json_sensitive(&value, known);
+        }
+        Err(_) => scan_quoted_pairs(body, known),
+    }
+}
+
 /// Add a cookie value together with its unquoted and percent-decoded forms.
 pub fn insert_cookie_value(value: &str, known: &mut BTreeSet<String>) {
     let value = value.trim();
@@ -1282,6 +1308,26 @@ fn scan_quoted_pairs(text: &str, known: &mut BTreeSet<String>) {
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
+    let matched = scan_token_patterns(text, known);
+    scan_pairs(&SENSITIVE_FORM_PAIR, text, known) || matched
+}
+
+fn scan_pairs(regex: &Regex, text: &str, known: &mut BTreeSet<String>) -> bool {
+    let mut matched = false;
+    for captures in regex.captures_iter(text) {
+        let raw = clean_pair_value(&captures[1]);
+        matched |= insert_generic_secret(&raw, known);
+        if let Some(decoded) = percent_decode(&raw)
+            && decoded != raw
+        {
+            matched |= insert_generic_secret(&decoded, known);
+        }
+    }
+    matched
+}
+
+/// Find credentials that are recognizable without the name of a key.
+fn scan_token_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
     let mut matched = false;
     for captures in BEARER_TOKEN.captures_iter(text) {
         let token = &captures[1];
@@ -1297,17 +1343,8 @@ fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool
         known.insert(found.as_str().to_string());
         matched = true;
     }
-    for regex in [&*SENSITIVE_FORM_PAIR, &*URL_SIGNATURE, &*URL_PASSWORD] {
-        for captures in regex.captures_iter(text) {
-            let raw = clean_pair_value(&captures[1]);
-            matched |= insert_generic_secret(&raw, known);
-            if let Some(decoded) = percent_decode(&raw)
-                && decoded != raw
-            {
-                matched |= insert_generic_secret(&decoded, known);
-            }
-        }
-    }
+    matched |= scan_pairs(&URL_SIGNATURE, text, known);
+    matched |= scan_pairs(&URL_PASSWORD, text, known);
     for captures in PRIVATE_KEY.captures_iter(text) {
         // The Redactor also hides each line of a multi-line value.
         let key = captures[1].replace("\\r", "\r").replace("\\n", "\n");

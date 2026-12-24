@@ -1068,6 +1068,8 @@ fn parse_errors_do_not_quote_credentials() {
             &["run", "api.http", "--json", "--error-json"],
             &["list", "api.http", "--error-json"],
             &["list", "api.http", "--detailed", "--json"],
+            &["check", "api.http"],
+            &["check", "api.http", "--json"],
         ] {
             let out = command(&dir.0, args, &[]).output().unwrap();
             assert_eq!(out.status.code(), Some(2), "{directive}: {}", text(&out));
@@ -1085,6 +1087,42 @@ fn parse_errors_do_not_quote_credentials() {
         }
     }
     assert_no_leaks(leaks);
+}
+
+#[test]
+fn literal_request_credentials_are_hidden_and_ordinary_values_are_not() {
+    let literal = "typed-Literal-9";
+    let basic = STANDARD.encode(format!("me:{literal}"));
+    let source = format!(
+        "POST {{{{base}}}}/x?api_key={literal}&page=ordinary-page\nAuthorization: Bearer {literal}\nProxy-Authorization: Basic {basic}\nCookie: sid={literal}\nX-Api-Key: {literal}\nX-Trace: 01ARZ3NDEKTSV4RRFFQ69G5FAV\nContent-Type: application/json\n\n{{\"password\":\"{literal}\",\"cursor\":\"Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0\",\"id\":\"123e4567-e89b-12d3-a456-426614174000\"}}\n"
+    );
+    let server = Server::one(reply(format!("echo {literal} {basic}")));
+    let dir = TestDir::new("literal");
+    dir.write(
+        "api.http",
+        &source.replace("{{base}}", &format!("http://{}", server.addr)),
+    );
+    for (surface, output) in all_surfaces(&dir, &[]) {
+        for needle in [literal, &basic] {
+            assert!(!output.contains(needle), "{surface}: {output}");
+        }
+    }
+    for args in [
+        &["run", "api.http", "--dry-run"][..],
+        &["run", "api.http", "--dry-run", "--json"],
+    ] {
+        let output = text(&command(&dir.0, args, &[]).output().unwrap());
+        assert!(!output.contains(literal), "{output}");
+        for ordinary in [
+            "ordinary-page",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "password",
+        ] {
+            assert!(output.contains(ordinary), "{ordinary}: {output}");
+        }
+    }
 }
 
 #[test]

@@ -26,4 +26,6 @@ npm --prefix docs-src run preview
 
 Add a markdown file here, add an entry to `navGroups` and `pageMeta` in `build.mjs`, then rebuild. Keep one `<h1>` per page and put the page description in `pageMeta`.
 
+The build also writes `../docs/llms.txt` from `navGroups` and `pageMeta`, and copies each guide's Markdown into `../docs/` for it to link. Commit those too.
+
 Generated `docs/*.html` files are committed so GitHub Pages can serve them directly without a build step. Do not edit `docs/*.html` by hand; edit the source and rebuild. Shared assets live in `docs/assets/` (`docs.css`, `docs.js`, `favicon.svg`).

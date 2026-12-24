@@ -48,13 +48,16 @@ pub enum Command {
         /// Print results as a single JSON document
         #[arg(long)]
         json: bool,
+        /// With --json, shorten passing requests to status, timing, and an assertion count; failures keep full detail
+        #[arg(long, requires = "json")]
+        compact: bool,
         /// Stop after the first failed request
         #[arg(long)]
         fail_fast: bool,
         /// Fail requests that have no assertions when the response status is 4xx or 5xx
         #[arg(long)]
         fail_on_status: bool,
-        /// Maximum concurrent independent requests (default 1; >1 rejects captures, OAuth, sessions)
+        /// Maximum concurrent requests (default 1; requests wait for the captures they use; >1 rejects OAuth, sessions)
         #[arg(long, value_name = "N", value_parser = parse_jobs)]
         jobs: Option<u64>,
         /// Print indented response status, headers, and body (human output; ignored with --json)
@@ -139,6 +142,18 @@ pub enum Command {
         #[arg(long, requires = "json")]
         detailed: bool,
     },
+    /// Report every parse error and likely mistake at once, without sending HTTP
+    Check {
+        /// File or directory to check, or `-` to read .http source from stdin (default: current directory)
+        #[arg(default_value = ".")]
+        path: String,
+        /// Also check .http files in hidden folders, node_modules, target, and .gitignore matches
+        #[arg(long)]
+        no_ignore: bool,
+        /// Print the report as a single JSON document
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the supported .http directive and suzi.toml setting schema
     Schema {
         /// Print the schema as a single JSON document
@@ -195,6 +210,14 @@ pub enum Command {
         /// Print the skill to stdout instead of writing a file
         #[arg(long)]
         stdout: bool,
+        /// With --stdout, print this reference file instead of the core skill
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "stdout",
+            value_parser = clap::builder::PossibleValuesParser::new(skill::reference_names())
+        )]
+        reference: Option<String>,
         /// Check whether the installed skill matches the embedded skill
         #[arg(long, conflicts_with = "stdout")]
         check: bool,
@@ -337,6 +360,7 @@ pub fn run() -> i32 {
                     let error = SuziError {
                         code: ErrorCode::Usage,
                         message: err.to_string().trim_end().to_string(),
+                        hint: None,
                         context: Box::new(context),
                     };
                     emit_error(true, &error);
@@ -362,6 +386,7 @@ pub fn execute(cli: Cli) -> i32 {
             no_ignore,
             dry_run,
             json,
+            compact,
             fail_fast,
             fail_on_status,
             jobs,
@@ -392,6 +417,7 @@ pub fn execute(cli: Cli) -> i32 {
             no_ignore,
             dry_run,
             json,
+            compact,
             fail_fast,
             fail_on_status,
             jobs,
@@ -425,6 +451,11 @@ pub fn execute(cli: Cli) -> i32 {
             json,
             detailed,
         } => list_command(&path, no_ignore, &tag, &request, json, detailed, error_json),
+        Command::Check {
+            path,
+            no_ignore,
+            json,
+        } => check_command(&path, no_ignore, json, error_json),
         Command::Schema { json } => schema_command(json, error_json),
         Command::Import { format, input, out } => {
             import_command(format, &input, out.as_deref(), error_json)
@@ -465,9 +496,10 @@ pub fn execute(cli: Cli) -> i32 {
         },
         Command::Skill {
             stdout,
+            reference,
             check,
             harness,
-        } => skill_command(stdout, check, &harness, error_json),
+        } => skill_command(stdout, reference.as_deref(), check, &harness, error_json),
         Command::Completions { shell } => completions_command(shell, error_json),
         Command::Mcp => crate::mcp::serve_with_error_json(error_json),
         Command::Install {
@@ -510,6 +542,9 @@ fn emit_error(error_json: bool, error: &SuziError) {
         eprintln!("{}", error.envelope_string());
     } else {
         eprintln!("error: {}", error.message);
+        if let Some(hint) = &error.hint {
+            eprintln!("  hint: {hint}");
+        }
     }
 }
 
@@ -563,6 +598,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                 arg.as_str(),
                 "run"
                     | "list"
+                    | "check"
                     | "schema"
                     | "import"
                     | "mock"
@@ -636,6 +672,7 @@ fn run_command(
     no_ignore: bool,
     dry_run: bool,
     json: bool,
+    compact: bool,
     fail_fast: bool,
     fail_on_status: bool,
     jobs: Option<u64>,
@@ -723,7 +760,15 @@ fn run_command(
         }
     }
     if !watch {
-        return run_once(path, &options, json, verbose, junit.as_deref(), error_json);
+        return run_once(
+            path,
+            &options,
+            json,
+            compact,
+            verbose,
+            junit.as_deref(),
+            error_json,
+        );
     }
     let mut watched = vec![
         options.root.join("suzi.toml"),
@@ -734,7 +779,15 @@ fn run_command(
     loop {
         // Snapshot before running so an edit made during the run triggers another one.
         let before = watch_snapshot(&watched, no_ignore);
-        run_once(path, &options, json, verbose, junit.as_deref(), error_json);
+        run_once(
+            path,
+            &options,
+            json,
+            compact,
+            verbose,
+            junit.as_deref(),
+            error_json,
+        );
         if !error_json {
             eprintln!("watching for changes; press Ctrl-C to stop");
         }
@@ -777,6 +830,7 @@ fn run_once(
     path: &str,
     options: &RunOptions,
     json: bool,
+    compact: bool,
     verbose: bool,
     junit: Option<&std::path::Path>,
     error_json: bool,
@@ -798,7 +852,9 @@ fn run_once(
                     return report_error(error_json, error, 2);
                 }
             }
-            let text = if json {
+            let text = if json && compact {
+                format!("{}\n", crate::output::render_compact_json(&output))
+            } else if json {
                 format!("{}\n", crate::output::render_json(&output))
             } else {
                 crate::output::render_human_verbose(&output, verbose)
@@ -870,6 +926,57 @@ fn list_command(
     }
 }
 
+fn check_command(path: &str, no_ignore: bool, json: bool, error_json: bool) -> i32 {
+    let root = match current_root(error_json, "check") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let report = if path == "-" {
+        match std::io::read_to_string(std::io::stdin().lock()) {
+            Ok(source) => crate::check::check_source(&source, &root, false),
+            Err(err) => {
+                let error =
+                    SuziError::io(format!("failed to read stdin: {err}")).with_command("check");
+                return report_error(error_json, error, 2);
+            }
+        }
+    } else {
+        match run::collect_http_files_with(std::path::Path::new(path), no_ignore) {
+            Ok(paths) => {
+                let files: Vec<_> = paths
+                    .into_iter()
+                    .map(|path| (run::normalize_display_path(&path), path))
+                    .collect();
+                crate::check::check_files(&files, &root, false)
+            }
+            Err(err) => {
+                let mut error = SuziError::from_run_failure(err).with_command("check");
+                error.message = error.message.replace("`run` or `list`", "`check`");
+                return report_error(error_json, error, 2);
+            }
+        }
+    };
+    let text = if json {
+        format!("{}\n", serde_json::json!(report))
+    } else {
+        crate::check::render_human(&report)
+    };
+    if let Some(code) = write_stdout_or_exit(&text, error_json, "check") {
+        return code;
+    }
+    if error_json {
+        for problem in &report.errors {
+            let mut error = SuziError::new(problem.code, problem.message.clone())
+                .with_command("check")
+                .with_file(problem.file.clone())
+                .with_hint(problem.hint.clone());
+            error.context.line = problem.line;
+            emit_error(true, &error);
+        }
+    }
+    if report.ok { 0 } else { 2 }
+}
+
 fn schema_command(json: bool, error_json: bool) -> i32 {
     let text = if json {
         format!("{}\n", crate::schema::schema_json())
@@ -938,7 +1045,11 @@ fn config_show_command(
             0
         }
         Err(err) => {
-            let error = SuziError::classify(err).with_command("config show");
+            let hint =
+                crate::config::environment_hint(&err, config, &root, env, discover_config, false);
+            let error = SuziError::classify(err)
+                .with_hint(hint)
+                .with_command("config show");
             report_error(error_json, error, 2)
         }
     }
@@ -1168,9 +1279,18 @@ fn completions_command(shell: Shell, error_json: bool) -> i32 {
     0
 }
 
-fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bool) -> i32 {
+fn skill_command(
+    stdout: bool,
+    reference: Option<&str>,
+    check: bool,
+    harnesses: &[String],
+    error_json: bool,
+) -> i32 {
     if stdout {
-        return write_stdout_or_exit(skill::content(), error_json, "skill").unwrap_or_default();
+        let content = reference
+            .and_then(skill::reference)
+            .unwrap_or_else(skill::content);
+        return write_stdout_or_exit(content, error_json, "skill").unwrap_or_default();
     }
     let root = match current_root(error_json, "skill") {
         Ok(root) => root,
@@ -1191,23 +1311,23 @@ fn skill_command(stdout: bool, check: bool, harnesses: &[String], error_json: bo
             } else {
                 format!("suzi install --harness {harness} --skill")
             };
-            match skill::check_skill_at(&root.join(relative)) {
+            match skill::check_skill_at(&root, relative) {
                 Ok(skill::SkillStatus::UpToDate) => {}
-                Ok(skill::SkillStatus::Missing) => {
+                Ok(skill::SkillStatus::Missing(path)) => {
                     let error = SuziError::config(format!(
-                        "skill is missing at {relative} ({harness}); run `{hint}` to install it"
+                        "skill is missing at {path} ({harness}); run `{hint}` to install it"
                     ))
                     .with_command("skill")
-                    .with_file(relative);
+                    .with_file(path);
                     emit_error(error_json, &error);
                     failed = true;
                 }
-                Ok(skill::SkillStatus::Stale) => {
+                Ok(skill::SkillStatus::Stale(path)) => {
                     let error = SuziError::config(format!(
-                        "skill is stale at {relative} ({harness}); run `{hint}` to update it"
+                        "skill is stale at {path} ({harness}); run `{hint}` to update it"
                     ))
                     .with_command("skill")
-                    .with_file(relative);
+                    .with_file(path);
                     emit_error(error_json, &error);
                     failed = true;
                 }
@@ -1277,6 +1397,7 @@ mod tests {
                 no_ignore,
                 dry_run,
                 json,
+                compact,
                 fail_fast,
                 fail_on_status,
                 jobs,
@@ -1307,6 +1428,7 @@ mod tests {
                 assert!(!no_ignore);
                 assert!(!dry_run);
                 assert!(!json);
+                assert!(!compact);
                 assert!(!fail_fast);
                 assert!(!fail_on_status);
                 assert_eq!(jobs, None);
@@ -1339,6 +1461,7 @@ mod tests {
             "dir",
             "--dry-run",
             "--json",
+            "--compact",
             "--fail-fast",
             "--fail-on-status",
             "--jobs",
@@ -1390,6 +1513,7 @@ mod tests {
                 no_ignore,
                 dry_run,
                 json,
+                compact,
                 fail_fast,
                 fail_on_status,
                 jobs,
@@ -1420,6 +1544,7 @@ mod tests {
                 assert!(!no_ignore);
                 assert!(dry_run);
                 assert!(json);
+                assert!(compact);
                 assert!(fail_fast);
                 assert!(fail_on_status);
                 assert_eq!(jobs, Some(4));
@@ -1545,6 +1670,7 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: true,
+                reference: None,
                 check: false,
                 ref harness
             } if harness.is_empty()
@@ -1554,6 +1680,7 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: false,
+                reference: None,
                 check: true,
                 ref harness
             } if harness.is_empty()
@@ -1563,10 +1690,13 @@ mod tests {
             cli.command,
             Command::Skill {
                 stdout: false,
+                reference: None,
                 check: true,
                 ref harness
             } if harness == &vec!["codex".to_string()]
         ));
+        let err = Cli::try_parse_from(["suzi", "skill", "--reference", "run"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "skill", "--harness", "codex"]).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         let err = Cli::try_parse_from(["suzi", "skill", "--stdout", "--check"]).unwrap_err();

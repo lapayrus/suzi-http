@@ -38,12 +38,19 @@ cargo run -- --help
 | `src/vars.rs` | Template scanning and variable resolution |
 | `src/secrets.rs` | File/keyring secret backends and precedence |
 | `src/redact.rs` | Known-value redaction and response credential scanning |
-| `src/run.rs` | Execution pipeline: HTTP, OAuth, retries, cookies, assertions, captures, sessions, replay |
+| `src/run/mod.rs` | Module list and public `run::` re-exports |
+| `src/run/execute.rs`, `src/run/queue.rs` | Run entry points, per-request execution, dry runs, parallel queue |
+| `src/run/options.rs`, `src/run/results.rs` | Run options, result and failure types |
+| `src/run/discovery.rs`, `src/run/select.rs`, `src/run/describe.rs` | File discovery, tag/name selection with dependencies, request listing and details |
+| `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
+| `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
+| `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
+| `src/run/assertions.rs`, `src/run/fixtures.rs` | Assertions and captures; fixture recording and replay |
 | `src/output.rs` | Human, JSON, and JUnit output |
 | `src/config.rs` | `suzi.toml` loading and environment merge |
 | `src/session.rs` | Persisted cookie/OAuth session storage |
 | `src/cli.rs` | CLI commands, exit codes, and report wiring |
-| `src/skill.rs`, `src/skill/skill.md` | Embedded agent skill |
+| `src/skill.rs`, `src/skill/skill.md`, `src/skill/references/` | Embedded agent skill: core and on-demand references |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
 | `src/mcp.rs` | Stdio MCP server |
 | `src/mock.rs` | Loopback mock server for recorded fixtures |
@@ -82,7 +89,7 @@ See [`docs-src/README.md`](https://github.com/lapayrus/suzi-http/blob/master/doc
 4. Update documentation when user-visible behavior changes:
    - `docs/REFERENCE.md` for CLI flags, config, directives, transport, output, and redaction details.
    - `docs-src/` pages for guides, examples, agent integration, UI, and version notes; rebuild with `npm --prefix docs-src run build`.
-   - `src/skill/skill.md` for grammar, directives, workflow rules, and agent-facing limits. The embedded skill is installed by `suzi skill` / `suzi install` and checked with `suzi skill --check`.
+   - `src/skill/references/*.md` for grammar, directives, flags, and limits; `src/skill/skill.md` (under 8 KB) only for the common path and safety rules. The embedded skill is installed by `suzi skill` / `suzi install` and checked with `suzi skill --check`.
    - `README.md` for high-level positioning and examples.
    - `CHANGELOG.md` when preparing a release.
 5. Run formatting, clippy, and tests locally before opening a pull request, and rebuild the docs site if you changed documentation.
