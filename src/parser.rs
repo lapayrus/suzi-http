@@ -338,6 +338,8 @@ pub struct ParseError {
     pub file: String,
     pub line: usize,
     pub message: String,
+    /// How to fix the line, when that can be told. Never quotes the line.
+    pub hint: Option<String>,
 }
 
 impl fmt::Display for ParseError {
@@ -527,6 +529,7 @@ fn parse_file(path: &str, base_dir: &Path, content: &str, collect_all: bool) -> 
             .map(|(line, message)| ParseError {
                 file: path.to_string(),
                 line,
+                hint: crate::hints::parse_hint(lines[line - 1], &message),
                 message,
             })
             .collect(),

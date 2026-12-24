@@ -142,7 +142,10 @@ fn reports_every_problem_in_every_file_without_sending() {
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(
             text(&output.stderr),
-            "error: a.http:1: malformed @assert directive: `status = 200`\n"
+            format!(
+                "error: a.http:1: malformed @assert directive: `status = 200`\n  hint: expected syntax: {}\n",
+                first["expected"].as_str().unwrap()
+            )
         );
     }
 }
