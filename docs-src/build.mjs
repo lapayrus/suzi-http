@@ -7,6 +7,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const outDir = path.join(root, 'docs');
 const repoUrl = 'https://github.com/lapayrus/suzi-http';
+const siteUrl = 'https://lapayrus.github.io/suzi-http/';
 const version = '2.2.0';
 
 const navGroups = [
@@ -180,6 +181,19 @@ ${content}
 `;
 };
 
+// docs-src/ is not published, so each guide's Markdown is copied into docs/ for llms.txt to link.
+const markdownFile = (key) => (key === 'reference' ? 'REFERENCE.md' : `${key}.md`);
+
+const renderLlmsTxt = () => {
+  const sections = navGroups.map((group) => {
+    const links = group.pages.map(
+      (page) => `- [${page.title}](${siteUrl}${markdownFile(page.key)}): ${pageMeta[page.key].description}`,
+    );
+    return `## ${group.label}\n\n${links.join('\n')}`;
+  });
+  return `# suzi\n\n> ${pageMeta.index.description}\n\n${sections.join('\n\n')}\n`;
+};
+
 const sources = [
   ...navGroups.flatMap((group) => group.pages).filter((page) => page.key !== 'reference'),
   { key: 'reference', file: 'reference.html', title: 'Reference', source: path.join(root, 'docs/REFERENCE.md') },
@@ -198,4 +212,10 @@ for (const page of sources) {
   const html = renderLayout(page.key, content);
   await fs.writeFile(path.join(outDir, page.file), html, 'utf8');
   console.log(`built docs/${page.file} (${html.length} bytes)`);
+  if (page.key !== 'reference') {
+    await fs.writeFile(path.join(outDir, markdownFile(page.key)), markdown, 'utf8');
+  }
 }
+
+await fs.writeFile(path.join(outDir, 'llms.txt'), renderLlmsTxt(), 'utf8');
+console.log('built docs/llms.txt');
