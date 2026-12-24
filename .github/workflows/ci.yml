@@ -43,6 +43,48 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  install:
+    name: Install scripts / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint shell scripts
+        if: runner.os == 'Linux'
+        run: shellcheck docs/install.sh packaging/*.sh
+
+      - name: Test install.sh
+        if: runner.os != 'Windows'
+        run: packaging/test-install.sh
+
+      - name: Test install.sh on Alpine
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" alpine:3.22 \
+            sh -c 'apk add --no-cache curl python3 && /repo/packaging/test-install.sh'
+
+      - name: Test install.ps1 in Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: packaging/test-install.ps1
+
+      - name: Test install.ps1 in PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging/test-install.ps1
+
+      - name: Test the Homebrew and AUR files
+        if: runner.os != 'Windows'
+        run: packaging/test-generate.sh
+
+      - name: Check the crate package
+        if: runner.os == 'Linux'
+        run: cargo package --locked
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest

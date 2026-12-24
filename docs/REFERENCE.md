@@ -6,6 +6,30 @@ Single-binary Rust CLI for API requests stored as plain `.http` files in your re
 
 ## Install
 
+### Install script
+
+```bash
+curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | sh
+```
+
+```powershell
+irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
+```
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `SUZI_VERSION` | Version to install, with or without a leading `v` | The latest release |
+| `SUZI_INSTALL_DIR` | Directory for the binary | `~/.local/bin`; `%LOCALAPPDATA%\Programs\suzi` on Windows |
+
+The scripts are `docs/install.sh` (POSIX `sh`; needs `curl`, `tar`, and `sha256sum` or `shasum`) and `docs/install.ps1` (Windows PowerShell 5.1 or later; needs `curl.exe`), served by GitHub Pages. They:
+
+- select the target from the OS and architecture; on Linux, `-gnu` with glibc 2.39 or newer and `-musl` otherwise; on Windows ARM64, the x86_64 build;
+- download over HTTPS only, redirects included;
+- install nothing if the checksum differs, or the archive is missing from the release or from `SHA256SUMS`;
+- run the new binary with `--version` before it replaces an existing one, which stays in place on any failure;
+- use no `sudo` and change no shell profile or `PATH`;
+- do nothing if the script itself was only partly downloaded.
+
 ### Prebuilt binaries
 
 Every GitHub Release publishes prebuilt binaries (built with rustls, so no OpenSSL is required):
@@ -59,7 +83,7 @@ cargo build --release
 
 ### Release workflow
 
-`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.2.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, attests the archives and `SHA256SUMS`, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.2.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, generates the Homebrew and AUR files from `SHA256SUMS`, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (`suzi.rb`, `PKGBUILD`, `SRCINFO`) are left out for pre-release tags such as `v2.3.0-rc.1`. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
 
 Manual tag workflow check:
 
@@ -70,7 +94,9 @@ git push origin v2.2.0                     # build and publish the GitHub Releas
 gh release view v2.2.0                     # confirm archives, LICENSE, README, SHA256SUMS
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. Package-manager publishing (Homebrew, AUR, crates.io) and Apple/Windows code signing are not set up.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in `packaging/`, and builds the crate package.
+
+After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (`PUBLISH_CRATES_IO`, `PUBLISH_HOMEBREW`, `PUBLISH_AUR`) is `true`, and for pre-release tags. None is set up yet; see [Publishing setup](https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup). Apple and Windows code signing are not set up either.
 
 ## Quick start
 
