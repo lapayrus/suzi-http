@@ -4,57 +4,85 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Contributing — suzi docs</title>
+<title>Contributing - suzi docs</title>
 <meta name="description" content="Develop suzi locally, run format/clippy/tests, understand the project layout, and update the docs or reference.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="alternate" type="text/markdown" href="contributing.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
 <link rel="stylesheet" href="assets/docs.css">
 <script src="assets/docs.js" defer></script>
 </head>
-<body data-page="contributing">
+<body class="doc">
 <a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
 <header class="site-header">
 <div class="header-inner">
-<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
-<div class="header-actions">
-<a class="version-pill" href="versions.html">v2.3.0</a>
-<a class="header-link docs-link" href="reference.html">Reference</a>
-<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
-<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
-</div>
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar">
-<nav aria-label="Documentation">
-<div class="nav-group">
-<p class="nav-label">Guide</p>
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
 <ul>
-<li><a class="nav-link" href="index.html">Overview</a></li>
-<li><a class="nav-link" href="install.html">Install</a></li>
-<li><a class="nav-link" href="http-files.html">.http files</a></li>
-<li><a class="nav-link" href="cli.html">CLI</a></li>
-<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
 </ul>
-</div>
-<div class="nav-group">
-<p class="nav-label">Agents &amp; UI</p>
+<p class="nav-label">Guides</p>
 <ul>
-<li><a class="nav-link" href="agents.html">Coding agents</a></li>
-<li><a class="nav-link" href="ui.html">Local UI</a></li>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
 </ul>
-</div>
-<div class="nav-group">
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
 <p class="nav-label">Project</p>
 <ul>
-<li><a class="nav-link" href="versions.html">Versions</a></li>
-<li><a class="nav-link" href="contributing.html" aria-current="page">Contributing</a></li>
-<li><a class="nav-link" href="reference.html">Reference</a></li>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html" aria-current="page">Contributing</a></li>
 </ul>
-</div>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
 </nav>
-</aside>
-<main id="main">
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Project</span><a href="contributing.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
 <h1 id="contributing">Contributing</h1>
 <p>Thanks for helping improve <code>suzi</code>. This project values small reviewable changes, deterministic tests, and a simple repo-native workflow. Contributions are welcome under the <a href="https://github.com/lapayrus/suzi-http/blob/master/LICENSE">MIT License</a>.</p>
 <p>All participants must follow the <a href="https://github.com/lapayrus/suzi-http/blob/master/CODE_OF_CONDUCT.md">Code of Conduct</a>. Report security vulnerabilities privately as described in <a href="https://github.com/lapayrus/suzi-http/blob/master/SECURITY.md">SECURITY.md</a>, not in public issues.</p>
@@ -66,215 +94,88 @@
 </ul>
 <h2 id="development-setup">Development setup</h2>
 <p>You need a stable Rust toolchain (edition 2024) and git. Building the documentation site additionally needs Node.js 20+ and npm.</p>
-<pre><code class="language-bash">cargo build --locked
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+<pre><code class="language-bash">cargo build <span class="t-name">--locked</span>
+cargo fmt <span class="t-name">--all</span> -- <span class="t-name">--check</span>
+cargo clippy <span class="t-name">--all-targets</span> <span class="t-name">--locked</span> -- -D warnings
+cargo test <span class="t-name">--locked</span>
 </code></pre>
 <p>The test suite is offline. Integration tests start loopback HTTP/TLS servers on ephemeral ports and exercise the built binary end to end. CI runs the same checks on Linux, macOS, and Windows for every push and pull request.</p>
 <p>To exercise the binary directly:</p>
 <pre><code class="language-bash">cargo run -- run api.http
-cargo run -- --help
+cargo run -- <span class="t-name">--help</span>
 </code></pre>
 <h2 id="project-layout">Project layout</h2>
-<table>
-<thead>
-<tr>
-<th>Path</th>
-<th>Responsibility</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>src/parser.rs</code></td>
-<td><code>.http</code> parsing, directives, request model</td>
-</tr>
-<tr>
-<td><code>src/vars.rs</code></td>
-<td>Template scanning and variable resolution</td>
-</tr>
-<tr>
-<td><code>src/secrets.rs</code></td>
-<td>File/keyring secret backends and precedence</td>
-</tr>
-<tr>
-<td><code>src/redact.rs</code></td>
-<td>Known-value redaction and response credential scanning</td>
-</tr>
-<tr>
-<td><code>src/run/mod.rs</code></td>
-<td>Module list and public <code>run::</code> re-exports</td>
-</tr>
-<tr>
-<td><code>src/run/execute.rs</code>, <code>src/run/queue.rs</code></td>
-<td>Run entry points, per-request execution, dry runs, parallel queue</td>
-</tr>
-<tr>
-<td><code>src/run/options.rs</code>, <code>src/run/results.rs</code></td>
-<td>Run options, result and failure types</td>
-</tr>
-<tr>
-<td><code>src/run/discovery.rs</code>, <code>src/run/select.rs</code>, <code>src/run/describe.rs</code></td>
-<td>File discovery, tag/name selection with dependencies, request listing and details</td>
-</tr>
-<tr>
-<td><code>src/run/body.rs</code>, <code>src/run/client.rs</code></td>
-<td>Request, body, and multipart resolution; HTTP client and TLS setup</td>
-</tr>
-<tr>
-<td><code>src/run/transport.rs</code>, <code>src/run/stream.rs</code>, <code>src/run/download.rs</code></td>
-<td>Live sends, SSE/NDJSON streaming, <code>@download</code></td>
-</tr>
-<tr>
-<td><code>src/run/oauth.rs</code>, <code>src/run/retry.rs</code></td>
-<td>OAuth grants and token cache; retries, backoff, and poll waits</td>
-</tr>
-<tr>
-<td><code>src/run/assertions.rs</code>, <code>src/run/fixtures.rs</code>, <code>src/run/scrub.rs</code></td>
-<td>Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures</td>
-</tr>
-<tr>
-<td><code>src/run/data.rs</code>, <code>src/run/charset.rs</code>, <code>src/run/timing.rs</code></td>
-<td><code>--data</code> rows; response charset decoding; request phase timing</td>
-</tr>
-<tr>
-<td><code>src/run/snapshot.rs</code></td>
-<td><code>@snapshot</code> files, comparison, and diffs</td>
-</tr>
-<tr>
-<td><code>src/output.rs</code></td>
-<td>Human, JSON, and JUnit output</td>
-</tr>
-<tr>
-<td><code>src/config.rs</code></td>
-<td><code>suzi.toml</code> loading and environment merge</td>
-</tr>
-<tr>
-<td><code>src/check.rs</code>, <code>src/hints.rs</code>, <code>src/schema.rs</code></td>
-<td><code>suzi check</code> report; &quot;did you mean&quot; hints; directive and settings schema</td>
-</tr>
-<tr>
-<td><code>src/coverage.rs</code>, <code>src/jsonschema.rs</code></td>
-<td>OpenAPI coverage and response checks; JSON Schema validation</td>
-</tr>
-<tr>
-<td><code>src/session.rs</code></td>
-<td>Persisted cookie/OAuth session storage</td>
-</tr>
-<tr>
-<td><code>src/cli.rs</code></td>
-<td>CLI commands, exit codes, and report wiring</td>
-</tr>
-<tr>
-<td><code>src/skill.rs</code>, <code>src/skill/skill.md</code>, <code>src/skill/references/</code></td>
-<td>Embedded agent skill: core and on-demand references</td>
-</tr>
-<tr>
-<td><code>src/export.rs</code></td>
-<td><code>suzi export curl</code> command generation and shell quoting</td>
-</tr>
-<tr>
-<td><code>src/install.rs</code></td>
-<td>Agent harness installer (<code>suzi install</code>)</td>
-</tr>
-<tr>
-<td><code>src/mcp.rs</code></td>
-<td>Stdio MCP server</td>
-</tr>
-<tr>
-<td><code>src/init.rs</code>, <code>src/doctor.rs</code></td>
-<td><code>suzi init</code> example files; <code>suzi doctor</code> setup report</td>
-</tr>
-<tr>
-<td><code>src/mock.rs</code></td>
-<td>Loopback mock server for recorded fixtures</td>
-</tr>
-<tr>
-<td><code>src/curl.rs</code>, <code>src/import.rs</code></td>
-<td>curl command parser and importers</td>
-</tr>
-<tr>
-<td><code>src/ui.rs</code>, <code>src/ui/index.html</code></td>
-<td>Loopback-only browser UI</td>
-</tr>
-<tr>
-<td><code>tests/integration.rs</code></td>
-<td>End-to-end tests against in-process loopback servers</td>
-</tr>
-<tr>
-<td><code>fuzz/</code>, <code>evals/</code></td>
-<td>Fuzz targets; on-demand agent evals</td>
-</tr>
-<tr>
-<td><code>docs/REFERENCE.md</code></td>
-<td>Full CLI, config, format, redaction, and integration reference</td>
-</tr>
-<tr>
-<td><code>docs-src/</code></td>
-<td>Markdown sources, build script (<code>build.mjs</code>), and package manifest for the documentation site</td>
-</tr>
-<tr>
-<td><code>docs/</code></td>
-<td>Built documentation site, assets, demo video/poster, <code>REFERENCE.md</code>, and <code>.nojekyll</code> for GitHub Pages</td>
-</tr>
-<tr>
-<td><code>docs/install.sh</code>, <code>docs/install.ps1</code></td>
-<td>Install scripts, served by GitHub Pages</td>
-</tr>
-<tr>
-<td><code>packaging/</code></td>
-<td>Homebrew and AUR file generator; tests for it and for the install scripts</td>
-</tr>
-</tbody></table>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Path</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>src/parser.rs</code></td><td><code>.http</code> parsing, directives, request model</td></tr>
+<tr><td><code>src/vars.rs</code></td><td>Template scanning and variable resolution</td></tr>
+<tr><td><code>src/secrets.rs</code></td><td>File/keyring secret backends and precedence</td></tr>
+<tr><td><code>src/redact.rs</code></td><td>Known-value redaction and response credential scanning</td></tr>
+<tr><td><code>src/run/mod.rs</code></td><td>Module list and public <code>run::</code> re-exports</td></tr>
+<tr><td><code>src/run/execute.rs</code>, <code>src/run/queue.rs</code></td><td>Run entry points, per-request execution, dry runs, parallel queue</td></tr>
+<tr><td><code>src/run/options.rs</code>, <code>src/run/results.rs</code></td><td>Run options, result and failure types</td></tr>
+<tr><td><code>src/run/discovery.rs</code>, <code>src/run/select.rs</code>, <code>src/run/describe.rs</code></td><td>File discovery, tag/name selection with dependencies, request listing and details</td></tr>
+<tr><td><code>src/run/body.rs</code>, <code>src/run/client.rs</code></td><td>Request, body, and multipart resolution; HTTP client and TLS setup</td></tr>
+<tr><td><code>src/run/transport.rs</code>, <code>src/run/stream.rs</code>, <code>src/run/download.rs</code></td><td>Live sends, SSE/NDJSON streaming, <code>@download</code></td></tr>
+<tr><td><code>src/run/oauth.rs</code>, <code>src/run/retry.rs</code></td><td>OAuth grants and token cache; retries, backoff, and poll waits</td></tr>
+<tr><td><code>src/run/assertions.rs</code>, <code>src/run/fixtures.rs</code>, <code>src/run/scrub.rs</code></td><td>Assertions and captures; fixture recording and replay; placeholders for secrets in fixtures</td></tr>
+<tr><td><code>src/run/data.rs</code>, <code>src/run/charset.rs</code>, <code>src/run/timing.rs</code></td><td><code>--data</code> rows; response charset decoding; request phase timing</td></tr>
+<tr><td><code>src/run/snapshot.rs</code></td><td><code>@snapshot</code> files, comparison, and diffs</td></tr>
+<tr><td><code>src/output.rs</code></td><td>Human, JSON, and JUnit output</td></tr>
+<tr><td><code>src/config.rs</code></td><td><code>suzi.toml</code> loading and environment merge</td></tr>
+<tr><td><code>src/check.rs</code>, <code>src/hints.rs</code>, <code>src/schema.rs</code></td><td><code>suzi check</code> report; &quot;did you mean&quot; hints; directive and settings schema</td></tr>
+<tr><td><code>src/coverage.rs</code>, <code>src/jsonschema.rs</code></td><td>OpenAPI coverage and response checks; JSON Schema validation</td></tr>
+<tr><td><code>src/session.rs</code></td><td>Persisted cookie/OAuth session storage</td></tr>
+<tr><td><code>src/cli.rs</code></td><td>CLI commands, exit codes, and report wiring</td></tr>
+<tr><td><code>src/skill.rs</code>, <code>src/skill/skill.md</code>, <code>src/skill/references/</code></td><td>Embedded agent skill: core and on-demand references</td></tr>
+<tr><td><code>src/export.rs</code></td><td><code>suzi export curl</code> command generation and shell quoting</td></tr>
+<tr><td><code>src/install.rs</code></td><td>Agent harness installer (<code>suzi install</code>)</td></tr>
+<tr><td><code>src/mcp.rs</code></td><td>Stdio MCP server</td></tr>
+<tr><td><code>src/init.rs</code>, <code>src/doctor.rs</code></td><td><code>suzi init</code> example files; <code>suzi doctor</code> setup report</td></tr>
+<tr><td><code>src/mock.rs</code></td><td>Loopback mock server for recorded fixtures</td></tr>
+<tr><td><code>src/curl.rs</code>, <code>src/import.rs</code></td><td>curl command parser and importers</td></tr>
+<tr><td><code>src/ui.rs</code>, <code>src/ui/index.html</code></td><td>Loopback-only browser UI</td></tr>
+<tr><td><code>tests/integration.rs</code></td><td>End-to-end tests against in-process loopback servers</td></tr>
+<tr><td><code>fuzz/</code>, <code>evals/</code></td><td>Fuzz targets; on-demand agent evals</td></tr>
+<tr><td><code>docs/REFERENCE.md</code></td><td>Full CLI, config, format, redaction, and integration reference</td></tr>
+<tr><td><code>docs-src/</code></td><td>Markdown sources, build scripts, and package manifest for the documentation site</td></tr>
+<tr><td><code>docs/</code></td><td>Built documentation site, assets, demo video/poster, <code>REFERENCE.md</code>, and <code>.nojekyll</code> for GitHub Pages</td></tr>
+<tr><td><code>docs/install.sh</code>, <code>docs/install.ps1</code></td><td>Install scripts, served by GitHub Pages</td></tr>
+<tr><td><code>packaging/</code></td><td>Homebrew and AUR file generator; tests for it and for the install scripts</td></tr>
+</tbody>
+</table></div>
 <p>Module-level unit tests live next to their implementations under <code>#[cfg(test)]</code>.</p>
 <h2 id="documentation-workflow">Documentation workflow</h2>
 <p>The published documentation site lives in <code>docs/</code> and is built from <code>docs-src/*.md</code> with <a href="https://marked.js.org/">Marked</a>. Generated HTML in <code>docs/</code> is committed; do not edit those generated <code>.html</code> files by hand.</p>
-<pre><code class="language-bash">npm --prefix docs-src ci        # install Marked (once; node_modules is gitignored)
-npm --prefix docs-src run build # build docs-src/*.md -&gt; docs/*.html
-npm --prefix docs-src run preview # serve docs/ at http://127.0.0.1:8080
+<pre><code class="language-bash">npm <span class="t-name">--prefix</span> docs-src ci        <span class="t-com"># install Marked (once; node_modules is gitignored)</span>
+npm <span class="t-name">--prefix</span> docs-src run build <span class="t-com"># build docs-src/*.md -&gt; docs/, then check links</span>
+npm <span class="t-name">--prefix</span> docs-src run preview <span class="t-com"># serve docs/ at http://127.0.0.1:8080</span>
 </code></pre>
 <ul>
-<li><strong>Page content:</strong> edit the relevant Markdown file in <code>docs-src/</code> (for example <code>http-files.md</code>, <code>configuration.md</code>, or <code>agents.md</code>). Add a page by creating <code>docs-src/&lt;key&gt;.md</code> and registering it in <code>navGroups</code> and <code>pageMeta</code> in <code>docs-src/build.mjs</code>, then rebuild.</li>
+<li><strong>Page content:</strong> edit the relevant Markdown file in <code>docs-src/</code> (for example <code>http-files.md</code>, <code>configuration.md</code>, or <code>agents.md</code>). Add a page by creating <code>docs-src/&lt;key&gt;.md</code> and registering it in <code>groups</code> in <code>docs-src/build.mjs</code>, then rebuild. Keep <code>for-agents.md</code> short and in line with the embedded skill.</li>
 <li><strong>Reference page:</strong> edit <code>docs/REFERENCE.md</code> and rebuild; <code>build.mjs</code> generates <code>docs/reference.html</code> from it and rewrites its <code>../README.md</code> link to the GitHub copy. Do not maintain a separate copy of the reference in <code>docs-src/</code>.</li>
-<li><strong>Styling and behavior:</strong> <code>docs/assets/docs.css</code> and <code>docs/assets/docs.js</code> hold the shared theme toggle, copy buttons, table wrapping, and video controls. The theme script is inlined early by the layout template in <code>build.mjs</code> to avoid a flash of the wrong color scheme.</li>
+<li><strong>Styling and behavior:</strong> <code>docs/assets/docs.css</code> and <code>docs/assets/docs.js</code> hold the shared styles, theme toggle, copy buttons, and search. The page template is <code>docs-src/layout.mjs</code>; its inline script picks the theme and the Product Hunt welcome before the first paint. The site makes no third-party requests and must stay readable without JavaScript.</li>
+<li><strong>Moving or renaming a heading:</strong> published anchors must keep working. The build fails when one disappears; add the old anchor and its new place to <code>docs-src/moved.json</code>.</li>
 <li><strong>Check the built output:</strong> inspect the affected pages in light and dark themes, verify keyboard navigation and copy buttons, and confirm links and headings work. <code>docs-src/README.md</code> covers previewing new pages and adding sidebar entries.</li>
 <li><strong>Never commit</strong> <code>docs-src/node_modules/</code> or local build output outside the expected <code>docs/</code> files.</li>
 </ul>
 <p>See <a href="https://github.com/lapayrus/suzi-http/blob/master/docs-src/README.md"><code>docs-src/README.md</code></a> for the full docs-source workflow and page-addition steps.</p>
 <h2 id="install-scripts-and-packages">Install scripts and packages</h2>
-<pre><code class="language-bash">packaging/test-install.sh    # docs/install.sh against a loopback server; needs curl and python3
-packaging/test-generate.sh   # Homebrew and AUR files
-packaging/test-install.ps1   # docs/install.ps1; runs on Windows in CI
+<pre><code class="language-bash">packaging/test-install.sh    <span class="t-com"># docs/install.sh against a loopback server; needs curl and python3</span>
+packaging/test-generate.sh   <span class="t-com"># Homebrew and AUR files</span>
+packaging/test-install.ps1   <span class="t-com"># docs/install.ps1; runs on Windows in CI</span>
 </code></pre>
 <h2 id="publishing-setup">Publishing setup</h2>
 <p>For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. All three are off, and none has been run yet. For each one, add the account and the secret first, then the variable, under <strong>Settings &gt; Secrets and variables &gt; Actions</strong>. Remove the variable to turn it off again.</p>
-<table>
-<thead>
-<tr>
-<th>Route</th>
-<th>Account</th>
-<th>Secret</th>
-<th>Variable</th>
-</tr>
-</thead>
-<tbody><tr>
-<td>crates.io (<code>suzi-http</code>)</td>
-<td>A <a href="https://crates.io">crates.io</a> account with a verified email address</td>
-<td><code>CARGO_REGISTRY_TOKEN</code>: an API token with the <code>publish-new</code> and <code>publish-update</code> scopes, limited to the crate <code>suzi-http</code></td>
-<td><code>PUBLISH_CRATES_IO</code> = <code>true</code></td>
-</tr>
-<tr>
-<td>Homebrew (<code>lapayrus/tap/suzi</code>)</td>
-<td>A public GitHub repository <code>lapayrus/homebrew-tap</code> with at least one commit</td>
-<td><code>HOMEBREW_TAP_TOKEN</code>: a fine-grained personal access token for that repository only, with <strong>Contents: Read and write</strong></td>
-<td><code>PUBLISH_HOMEBREW</code> = <code>true</code></td>
-</tr>
-<tr>
-<td>AUR (<code>suzi-http-bin</code>)</td>
-<td>An <a href="https://aur.archlinux.org">AUR</a> account with the public half of a new SSH key</td>
-<td><code>AUR_SSH_KEY</code>: the private half, without a passphrase</td>
-<td><code>PUBLISH_AUR</code> = <code>true</code></td>
-</tr>
-</tbody></table>
+<div class="table-wrap"><table>
+<thead><tr><th>Route</th><th>Account</th><th>Secret</th><th>Variable</th></tr></thead>
+<tbody>
+<tr><td>crates.io (<code>suzi-http</code>)</td><td>A <a href="https://crates.io">crates.io</a> account with a verified email address</td><td><code>CARGO_REGISTRY_TOKEN</code>: an API token with the <code>publish-new</code> and <code>publish-update</code> scopes, limited to the crate <code>suzi-http</code></td><td><code>PUBLISH_CRATES_IO</code> = <code>true</code></td></tr>
+<tr><td>Homebrew (<code>lapayrus/tap/suzi</code>)</td><td>A public GitHub repository <code>lapayrus/homebrew-tap</code> with at least one commit</td><td><code>HOMEBREW_TAP_TOKEN</code>: a fine-grained personal access token for that repository only, with <strong>Contents: Read and write</strong></td><td><code>PUBLISH_HOMEBREW</code> = <code>true</code></td></tr>
+<tr><td>AUR (<code>suzi-http-bin</code>)</td><td>An <a href="https://aur.archlinux.org">AUR</a> account with the public half of a new SSH key</td><td><code>AUR_SSH_KEY</code>: the private half, without a passphrase</td><td><code>PUBLISH_AUR</code> = <code>true</code></td></tr>
+</tbody>
+</table></div>
 <ul>
 <li>The jobs run only for a pushed <code>vX.Y.Z</code> tag, not for a pre-release tag or a manual run.</li>
 <li>A crates.io version is permanent: it can be yanked, but not replaced.</li>
@@ -309,12 +210,37 @@ packaging/test-install.ps1   # docs/install.ps1; runs on Windows in CI
 <p>CI must be green before merge. Small, well-tested pull requests are easier to review and ship.</p>
 <h2 id="license">License</h2>
 <p>By contributing, you agree that your contributions are licensed under the <a href="https://github.com/lapayrus/suzi-http/blob/master/LICENSE">MIT License</a>, the same license as the project.</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="versions.html"><span>Previous</span> Versions</a>
 
+</nav>
 </main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#before-you-start">Before you start</a></li>
+<li class="depth-2"><a href="#development-setup">Development setup</a></li>
+<li class="depth-2"><a href="#project-layout">Project layout</a></li>
+<li class="depth-2"><a href="#documentation-workflow">Documentation workflow</a></li>
+<li class="depth-2"><a href="#install-scripts-and-packages">Install scripts and packages</a></li>
+<li class="depth-2"><a href="#publishing-setup">Publishing setup</a></li>
+<li class="depth-2"><a href="#change-checklist">Change checklist</a></li>
+<li class="depth-2"><a href="#pull-requests">Pull requests</a></li>
+<li class="depth-2"><a href="#license">License</a></li>
+</ul>
+</nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
-<p>HTTP requests as code. Secrets stay secrets.</p>
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="contributing.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
 </body>
 </html>

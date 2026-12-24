@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Check files and coverage - suzi docs</title>
+<meta name="description" content="suzi check, suzi coverage, OpenAPI response checks, and suzi schema.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="checks.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html" aria-current="page">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Guides</span><a href="checks.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="check-files-and-coverage">Check files and coverage</h1>
+<p>These commands find problems before anything is sent: <code>suzi check</code> reads your <code>.http</code> files, <code>suzi coverage</code> compares them with an OpenAPI document, and <code>suzi schema</code> prints the exact syntax. <code>suzi run --spec</code> adds response checks to a live run.</p>
+<h2 id="suzi-check">suzi check</h2>
+<p><code>suzi check [PATH|-] [--json] [--no-ignore]</code> reports every problem in the matching <code>.http</code> files at once, where <code>run</code> and <code>list</code> stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or <code>###</code>. Exit <code>2</code> when there are errors, <code>0</code> when there are none; warnings do not change the exit code.</p>
+<p><code>--json</code> prints one document (MCP <code>validate</code> returns the same one):</p>
+<pre><code class="language-json">{
+  <span class="t-name">&quot;ok&quot;</span>: <span class="t-num">false</span>,
+  <span class="t-name">&quot;files&quot;</span>: <span class="t-num">1</span>,
+  <span class="t-name">&quot;requests&quot;</span>: <span class="t-num">2</span>,
+  <span class="t-name">&quot;errors&quot;</span>: [
+    {
+      <span class="t-name">&quot;code&quot;</span>: <span class="t-str">&quot;parse&quot;</span>,
+      <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+      <span class="t-name">&quot;line&quot;</span>: <span class="t-num">3</span>,
+      <span class="t-name">&quot;message&quot;</span>: <span class="t-str">&quot;malformed @timeout directive: `soon`&quot;</span>,
+      <span class="t-name">&quot;expected&quot;</span>: <span class="t-str">&quot;# @timeout &lt;secs&gt;&quot;</span>,
+      <span class="t-name">&quot;hint&quot;</span>: <span class="t-str">&quot;expected syntax: # @timeout &lt;secs&gt;&quot;</span>
+    }
+  ],
+  <span class="t-name">&quot;warnings&quot;</span>: [
+    {
+      <span class="t-name">&quot;code&quot;</span>: <span class="t-str">&quot;undefined_variable&quot;</span>,
+      <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+      <span class="t-name">&quot;line&quot;</span>: <span class="t-num">9</span>,
+      <span class="t-name">&quot;request&quot;</span>: <span class="t-str">&quot;get-user&quot;</span>,
+      <span class="t-name">&quot;message&quot;</span>: <span class="t-str">&quot;variable `usr_id` is not defined by ...&quot;</span>
+    }
+  ]
+}
+</code></pre>
+<ul>
+<li><code>ok</code> is <code>true</code> when <code>errors</code> is empty. <code>requests</code> counts requests with errors too.</li>
+<li>Error <code>code</code> is <code>parse</code>, <code>config</code> (a broken <code>suzi.toml</code> or <code>--data</code> file, or <code>@stream</code> combined with <code>@download</code>), or <code>io</code> (an unreadable <code>.http</code> file). <code>expected</code> is the syntax for a malformed line, otherwise <code>null</code>. <code>hint</code> suggests a fix, or is <code>null</code>.</li>
+<li>Warning <code>code</code> is one of:<ul>
+<li><code>unasserted_request</code>: the request has no <code># @assert</code> or <code># @snapshot</code>.</li>
+<li><code>undefined_variable</code>: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every <code>suzi.toml</code> environment, configured env files, the process environment, built-ins, and <code>??</code> defaults all count. Values you only pass with <code>--var</code>, <code>--env-file</code>, or <code>--config</code> are not known to <code>check</code>; columns of a <code>--data</code> file are when you pass it to <code>check</code> too. Each variable is reported once per file.</li>
+<li><code>duplicate_name</code>: an earlier request in the same file has the same name.</li>
+<li><code>unreadable_env_file</code>: a configured env file could not be used, so undefined variables were not checked.</li>
+</ul>
+</li>
+<li><code>line</code> is <code>null</code> when a problem is not tied to a line; <code>request</code> is <code>null</code> for <code>unreadable_env_file</code>.</li>
+<li>Messages for malformed <code>@auth</code>, <code>@oauth</code>, and <code>@form-field</code> lines leave out the rejected text, which may hold credentials. <code>SUZI_SECRET_*</code> values from the process environment and configured env files are redacted.</li>
+</ul>
+<p>With <code>--error-json</code>, each error is also written to stderr as an error envelope.</p>
+<pre><code class="language-bash">suzi check .
+suzi check api.http <span class="t-name">--json</span> | jq <span class="t-str">'.errors'</span>
+printf <span class="t-str">'GET http://localhost:3000/health\n'</span> | suzi check -
+</code></pre>
+<h2 id="suzi-coverage">suzi coverage</h2>
+<p><code>suzi coverage --spec &lt;FILE&gt; [PATH|-] [--fail-under &lt;PERCENT&gt;] [--json] [--no-ignore]</code> reports which operations of an OpenAPI document (YAML or JSON; 3.x or Swagger 2.0) the matching <code>.http</code> files test. It sends nothing, resolves no secrets, and never fetches a remote <code>$ref</code>.</p>
+<ul>
+<li>An operation is <code>tested</code> when at least one request has its method and path. <code>untested</code> lists the others.</li>
+<li><code>unmatched</code> lists requests that belong to no operation, with the reason. <code>unasserted</code> lists requests that match an operation but have no <code># @assert</code> or <code># @snapshot</code>; they still count as tested.</li>
+<li>Paths match with or without a base path from <code>servers</code> (or <code>basePath</code>), so <code>{{base}}/users</code>, <code>http://localhost:3000/users</code>, and <code>https://api.example.com/v1/users</code> can all be <code>/users</code>. The host, query, and fragment are ignored.</li>
+<li>File variables are replaced by their values. A segment with any other variable, such as <code>/users/{{id}}</code>, matches a path parameter but not a fixed segment.</li>
+<li>The most specific path wins, so <code>/users/me</code> is not counted for <code>/users/{id}</code>. As in OpenAPI, the path is chosen before the method.</li>
+<li><code>--json</code> prints <code>{spec, summary: {operations, tested, untested, percent, requests, unmatched, unasserted}, tested: [{method, path, operation_id, requests: [{file, name}]}], untested: [same], unmatched: [{file, name, method, url, reason}], unasserted: [{file, name, method, path}], warnings: [string]}</code>. URLs omit the query, and secrets show as <code>***</code>.</li>
+<li>Exit codes: <code>0</code> when the report was made, whatever the coverage; <code>1</code> when less than <code>--fail-under &lt;PERCENT&gt;</code> (0 to 100) of the operations is tested; <code>2</code> for usage errors, unreadable or invalid files, and a document without operations.</li>
+</ul>
+<pre><code class="language-bash">suzi coverage <span class="t-name">--spec</span> openapi.yaml
+suzi coverage requests <span class="t-name">--spec</span> openapi.yaml <span class="t-name">--fail-under</span> 80
+suzi coverage <span class="t-name">--spec</span> openapi.yaml <span class="t-name">--json</span> | jq <span class="t-str">'.untested'</span>
+</code></pre>
+<h2 id="response-checks">Response checks</h2>
+<p><code>suzi run --spec &lt;FILE&gt;</code> checks each live or replayed response against an OpenAPI 3.x document. The operation is found as in <code>suzi coverage</code>, using the URL that was sent. Results are ordinary assertions named <code>spec &lt;METHOD&gt; &lt;path&gt; ...</code>, so they fail the run (exit <code>1</code>) and appear in every output like <code># @assert</code>:</p>
+<ul>
+<li><code>status</code>: the status is documented, exactly, as a range such as <code>2XX</code>, or by <code>default</code>.</li>
+<li><code>&lt;status&gt; content type</code>: the <code>Content-Type</code> is documented for that status, exactly or by a wildcard. Skipped when the response documents no content.</li>
+<li><code>&lt;status&gt; body</code>: a JSON body matches the schema. Failures name the path, such as <code>$.items[0].id: expected integer, got string</code>, and never the value.</li>
+</ul>
+<p>What cannot be checked is never a passed assertion. It is listed in <code>warnings</code> (also in JUnit, as suite <code>&lt;system-out&gt;</code>) and does not fail the run:</p>
+<ul>
+<li>Requests that match no operation, operations without <code>responses</code>, streams, <code>@download</code> bodies, and bodies that are not JSON.</li>
+<li>Schemas with keywords suzi does not support, such as <code>propertyNames</code> or <code>unevaluatedProperties</code>, regular expressions it cannot run (lookaround), and external or unresolved <code>$ref</code>s. Mismatches found in the rest of the schema still fail.</li>
+<li><code>format</code> is an annotation: the body can pass, and its <code>actual</code> and one warning say that <code>format</code> was not checked.</li>
+</ul>
+<p>In OpenAPI 3.0, <code>nullable: true</code> allows <code>null</code> wherever it is written, also next to <code>$ref</code>, <code>allOf</code>, or <code>enum</code>. A missing <code>required</code> property is allowed when it is <code>writeOnly</code>. <code># @poll</code> waits only for <code># @assert</code> lines, and <code>--fail-on-status</code> still applies to requests without them. A result with any <code>spec</code> assertion is not marked <code>unasserted</code>.</p>
+<h2 id="suzi-schema">suzi schema</h2>
+<p><code>suzi schema [DIRECTIVE]... [--json]</code> prints the supported <code>.http</code> directives and <code>suzi.toml</code> settings. <code>--json</code> emits one deterministic JSON document (<code>schema_version: 1</code>) with <code>http</code> directive entries (<code>name</code>, <code>syntax</code>, <code>repeatable</code>, <code>description</code>) and <code>config.tables</code>/settings (<code>name</code>, <code>type</code>, <code>default</code>, <code>description</code>). Use it to validate authoring tools and agents without scraping the docs; the JSON contract is stable for snapshot tests. Without <code>--json</code>, the same schema prints as human-readable text. Directive names, such as <code>suzi schema assert capture --json</code>, limit it to those directives and leave out <code>config</code>; an unknown name is a usage error (exit <code>2</code>).</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="fixtures.html"><span>Previous</span> Record and replay</a>
+<a rel="next" href="import-export.html"><span>Next</span> Import and export</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#suzi-check">suzi check</a></li>
+<li class="depth-2"><a href="#suzi-coverage">suzi coverage</a></li>
+<li class="depth-2"><a href="#response-checks">Response checks</a></li>
+<li class="depth-2"><a href="#suzi-schema">suzi schema</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="checks.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

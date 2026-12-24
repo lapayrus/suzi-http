@@ -19,7 +19,7 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 - Opt-in **With deps** checkbox (default off) sends `with_deps: true` so selected requests prepend their earlier same-file capture dependencies transitively; unresolved dependency errors and warnings appear in the result panel.
 - **Fail on 4xx/5xx** checkbox (default off) sends `fail_on_status: true`, like `suzi run --fail-on-status`.
 - **Variables** overrides plain variables for each run, like `--var`. They are not for secrets: values are plain text and can appear in results. The page keeps them only in memory, never in the URL or browser storage, so a reload clears them.
-- **Fixtures** records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have [placeholders for known secrets](configuration.html#what-fixtures-hide) but can hold personal data, so review them before you share them. While it is on, the Run buttons read **Record** or **Replay**. Dry-run is off while replaying.
+- **Fixtures** records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have [placeholders for known secrets](fixtures.md#what-fixtures-hide) but can hold personal data, so review them before you share them. While it is on, the Run buttons read **Record** or **Replay**. Dry-run is off while replaying.
 - Requests with `# @poll` show their attempts and interval.
 - Environment selector populated from the working directory's `suzi.toml` via `/api/environments`.
 - A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as `suzi run --json`.
@@ -114,5 +114,3 @@ If an `Origin` header is present, its scheme and host must match `http://127.0.0
 - Request headers must complete within 5 seconds; a slow or stalled header read returns `408` JSON. Request body and response I/O use a 30-second timeout.
 - **Loopback access control, not network exposure.** The per-start token is a local access guard and is not a substitute for isolating the loopback listener; do not bind it to another interface, proxy it, port-forward it, or paste the startup URL/token into shared logs. The token appears in the startup URL (and in a query parameter if you choose that form), so any process that can read stdout or observe the browser URL can use it. Run the UI only on a trusted machine and terminate it when done.
 - Results are redacted with the same known-value rules as CLI output. Request listing hides `{{secret:NAME}}` placeholders as `***`; actual secret values are resolved only during runs and never rendered.
-
-Next: [Versions](versions.html) or the full [UI API reference](reference.html#local-browser-ui).

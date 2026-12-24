@@ -4,85 +4,101 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Reference — suzi docs</title>
+<title>Reference - suzi docs</title>
 <meta name="description" content="Full suzi reference for CLI, config, .http file format, transport, OAuth, fixtures, secrets and redaction, MCP server, and UI API.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="alternate" type="text/markdown" href="REFERENCE.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
 <link rel="stylesheet" href="assets/docs.css">
 <script src="assets/docs.js" defer></script>
 </head>
-<body data-page="reference">
+<body class="doc">
 <a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
 <header class="site-header">
 <div class="header-inner">
-<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
-<div class="header-actions">
-<a class="version-pill" href="versions.html">v2.3.0</a>
-<a class="header-link docs-link" href="reference.html">Reference</a>
-<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
-<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
-</div>
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide" aria-current="page">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar">
-<nav aria-label="Documentation">
-<div class="nav-group">
-<p class="nav-label">Guide</p>
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
 <ul>
-<li><a class="nav-link" href="index.html">Overview</a></li>
-<li><a class="nav-link" href="install.html">Install</a></li>
-<li><a class="nav-link" href="http-files.html">.http files</a></li>
-<li><a class="nav-link" href="cli.html">CLI</a></li>
-<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
 </ul>
-</div>
-<div class="nav-group">
-<p class="nav-label">Agents &amp; UI</p>
+<p class="nav-label">Guides</p>
 <ul>
-<li><a class="nav-link" href="agents.html">Coding agents</a></li>
-<li><a class="nav-link" href="ui.html">Local UI</a></li>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
 </ul>
-</div>
-<div class="nav-group">
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html" aria-current="page">Reference</a></li>
+</ul>
 <p class="nav-label">Project</p>
 <ul>
-<li><a class="nav-link" href="versions.html">Versions</a></li>
-<li><a class="nav-link" href="contributing.html">Contributing</a></li>
-<li><a class="nav-link" href="reference.html" aria-current="page">Reference</a></li>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
 </ul>
-</div>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
 </nav>
-</aside>
-<main id="main">
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Look up</span><a href="REFERENCE.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
 <h1 id="suzi-http-reference">suzi-http reference</h1>
 <p>Full CLI, config, file format, transport, secrets/redaction, MCP, and UI reference. New here? Start with the <a href="https://github.com/lapayrus/suzi-http/blob/master/README.md">README</a>.</p>
 <p>Single-binary Rust CLI for API requests stored as plain <code>.http</code> files in your repo. Requests are authored and edited like code (by humans or coding agents), reviewed in git diffs, and run locally. Secrets are referenced by name only, resolved at run time, and redacted from everything suzi prints.</p>
 <h2 id="install">Install</h2>
 <h3 id="install-script">Install script</h3>
-<pre><code class="language-bash">curl --proto &#39;=https&#39; -fsSL https://lapayrus.github.io/suzi-http/install.sh | sh
+<pre><code class="language-bash">curl <span class="t-name">--proto</span> <span class="t-str">'=https'</span> <span class="t-name">-fsSL</span> https://lapayrus.github.io/suzi-http/install.sh | sh
 </code></pre>
 <pre><code class="language-powershell">irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
 </code></pre>
-<table>
-<thead>
-<tr>
-<th>Variable</th>
-<th>Meaning</th>
-<th>Default</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>SUZI_VERSION</code></td>
-<td>Version to install, with or without a leading <code>v</code></td>
-<td>The latest release</td>
-</tr>
-<tr>
-<td><code>SUZI_INSTALL_DIR</code></td>
-<td>Directory for the binary</td>
-<td><code>~/.local/bin</code>; <code>%LOCALAPPDATA%\Programs\suzi</code> on Windows</td>
-</tr>
-</tbody></table>
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Meaning</th><th>Default</th></tr></thead>
+<tbody>
+<tr><td><code>SUZI_VERSION</code></td><td>Version to install, with or without a leading <code>v</code></td><td>The latest release</td></tr>
+<tr><td><code>SUZI_INSTALL_DIR</code></td><td>Directory for the binary</td><td><code>~/.local/bin</code>; <code>%LOCALAPPDATA%\Programs\suzi</code> on Windows</td></tr>
+</tbody>
+</table></div>
 <p>The scripts are <code>docs/install.sh</code> (POSIX <code>sh</code>; needs <code>curl</code>, <code>tar</code>, and <code>sha256sum</code> or <code>shasum</code>) and <code>docs/install.ps1</code> (Windows PowerShell 5.1 or later; needs <code>curl.exe</code>), served by GitHub Pages. They:</p>
 <ul>
 <li>select the target from the OS and architecture; on Linux, <code>-gnu</code> with glibc 2.39 or newer and <code>-musl</code> otherwise; on Windows ARM64, the x86_64 build;</li>
@@ -101,123 +117,123 @@
 <li>Windows x86_64 (<code>x86_64-pc-windows-msvc</code>)</li>
 </ul>
 <p>Each archive is named <code>suzi-&lt;version&gt;-&lt;target&gt;.tar.gz</code> (<code>.zip</code> for Windows) and contains the <code>suzi</code> binary, <code>README.md</code>, and <code>LICENSE</code>. The release also carries <code>SHA256SUMS</code>. Verify the archive before installing.</p>
-<pre><code class="language-bash"># Linux x86_64 (replace version as needed)
+<pre><code class="language-bash"><span class="t-com"># Linux x86_64 (replace version as needed)</span>
 version=2.3.0
 target=x86_64-unknown-linux-gnu
-curl -LO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;
-curl -LO &quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf &quot;suzi-${version}-${target}.tar.gz&quot;
-install -m 755 &quot;suzi-${version}-${target}/suzi&quot; ~/.local/bin/suzi
+curl -LO <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;</span>
+curl -LO <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;</span>
+sha256sum <span class="t-name">-c</span> SHA256SUMS <span class="t-name">--ignore-missing</span>
+tar <span class="t-name">-xzf</span> <span class="t-str">&quot;suzi-${version}-${target}.tar.gz&quot;</span>
+install <span class="t-name">-m</span> 755 <span class="t-str">&quot;suzi-${version}-${target}/suzi&quot;</span> ~/.local/bin/suzi
 </code></pre>
-<pre><code class="language-powershell"># Windows x86_64
-$version = &quot;2.3.0&quot;
-$target = &quot;x86_64-pc-windows-msvc&quot;
-$zip = &quot;suzi-$version-$target.zip&quot;
-Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot; -OutFile $zip
-Invoke-WebRequest &quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS&quot; -OutFile SHA256SUMS
-# Verify (Get-FileHash $zip -Algorithm SHA256).Hash against the zip&#39;s line in SHA256SUMS.
-Expand-Archive $zip -DestinationPath .
-# Move suzi-$version-$target\suzi.exe into a directory on PATH.
+<pre><code class="language-powershell"><span class="t-com"># Windows x86_64</span>
+<span class="t-var">$version</span> = <span class="t-str">&quot;2.3.0&quot;</span>
+<span class="t-var">$target</span> = <span class="t-str">&quot;x86_64-pc-windows-msvc&quot;</span>
+<span class="t-var">$zip</span> = <span class="t-str">&quot;suzi-$version-$target.zip&quot;</span>
+Invoke-WebRequest <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot;</span> -OutFile <span class="t-var">$zip</span>
+Invoke-WebRequest <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/SHA256SUMS&quot;</span> -OutFile SHA256SUMS
+<span class="t-com"># Verify (Get-FileHash $zip -Algorithm SHA256).Hash against the zip's line in SHA256SUMS.</span>
+Expand-Archive <span class="t-var">$zip</span> -DestinationPath .
+<span class="t-com"># Move suzi-$version-$target\suzi.exe into a directory on PATH.</span>
 </code></pre>
 <p>On macOS, verify with <code>shasum -a 256</code> against the matching line of <code>SHA256SUMS</code> instead of <code>sha256sum</code>.</p>
 <p>From v2.3.0, every archive and <code>SHA256SUMS</code> has a GitHub build attestation, which shows that this repository&#39;s workflow built the file. Verify with the GitHub CLI (signed in); a non-zero exit means do not install:</p>
-<pre><code class="language-bash">gh attestation verify &lt;file&gt; --repo lapayrus/suzi-http
+<pre><code class="language-bash">gh attestation verify &lt;file&gt; <span class="t-name">--repo</span> lapayrus/suzi-http
 </code></pre>
 <p>The binaries are <strong>not</strong> code signed: macOS builds have no Apple Developer ID signature or notarization, and the Windows build has no Authenticode signature. macOS Gatekeeper may block a browser-downloaded binary until you allow it under System Settings &gt; Privacy &amp; Security. Windows SmartScreen may warn about an unknown publisher, and Smart App Control or organization policy may block it.</p>
 <h3 id="build-from-source">Build from source</h3>
-<pre><code class="language-bash">cargo build --release
-# binary at target/release/suzi (target\release\suzi.exe on Windows)
+<pre><code class="language-bash">cargo build <span class="t-name">--release</span>
+<span class="t-com"># binary at target/release/suzi (target\release\suzi.exe on Windows)</span>
 </code></pre>
 <h3 id="release-workflow">Release workflow</h3>
 <p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.3.0</code>), verifies that the tag and built <code>--version</code> match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates <code>SHA256SUMS</code>, generates the Homebrew and AUR files from <code>SHA256SUMS</code>, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (<code>suzi.rb</code>, <code>PKGBUILD</code>, <code>SRCINFO</code>) are left out for pre-release tags such as <code>v2.3.0-rc.1</code>. Running the workflow manually (<code>workflow_dispatch</code>) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.</p>
 <p>Manual tag workflow check:</p>
-<pre><code class="language-bash">gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
+<pre><code class="language-bash">gh workflow run release.yml <span class="t-name">--ref</span> master   <span class="t-com"># dry build: inspect the uploaded artifacts, no release</span>
 git tag v2.3.0
-git push origin v2.3.0                     # build and publish the GitHub Release
-gh release view v2.3.0                     # confirm archives, LICENSE, README, SHA256SUMS
+git push origin v2.3.0                     <span class="t-com"># build and publish the GitHub Release</span>
+gh release view v2.3.0                     <span class="t-com"># confirm archives, LICENSE, README, SHA256SUMS</span>
 </code></pre>
 <p>CI (<code>.github/workflows/ci.yml</code>) runs <code>cargo fmt --all -- --check</code>, <code>cargo clippy --all-targets --locked -- -D warnings</code>, and <code>cargo test --locked</code> on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in <code>packaging/</code>, and builds the crate package.</p>
 <p>After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (<code>PUBLISH_CRATES_IO</code>, <code>PUBLISH_HOMEBREW</code>, <code>PUBLISH_AUR</code>) is <code>true</code>, and for pre-release tags. None is set up yet; see <a href="https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup">Publishing setup</a>. Apple and Windows code signing are not set up either.</p>
 <h2 id="quick-start">Quick start</h2>
-<pre><code class="language-bash"># Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)
+<pre><code class="language-bash"><span class="t-com"># Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)</span>
 suzi secret set api_token
 
-# Interactively install the skill and/or MCP server into your agent harnesses
+<span class="t-com"># Interactively install the skill and/or MCP server into your agent harnesses</span>
 suzi install
 
-# Or target harnesses non-interactively (skill and MCP by default)
-suzi install --harness claude,codex
+<span class="t-com"># Or target harnesses non-interactively (skill and MCP by default)</span>
+suzi install <span class="t-name">--harness</span> claude,codex
 
-# Run all .http files in the current directory
+<span class="t-com"># Run all .http files in the current directory</span>
 suzi run .
 
-# Dry-run one file: resolves variables, prints requests, sends nothing
-suzi run api.http --dry-run
+<span class="t-com"># Dry-run one file: resolves variables, prints requests, sends nothing</span>
+suzi run api.http <span class="t-name">--dry-run</span>
 
-# Machine-readable output for agents and scripts
-suzi run api.http --json
+<span class="t-com"># Machine-readable output for agents and scripts</span>
+suzi run api.http <span class="t-name">--json</span>
 
-# Run only requests tagged smoke, or selected by name
-suzi run api.http --tag smoke
-suzi run api.http --request login --request get-users
+<span class="t-com"># Run only requests tagged smoke, or selected by name</span>
+suzi run api.http <span class="t-name">--tag</span> smoke
+suzi run api.http <span class="t-name">--request</span> login <span class="t-name">--request</span> get-users
 
-# List matching requests without resolving variables or sending HTTP
-suzi list api.http --tag smoke
-suzi list api.http --json
-suzi list api.http --detailed --json
+<span class="t-com"># List matching requests without resolving variables or sending HTTP</span>
+suzi list api.http <span class="t-name">--tag</span> smoke
+suzi list api.http <span class="t-name">--json</span>
+suzi list api.http <span class="t-name">--detailed</span> <span class="t-name">--json</span>
 
-# Report every parse error and likely mistake at once, without sending HTTP
+<span class="t-com"># Report every parse error and likely mistake at once, without sending HTTP</span>
 suzi check api.http
 
-# List the operations of an OpenAPI document that no request tests
-suzi coverage --spec openapi.yaml
+<span class="t-com"># List the operations of an OpenAPI document that no request tests</span>
+suzi coverage <span class="t-name">--spec</span> openapi.yaml
 
-# Check live responses against the same document
-suzi run api.http --spec openapi.yaml
+<span class="t-com"># Check live responses against the same document</span>
+suzi run api.http <span class="t-name">--spec</span> openapi.yaml
 
-# Run once per row of a CSV or JSON file, with columns as variables
-suzi run api.http --data users.csv
+<span class="t-com"># Run once per row of a CSV or JSON file, with columns as variables</span>
+suzi run api.http <span class="t-name">--data</span> users.csv
 
-# Print the deterministic `.http` directive and `suzi.toml` schema
-suzi schema --json
+<span class="t-com"># Print the deterministic `.http` directive and `suzi.toml` schema</span>
+suzi schema <span class="t-name">--json</span>
 
-# Select a named environment from ./suzi.toml
-suzi run api.http --env dev
+<span class="t-com"># Select a named environment from ./suzi.toml</span>
+suzi run api.http <span class="t-name">--env</span> dev
 
-# Load plain variables and SUZI_SECRET_* values from a dotenv-style file
-suzi run api.http --env-file .env.local
+<span class="t-com"># Load plain variables and SUZI_SECRET_* values from a dotenv-style file</span>
+suzi run api.http <span class="t-name">--env-file</span> .env.local
 
-# Trust a custom PEM CA bundle for HTTPS (e.g. a local dev server)
-suzi run api.http --cacert ca.pem
+<span class="t-com"># Trust a custom PEM CA bundle for HTTPS (e.g. a local dev server)</span>
+suzi run api.http <span class="t-name">--cacert</span> ca.pem
 
-# Record completed responses as fixtures, then replay offline
-suzi run api.http --record fixtures
-suzi run api.http --replay fixtures
+<span class="t-com"># Record completed responses as fixtures, then replay offline</span>
+suzi run api.http <span class="t-name">--record</span> fixtures
+suzi run api.http <span class="t-name">--replay</span> fixtures
 
-# Persist cookies and OAuth tokens across live runs in a named session
-suzi run api.http --session dev
+<span class="t-com"># Persist cookies and OAuth tokens across live runs in a named session</span>
+suzi run api.http <span class="t-name">--session</span> dev
 
-# Print a shell completion script to stdout (also: zsh, fish, powershell, elvish)
+<span class="t-com"># Print a shell completion script to stdout (also: zsh, fish, powershell, elvish)</span>
 suzi completions bash
 </code></pre>
 <p>Example <code>api.http</code>:</p>
-<pre><code class="language-http">@base = http://localhost:3000
-# @name login
-# @assert status == 200
-# @assert header content-type contains json
-# @capture csrf = header x-csrf-token
-POST {{base}}/auth/login
-Content-Type: application/json
+<pre><code class="language-http"><span class="t-name">@base</span> = http://localhost:3000
+<span class="t-key"># @name</span> login
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @assert</span> header content-type contains json
+<span class="t-key"># @capture</span> csrf = header x-csrf-token
+<span class="t-key">POST</span> <span class="t-var">{{base}}</span>/auth/login
+<span class="t-name">Content-Type</span>: application/json
 
-{&quot;user&quot;: &quot;me&quot;}
+{<span class="t-name">&quot;user&quot;</span>: <span class="t-str">&quot;me&quot;</span>}
 
-###
-# @name get-users
-# @assert status == 200
-# @assert jsonpath $.data[0].id != &quot;&quot;
-GET {{base}}/api/users
-X-CSRF-Token: {{csrf}}
+<span class="t-key">###</span>
+<span class="t-key"># @name</span> get-users
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @assert</span> jsonpath $.data[0].id != <span class="t-str">&quot;&quot;</span>
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/users
+<span class="t-name">X-CSRF-Token</span>: <span class="t-var">{{csrf}}</span>
 </code></pre>
 <p>Run with <code>suzi run api.http</code>; <code>@base</code> resolves from the file header. Plain variables resolve from earlier captures first, then file-level <code>@name = value</code> variables, then the process environment, then selected environment variables from <code>suzi.toml</code>, then <code>--env-file</code> values. Built-ins (<code>$uuid</code>, <code>$timestamp</code>, <code>$isoTimestamp</code>, <code>$randomInt</code>) and <code>{{name ?? fallback}}</code> defaults work wherever <code>{{name}}</code> does (see File format). If the login response sends <code>Set-Cookie</code>, the cookie is kept using standard matching/expiry rules for the rest of that run and sent automatically to matching later requests (no explicit <code>Cookie</code> header needed). Without a session, cookies are in-memory only and not persisted across runs. With <code>--session &lt;NAME&gt;</code> (or <code>[defaults] session</code>), accepted cookies and the OAuth token cache persist across live runs (including refresh tokens where present) under <code>.suzi/sessions/&lt;NAME&gt;/</code>. Explicit <code>Cookie</code> request headers also work.</p>
 <h2 id="cli">CLI</h2>
@@ -334,15 +350,15 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 <li><p><code>suzi install</code>: agent-first installer for the embedded skill (<code>SKILL.md</code> and the <code>references/</code> directory beside it) and/or stdio MCP server entry. Supported harnesses: <code>claude</code> (Claude Code), <code>codex</code> (Codex), <code>opencode</code> (OpenCode), <code>omp</code>, <code>pi</code> (Pi), <code>cursor</code> (Cursor), <code>gemini</code> (Gemini CLI), <code>copilot</code> (GitHub Copilot CLI), <code>cline</code> (Cline), and <code>devin</code> (Devin). Aliases: <code>claude-code</code>, <code>codex-cli</code>, <code>open-code</code>, <code>gemini-cli</code>, <code>github-copilot</code>, <code>copilot-cli</code>, <code>windsurf</code>. <code>--harness</code> accepts comma-separated or repeated names; without it on a TTY the command prompts for scope (project or global), harnesses (<code>all</code> or numbers), and skill/MCP/both. Non-interactive runs require <code>--harness</code>, default to the current project unless <code>--global</code> or <code>--project</code> is given, and install both components unless <code>--skill</code> or <code>--mcp</code> selects one. Existing JSON/TOML configs are merged without clobbering other servers or settings; malformed or non-object configs are left untouched and reported as errors with exit <code>2</code>. OpenCode <code>.jsonc</code> configs accept <code>//</code> line comments, <code>/* */</code> block comments, and trailing commas (rewritten as strict JSON). Copilot global skill/MCP paths honor <code>COPILOT_HOME</code> when set (empty ignored), otherwise <code>~/.copilot</code>. Cline MCP settings are global-only (<code>~/.cline/data/settings/cline_mcp_settings.json</code>, overridden by <code>CLINE_MCP_SETTINGS_PATH</code>); configuring Cline MCP in project scope is an error. Project paths: Claude Code <code>.claude/skills/suzi/SKILL.md</code> + <code>.mcp.json</code>; Codex <code>.agents/skills/suzi/SKILL.md</code> + <code>.codex/config.toml</code>; OpenCode <code>.opencode/skills/suzi/SKILL.md</code> + <code>opencode.json</code> (or <code>.jsonc</code>); omp <code>.omp/skills/suzi/SKILL.md</code> + <code>.omp/mcp.json</code>; Pi <code>.pi/skills/suzi/SKILL.md</code> + <code>.pi/mcp.json</code>; Cursor <code>.cursor/skills/suzi/SKILL.md</code> + <code>.cursor/mcp.json</code>; Gemini <code>.gemini/skills/suzi/SKILL.md</code> + <code>.gemini/settings.json</code>; Copilot <code>.github/skills/suzi/SKILL.md</code> + <code>.github/mcp.json</code>; Cline <code>.cline/skills/suzi/SKILL.md</code> (MCP global only); Devin <code>.devin/skills/suzi/SKILL.md</code> + <code>.devin/mcp_config.json</code>. Global skill paths live under the harness&#39;s home-directory config root (e.g. <code>~/.claude/skills/suzi/SKILL.md</code>, <code>~/.agents/skills/suzi/SKILL.md</code>, <code>~/.omp/agent/skills/suzi/SKILL.md</code>). Config writes are atomic temp-file+rename and preserve existing file permissions.</p>
 </li>
 <li><p><code>suzi completions &lt;SHELL&gt;</code>: prints a completion script for <code>bash</code>, <code>zsh</code>, <code>fish</code>, <code>powershell</code>, or <code>elvish</code> (exact lowercase) to stdout and exits <code>0</code>; a missing or unknown shell is a clap usage error (exit <code>2</code>). Never writes files or touches the network. Install snippets:</p>
-<pre><code class="language-bash"># bash
+<pre><code class="language-bash"><span class="t-com"># bash</span>
 suzi completions bash &gt; ~/.local/share/bash-completion/completions/suzi
-# or for the current shell only:
+<span class="t-com"># or for the current shell only:</span>
 source &lt;(suzi completions bash)
 
-# zsh (ensure ~/.zfunc is in your fpath)
+<span class="t-com"># zsh (ensure ~/.zfunc is in your fpath)</span>
 suzi completions zsh &gt; ~/.zfunc/_suzi
 
-# fish
+<span class="t-com"># fish</span>
 suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 </code></pre>
 </li>
@@ -376,7 +392,7 @@ With <code>--dry-run</code>, each result that resolved has <code>request: {heade
 <h2 id="starting-a-project">Starting a project</h2>
 <p><code>suzi init [--json]</code> adds a small working example to the current directory, so a new project reaches a passing request in two commands, offline:</p>
 <pre><code class="language-bash">suzi init
-suzi run example.http --replay example-fixtures
+suzi run example.http <span class="t-name">--replay</span> example-fixtures
 </code></pre>
 <ul>
 <li>It creates <code>suzi.toml</code>, <code>example.http</code>, and a saved response in <code>example-fixtures/</code>, and makes <code>.gitignore</code> cover <code>.suzi/</code>: it appends that one line when no project <code>.gitignore</code> rule covers it yet, and changes nothing else in the file.</li>
@@ -389,44 +405,32 @@ suzi run example.http --replay example-fixtures
 <p><code>suzi doctor [--json]</code> reports every setup problem of the project in the current directory at once. It is read-only: it writes nothing, sends no HTTP, prints secret names but never values, and does not open the OS keyring. Exit <code>2</code> when a finding is an error, <code>0</code> otherwise.</p>
 <p><code>--json</code> prints one document:</p>
 <pre><code class="language-json">{
-  &quot;ok&quot;: false,
-  &quot;version&quot;: &quot;2.3.0&quot;,
-  &quot;files&quot;: 1,
-  &quot;requests&quot;: 2,
-  &quot;environments&quot;: [&quot;dev&quot;],
-  &quot;findings&quot;: [
+  <span class="t-name">&quot;ok&quot;</span>: <span class="t-num">false</span>,
+  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.3.0&quot;</span>,
+  <span class="t-name">&quot;files&quot;</span>: <span class="t-num">1</span>,
+  <span class="t-name">&quot;requests&quot;</span>: <span class="t-num">2</span>,
+  <span class="t-name">&quot;environments&quot;</span>: [<span class="t-str">&quot;dev&quot;</span>],
+  <span class="t-name">&quot;findings&quot;</span>: [
     {
-      &quot;code&quot;: &quot;missing_secret&quot;,
-      &quot;severity&quot;: &quot;error&quot;,
-      &quot;file&quot;: &quot;api.http&quot;,
-      &quot;line&quot;: 4,
-      &quot;message&quot;: &quot;secret `api_token` is not set&quot;,
-      &quot;fix&quot;: &quot;run `suzi secret set api_token`, or set `SUZI_SECRET_API_TOKEN` in the environment or an env file&quot;
+      <span class="t-name">&quot;code&quot;</span>: <span class="t-str">&quot;missing_secret&quot;</span>,
+      <span class="t-name">&quot;severity&quot;</span>: <span class="t-str">&quot;error&quot;</span>,
+      <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+      <span class="t-name">&quot;line&quot;</span>: <span class="t-num">4</span>,
+      <span class="t-name">&quot;message&quot;</span>: <span class="t-str">&quot;secret `api_token` is not set&quot;</span>,
+      <span class="t-name">&quot;fix&quot;</span>: <span class="t-str">&quot;run `suzi secret set api_token`, or set `SUZI_SECRET_API_TOKEN` in the environment or an env file&quot;</span>
     }
   ]
 }
 </code></pre>
 <p>Every finding has a <code>fix</code>; <code>file</code> and <code>line</code> are <code>null</code> when they do not apply. A code always has the same severity:</p>
-<table>
-<thead>
-<tr>
-<th>Severity</th>
-<th>Codes</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>error</code></td>
-<td><code>invalid_config</code>, <code>parse_error</code>, <code>invalid_request</code> (<code>@stream</code> with <code>@download</code>), <code>unreadable_file</code>, <code>unreadable_default_env_file</code>, <code>missing_tls_file</code>, <code>missing_secret</code>, <code>invalid_secret_name</code>, <code>unreadable_secret_store</code>, <code>secret_store_not_ignored</code></td>
-</tr>
-<tr>
-<td><code>warning</code></td>
-<td><code>unasserted_request</code>, <code>undefined_variable</code>, <code>duplicate_name</code> (as in <code>suzi check</code>), <code>unreadable_env_file</code> (of one environment), <code>environment_missing_variable</code> (requests use it and another environment defines it), <code>env_file_not_ignored</code> (an env file with <code>SUZI_SECRET_*</code> values), <code>gitignore_entry_missing</code>, <code>stale_skill</code>, <code>unreadable_skill</code>, <code>no_requests</code></td>
-</tr>
-<tr>
-<td><code>info</code></td>
-<td><code>secrets_not_checked</code>, <code>not_a_git_repository</code>, <code>skill_not_installed</code></td>
-</tr>
-</tbody></table>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Severity</th><th>Codes</th></tr></thead>
+<tbody>
+<tr><td><code>error</code></td><td><code>invalid_config</code>, <code>parse_error</code>, <code>invalid_request</code> (<code>@stream</code> with <code>@download</code>), <code>unreadable_file</code>, <code>unreadable_default_env_file</code>, <code>missing_tls_file</code>, <code>missing_secret</code>, <code>invalid_secret_name</code>, <code>unreadable_secret_store</code>, <code>secret_store_not_ignored</code></td></tr>
+<tr><td><code>warning</code></td><td><code>unasserted_request</code>, <code>undefined_variable</code>, <code>duplicate_name</code> (as in <code>suzi check</code>), <code>unreadable_env_file</code> (of one environment), <code>environment_missing_variable</code> (requests use it and another environment defines it), <code>env_file_not_ignored</code> (an env file with <code>SUZI_SECRET_*</code> values), <code>gitignore_entry_missing</code>, <code>stale_skill</code>, <code>unreadable_skill</code>, <code>no_requests</code></td></tr>
+<tr><td><code>info</code></td><td><code>secrets_not_checked</code>, <code>not_a_git_repository</code>, <code>skill_not_installed</code></td></tr>
+</tbody>
+</table></div>
 <ul>
 <li>A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring backend or a broken <code>suzi.toml</code>, the remaining names are listed under <code>secrets_not_checked</code> instead of being called missing.</li>
 <li><code>.gitignore</code> files, <code>.git/info/exclude</code>, and global excludes count for what git ignores. <code>doctor</code> does not notice files that are already committed.</li>
@@ -437,26 +441,26 @@ suzi run example.http --replay example-fixtures
 <p><code>suzi check [PATH|-] [--json] [--no-ignore]</code> reports every problem in the matching <code>.http</code> files at once, where <code>run</code> and <code>list</code> stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or <code>###</code>. Exit <code>2</code> when there are errors, <code>0</code> when there are none; warnings do not change the exit code.</p>
 <p><code>--json</code> prints one document (MCP <code>validate</code> returns the same one):</p>
 <pre><code class="language-json">{
-  &quot;ok&quot;: false,
-  &quot;files&quot;: 1,
-  &quot;requests&quot;: 2,
-  &quot;errors&quot;: [
+  <span class="t-name">&quot;ok&quot;</span>: <span class="t-num">false</span>,
+  <span class="t-name">&quot;files&quot;</span>: <span class="t-num">1</span>,
+  <span class="t-name">&quot;requests&quot;</span>: <span class="t-num">2</span>,
+  <span class="t-name">&quot;errors&quot;</span>: [
     {
-      &quot;code&quot;: &quot;parse&quot;,
-      &quot;file&quot;: &quot;api.http&quot;,
-      &quot;line&quot;: 3,
-      &quot;message&quot;: &quot;malformed @timeout directive: `soon`&quot;,
-      &quot;expected&quot;: &quot;# @timeout &lt;secs&gt;&quot;,
-      &quot;hint&quot;: &quot;expected syntax: # @timeout &lt;secs&gt;&quot;
+      <span class="t-name">&quot;code&quot;</span>: <span class="t-str">&quot;parse&quot;</span>,
+      <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+      <span class="t-name">&quot;line&quot;</span>: <span class="t-num">3</span>,
+      <span class="t-name">&quot;message&quot;</span>: <span class="t-str">&quot;malformed @timeout directive: `soon`&quot;</span>,
+      <span class="t-name">&quot;expected&quot;</span>: <span class="t-str">&quot;# @timeout &lt;secs&gt;&quot;</span>,
+      <span class="t-name">&quot;hint&quot;</span>: <span class="t-str">&quot;expected syntax: # @timeout &lt;secs&gt;&quot;</span>
     }
   ],
-  &quot;warnings&quot;: [
+  <span class="t-name">&quot;warnings&quot;</span>: [
     {
-      &quot;code&quot;: &quot;undefined_variable&quot;,
-      &quot;file&quot;: &quot;api.http&quot;,
-      &quot;line&quot;: 9,
-      &quot;request&quot;: &quot;get-user&quot;,
-      &quot;message&quot;: &quot;variable `usr_id` is not defined by ...&quot;
+      <span class="t-name">&quot;code&quot;</span>: <span class="t-str">&quot;undefined_variable&quot;</span>,
+      <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+      <span class="t-name">&quot;line&quot;</span>: <span class="t-num">9</span>,
+      <span class="t-name">&quot;request&quot;</span>: <span class="t-str">&quot;get-user&quot;</span>,
+      <span class="t-name">&quot;message&quot;</span>: <span class="t-str">&quot;variable `usr_id` is not defined by ...&quot;</span>
     }
   ]
 }
@@ -501,28 +505,16 @@ suzi run example.http --replay example-fixtures
 <p>In OpenAPI 3.0, <code>nullable: true</code> allows <code>null</code> wherever it is written, also next to <code>$ref</code>, <code>allOf</code>, or <code>enum</code>. A missing <code>required</code> property is allowed when it is <code>writeOnly</code>. <code># @poll</code> waits only for <code># @assert</code> lines, and <code>--fail-on-status</code> still applies to requests without them. A result with any <code>spec</code> assertion is not marked <code>unasserted</code>.</p>
 <h2 id="data-driven-runs">Data-driven runs</h2>
 <p><code>--data &lt;FILE&gt;</code> runs the whole selection once per row, with the columns as plain variables. The extension picks the format:</p>
-<table>
-<thead>
-<tr>
-<th>Extension</th>
-<th>Content</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>.csv</code></td>
-<td>Comma-separated with a header row. Cells may be quoted (RFC 4180), so they can hold commas, <code>&quot;&quot;</code> quotes, and line breaks.</td>
-</tr>
-<tr>
-<td><code>.json</code></td>
-<td>An array of objects.</td>
-</tr>
-<tr>
-<td><code>.ndjson</code>, <code>.jsonl</code></td>
-<td>One object per line.</td>
-</tr>
-</tbody></table>
-<pre><code class="language-bash">suzi run api.http --request get-user --data users.csv
-suzi check api.http --data users.csv   # count the columns as defined variables
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Extension</th><th>Content</th></tr></thead>
+<tbody>
+<tr><td><code>.csv</code></td><td>Comma-separated with a header row. Cells may be quoted (RFC 4180), so they can hold commas, <code>&quot;&quot;</code> quotes, and line breaks.</td></tr>
+<tr><td><code>.json</code></td><td>An array of objects.</td></tr>
+<tr><td><code>.ndjson</code>, <code>.jsonl</code></td><td>One object per line.</td></tr>
+</tbody>
+</table></div>
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--request</span> get-user <span class="t-name">--data</span> users.csv
+suzi check api.http <span class="t-name">--data</span> users.csv   <span class="t-com"># count the columns as defined variables</span>
 </code></pre>
 <p><strong>Files</strong></p>
 <ul>
@@ -543,9 +535,9 @@ suzi check api.http --data users.csv   # count the columns as defined variables
 999,404
 abc,4xx
 </code></pre>
-<pre><code class="language-http"># @name get-user
-# @assert status == {{expected}}
-GET {{base}}/users/{{id}}
+<pre><code class="language-http"><span class="t-key"># @name</span> get-user
+<span class="t-key"># @assert</span> status == <span class="t-var">{{expected}}</span>
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/users/<span class="t-var">{{id}}</span>
 </code></pre>
 <p><strong>Rows</strong></p>
 <ul>
@@ -563,35 +555,35 @@ GET {{base}}/users/{{id}}
 </ul>
 <h2 id="structured-errors">Structured errors</h2>
 <p>CLI commands accept a global <code>--error-json</code> flag (alias <code>--json-errors</code>) before or after the subcommand. By default errors remain human-readable <code>error: ...</code> lines on stderr (some followed by a <code>hint:</code> line) and exit codes are unchanged (<code>0</code> success, <code>1</code> request failure/missing variable, <code>2</code> usage/parse/config/no-match). With <code>--error-json</code>, errors are emitted as one JSON object per stderr line with the envelope:</p>
-<pre><code class="language-json">{&quot;error&quot;:{&quot;code&quot;:&quot;parse&quot;,&quot;message&quot;:&quot;bad.http:1: ...&quot;,&quot;context&quot;:{&quot;command&quot;:&quot;run&quot;,&quot;file&quot;:&quot;bad.http&quot;,&quot;line&quot;:1}}}
+<pre><code class="language-json">{<span class="t-name">&quot;error&quot;</span>:{<span class="t-name">&quot;code&quot;</span>:<span class="t-str">&quot;parse&quot;</span>,<span class="t-name">&quot;message&quot;</span>:<span class="t-str">&quot;bad.http:1: ...&quot;</span>,<span class="t-name">&quot;context&quot;</span>:{<span class="t-name">&quot;command&quot;</span>:<span class="t-str">&quot;run&quot;</span>,<span class="t-name">&quot;file&quot;</span>:<span class="t-str">&quot;bad.http&quot;</span>,<span class="t-name">&quot;line&quot;</span>:<span class="t-num">1</span>}}}
 </code></pre>
 <p>An error that suzi can suggest a fix for also has a <code>hint</code> string, printed as an indented <code>hint:</code> line in human output: the closest request, tag, environment, or directive names (or up to five existing ones), or the expected syntax of a malformed line:</p>
-<pre><code class="language-json">{&quot;error&quot;:{&quot;code&quot;:&quot;no_match&quot;,&quot;message&quot;:&quot;no requests match selection: --request `aa`&quot;,&quot;hint&quot;:&quot;did you mean request `a`?&quot;,&quot;context&quot;:{&quot;command&quot;:&quot;run&quot;}}}
+<pre><code class="language-json">{<span class="t-name">&quot;error&quot;</span>:{<span class="t-name">&quot;code&quot;</span>:<span class="t-str">&quot;no_match&quot;</span>,<span class="t-name">&quot;message&quot;</span>:<span class="t-str">&quot;no requests match selection: --request `aa`&quot;</span>,<span class="t-name">&quot;hint&quot;</span>:<span class="t-str">&quot;did you mean request `a`?&quot;</span>,<span class="t-name">&quot;context&quot;</span>:{<span class="t-name">&quot;command&quot;</span>:<span class="t-str">&quot;run&quot;</span>}}}
 </code></pre>
 <p>Hints never repeat rejected input and leave out names that contain a known secret. Over MCP they name only requests and environments the list tools already show.</p>
 <p>Stable codes: <code>parse</code> (malformed <code>.http</code>/directive, <code>file</code> + <code>line</code>), <code>config</code> (malformed/invalid config, env file, backend, session, TLS, or fixture; <code>file</code>/<code>line</code>/<code>column</code> when known), <code>usage</code> (clap/argument/option/glob/secret-name/guard errors; optional <code>argument</code>), <code>no_match</code> (empty selection or directory), <code>missing_var</code> (missing plain variable or secret per request; <code>request</code>, <code>file</code>, <code>variable</code>), and <code>transport</code> (send/response-read or request-build failure; <code>request</code>, <code>file</code>). Additional coherent codes: <code>assertion</code>, <code>capture</code>, <code>io</code>, <code>cancelled</code>, <code>internal</code>. Context fields are optional: <code>command</code>, <code>tool</code>, <code>argument</code>, <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>variable</code>, <code>environment</code>. Envelopes and context use the run&#39;s known-value redaction; resolved secrets/captured values never appear. Fatal exit-<code>2</code> errors print one envelope line on stderr and no stdout; <code>run</code> exit-<code>1</code> failures keep normal stdout (human or <code>--json</code> document) and emit one envelope line per failed request on stderr. Help/version output and successful <code>--json</code> stdout are unchanged.</p>
 <p>MCP tool errors (<code>isError: true</code>) carry the same envelope object in both <code>content[0].text</code> and <code>structuredContent</code>, with <code>context.tool</code> set (plus safe <code>argument</code>, <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>row</code>, <code>variable</code>, <code>environment</code> when known); invalid argument values are sanitized and no secret values are returned. Unknown argument names are rejected, and the error lists the accepted ones. Successful MCP payloads and <code>structuredContent</code> are unchanged. <code>run_requests</code> per-request <code>missing_var</code>, <code>transport</code>, assertion, capture, and fixture/download failures remain in the successful JSON run document with <code>isError: false</code>; CLI <code>--error-json</code> exposes those failures as coded envelopes.</p>
 <h2 id="project-config">Project config</h2>
 <p><code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default; <code>--config &lt;path&gt;</code> overrides it, <code>--discover-config</code> opts into searching parent directories for the closest <code>suzi.toml</code> (stopping after the nearest <code>.git</code> directory or filesystem root), and <code>--env &lt;name&gt;</code> selects a named environment. Explicit <code>--config</code> always wins over discovery. A missing implicit config is fine; an explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown <code>--env</code> exits <code>2</code> before any request or network call.</p>
-<pre><code class="language-toml">[defaults]
-timeout_secs = 30
-body_limit = 4096
-session = &quot;dev&quot;
-env_file = &quot;.env.local&quot;
-cacert = &quot;ca.pem&quot;
-client_cert = &quot;client.pem&quot;
-client_key = &quot;client.key&quot;
+<pre><code class="language-toml"><span class="t-key">[defaults]</span>
+<span class="t-name">timeout_secs</span> = <span class="t-num">30</span>
+<span class="t-name">body_limit</span> = <span class="t-num">4096</span>
+<span class="t-name">session</span> = <span class="t-str">&quot;dev&quot;</span>
+<span class="t-name">env_file</span> = <span class="t-str">&quot;.env.local&quot;</span>
+<span class="t-name">cacert</span> = <span class="t-str">&quot;ca.pem&quot;</span>
+<span class="t-name">client_cert</span> = <span class="t-str">&quot;client.pem&quot;</span>
+<span class="t-name">client_key</span> = <span class="t-str">&quot;client.key&quot;</span>
 
-[secrets]
-backend = &quot;keyring&quot;
+<span class="t-key">[secrets]</span>
+<span class="t-name">backend</span> = <span class="t-str">&quot;keyring&quot;</span>
 
-[environments.dev]
-env_file = &quot;.env.dev&quot;
-base_url = &quot;http://localhost:3000&quot;
+<span class="t-key">[environments.dev]</span>
+<span class="t-name">env_file</span> = <span class="t-str">&quot;.env.dev&quot;</span>
+<span class="t-name">base_url</span> = <span class="t-str">&quot;http://localhost:3000&quot;</span>
 
-[environments.prod]
-env_file = &quot;.env.prod&quot;
-base_url = &quot;https://api.example.com&quot;
+<span class="t-key">[environments.prod]</span>
+<span class="t-name">env_file</span> = <span class="t-str">&quot;.env.prod&quot;</span>
+<span class="t-name">base_url</span> = <span class="t-str">&quot;https://api.example.com&quot;</span>
 </code></pre>
 <ul>
 <li>Allowed keys are <code>[defaults]</code> <code>timeout_secs</code>, <code>body_limit</code>, <code>session</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>, <code>client_key</code>, <code>[secrets]</code> <code>backend</code>, and <code>[environments.&lt;name&gt;]</code> <code>env_file</code> plus arbitrary plain string variables (valid identifiers, e.g. <code>base_url</code>). <code>body_limit</code> is a non-negative integer or <code>&quot;full&quot;</code>; invalid values are config errors (exit 2). <code>[secrets] backend</code> is <code>&quot;file&quot;</code> (default) or <code>&quot;keyring&quot;</code>; other values, non-strings, or unknown keys under <code>[secrets]</code> are config errors (exit 2) naming the config path. <code>client_cert</code> and <code>client_key</code> must be set together; a config with only one is a config error (exit 2). <code>[defaults] session</code> must match <code>[A-Za-z0-9_.-]+</code>; invalid names are config errors (exit 2).</li>
@@ -613,10 +605,10 @@ base_url = &quot;https://api.example.com&quot;
 </ul>
 <h2 id="redirects-retries-and-per-request-timeouts">Redirects, retries and per-request timeouts</h2>
 <p>Per-request directives before the request line:</p>
-<pre><code class="language-http"># @timeout 5
-# @redirects 5
-# @retry 3 delay=250ms backoff=2
-GET {{base}}/flaky
+<pre><code class="language-http"><span class="t-key"># @timeout</span> 5
+<span class="t-key"># @redirects</span> 5
+<span class="t-key"># @retry</span> 3 delay=250ms backoff=2
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/flaky
 </code></pre>
 <ul>
 <li><code># @timeout &lt;secs&gt;</code>: positive integer seconds; overrides <code>--timeout</code>/config for that request&#39;s execution, its <code>@oauth</code> token acquisition, and OAuth refreshes. Duplicate directives are parse errors (<code>file:line</code>, exit <code>2</code>).</li>
@@ -628,17 +620,17 @@ GET {{base}}/flaky
 </ul>
 <h3 id="polling">Polling</h3>
 <p><code># @poll &lt;attempts&gt; [interval=&lt;duration&gt;]</code> re-sends the request until every <code># @assert</code> passes, for async jobs, eventually consistent reads, and waiting for a server to start. <code>&lt;attempts&gt;</code> is the total (<code>2..=100</code>); <code>&lt;duration&gt;</code> is a positive integer with <code>ms</code> or <code>s</code> (default <code>1s</code>, at most <code>60s</code>).</p>
-<pre><code class="language-http"># @poll 30 interval=2s
-# @assert status == 200
-# @assert jsonpath $.state == done
-GET {{base}}/jobs/{{job_id}}
+<pre><code class="language-http"><span class="t-key"># @poll</span> 30 interval=2s
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @assert</span> jsonpath $.state == done
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/jobs/<span class="t-var">{{job_id}}</span>
 </code></pre>
 <p>It needs at least one <code># @assert</code> and cannot combine with <code># @stream</code> or <code># @download</code> (parse errors, exit <code>2</code>). Transport errors also poll again. Only the last attempt is reported, captured, and recorded, and <code>duration_ms</code> and <code>duration</code> assertions cover that attempt alone. <code># @retry</code> still applies inside each attempt. Every attempt really sends the request, so be careful polling a mutating one. <code>--dry-run</code> and <code>--replay</code> never poll.</p>
 <h2 id="assertion-values">Assertion values</h2>
 <p>The value on the right of an <code>@assert</code> can use <code>{{...}}</code> templates, with the same precedence, defaults, and built-ins as the request:</p>
-<pre><code class="language-http"># @assert status == {{expected}}
-# @assert jsonpath $.id == {{user_id}}
-# @assert jsonpath $.items length &gt;= {{min ?? 1}}
+<pre><code class="language-http"><span class="t-key"># @assert</span> status == <span class="t-var">{{expected}}</span>
+<span class="t-key"># @assert</span> jsonpath $.id == <span class="t-var">{{user_id}}</span>
+<span class="t-key"># @assert</span> jsonpath $.items length &gt;= <span class="t-var">{{min ?? 1}}</span>
 </code></pre>
 <ul>
 <li>This works for <code>status</code>, <code>duration</code>, <code>body contains</code>, <code>header</code> and <code>jsonpath</code> with <code>==</code>, <code>!=</code>, or <code>contains</code>, and <code>jsonpath</code> with <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, or <code>length</code>. JSONPaths, header names, <code>matches</code>, <code>type</code>, <code>schema</code>, and <code>@snapshot</code> stay literal.</li>
@@ -649,14 +641,14 @@ GET {{base}}/jobs/{{job_id}}
 </ul>
 <h2 id="snapshots">Snapshots</h2>
 <p><code># @snapshot</code> compares the whole response with a copy saved earlier, instead of one assertion per field:</p>
-<pre><code class="language-http"># @name get-user
-# @snapshot ignore $.updated_at $.items[*].id
-GET {{base}}/users/1
+<pre><code class="language-http"><span class="t-key"># @name</span> get-user
+<span class="t-key"># @snapshot</span> ignore $.updated_at $.items[*].id
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/users/1
 </code></pre>
-<pre><code class="language-bash">suzi run api.http --update-snapshots  # save the current responses; review and commit the files
-suzi run api.http                     # compare; a difference fails the request
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--update-snapshots</span>  <span class="t-com"># save the current responses; review and commit the files</span>
+suzi run api.http                     <span class="t-com"># compare; a difference fails the request</span>
 </code></pre>
-<pre><code class="language-text">FAIL  get-user  200  12ms
+<pre><code class="language-text"><span class="t-bad">FAIL</span>  get-user  200  12ms
   snapshot (actual: 2 differences from `api.http.snapshots/get-user.json`:
     ~ $.name: &quot;Ada&quot; -&gt; &quot;Bob&quot;
     - $.role: &quot;admin&quot;)
@@ -676,8 +668,8 @@ suzi run api.http                     # compare; a difference fails the request
 <p>Template transforms nest any resolvable template: <code>{{base64:&lt;template&gt;}}</code> emits standard Base64 with <code>=</code> padding of the UTF-8 value; <code>{{urlencode:&lt;template&gt;}}</code> emits RFC 3986 percent encoding of UTF-8 bytes (unreserved <code>A-Za-z0-9-_.~</code> literal, others uppercase <code>%XX</code>); <code>{{json:&lt;template&gt;}}</code> emits the JSON string contents without surrounding quotes (quotes, backslashes, and control characters escaped, Unicode preserved). Empty operands produce empty output. Unknown transforms or malformed transform syntax fail before any HTTP call without echoing resolved values (exit <code>1</code>). Outputs derived from a secret or captured value are known values and redacted everywhere, including when echoed in response bodies.</p>
 <h2 id="basic-auth">Basic auth</h2>
 <p>Declare basic auth before the request line:</p>
-<pre><code class="language-http"># @auth basic user={{secret:api_user}} password={{secret:api_password}}
-GET {{base}}/api/profile
+<pre><code class="language-http"><span class="t-key"># @auth</span> basic user=<span class="t-secret">{{secret:api_user}}</span> password=<span class="t-secret">{{secret:api_password}}</span>
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/api/profile
 </code></pre>
 <ul>
 <li><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code> requires both fields once with non-empty templates supporting variables, secrets, captures, built-ins, defaults, and template transforms. Duplicate <code>@auth</code> directives, unsupported schemes, missing/duplicate/unknown/empty fields, and malformed syntax are parse errors (<code>file:line</code>, exit <code>2</code>).</li>
@@ -687,10 +679,10 @@ GET {{base}}/api/profile
 </ul>
 <h2 id="graphql">GraphQL</h2>
 <p>Mark a request body as a raw GraphQL query document with <code># @graphql</code> before the request line; optional <code># @graphql-variables &lt;json&gt;</code> and <code># @graphql-operation &lt;name&gt;</code> directives attach variables and an operation name:</p>
-<pre><code class="language-http"># @graphql
-# @graphql-variables {&quot;id&quot;: &quot;{{user_id}}&quot;, &quot;token&quot;: &quot;{{secret:api_token}}&quot;}
-# @graphql-operation GetUser
-POST {{base}}/graphql
+<pre><code class="language-http"><span class="t-key"># @graphql</span>
+<span class="t-key"># @graphql-variables</span> {<span class="t-name">&quot;id&quot;</span>: <span class="t-str">&quot;<span class="t-var">{{user_id}}</span>&quot;</span>, <span class="t-name">&quot;token&quot;</span>: <span class="t-str">&quot;<span class="t-secret">{{secret:api_token}}</span>&quot;</span>}
+<span class="t-key"># @graphql-operation</span> GetUser
+<span class="t-key">POST</span> <span class="t-var">{{base}}</span>/graphql
 
 query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 </code></pre>
@@ -704,8 +696,8 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 </ul>
 <h2 id="body-files-and-multipart-forms">Body files and multipart forms</h2>
 <p>Send raw file bytes with <code># @body-file &lt;path&gt;</code> before the request line:</p>
-<pre><code class="language-http"># @body-file payload.bin
-POST {{base}}/upload
+<pre><code class="language-http"><span class="t-key"># @body-file</span> payload.bin
+<span class="t-key">POST</span> <span class="t-var">{{base}}</span>/upload
 </code></pre>
 <ul>
 <li><code>&lt;path&gt;</code> is relative to the <code>.http</code> file&#39;s directory, independent of the process working directory. Empty paths, absolute paths, and paths escaping above the request directory are parse errors (<code>file:line</code>, exit <code>2</code>). <code>@body-file</code> cannot be combined with a literal request body or form directives, and duplicate <code>@body-file</code> directives are parse errors.</li>
@@ -713,10 +705,10 @@ POST {{base}}/upload
 <li>A missing, unreadable, non-file, or escaping path is a per-request failure before any HTTP call (exit <code>1</code>), and the error names the path. File contents are never printed in output or errors.</li>
 </ul>
 <p>Build a standards-compliant <code>multipart/form-data</code> body with repeatable directives before the request line:</p>
-<pre><code class="language-http"># @form-field title=report
-# @form-field token={{secret:api_token}}
-# @form-file upload=assets/chart.png
-POST {{base}}/upload
+<pre><code class="language-http"><span class="t-key"># @form-field</span> title=report
+<span class="t-key"># @form-field</span> token=<span class="t-secret">{{secret:api_token}}</span>
+<span class="t-key"># @form-file</span> upload=assets/chart.png
+<span class="t-key">POST</span> <span class="t-var">{{base}}</span>/upload
 </code></pre>
 <ul>
 <li><code># @form-field &lt;name&gt;=&lt;value&gt;</code> sends a UTF-8 text field. The first <code>=</code> splits name and value; values support <code>{{name}}</code>, <code>{{secret:NAME}}</code>, defaults, and built-ins. <code># @form-file &lt;name&gt;=&lt;path&gt;</code> follows the same relative/confined path rules as <code>@body-file</code> and sends the file&#39;s raw bytes with <code>filename</code> set to its basename sanitized to <code>[A-Za-z0-9._-]</code> (fallback <code>file</code>).</li>
@@ -728,8 +720,8 @@ POST {{base}}/upload
 </ul>
 <h2 id="downloads">Downloads</h2>
 <p>Save the exact raw response bytes to a file with <code># @download &lt;path&gt;</code> before the request line:</p>
-<pre><code class="language-http"># @download artifacts/report.pdf
-GET {{base}}/reports/latest
+<pre><code class="language-http"><span class="t-key"># @download</span> artifacts/report.pdf
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/reports/latest
 </code></pre>
 <ul>
 <li><code>&lt;path&gt;</code> is a literal path (no <code>{{...}}</code> templates). Relative paths resolve from the working directory (the <code>run</code> root); absolute paths are allowed. The display path in output strips a leading <code>./</code>. Empty paths and duplicate <code>@download</code> directives are parse errors (<code>file:line</code>, exit <code>2</code>).</li>
@@ -740,8 +732,8 @@ GET {{base}}/reports/latest
 </ul>
 <h2 id="oauth">OAuth</h2>
 <p>Requests that need a bearer token can declare an OAuth grant before the request line:</p>
-<pre><code class="language-http"># @oauth refresh_token {{base}}/oauth/token client_id={{oauth_client}} client_secret={{secret:oauth_secret}} refresh_token={{secret:oauth_refresh_token}} scope=offline_access
-GET {{base}}/oauth/protected
+<pre><code class="language-http"><span class="t-key"># @oauth</span> refresh_token <span class="t-var">{{base}}</span>/oauth/token client_id=<span class="t-var">{{oauth_client}}</span> client_secret=<span class="t-secret">{{secret:oauth_secret}}</span> refresh_token=<span class="t-secret">{{secret:oauth_refresh_token}}</span> scope=offline_access
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/oauth/protected
 </code></pre>
 <ul>
 <li>Supported grants (options may appear in any order after flow and token URL; values support <code>{{name}}</code> and <code>{{secret:NAME}}</code> placeholders and resolve like other request values):<ul>
@@ -768,15 +760,15 @@ GET {{base}}/oauth/protected
 <h2 id="record-and-replay-fixtures">Record and replay fixtures</h2>
 <p><code>--record &lt;dir&gt;</code> saves each completed HTTP response after a live run as a deterministic JSON fixture under <code>&lt;dir&gt;</code>; <code>--replay &lt;dir&gt;</code> loads those fixtures by request file display path + request name and evaluates them without network calls. Fixture files use deterministic, safe filenames derived from the request key (no path separators or <code>..</code>), and are written via a random <code>create_new(true)</code> temp file (mode <code>0600</code> on Unix, preserving a restrictive existing destination mode), sync, and rename. A fixture contains:</p>
 <pre><code class="language-json">{
-  &quot;file&quot;: &quot;api.http&quot;,
-  &quot;name&quot;: &quot;login&quot;,
-  &quot;method&quot;: &quot;POST&quot;,
-  &quot;url&quot;: &quot;http://localhost:3000/auth/login&quot;,
-  &quot;status&quot;: 200,
-  &quot;headers&quot;: {&quot;content-type&quot;: &quot;application/json&quot;},
-  &quot;body&quot;: &quot;{\&quot;token\&quot;:\&quot;REDACTED1xxxxxxxxxxxx\&quot;}&quot;,
-  &quot;body_base64&quot;: &quot;&lt;optional: base64 of the body when it is not plain UTF-8 text&gt;&quot;,
-  &quot;redacted&quot;: [&quot;REDACTED1xxxxxxxxxxxx&quot;]
+  <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+  <span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;login&quot;</span>,
+  <span class="t-name">&quot;method&quot;</span>: <span class="t-str">&quot;POST&quot;</span>,
+  <span class="t-name">&quot;url&quot;</span>: <span class="t-str">&quot;http://localhost:3000/auth/login&quot;</span>,
+  <span class="t-name">&quot;status&quot;</span>: <span class="t-num">200</span>,
+  <span class="t-name">&quot;headers&quot;</span>: {<span class="t-name">&quot;content-type&quot;</span>: <span class="t-str">&quot;application/json&quot;</span>},
+  <span class="t-name">&quot;body&quot;</span>: <span class="t-str">&quot;{\&quot;token\&quot;:\&quot;REDACTED1xxxxxxxxxxxx\&quot;}&quot;</span>,
+  <span class="t-name">&quot;body_base64&quot;</span>: <span class="t-str">&quot;&lt;optional: base64 of the body when it is not plain UTF-8 text&gt;&quot;</span>,
+  <span class="t-name">&quot;redacted&quot;</span>: [<span class="t-str">&quot;REDACTED1xxxxxxxxxxxx&quot;</span>]
 }
 </code></pre>
 <ul>
@@ -807,7 +799,7 @@ GET {{base}}/oauth/protected
 </ul>
 </li>
 <li><strong>Downloaded files:</strong> <code># @download</code> writes the exact raw response bytes to disk without redaction or scrubbing, using a random temp file with mode <code>0600</code> on Unix (preserving a restrictive existing mode). Download paths and metadata are redacted in human/JSON/error output like other rendered strings, but the saved file itself may contain sensitive data; handle it accordingly.</li>
-<li><strong>Limits:</strong> entropy and Base64 scanning runs only on valid JSON response bodies. Not detected: a known value in another letter case or reversed; hashes, encryption, compression, Base64 of Base64, or three or more levels of escaping of a known value; part of a value, except where a failed stream cut it off; a value split across stream events; and unknown credentials that match no rule, such as low-entropy tokens, hex strings, and UUIDs under ordinary keys. The configuration guide has the full <a href="https://lapayrus.github.io/suzi-http/configuration.html#threat-model">threat model</a>.</li>
+<li><strong>Limits:</strong> entropy and Base64 scanning runs only on valid JSON response bodies. Not detected: a known value in another letter case or reversed; hashes, encryption, compression, Base64 of Base64, or three or more levels of escaping of a known value; part of a value, except where a failed stream cut it off; a value split across stream events; and unknown credentials that match no rule, such as low-entropy tokens, hex strings, and UUIDs under ordinary keys. The configuration guide has the full <a href="https://lapayrus.github.io/suzi-http/secrets.html#threat-model">threat model</a>.</li>
 </ul>
 <h2 id="mcp-server">MCP server</h2>
 <p><code>suzi mcp</code> runs a stdio MCP server with eight tools:</p>
@@ -822,17 +814,17 @@ GET {{base}}/oauth/protected
 <li><code>run_requests(pattern?, source?, vars?, data?, dry_run?, tags?, request?, with_deps?, env?, config?, discover_config?, fail_fast?, fail_on_status?, env_file?, session?, timeout?, body_limit?, compact?, cacert?, client_cert?, client_key?, record?, replay?, update_snapshots?, spec?, no_browser?, oauth_login_timeout?, allow_mutating?)</code> — returns the same JSON document as <code>suzi run --json</code>. <code>source</code> runs inline <code>.http</code> text instead of files (not combinable with <code>pattern</code>; reported as <code>stdin.http</code>, same guards and confinement), <code>vars</code> is an object of plain variable overrides like <code>--var</code>, and <code>data</code> is the path of a <a href="#data-driven-runs">data file</a> to run once per row. <code>tags</code>/<code>request</code> use the same selection semantics as <code>list_requests</code> and <code>suzi run --tag/--request</code>; <code>env</code> selects <code>[environments.&lt;name&gt;]</code> from <code>suzi.toml</code>; <code>with_deps=true</code> (default <code>false</code>) transitively prepends earlier same-file capture producers for selected requests with dependency-aware semantics, fails closed with a tool error on unresolved cycles, later-only producers, or cross-file producers, and returns redacted top-level <code>warnings</code> when expansion adds potentially mutating requests; <code>config</code> supplies an explicit config path (relative paths resolve from the server&#39;s working directory); <code>discover_config</code> (default <code>false</code>) searches parent directories for the closest <code>suzi.toml</code>, confined to the server root so a parent outside the workspace is never read; the remaining fields mirror the corresponding <code>suzi run</code> flags (<code>env_file</code>, <code>session</code>, <code>timeout</code>, <code>body_limit</code>, <code>compact</code> (only when you need no value from a passing response), <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>, <code>spec</code>, <code>no_browser</code>, <code>oauth_login_timeout</code>). All caller-supplied and config-derived paths (<code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>, <code>client_key</code>, <code>record</code>, <code>replay</code>, <code>spec</code>, <code>data</code>) and <code>@download</code> destinations are confined to the server working-directory root; paths outside it (including through symlinks) return an error or fail the request, and an <code>@download</code> destination must name a file location (the root directory itself is rejected). Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token are rejected by default unless <code>allow_mutating=true</code>; this live mutation guard also applies to dependency-expanded requests, while <code>dry_run=true</code> proceeds with warnings. Browser OAuth is non-interactive by default (<code>no_browser=true</code>) and returns a tool error instead of blocking, unless <code>no_browser=false</code> and <code>allow_mutating=true</code> are set. <code>update_snapshots=true</code> (default <code>false</code>) saves <a href="#snapshots">snapshots</a> instead of comparing them and is rejected unless <code>allow_mutating=true</code>; snapshots are read and written only inside the server root. <code>fail_fast</code> stops after the first failed request (default <code>false</code>). Missing/malformed config, an unknown <code>env</code>, invalid argument types, a selection matching no requests, or unresolved dependency selection errors return a tool error without running requests. Cancellation is checked between requests (in-flight HTTP is not aborted) and concurrent tool calls are supported; server shutdown is bounded to 5 seconds. Annotated mutating/destructive and open-world; <code>dry_run=true</code> is the safe mode: it resolves variables and prints requests without sending HTTP or mutating anything.</li>
 </ul>
 <p>Example tool arguments:</p>
-<pre><code class="language-json">{&quot;name&quot;: &quot;list_requests&quot;, &quot;arguments&quot;: {&quot;tags&quot;: [&quot;smoke&quot;], &quot;request&quot;: [&quot;login&quot;]}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>], <span class="t-name">&quot;request&quot;</span>: [<span class="t-str">&quot;login&quot;</span>]}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;describe_requests&quot;, &quot;arguments&quot;: {&quot;pattern&quot;: &quot;api/**/*.http&quot;, &quot;tags&quot;: [&quot;smoke&quot;]}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;describe_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;pattern&quot;</span>: <span class="t-str">&quot;api/**/*.http&quot;</span>, <span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>]}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;run_requests&quot;, &quot;arguments&quot;: {&quot;pattern&quot;: &quot;api/**/*.http&quot;, &quot;tags&quot;: [&quot;smoke&quot;], &quot;env&quot;: &quot;dev&quot;, &quot;dry_run&quot;: true}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;run_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;pattern&quot;</span>: <span class="t-str">&quot;api/**/*.http&quot;</span>, <span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>], <span class="t-name">&quot;env&quot;</span>: <span class="t-str">&quot;dev&quot;</span>, <span class="t-name">&quot;dry_run&quot;</span>: <span class="t-num">true</span>}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;run_requests&quot;, &quot;arguments&quot;: {&quot;source&quot;: &quot;# @assert status == 200\nGET {{base}}/health\n&quot;, &quot;vars&quot;: {&quot;base&quot;: &quot;http://localhost:3000&quot;}}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;run_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;source&quot;</span>: <span class="t-str">&quot;# @assert status == 200\nGET <span class="t-var">{{base}}</span>/health\n&quot;</span>, <span class="t-name">&quot;vars&quot;</span>: {<span class="t-name">&quot;base&quot;</span>: <span class="t-str">&quot;http://localhost:3000&quot;</span>}}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;list_environments&quot;, &quot;arguments&quot;: {}}
-{&quot;name&quot;: &quot;list_secrets&quot;, &quot;arguments&quot;: {}}
-{&quot;name&quot;: &quot;list_sessions&quot;, &quot;arguments&quot;: {}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_environments&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {}}
+{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_secrets&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {}}
+{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_sessions&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {}}
 </code></pre>
 <p>All eight tools return the JSON payload as text content (so existing clients keep working) and carry the same value in <code>structuredContent</code>. Protocol note: peers negotiating a version before <code>2026-07-28</code> do not receive <code>structuredContent</code> for <code>list_requests</code> or <code>describe_requests</code>, because rmcp strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the arrays. Peers using the <code>2026-07-28</code> inline lifecycle receive the arrays in <code>structuredContent</code> too. <code>run_requests</code> and the three names-only list tools return objects, so their <code>structuredContent</code> is available to both.</p>
 <p>Tool descriptions are short because agents keep them in context for the whole session. A call that breaks a rule, such as combining <code>record</code> with <code>replay</code>, returns a tool error whose <code>hint</code> says how to fix it. <code>run_requests</code>, <code>validate</code>, and the names-only list tools declare an <code>outputSchema</code> with their main fields. It lists no field as required, because tool errors return <code>{&quot;error&quot;:{...}}</code> instead; other fields can appear too.</p>
@@ -846,12 +838,53 @@ GET {{base}}/oauth/protected
 </ul>
 <p>Every request must send a <code>Host</code> header matching the listener: <code>127.0.0.1:&lt;port&gt;</code> or <code>localhost:&lt;port&gt;</code> (host comparison case-insensitive, no trailing dot). A missing or mismatched <code>Host</code> returns <code>403</code> JSON before routing. If an <code>Origin</code> header is present, its scheme and host must match <code>http://127.0.0.1:&lt;port&gt;</code> or <code>http://localhost:&lt;port&gt;</code> (case-insensitive, no path); any other origin (including <code>null</code>, another port, <code>https</code>, or a path) returns <code>403</code> JSON, while an absent <code>Origin</code> is allowed for same-origin navigation. Host/Origin checks run before token validation; rejected requests never start a run.</p>
 <p>Top-level errors are JSON objects <code>{&quot;error&quot;:&quot;...&quot;}</code> with an appropriate 4xx/5xx status, plus a <code>hint</code> string when suzi can suggest a fix. Request bodies over 1 MiB return <code>413</code>. Unknown routes return <code>404</code>; wrong methods return <code>405</code> with an <code>Allow</code> header. There are no CORS headers. Every response includes <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code>, and <code>Content-Security-Policy: frame-ancestors &#39;none&#39;</code>. The listener accepts at most 32 concurrent connections (extra connections get <code>503</code> JSON) and times out request headers after 5 seconds (<code>408</code> JSON); request bodies and response I/O use a 30-second timeout. The per-start token and loopback Host/Origin checks are local guards, not a reason to expose the listener; keep it loopback-only, do not proxy or forward it, and avoid sharing the startup URL/token.</p>
-
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="cli.html"><span>Previous</span> Commands</a>
+<a rel="next" href="versions.html"><span>Next</span> Versions</a>
+</nav>
 </main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#install">Install</a></li>
+<li class="depth-2"><a href="#quick-start">Quick start</a></li>
+<li class="depth-2"><a href="#cli">CLI</a></li>
+<li class="depth-2"><a href="#starting-a-project">Starting a project</a></li>
+<li class="depth-2"><a href="#checking-the-setup">Checking the setup</a></li>
+<li class="depth-2"><a href="#checking-files">Checking files</a></li>
+<li class="depth-2"><a href="#coverage-and-response-checks">Coverage and response checks</a></li>
+<li class="depth-2"><a href="#data-driven-runs">Data-driven runs</a></li>
+<li class="depth-2"><a href="#streaming">Streaming</a></li>
+<li class="depth-2"><a href="#structured-errors">Structured errors</a></li>
+<li class="depth-2"><a href="#project-config">Project config</a></li>
+<li class="depth-2"><a href="#transport">Transport</a></li>
+<li class="depth-2"><a href="#redirects-retries-and-per-request-timeouts">Redirects, retries and per-request timeouts</a></li>
+<li class="depth-2"><a href="#assertion-values">Assertion values</a></li>
+<li class="depth-2"><a href="#snapshots">Snapshots</a></li>
+<li class="depth-2"><a href="#file-format">File format</a></li>
+<li class="depth-2"><a href="#basic-auth">Basic auth</a></li>
+<li class="depth-2"><a href="#graphql">GraphQL</a></li>
+<li class="depth-2"><a href="#body-files-and-multipart-forms">Body files and multipart forms</a></li>
+<li class="depth-2"><a href="#downloads">Downloads</a></li>
+<li class="depth-2"><a href="#oauth">OAuth</a></li>
+<li class="depth-2"><a href="#record-and-replay-fixtures">Record and replay fixtures</a></li>
+<li class="depth-2"><a href="#secrets-and-redaction">Secrets and redaction</a></li>
+<li class="depth-2"><a href="#mcp-server">MCP server</a></li>
+<li class="depth-2"><a href="#local-browser-ui">Local browser UI</a></li>
+</ul>
+</nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
-<p>HTTP requests as code. Secrets stay secrets.</p>
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="REFERENCE.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
 </body>
 </html>

@@ -4,58 +4,87 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Coding agents — suzi docs</title>
-<meta name="description" content="Install the suzi skill and MCP server into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, Copilot, Cline, and Devin.">
+<title>Set up coding agents - suzi docs</title>
+<meta name="description" content="For people: install the suzi skill and MCP server into Claude Code, Codex, OpenCode, omp, Pi, Cursor, Gemini CLI, Copilot, Cline, and Devin.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="alternate" type="text/markdown" href="agents.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
 <link rel="stylesheet" href="assets/docs.css">
 <script src="assets/docs.js" defer></script>
 </head>
-<body data-page="agents">
+<body class="doc">
 <a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
 <header class="site-header">
 <div class="header-inner">
-<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
-<div class="header-actions">
-<a class="version-pill" href="versions.html">v2.3.0</a>
-<a class="header-link docs-link" href="reference.html">Reference</a>
-<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
-<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
-</div>
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar">
-<nav aria-label="Documentation">
-<div class="nav-group">
-<p class="nav-label">Guide</p>
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
 <ul>
-<li><a class="nav-link" href="index.html">Overview</a></li>
-<li><a class="nav-link" href="install.html">Install</a></li>
-<li><a class="nav-link" href="http-files.html">.http files</a></li>
-<li><a class="nav-link" href="cli.html">CLI</a></li>
-<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
 </ul>
-</div>
-<div class="nav-group">
-<p class="nav-label">Agents &amp; UI</p>
+<p class="nav-label">Guides</p>
 <ul>
-<li><a class="nav-link" href="agents.html" aria-current="page">Coding agents</a></li>
-<li><a class="nav-link" href="ui.html">Local UI</a></li>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
 </ul>
-</div>
-<div class="nav-group">
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html" aria-current="page">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
 <p class="nav-label">Project</p>
 <ul>
-<li><a class="nav-link" href="versions.html">Versions</a></li>
-<li><a class="nav-link" href="contributing.html">Contributing</a></li>
-<li><a class="nav-link" href="reference.html">Reference</a></li>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
 </ul>
-</div>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
 </nav>
-</aside>
-<main id="main">
-<h1 id="coding-agents">Coding agents</h1>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Agents</span><a href="agents.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="set-up-coding-agents"><span id="coding-agents"></span>Set up coding agents</h1>
+<p>This guide is for people who connect suzi to a coding agent. Agents have their own short page: <a href="for-agents.html">For agents</a>.</p>
 <p><code>suzi</code> gives coding agents two ways to work with your <code>.http</code> files:</p>
 <ul>
 <li><strong>The embedded skill</strong> teaches an agent the <code>.http</code> syntax, directives, and workflow. It is procedural knowledge, not an executable.</li>
@@ -64,47 +93,29 @@
 <p>Both paths use the same parser, runner, output, and redaction code as the CLI. An agent sees redacted results with known secret values replaced by <code>***</code>, not the values themselves.</p>
 <h2 id="install-with-suzi-install">Install with <code>suzi install</code></h2>
 <p><code>suzi install</code> sets up the embedded skill, the MCP server entry, or both in one or more agent harnesses. It works interactively on a terminal and non-interactively with flags for scripts.</p>
-<pre><code class="language-bash"># Interactive prompt: choose scope, harnesses, and skill/MCP/both
+<pre><code class="language-bash"><span class="t-com"># Interactive prompt: choose scope, harnesses, and skill/MCP/both</span>
 suzi install
 
-# Non-interactive: Claude Code + Codex, project scope, skill and MCP
-suzi install --harness claude,codex
+<span class="t-com"># Non-interactive: Claude Code + Codex, project scope, skill and MCP</span>
+suzi install <span class="t-name">--harness</span> claude,codex
 
-# Skill and MCP, global scope
-suzi install --harness omp --global --skill --mcp
+<span class="t-com"># Skill and MCP, global scope</span>
+suzi install <span class="t-name">--harness</span> omp <span class="t-name">--global</span> <span class="t-name">--skill</span> <span class="t-name">--mcp</span>
 
-# Cline MCP settings are global-only
-suzi install --harness cline --mcp --global
+<span class="t-com"># Cline MCP settings are global-only</span>
+suzi install <span class="t-name">--harness</span> cline <span class="t-name">--mcp</span> <span class="t-name">--global</span>
 </code></pre>
 <h3 id="flags-and-prompts">Flags and prompts</h3>
-<table>
-<thead>
-<tr>
-<th>Option</th>
-<th>Effect</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>--harness &lt;NAME&gt;</code></td>
-<td>Harness to configure. Accepts comma-separated and/or repeated names; case-insensitive; aliases are accepted, duplicates deduplicated. Required for non-interactive runs.</td>
-</tr>
-<tr>
-<td><code>--project</code></td>
-<td>Install into the current project directory. Default when <code>--harness</code> is given. Conflicts with <code>--global</code>.</td>
-</tr>
-<tr>
-<td><code>--global</code></td>
-<td>Install into the user&#39;s home-directory config root.</td>
-</tr>
-<tr>
-<td><code>--skill</code></td>
-<td>Install only the embedded skill.</td>
-</tr>
-<tr>
-<td><code>--mcp</code></td>
-<td>Install only the MCP server entry.</td>
-</tr>
-</tbody></table>
+<div class="table-wrap pairs"><table>
+<thead><tr><th>Option</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td><code>--harness &lt;NAME&gt;</code></td><td>Harness to configure. Accepts comma-separated and/or repeated names; case-insensitive; aliases are accepted, duplicates deduplicated. Required for non-interactive runs.</td></tr>
+<tr><td><code>--project</code></td><td>Install into the current project directory. Default when <code>--harness</code> is given. Conflicts with <code>--global</code>.</td></tr>
+<tr><td><code>--global</code></td><td>Install into the user&#39;s home-directory config root.</td></tr>
+<tr><td><code>--skill</code></td><td>Install only the embedded skill.</td></tr>
+<tr><td><code>--mcp</code></td><td>Install only the MCP server entry.</td></tr>
+</tbody>
+</table></div>
 <ul>
 <li>Without <code>--harness</code> on a TTY, suzi prompts for scope (project or global), harnesses (numbers or <code>all</code>), and component (skill only, MCP only, or both).</li>
 <li>Without a TTY and without <code>--harness</code>, installation fails with exit <code>2</code> and tells you to pass <code>--harness</code> or run in a terminal.</li>
@@ -112,118 +123,30 @@ suzi install --harness cline --mcp --global
 <li>An unknown harness is a usage error that lists the valid harnesses.</li>
 </ul>
 <h3 id="harness-support">Harness support</h3>
-<table>
-<thead>
-<tr>
-<th>Harness</th>
-<th>CLI name (aliases)</th>
-<th>Project skill</th>
-<th>Project MCP config</th>
-<th>Global skill</th>
-<th>Global MCP config</th>
-<th>MCP config style</th>
-</tr>
-</thead>
-<tbody><tr>
-<td>Claude Code</td>
-<td><code>claude</code> (<code>claude-code</code>)</td>
-<td><code>.claude/skills/suzi/SKILL.md</code></td>
-<td><code>.mcp.json</code></td>
-<td><code>~/.claude/skills/suzi/SKILL.md</code></td>
-<td><code>~/.claude.json</code></td>
-<td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;stdio&quot;</code></td>
-</tr>
-<tr>
-<td>Codex</td>
-<td><code>codex</code> (<code>codex-cli</code>)</td>
-<td><code>.agents/skills/suzi/SKILL.md</code></td>
-<td><code>.codex/config.toml</code></td>
-<td><code>~/.agents/skills/suzi/SKILL.md</code></td>
-<td><code>~/.codex/config.toml</code></td>
-<td>TOML <code>mcp_servers.suzi</code></td>
-</tr>
-<tr>
-<td>OpenCode</td>
-<td><code>opencode</code> (<code>open-code</code>)</td>
-<td><code>.opencode/skills/suzi/SKILL.md</code></td>
-<td>First existing of <code>opencode.json</code>, <code>opencode.jsonc</code>, <code>.opencode/opencode.json</code>, <code>.opencode/opencode.jsonc</code>; otherwise <code>opencode.json</code></td>
-<td><code>~/.config/opencode/skills/suzi/SKILL.md</code></td>
-<td>First existing <code>~/.config/opencode/opencode.json</code> or <code>.jsonc</code>; otherwise <code>opencode.json</code></td>
-<td>JSON/JSONC <code>mcp.servers.suzi</code>, <code>&quot;type&quot;:&quot;local&quot;</code></td>
-</tr>
-<tr>
-<td>omp</td>
-<td><code>omp</code></td>
-<td><code>.omp/skills/suzi/SKILL.md</code></td>
-<td><code>.omp/mcp.json</code></td>
-<td><code>~/.omp/agent/skills/suzi/SKILL.md</code></td>
-<td><code>~/.omp/agent/mcp.json</code></td>
-<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
-</tr>
-<tr>
-<td>Pi</td>
-<td><code>pi</code></td>
-<td><code>.pi/skills/suzi/SKILL.md</code></td>
-<td><code>.pi/mcp.json</code></td>
-<td><code>~/.pi/agent/skills/suzi/SKILL.md</code></td>
-<td><code>~/.pi/agent/mcp.json</code></td>
-<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
-</tr>
-<tr>
-<td>Cursor</td>
-<td><code>cursor</code></td>
-<td><code>.cursor/skills/suzi/SKILL.md</code></td>
-<td><code>.cursor/mcp.json</code></td>
-<td><code>~/.cursor/skills/suzi/SKILL.md</code></td>
-<td><code>~/.cursor/mcp.json</code></td>
-<td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;stdio&quot;</code></td>
-</tr>
-<tr>
-<td>Gemini CLI</td>
-<td><code>gemini</code> (<code>gemini-cli</code>)</td>
-<td><code>.gemini/skills/suzi/SKILL.md</code></td>
-<td><code>.gemini/settings.json</code></td>
-<td><code>~/.gemini/skills/suzi/SKILL.md</code></td>
-<td><code>~/.gemini/settings.json</code></td>
-<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
-</tr>
-<tr>
-<td>GitHub Copilot CLI</td>
-<td><code>copilot</code> (<code>github-copilot</code>, <code>copilot-cli</code>)</td>
-<td><code>.github/skills/suzi/SKILL.md</code></td>
-<td><code>.github/mcp.json</code></td>
-<td><code>~/.copilot/skills/suzi/SKILL.md</code> (<code>$COPILOT_HOME</code> override)</td>
-<td><code>~/.copilot/mcp-config.json</code> (<code>$COPILOT_HOME</code> override)</td>
-<td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;local&quot;</code></td>
-</tr>
-<tr>
-<td>Cline</td>
-<td><code>cline</code></td>
-<td><code>.cline/skills/suzi/SKILL.md</code></td>
-<td>Not supported (global only)</td>
-<td><code>~/.cline/skills/suzi/SKILL.md</code></td>
-<td><code>~/.cline/data/settings/cline_mcp_settings.json</code> (override with <code>CLINE_MCP_SETTINGS_PATH</code>)</td>
-<td>JSON <code>mcpServers.suzi</code>, Cline entry</td>
-</tr>
-<tr>
-<td>Devin</td>
-<td><code>devin</code> (<code>windsurf</code>)</td>
-<td><code>.devin/skills/suzi/SKILL.md</code></td>
-<td><code>.devin/mcp_config.json</code></td>
-<td><code>~/.config/devin/skills/suzi/SKILL.md</code></td>
-<td><code>~/.config/devin/mcp_config.json</code></td>
-<td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td>
-</tr>
-</tbody></table>
+<div class="table-wrap"><table>
+<thead><tr><th>Harness</th><th>CLI name (aliases)</th><th>Project skill</th><th>Project MCP config</th><th>Global skill</th><th>Global MCP config</th><th>MCP config style</th></tr></thead>
+<tbody>
+<tr><td>Claude Code</td><td><code>claude</code> (<code>claude-code</code>)</td><td><code>.claude/skills/suzi/SKILL.md</code></td><td><code>.mcp.json</code></td><td><code>~/.claude/skills/suzi/SKILL.md</code></td><td><code>~/.claude.json</code></td><td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;stdio&quot;</code></td></tr>
+<tr><td>Codex</td><td><code>codex</code> (<code>codex-cli</code>)</td><td><code>.agents/skills/suzi/SKILL.md</code></td><td><code>.codex/config.toml</code></td><td><code>~/.agents/skills/suzi/SKILL.md</code></td><td><code>~/.codex/config.toml</code></td><td>TOML <code>mcp_servers.suzi</code></td></tr>
+<tr><td>OpenCode</td><td><code>opencode</code> (<code>open-code</code>)</td><td><code>.opencode/skills/suzi/SKILL.md</code></td><td>First existing of <code>opencode.json</code>, <code>opencode.jsonc</code>, <code>.opencode/opencode.json</code>, <code>.opencode/opencode.jsonc</code>; otherwise <code>opencode.json</code></td><td><code>~/.config/opencode/skills/suzi/SKILL.md</code></td><td>First existing <code>~/.config/opencode/opencode.json</code> or <code>.jsonc</code>; otherwise <code>opencode.json</code></td><td>JSON/JSONC <code>mcp.servers.suzi</code>, <code>&quot;type&quot;:&quot;local&quot;</code></td></tr>
+<tr><td>omp</td><td><code>omp</code></td><td><code>.omp/skills/suzi/SKILL.md</code></td><td><code>.omp/mcp.json</code></td><td><code>~/.omp/agent/skills/suzi/SKILL.md</code></td><td><code>~/.omp/agent/mcp.json</code></td><td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td></tr>
+<tr><td>Pi</td><td><code>pi</code></td><td><code>.pi/skills/suzi/SKILL.md</code></td><td><code>.pi/mcp.json</code></td><td><code>~/.pi/agent/skills/suzi/SKILL.md</code></td><td><code>~/.pi/agent/mcp.json</code></td><td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td></tr>
+<tr><td>Cursor</td><td><code>cursor</code></td><td><code>.cursor/skills/suzi/SKILL.md</code></td><td><code>.cursor/mcp.json</code></td><td><code>~/.cursor/skills/suzi/SKILL.md</code></td><td><code>~/.cursor/mcp.json</code></td><td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;stdio&quot;</code></td></tr>
+<tr><td>Gemini CLI</td><td><code>gemini</code> (<code>gemini-cli</code>)</td><td><code>.gemini/skills/suzi/SKILL.md</code></td><td><code>.gemini/settings.json</code></td><td><code>~/.gemini/skills/suzi/SKILL.md</code></td><td><code>~/.gemini/settings.json</code></td><td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td></tr>
+<tr><td>GitHub Copilot CLI</td><td><code>copilot</code> (<code>github-copilot</code>, <code>copilot-cli</code>)</td><td><code>.github/skills/suzi/SKILL.md</code></td><td><code>.github/mcp.json</code></td><td><code>~/.copilot/skills/suzi/SKILL.md</code> (<code>$COPILOT_HOME</code> override)</td><td><code>~/.copilot/mcp-config.json</code> (<code>$COPILOT_HOME</code> override)</td><td>JSON <code>mcpServers.suzi</code>, <code>&quot;type&quot;:&quot;local&quot;</code></td></tr>
+<tr><td>Cline</td><td><code>cline</code></td><td><code>.cline/skills/suzi/SKILL.md</code></td><td>Not supported (global only)</td><td><code>~/.cline/skills/suzi/SKILL.md</code></td><td><code>~/.cline/data/settings/cline_mcp_settings.json</code> (override with <code>CLINE_MCP_SETTINGS_PATH</code>)</td><td>JSON <code>mcpServers.suzi</code>, Cline entry</td></tr>
+<tr><td>Devin</td><td><code>devin</code> (<code>windsurf</code>)</td><td><code>.devin/skills/suzi/SKILL.md</code></td><td><code>.devin/mcp_config.json</code></td><td><code>~/.config/devin/skills/suzi/SKILL.md</code></td><td><code>~/.config/devin/mcp_config.json</code></td><td>JSON <code>mcpServers.suzi</code>, <code>command</code>/<code>args</code></td></tr>
+</tbody>
+</table></div>
 <p>Cline MCP settings are global-only: requesting <code>--harness cline --mcp</code> in project scope is an error, and the error tells you to rerun with <code>--global</code> or select only the skill.</p>
 <h3 id="config-formats-written">Config formats written</h3>
 <ul>
 <li><strong>Claude Code and Cursor</strong> add a <code>mcpServers.suzi</code> entry:<pre><code class="language-json">{
-  &quot;mcpServers&quot;: {
-    &quot;suzi&quot;: {
-      &quot;type&quot;: &quot;stdio&quot;,
-      &quot;command&quot;: &quot;suzi&quot;,
-      &quot;args&quot;: [&quot;mcp&quot;]
+  <span class="t-name">&quot;mcpServers&quot;</span>: {
+    <span class="t-name">&quot;suzi&quot;</span>: {
+      <span class="t-name">&quot;type&quot;</span>: <span class="t-str">&quot;stdio&quot;</span>,
+      <span class="t-name">&quot;command&quot;</span>: <span class="t-str">&quot;suzi&quot;</span>,
+      <span class="t-name">&quot;args&quot;</span>: [<span class="t-str">&quot;mcp&quot;</span>]
     }
   }
 }
@@ -246,11 +169,11 @@ suzi install --harness cline --mcp --global
 <p>Each installed item prints <code>installed &lt;component&gt; for &lt;harness&gt;: &lt;path&gt;</code>. Failures print <code>error: &lt;message&gt;</code> to stderr and make the command exit <code>2</code>; complete success exits <code>0</code>.</p>
 <h2 id="embedded-skill">Embedded skill</h2>
 <p><code>suzi skill</code> manages the embedded agent contract on its own, without the installer:</p>
-<pre><code class="language-bash">suzi skill            # write .claude/skills/suzi/ (overwrites stale copies)
-suzi skill --stdout   # print the core skill
-suzi skill --stdout --reference auth  # print one reference file
-suzi skill --check    # compare installed copy with embedded skill
-suzi skill --check --harness codex  # check Codex&#39;s .agents/skills/suzi/SKILL.md
+<pre><code class="language-bash">suzi skill            <span class="t-com"># write .claude/skills/suzi/ (overwrites stale copies)</span>
+suzi skill <span class="t-name">--stdout</span>   <span class="t-com"># print the core skill</span>
+suzi skill <span class="t-name">--stdout</span> <span class="t-name">--reference</span> auth  <span class="t-com"># print one reference file</span>
+suzi skill <span class="t-name">--check</span>    <span class="t-com"># compare installed copy with embedded skill</span>
+suzi skill <span class="t-name">--check</span> <span class="t-name">--harness</span> codex  <span class="t-com"># check Codex's .agents/skills/suzi/SKILL.md</span>
 </code></pre>
 <ul>
 <li>The skill is a small core, <code>SKILL.md</code>, plus topic files in <code>references/</code> next to it (<code>run</code>, <code>syntax</code>, <code>assertions</code>, <code>auth</code>, <code>config</code>, <code>fixtures</code>, <code>mcp</code>, <code>commands</code>, <code>redaction</code>). An agent loads the core and opens a reference only when the task needs it. All ten harnesses get the same layout.</li>
@@ -262,78 +185,42 @@ suzi skill --check --harness codex  # check Codex&#39;s .agents/skills/suzi/SKIL
 </ul>
 <h2 id="mcp-server">MCP server</h2>
 <p><code>suzi mcp</code> runs a stdio Model Context Protocol server from the working directory. It exposes eight tools:</p>
-<table>
-<thead>
-<tr>
-<th>Tool</th>
-<th>Behavior</th>
-<th>Annotations</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>list_requests(pattern?, tags?, request?)</code></td>
-<td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>, which skips hidden folders, <code>node_modules</code>, <code>target</code>, and <code>.gitignore</code> matches like <code>suzi run .</code>; any other pattern matches as written. Matched files must resolve inside the server&#39;s working-directory root; <code>../</code>, outside absolute paths, and symlinks to outside files are excluded. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>describe_requests(pattern?, tags?, request?)</code></td>
-<td>Returns the same masked structured metadata objects as <code>suzi list --detailed --json</code> for matching requests: <code>file</code>, 1-based <code>index</code>, <code>name</code>, <code>method</code>, redacted <code>url</code>, <code>tags</code>, <code>headers</code>, <code>body_type</code>, <code>body_template</code>, <code>required_variables</code>, <code>provided_variables</code>, <code>requires</code>, <code>provides</code>, <code>assertions</code>, <code>captures</code>, masked <code>auth</code>/<code>oauth</code>/<code>graphql</code>/<code>form</code>/<code>download</code>/<code>body_file</code>, <code>stream</code> boolean, <code>timeout</code>, <code>redirects</code>, <code>retry</code>, and <code>mutating</code>. <code>requires</code> lists sorted unique plain dependency names from request templates (no file variables, built-ins, or secrets); <code>provides</code> lists sorted unique capture names. Uses the same pattern, filters, root confinement, and cancellation behavior as <code>list_requests</code>; never resolves or exposes secret values.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>list_environments()</code></td>
-<td>Lists sorted environment names from the server root&#39;s <code>suzi.toml</code> as <code>{&quot;environments&quot;:[...]}</code>. Names only, never values; malformed config returns a tool error.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>list_secrets()</code></td>
-<td>Lists sorted secret names from the configured backend (server root&#39;s <code>suzi.toml</code>, default file backend) as <code>{&quot;secrets&quot;:[...]}</code>. Names only, never reads secret values, and does not create <code>.suzi/</code> or its <code>.gitignore</code>; malformed config returns a tool error.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>list_sessions()</code></td>
-<td>Lists persisted session names under the server root as <code>{&quot;sessions&quot;:[...]}</code>. Names only, sorted; never reads or returns session contents.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>get_schema(directives?)</code></td>
-<td>Returns the same document as <code>suzi schema --json</code>: every directive and <code>suzi.toml</code> setting with exact syntax. <code>directives</code> limits it to those directives, without settings.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>validate(pattern?, source?, data?)</code></td>
-<td>Checks matching files, or inline <code>source</code> (not combinable with <code>pattern</code>; reported as <code>stdin.http</code>), and returns the same document as <code>suzi check --json</code>, with every parse error and warning at once. Problems in the files are reported in the document (<code>ok: false</code>), not as a tool error. Sends no requests, never resolves secrets, and does not read <code>.http</code>, config, env, or data files outside the server root. See <a href="cli.html#suzi-check">suzi check</a> for the shape.</td>
-<td>Read-only, non-destructive, idempotent, closed-world</td>
-</tr>
-<tr>
-<td><code>run_requests(pattern?, source?, vars?, data?, dry_run?, tags?, request?, with_deps?, env?, config?, discover_config?, fail_fast?, fail_on_status?, jobs?, env_file?, session?, timeout?, body_limit?, compact?, cacert?, client_cert?, client_key?, record?, replay?, update_snapshots?, spec?, no_browser?, oauth_login_timeout?, stream?, allow_mutating?)</code></td>
-<td>Runs matching requests through the normal pipeline and returns the same JSON document as <code>suzi run --json</code>. Extra fields mirror the corresponding <code>suzi run</code> flags; <code>data</code> is the path of a <a href="cli.html#data-driven-runs">data file</a> to run once per row; <code>jobs</code> (default <code>1</code>) caps concurrent requests: a request waits for the earlier requests whose captures it uses and starts with only their cookies. <code>jobs &gt; 1</code> is rejected with sessions, <code>@oauth</code>, duplicate/overlapping or symlink-aliased <code>@download</code> destinations, and <code>@download</code> destinations overlapping <code>@body-file</code>/<code>@form-file</code> inputs; <code>fail_fast=true</code> runs sequentially and skips parallel-only rejections. <code>fail_on_status=true</code> (default <code>false</code>) fails 4xx/5xx responses from requests without assertions, which otherwise pass with <code>unasserted: true</code>. <code>compact=true</code> (default <code>false</code>; use it when you need no value from a passing response) omits the headers, body, and assertion details of passing requests and keeps full detail for failures; leave it off when you need a passing response. <code>update_snapshots=true</code> (default <code>false</code>, needs <code>allow_mutating=true</code>) saves <a href="http-files.html#snapshots">snapshots</a> instead of comparing them. <code>stream=true</code> (default <code>false</code>) auto-detects SSE/NDJSON and returns redacted events in <code>response.stream</code> without incremental output; <code>@stream</code> directives are honored too. All caller-supplied and config-derived file paths, plus <code>@download</code> destinations, must stay inside the server root, and matched <code>.http</code> files are confined there too. <code>dry_run=true</code> resolves variables and prints requests without sending HTTP or mutating anything. <code>with_deps=true</code> (default <code>false</code>) transitively prepends earlier same-file capture producers for selected requests, preserving order and deduplicating; unresolved cycles, later-only producers, and cross-file producers return a tool error without running, and warnings for added potentially mutating requests appear in the JSON document&#39;s optional top-level <code>warnings</code>. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token are rejected unless <code>allow_mutating=true</code>; this guard also applies to dependency-expanded requests (so a live with-deps chain whose login is a non-GET needs <code>allow_mutating=true</code>, while <code>dry_run=true</code> proceeds with warnings). Browser OAuth is rejected by default (<code>no_browser=true</code>) instead of opening a browser or waiting for a callback, unless <code>no_browser=false</code> and <code>allow_mutating=true</code>. Cancellation is checked between requests; concurrent tool calls can run in parallel.</td>
-<td>Mutating/destructive, open-world — prefer <code>dry_run=true</code> when unsure</td>
-</tr>
-</tbody></table>
+<div class="table-wrap"><table>
+<thead><tr><th>Tool</th><th>Behavior</th><th>Annotations</th></tr></thead>
+<tbody>
+<tr><td><code>list_requests(pattern?, tags?, request?)</code></td><td>Lists matching requests as <code>[{file,name,method,url,tags}]</code>. Default <code>pattern</code> is <code>**/*.http</code>, which skips hidden folders, <code>node_modules</code>, <code>target</code>, and <code>.gitignore</code> matches like <code>suzi run .</code>; any other pattern matches as written. Matched files must resolve inside the server&#39;s working-directory root; <code>../</code>, outside absolute paths, and symlinks to outside files are excluded. <code>tags</code> matches any listed tag (OR); <code>request</code> matches exact request names (OR); when both are present, a request must match both groups. Untagged requests report <code>tags: []</code>. <code>{{secret:NAME}}</code> placeholders become <code>***</code>; other placeholders stay literal.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>describe_requests(pattern?, tags?, request?)</code></td><td>Returns the same masked structured metadata objects as <code>suzi list --detailed --json</code> for matching requests: <code>file</code>, 1-based <code>index</code>, <code>name</code>, <code>method</code>, redacted <code>url</code>, <code>tags</code>, <code>headers</code>, <code>body_type</code>, <code>body_template</code>, <code>required_variables</code>, <code>provided_variables</code>, <code>requires</code>, <code>provides</code>, <code>assertions</code>, <code>captures</code>, masked <code>auth</code>/<code>oauth</code>/<code>graphql</code>/<code>form</code>/<code>download</code>/<code>body_file</code>, <code>stream</code> boolean, <code>timeout</code>, <code>redirects</code>, <code>retry</code>, and <code>mutating</code>. <code>requires</code> lists sorted unique plain dependency names from request templates (no file variables, built-ins, or secrets); <code>provides</code> lists sorted unique capture names. Uses the same pattern, filters, root confinement, and cancellation behavior as <code>list_requests</code>; never resolves or exposes secret values.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>list_environments()</code></td><td>Lists sorted environment names from the server root&#39;s <code>suzi.toml</code> as <code>{&quot;environments&quot;:[...]}</code>. Names only, never values; malformed config returns a tool error.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>list_secrets()</code></td><td>Lists sorted secret names from the configured backend (server root&#39;s <code>suzi.toml</code>, default file backend) as <code>{&quot;secrets&quot;:[...]}</code>. Names only, never reads secret values, and does not create <code>.suzi/</code> or its <code>.gitignore</code>; malformed config returns a tool error.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>list_sessions()</code></td><td>Lists persisted session names under the server root as <code>{&quot;sessions&quot;:[...]}</code>. Names only, sorted; never reads or returns session contents.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>get_schema(directives?)</code></td><td>Returns the same document as <code>suzi schema --json</code>: every directive and <code>suzi.toml</code> setting with exact syntax. <code>directives</code> limits it to those directives, without settings.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>validate(pattern?, source?, data?)</code></td><td>Checks matching files, or inline <code>source</code> (not combinable with <code>pattern</code>; reported as <code>stdin.http</code>), and returns the same document as <code>suzi check --json</code>, with every parse error and warning at once. Problems in the files are reported in the document (<code>ok: false</code>), not as a tool error. Sends no requests, never resolves secrets, and does not read <code>.http</code>, config, env, or data files outside the server root. See <a href="checks.html#suzi-check">suzi check</a> for the shape.</td><td>Read-only, non-destructive, idempotent, closed-world</td></tr>
+<tr><td><code>run_requests(pattern?, source?, vars?, data?, dry_run?, tags?, request?, with_deps?, env?, config?, discover_config?, fail_fast?, fail_on_status?, jobs?, env_file?, session?, timeout?, body_limit?, compact?, cacert?, client_cert?, client_key?, record?, replay?, update_snapshots?, spec?, no_browser?, oauth_login_timeout?, stream?, allow_mutating?)</code></td><td>Runs matching requests through the normal pipeline and returns the same JSON document as <code>suzi run --json</code>. Extra fields mirror the corresponding <code>suzi run</code> flags; <code>data</code> is the path of a <a href="run.html#data-driven-runs">data file</a> to run once per row; <code>jobs</code> (default <code>1</code>) caps concurrent requests: a request waits for the earlier requests whose captures it uses and starts with only their cookies. <code>jobs &gt; 1</code> is rejected with sessions, <code>@oauth</code>, duplicate/overlapping or symlink-aliased <code>@download</code> destinations, and <code>@download</code> destinations overlapping <code>@body-file</code>/<code>@form-file</code> inputs; <code>fail_fast=true</code> runs sequentially and skips parallel-only rejections. <code>fail_on_status=true</code> (default <code>false</code>) fails 4xx/5xx responses from requests without assertions, which otherwise pass with <code>unasserted: true</code>. <code>compact=true</code> (default <code>false</code>; use it when you need no value from a passing response) omits the headers, body, and assertion details of passing requests and keeps full detail for failures; leave it off when you need a passing response. <code>update_snapshots=true</code> (default <code>false</code>, needs <code>allow_mutating=true</code>) saves <a href="assertions.html#snapshots">snapshots</a> instead of comparing them. <code>stream=true</code> (default <code>false</code>) auto-detects SSE/NDJSON and returns redacted events in <code>response.stream</code> without incremental output; <code>@stream</code> directives are honored too. All caller-supplied and config-derived file paths, plus <code>@download</code> destinations, must stay inside the server root, and matched <code>.http</code> files are confined there too. <code>dry_run=true</code> resolves variables and prints requests without sending HTTP or mutating anything. <code>with_deps=true</code> (default <code>false</code>) transitively prepends earlier same-file capture producers for selected requests, preserving order and deduplicating; unresolved cycles, later-only producers, and cross-file producers return a tool error without running, and warnings for added potentially mutating requests appear in the JSON document&#39;s optional top-level <code>warnings</code>. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token are rejected unless <code>allow_mutating=true</code>; this guard also applies to dependency-expanded requests (so a live with-deps chain whose login is a non-GET needs <code>allow_mutating=true</code>, while <code>dry_run=true</code> proceeds with warnings). Browser OAuth is rejected by default (<code>no_browser=true</code>) instead of opening a browser or waiting for a callback, unless <code>no_browser=false</code> and <code>allow_mutating=true</code>. Cancellation is checked between requests; concurrent tool calls can run in parallel.</td><td>Mutating/destructive, open-world — prefer <code>dry_run=true</code> when unsure</td></tr>
+</tbody>
+</table></div>
 <p>Missing or malformed config, an unknown <code>env</code>, unknown argument names, invalid argument types, a selection matching no requests, or unresolved dependency selection errors return a tool error without running requests. <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, <code>validate</code>, and the three names-only list tools return their JSON payload as text content and carry the same value in <code>structuredContent</code>. <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> return names only and never values or contents. <code>run_requests</code> <code>discover_config</code> is confined to the server root and never reads a parent outside the workspace. All tools reject paths outside the server root and ignore non-<code>.http</code> files. In <code>run_requests</code>, <code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, and <code>record</code>/<code>replay</code> paths (including paths supplied by a config file or an implicit <code>suzi.toml</code>) are confined to the server root, and <code>@download</code> destinations are confined there too and must name a file location (the root directory itself is rejected). <code>run_requests</code> validates <code>body_limit</code>, TLS cert/key pairs, <code>timeout</code>, and <code>oauth_login_timeout</code> before running. Cancellation stops a run before its next request (an in-flight HTTP call still finishes), and MCP server shutdown is bounded to 5 seconds total.</p>
 <h3 id="test-an-endpoint-without-writing-a-file">Test an endpoint without writing a file</h3>
 <p><code>run_requests</code> accepts inline <code>.http</code> text as <code>source</code> (instead of <code>pattern</code>) and plain variable overrides as <code>vars</code>. The same redaction, root confinement, and <code>allow_mutating</code> guard apply:</p>
-<pre><code class="language-json">{&quot;name&quot;: &quot;run_requests&quot;, &quot;arguments&quot;: {&quot;source&quot;: &quot;# @assert status == 200\nGET {{base}}/health\n&quot;, &quot;vars&quot;: {&quot;base&quot;: &quot;http://localhost:3000&quot;}}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;run_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;source&quot;</span>: <span class="t-str">&quot;# @assert status == 200\nGET <span class="t-var">{{base}}</span>/health\n&quot;</span>, <span class="t-name">&quot;vars&quot;</span>: {<span class="t-name">&quot;base&quot;</span>: <span class="t-str">&quot;http://localhost:3000&quot;</span>}}}
 </code></pre>
 <p>From a shell, pipe the same text to <code>suzi run - --json</code>.</p>
 <h3 id="structured-errors">Structured errors</h3>
 <p>When a tool call fails (<code>isError: true</code>), both its text content and <code>structuredContent</code> carry the same JSON envelope:</p>
-<pre><code class="language-json">{&quot;error&quot;:{&quot;code&quot;:&quot;parse&quot;,&quot;message&quot;:&quot;broken.http:1: expected request line&quot;,&quot;context&quot;:{&quot;tool&quot;:&quot;list_requests&quot;,&quot;file&quot;:&quot;broken.http&quot;,&quot;line&quot;:1}}}
+<pre><code class="language-json">{<span class="t-name">&quot;error&quot;</span>:{<span class="t-name">&quot;code&quot;</span>:<span class="t-str">&quot;parse&quot;</span>,<span class="t-name">&quot;message&quot;</span>:<span class="t-str">&quot;broken.http:1: expected request line&quot;</span>,<span class="t-name">&quot;context&quot;</span>:{<span class="t-name">&quot;tool&quot;</span>:<span class="t-str">&quot;list_requests&quot;</span>,<span class="t-name">&quot;file&quot;</span>:<span class="t-str">&quot;broken.http&quot;</span>,<span class="t-name">&quot;line&quot;</span>:<span class="t-num">1</span>}}}
 </code></pre>
 <p>Some errors add a <code>hint</code> beside <code>message</code>, such as <code>did you mean request `login`?</code> or the expected syntax of a malformed directive. Apply it and retry.</p>
 <p>Codes are stable: <code>parse</code> (malformed <code>.http</code>, with <code>file</code>/<code>line</code>), <code>config</code> (malformed/invalid config, env file, backend, session, TLS, or fixture problem; <code>file</code>/<code>line</code>/<code>column</code> when known), <code>usage</code> (invalid arguments, glob, option, or safety guard), <code>no_match</code> (no matching files or selection), plus <code>missing_var</code>, <code>transport</code>, <code>assertion</code>, <code>capture</code>, <code>io</code>, <code>cancelled</code>, and <code>internal</code> where applicable. Context contains only safe metadata (<code>tool</code>, plus optional <code>argument</code>, <code>file</code>, <code>line</code>, <code>column</code>, <code>request</code>, <code>variable</code>, <code>environment</code>, <code>command</code>); invalid argument values are sanitized to <code>***</code>, and resolved secrets are never returned. Successful tool results keep their existing text/<code>structuredContent</code> payloads unchanged. In <code>run_requests</code>, per-request failures (<code>missing_var</code>, <code>transport</code>, assertion/capture/fixture errors) stay in the successful JSON run document with <code>isError: false</code>; use CLI <code>--error-json</code> for per-request error envelopes.</p>
 <p>CLI commands accept global <code>--error-json</code> (alias <code>--json-errors</code>) to emit the same envelope on stderr while preserving human stderr by default, exit codes, and successful <code>--json</code> stdout. For example, <code>suzi run api.http --json --error-json</code> keeps the JSON run document on stdout and writes one envelope line per failed request to stderr. Combining <code>--stream</code> with both <code>--json</code> and <code>--error-json</code> omits incremental <code>STREAM</code> lines so stderr remains valid newline-delimited JSON; the complete events remain in stdout <code>response.stream</code>.</p>
 <h3 id="examples">Examples</h3>
-<pre><code class="language-json">{&quot;name&quot;: &quot;list_requests&quot;, &quot;arguments&quot;: {&quot;tags&quot;: [&quot;smoke&quot;], &quot;request&quot;: [&quot;login&quot;]}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>], <span class="t-name">&quot;request&quot;</span>: [<span class="t-str">&quot;login&quot;</span>]}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;run_requests&quot;, &quot;arguments&quot;: {&quot;pattern&quot;: &quot;api/**/*.http&quot;, &quot;tags&quot;: [&quot;smoke&quot;], &quot;env&quot;: &quot;dev&quot;, &quot;dry_run&quot;: true}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;run_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;pattern&quot;</span>: <span class="t-str">&quot;api/**/*.http&quot;</span>, <span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>], <span class="t-name">&quot;env&quot;</span>: <span class="t-str">&quot;dev&quot;</span>, <span class="t-name">&quot;dry_run&quot;</span>: <span class="t-num">true</span>}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;describe_requests&quot;, &quot;arguments&quot;: {&quot;pattern&quot;: &quot;api/**/*.http&quot;, &quot;tags&quot;: [&quot;smoke&quot;]}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;describe_requests&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {<span class="t-name">&quot;pattern&quot;</span>: <span class="t-str">&quot;api/**/*.http&quot;</span>, <span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>]}}
 </code></pre>
-<pre><code class="language-json">{&quot;name&quot;: &quot;list_environments&quot;, &quot;arguments&quot;: {}}
-{&quot;name&quot;: &quot;list_secrets&quot;, &quot;arguments&quot;: {}}
-{&quot;name&quot;: &quot;list_sessions&quot;, &quot;arguments&quot;: {}}
+<pre><code class="language-json">{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_environments&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {}}
+{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_secrets&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {}}
+{<span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;list_sessions&quot;</span>, <span class="t-name">&quot;arguments&quot;</span>: {}}
 </code></pre>
 <h3 id="protocol-compatibility">Protocol compatibility</h3>
 <p>Peers negotiating an MCP protocol version before <code>2026-07-28</code> do not receive <code>structuredContent</code> for <code>list_requests</code> or <code>describe_requests</code>, because the SDK strips non-object structured output for legacy peers and their payloads are arrays; the text content still carries the array. Peers using <code>2026-07-28</code> or newer receive the arrays in <code>structuredContent</code> too. <code>run_requests</code> and the names-only list tools return objects (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>), so their <code>structuredContent</code> is available to both legacy and newer peers.</p>
@@ -341,17 +228,44 @@ suzi skill --check --harness codex  # check Codex&#39;s .agents/skills/suzi/SKIL
 <h2 id="security-model-for-agents">Security model for agents</h2>
 <ul>
 <li><strong>Same core, same redaction.</strong> The MCP server and installed skill direct agents to run suzi, not to reimplement HTTP calls. Known secret values are redacted from list results, run results, JSON, human output, JUnit, and errors; response credential scanning adds discovered credentials to the known set before rendering.</li>
-<li><strong>Never expose raw artifacts.</strong> <code># @download</code> files, <code>.suzi/sessions/</code> directories, and fixtures recorded with <code>--record-raw</code> or before v2.3.0 hold raw data. Keep them out of prompts, PRs, agent context, and git. Other <code>--record</code> fixtures have <a href="configuration.html#what-fixtures-hide">placeholders for known secrets</a> but can hold personal data. The embedded skill instructs agents not to print or commit them.</li>
+<li><strong>Never expose raw artifacts.</strong> <code># @download</code> files, <code>.suzi/sessions/</code> directories, and fixtures recorded with <code>--record-raw</code> or before v2.3.0 hold raw data. Keep them out of prompts, PRs, agent context, and git. Other <code>--record</code> fixtures have <a href="fixtures.html#what-fixtures-hide">placeholders for known secrets</a> but can hold personal data. The embedded skill instructs agents not to print or commit them.</li>
 <li><strong>Treat remote runs as mutating.</strong> <code>run_requests</code> and <code>suzi run</code> can change state on the target server. Prefer <code>dry_run=true</code>, <code>list_requests</code>, <code>describe_requests</code>, <code>list_environments</code>, <code>list_secrets</code>, or <code>list_sessions</code> while inspecting; run live requests only when intended. Dependency expansion (<code>with_deps</code>) can add earlier mutating requests; its warnings are surfaced in the result document, and the live MCP mutation guard still requires <code>allow_mutating=true</code>.</li>
 <li><strong>Local surfaces use loopback guards.</strong> <code>suzi ui</code> is loopback-only and prints a per-start access token in its startup URL; <code>/</code> and the API require that token (as <code>X-Suzi-Token</code> header or <code>token</code> query parameter) in addition to Host/Origin checks. Do not expose it through proxies or port forwarding, or share the startup URL/token. <code>suzi mcp</code> speaks stdio and has the same network reach as the process that launches it; file paths passed to its tools and <code>@download</code> destinations are confined to the server working-directory root, so keep untrusted <code>.http</code> files and config content in a dedicated workspace.</li>
 </ul>
-<p>Next: <a href="ui.html">Local UI</a> or the complete <a href="reference.html">MCP and skill reference</a>.</p>
-
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="for-agents.html"><span>Previous</span> For agents</a>
+<a rel="next" href="cli.html"><span>Next</span> Commands</a>
+</nav>
 </main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#install-with-suzi-install">Install with <code>suzi install</code></a></li>
+<li class="depth-3"><a href="#flags-and-prompts">Flags and prompts</a></li>
+<li class="depth-3"><a href="#harness-support">Harness support</a></li>
+<li class="depth-3"><a href="#config-formats-written">Config formats written</a></li>
+<li class="depth-3"><a href="#merge-errors-and-output">Merge, errors, and output</a></li>
+<li class="depth-2"><a href="#embedded-skill">Embedded skill</a></li>
+<li class="depth-2"><a href="#mcp-server">MCP server</a></li>
+<li class="depth-3"><a href="#test-an-endpoint-without-writing-a-file">Test an endpoint without writing a file</a></li>
+<li class="depth-3"><a href="#structured-errors">Structured errors</a></li>
+<li class="depth-3"><a href="#examples">Examples</a></li>
+<li class="depth-3"><a href="#protocol-compatibility">Protocol compatibility</a></li>
+<li class="depth-2"><a href="#security-model-for-agents">Security model for agents</a></li>
+</ul>
+</nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
-<p>HTTP requests as code. Secrets stay secrets.</p>
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="agents.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
 </body>
 </html>

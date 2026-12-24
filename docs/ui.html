@@ -4,61 +4,89 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Local UI — suzi docs</title>
+<title>Local UI - suzi docs</title>
 <meta name="description" content="Run the loopback-only suzi browser UI and use its local JSON API with redacted results and environment selection.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<script>(function(){try{var t=localStorage.getItem('suzi-docs-theme');if(t==='dark'||t==='light'){document.querySelector('meta[name="color-scheme"]').content=t;}}catch(e){}})();</script>
+<link rel="alternate" type="text/markdown" href="ui.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
 <link rel="stylesheet" href="assets/docs.css">
 <script src="assets/docs.js" defer></script>
 </head>
-<body data-page="ui">
+<body class="doc">
 <a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
 <header class="site-header">
 <div class="header-inner">
-<a class="brand" href="index.html" aria-label="suzi documentation home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>suzi</span><span class="brand-suffix">docs</span></a>
-<div class="header-actions">
-<a class="version-pill" href="versions.html">v2.3.0</a>
-<a class="header-link docs-link" href="reference.html">Reference</a>
-<a class="header-link" href="https://github.com/lapayrus/suzi-http">GitHub</a>
-<button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span> Theme</button>
-</div>
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar">
-<nav aria-label="Documentation">
-<div class="nav-group">
-<p class="nav-label">Guide</p>
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
 <ul>
-<li><a class="nav-link" href="index.html">Overview</a></li>
-<li><a class="nav-link" href="install.html">Install</a></li>
-<li><a class="nav-link" href="http-files.html">.http files</a></li>
-<li><a class="nav-link" href="cli.html">CLI</a></li>
-<li><a class="nav-link" href="configuration.html">Configuration</a></li>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
 </ul>
-</div>
-<div class="nav-group">
-<p class="nav-label">Agents &amp; UI</p>
+<p class="nav-label">Guides</p>
 <ul>
-<li><a class="nav-link" href="agents.html">Coding agents</a></li>
-<li><a class="nav-link" href="ui.html" aria-current="page">Local UI</a></li>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html" aria-current="page">Local UI</a></li>
 </ul>
-</div>
-<div class="nav-group">
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
 <p class="nav-label">Project</p>
 <ul>
-<li><a class="nav-link" href="versions.html">Versions</a></li>
-<li><a class="nav-link" href="contributing.html">Contributing</a></li>
-<li><a class="nav-link" href="reference.html">Reference</a></li>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
 </ul>
-</div>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
 </nav>
-</aside>
-<main id="main">
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Guides</span><a href="ui.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
 <h1 id="local-ui">Local UI</h1>
 <p><code>suzi ui [PATH] [--port &lt;PORT&gt;]</code> serves a local browser UI for the <code>.http</code> files under <code>PATH</code> (default <code>.</code>). It binds only to <code>127.0.0.1</code>; there is no daemon and nothing listens beyond the loopback interface. Folders skipped by <code>suzi run</code> (hidden, <code>node_modules</code>, <code>target</code>, <code>.gitignore</code> matches) are skipped here too unless <code>PATH</code> names one. The port defaults to <code>0</code>, which selects an ephemeral port.</p>
 <pre><code class="language-bash">suzi ui
-suzi ui api/ --port 8080
+suzi ui api/ <span class="t-name">--port</span> 8080
 </code></pre>
 <p>On success suzi prints <code>http://127.0.0.1:&lt;port&gt;/?token=&lt;token&gt;</code> to stdout and serves until terminated. Each startup generates a fresh 64-character hex access token and includes it in that startup URL. Invalid port arguments and bind/listen errors exit <code>2</code> with no URL on stdout.</p>
 <h2 id="what-the-page-supports">What the page supports</h2>
@@ -70,7 +98,7 @@ suzi ui api/ --port 8080
 <li>Opt-in <strong>With deps</strong> checkbox (default off) sends <code>with_deps: true</code> so selected requests prepend their earlier same-file capture dependencies transitively; unresolved dependency errors and warnings appear in the result panel.</li>
 <li><strong>Fail on 4xx/5xx</strong> checkbox (default off) sends <code>fail_on_status: true</code>, like <code>suzi run --fail-on-status</code>.</li>
 <li><strong>Variables</strong> overrides plain variables for each run, like <code>--var</code>. They are not for secrets: values are plain text and can appear in results. The page keeps them only in memory, never in the URL or browser storage, so a reload clears them.</li>
-<li><strong>Fixtures</strong> records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have <a href="configuration.html#what-fixtures-hide">placeholders for known secrets</a> but can hold personal data, so review them before you share them. While it is on, the Run buttons read <strong>Record</strong> or <strong>Replay</strong>. Dry-run is off while replaying.</li>
+<li><strong>Fixtures</strong> records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have <a href="fixtures.html#what-fixtures-hide">placeholders for known secrets</a> but can hold personal data, so review them before you share them. While it is on, the Run buttons read <strong>Record</strong> or <strong>Replay</strong>. Dry-run is off while replaying.</li>
 <li>Requests with <code># @poll</code> show their attempts and interval.</li>
 <li>Environment selector populated from the working directory&#39;s <code>suzi.toml</code> via <code>/api/environments</code>.</li>
 <li>A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as <code>suzi run --json</code>.</li>
@@ -83,93 +111,49 @@ suzi ui api/ --port 8080
 <p>Returns the requests under the configured path as a JSON array:</p>
 <pre><code class="language-json">[
   {
-    &quot;file&quot;: &quot;api.http&quot;,
-    &quot;index&quot;: 1,
-    &quot;name&quot;: &quot;login&quot;,
-    &quot;method&quot;: &quot;POST&quot;,
-    &quot;url&quot;: &quot;http://localhost:3000/auth/login&quot;,
-    &quot;tags&quot;: [&quot;smoke&quot;]
+    <span class="t-name">&quot;file&quot;</span>: <span class="t-str">&quot;api.http&quot;</span>,
+    <span class="t-name">&quot;index&quot;</span>: <span class="t-num">1</span>,
+    <span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;login&quot;</span>,
+    <span class="t-name">&quot;method&quot;</span>: <span class="t-str">&quot;POST&quot;</span>,
+    <span class="t-name">&quot;url&quot;</span>: <span class="t-str">&quot;http://localhost:3000/auth/login&quot;</span>,
+    <span class="t-name">&quot;tags&quot;</span>: [<span class="t-str">&quot;smoke&quot;</span>]
   }
 ]
 </code></pre>
 <p><code>index</code> is the request&#39;s 1-based position within its file, even when names repeat across files. Use <code>file</code> and <code>index</code> together to target an exact request. <code>tags</code> is <code>[]</code> for untagged requests. Requests with <code># @poll</code> also have <code>&quot;poll&quot;: {&quot;attempts&quot;: 5, &quot;interval_ms&quot;: 2000}</code>. <code>{{secret:NAME}}</code> placeholders are shown as <code>***</code>; other placeholders stay literal. The file paths returned are the display paths for the configured <code>PATH</code>.</p>
 <h3 id="get-apienvironments"><code>GET /api/environments</code></h3>
 <p>Returns the sorted <code>[environments.&lt;name&gt;]</code> names from the working directory&#39;s <code>suzi.toml</code>:</p>
-<pre><code class="language-json">{&quot;environments&quot;: [&quot;dev&quot;, &quot;prod&quot;]}
+<pre><code class="language-json">{<span class="t-name">&quot;environments&quot;</span>: [<span class="t-str">&quot;dev&quot;</span>, <span class="t-str">&quot;prod&quot;</span>]}
 </code></pre>
 <p>A missing config returns an empty array. Config errors return <code>400</code> JSON.</p>
 <h3 id="post-apirun"><code>POST /api/run</code></h3>
 <p>Runs selected requests through the normal run pipeline and returns the same JSON document as <code>suzi run --json</code>, including known-value redaction.</p>
 <p>The request <strong>must</strong> have an <code>X-Suzi-Token</code> header or <code>token</code> query parameter and <code>Content-Type: application/json</code> (media type matched case-insensitively; parameters are ignored). A missing or different media type returns <code>415</code> JSON.</p>
 <p>The optional JSON body accepts:</p>
-<table>
-<thead>
-<tr>
-<th>Field</th>
-<th>Type</th>
-<th>Meaning</th>
-</tr>
-</thead>
-<tbody><tr>
-<td><code>dry_run</code></td>
-<td>boolean, default <code>false</code></td>
-<td>Resolve variables and print requests without sending HTTP.</td>
-</tr>
-<tr>
-<td><code>tags</code></td>
-<td>array of strings</td>
-<td>OR within the list; empty or omitted means no tag filter.</td>
-</tr>
-<tr>
-<td><code>request</code></td>
-<td>array of exact request names</td>
-<td>OR within the list; empty or omitted means no name filter.</td>
-</tr>
-<tr>
-<td><code>targets</code></td>
-<td>array of <code>{&quot;file&quot;: string, &quot;index&quot;: positive integer}</code> objects</td>
-<td>OR within the list; each pair selects the exact request at that 1-based index within its file; empty or omitted means no target filter.</td>
-</tr>
-<tr>
-<td><code>env</code></td>
-<td>string</td>
-<td>Environment from <code>suzi.toml</code>.</td>
-</tr>
-<tr>
-<td><code>with_deps</code></td>
-<td>boolean, default <code>false</code></td>
-<td>Prepend earlier same-file capture producers needed by selected requests, transitively, preserving order and deduplicating. Fails closed with <code>400</code> for self/later-order cycles or cross-file producers; added potentially mutating requests produce redacted top-level <code>warnings</code> in the result document.</td>
-</tr>
-<tr>
-<td><code>fail_on_status</code></td>
-<td>boolean, default <code>false</code></td>
-<td>Fail 4xx/5xx responses of requests without assertions.</td>
-</tr>
-<tr>
-<td><code>vars</code></td>
-<td>object of string values</td>
-<td>Plain variable overrides, like <code>--var</code>. Names must match <code>[A-Za-z_][A-Za-z0-9_]*</code>. Values are literal and not redacted, so never send secrets.</td>
-</tr>
-<tr>
-<td><code>record</code></td>
-<td>string</td>
-<td>Folder to save fixtures in, like <code>--record</code>. Created if missing; overwrites earlier recordings of the same requests.</td>
-</tr>
-<tr>
-<td><code>replay</code></td>
-<td>string</td>
-<td>Folder to replay fixtures from, like <code>--replay</code>. Cannot be combined with <code>record</code> or <code>dry_run</code>.</td>
-</tr>
-</tbody></table>
+<div class="table-wrap"><table>
+<thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>dry_run</code></td><td>boolean, default <code>false</code></td><td>Resolve variables and print requests without sending HTTP.</td></tr>
+<tr><td><code>tags</code></td><td>array of strings</td><td>OR within the list; empty or omitted means no tag filter.</td></tr>
+<tr><td><code>request</code></td><td>array of exact request names</td><td>OR within the list; empty or omitted means no name filter.</td></tr>
+<tr><td><code>targets</code></td><td>array of <code>{&quot;file&quot;: string, &quot;index&quot;: positive integer}</code> objects</td><td>OR within the list; each pair selects the exact request at that 1-based index within its file; empty or omitted means no target filter.</td></tr>
+<tr><td><code>env</code></td><td>string</td><td>Environment from <code>suzi.toml</code>.</td></tr>
+<tr><td><code>with_deps</code></td><td>boolean, default <code>false</code></td><td>Prepend earlier same-file capture producers needed by selected requests, transitively, preserving order and deduplicating. Fails closed with <code>400</code> for self/later-order cycles or cross-file producers; added potentially mutating requests produce redacted top-level <code>warnings</code> in the result document.</td></tr>
+<tr><td><code>fail_on_status</code></td><td>boolean, default <code>false</code></td><td>Fail 4xx/5xx responses of requests without assertions.</td></tr>
+<tr><td><code>vars</code></td><td>object of string values</td><td>Plain variable overrides, like <code>--var</code>. Names must match <code>[A-Za-z_][A-Za-z0-9_]*</code>. Values are literal and not redacted, so never send secrets.</td></tr>
+<tr><td><code>record</code></td><td>string</td><td>Folder to save fixtures in, like <code>--record</code>. Created if missing; overwrites earlier recordings of the same requests.</td></tr>
+<tr><td><code>replay</code></td><td>string</td><td>Folder to replay fixtures from, like <code>--replay</code>. Cannot be combined with <code>record</code> or <code>dry_run</code>.</td></tr>
+</tbody>
+</table></div>
 <p><code>record</code> and <code>replay</code> take a path relative to the working directory. Absolute paths, <code>..</code>, symlinks, and a replay folder containing symlinks are refused with <code>400</code>.</p>
 <p>When multiple selection fields (<code>tags</code>, <code>request</code>, <code>targets</code>) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.</p>
 <p>Malformed JSON, non-object bodies, wrong field types, an invalid target (<code>file</code> missing/empty or <code>index</code> missing/non-positive), an unknown environment, a selection matching no requests, or unresolved dependencies with <code>with_deps: true</code> return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>, and optional top-level <code>warnings</code> lists redacted dependency-expansion warnings when expansion added a potentially mutating request.</p>
 <p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active. Every UI run includes <code>with_deps</code> from the checkbox state (default <code>false</code>); the UI has no mutation guard and surfaces warnings from the result document.</p>
 <pre><code class="language-bash">TOKEN=&lt;token-from-startup-url&gt;
-curl -sS \
-  -H &quot;X-Suzi-Token: $TOKEN&quot; \
-  -H &#39;Content-Type: application/json&#39; \
-  -d &#39;{&quot;dry_run&quot;: true, &quot;targets&quot;: [{&quot;file&quot;: &quot;api.http&quot;, &quot;index&quot;: 1}]}&#39; \
+curl <span class="t-name">-sS</span> \
+  -H <span class="t-str">&quot;X-Suzi-Token: $TOKEN&quot;</span> \
+  -H <span class="t-str">'Content-Type: application/json'</span> \
+  <span class="t-name">-d</span> <span class="t-str">'{&quot;dry_run&quot;: true, &quot;targets&quot;: [{&quot;file&quot;: &quot;api.http&quot;, &quot;index&quot;: 1}]}'</span> \
   http://127.0.0.1:8080/api/run | jq .
 </code></pre>
 <h2 id="host-and-origin-checks">Host and origin checks</h2>
@@ -187,13 +171,35 @@ curl -sS \
 <li><strong>Loopback access control, not network exposure.</strong> The per-start token is a local access guard and is not a substitute for isolating the loopback listener; do not bind it to another interface, proxy it, port-forward it, or paste the startup URL/token into shared logs. The token appears in the startup URL (and in a query parameter if you choose that form), so any process that can read stdout or observe the browser URL can use it. Run the UI only on a trusted machine and terminate it when done.</li>
 <li>Results are redacted with the same known-value rules as CLI output. Request listing hides <code>{{secret:NAME}}</code> placeholders as <code>***</code>; actual secret values are resolved only during runs and never rendered.</li>
 </ul>
-<p>Next: <a href="versions.html">Versions</a> or the full <a href="reference.html#local-browser-ui">UI API reference</a>.</p>
-
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="import-export.html"><span>Previous</span> Import and export</a>
+<a rel="next" href="for-agents.html"><span>Next</span> For agents</a>
+</nav>
 </main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#what-the-page-supports">What the page supports</a></li>
+<li class="depth-2"><a href="#local-json-api">Local JSON API</a></li>
+<li class="depth-3"><a href="#get-apirequests"><code>GET /api/requests</code></a></li>
+<li class="depth-3"><a href="#get-apienvironments"><code>GET /api/environments</code></a></li>
+<li class="depth-3"><a href="#post-apirun"><code>POST /api/run</code></a></li>
+<li class="depth-2"><a href="#host-and-origin-checks">Host and origin checks</a></li>
+<li class="depth-2"><a href="#errors-and-limits">Errors and limits</a></li>
+</ul>
+</nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0 · MIT licensed · <a href="https://github.com/lapayrus/suzi-http">Source</a> · <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> · <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a></p>
-<p>HTTP requests as code. Secrets stay secrets.</p>
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="ui.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
 </body>
 </html>

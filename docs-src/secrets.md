@@ -1,0 +1,133 @@
+# Secrets and redaction
+
+A request names a secret as `{{secret:NAME}}`. Suzi looks up the value when it runs the request, in this order:
+
+1. Process environment `SUZI_SECRET_<NAME>` (uppercase)
+2. The same name in the [env file](configuration.html#env-files)
+3. The configured backend: the [file store](#file-backend) (default) or the [OS keyring](#keyring-backend)
+
+A missing secret fails the request before any HTTP call. `suzi.toml` is never a secret source. Everything suzi prints then has the value replaced with `***`; the [threat model](#threat-model) says what that does not cover.
+
+## File backend
+
+`[secrets] backend = "file"` (the default) stores secrets in `.suzi/secrets.local.toml` relative to the working directory. Writes are atomic with mode `0600`, and `.suzi/.gitignore` is created to ignore the store. The root `.suzi/` remains the working directory even with `--config` elsewhere.
+
+```bash
+suzi secret set api_token       # hidden prompt on a TTY; one line on piped stdin
+suzi secret list                # sorted names only; MCP list_secrets returns names only too
+suzi secret rm api_token        # idempotent; prints only the name
+```
+
+`secret rm` rewrites the store atomically without that entry (or does nothing if absent). The file backend is plaintext on disk: restrict permissions, never commit it, and prefer `keyring` where an OS credential store is available.
+
+## Keyring backend
+
+Set `[secrets] backend = "keyring"` in `suzi.toml`. `secret set`, `secret list`, `secret rm`, and run-time resolution then use the OS credential store scoped to the canonicalized project root. Keyring mode never reads or creates `.suzi/secrets.local.toml` and leaves the existing file store untouched.
+
+- Each project stores its own name index in the keyring; `secret list` returns only that project's names sorted, and removing the last name clears the index entry.
+- Platforms: macOS Keychain, Windows Credential Manager, and Linux kernel keyutils session/persistent keyring via the `keyring` crate (no DBus/libsecret service required).
+- Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable (Docker and Podman block it by default). Use `SUZI_SECRET_<NAME>`, `--env-file`, or switch to `backend = "file"` there; suzi never falls back to the plaintext file store by itself.
+- Keyring failures are config errors (exit `2`) with redacted messages; secret values never print, including on `secret set` failure.
+
+## What gets redacted
+
+Known values are replaced with `***` in every string suzi renders: URLs, request headers/body, response headers/body, `--dry-run` output, JSON output, JUnit XML, error messages, MCP results, and UI results. `suzi list --detailed --json` and MCP `describe_requests` never resolve variables or secrets; secret placeholders and OAuth sensitive fields are masked as `***` in their metadata. Known values include:
+
+- Resolved secret values (including env-file `SUZI_SECRET_<NAME>` values) and captured values.
+- `@auth` resolved user/password values and the generated Basic authorization token, plus outputs of template transforms (`base64`, `urlencode`, `json`) derived from secret or captured values.
+- Cookie values received via `Set-Cookie`, loaded from a session, or sent in explicit `Cookie` request headers.
+- OAuth sensitive inputs (`client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, generated verifier/state), acquired and refreshed access tokens, and returned or rotated refresh tokens.
+- Credentials discovered by response scanning.
+
+- Credentials written literally in a request: `Authorization`, `Proxy-Authorization`, `X-Api-Key` and similar headers, sensitive keys in the body, and recognizable tokens. Dry runs and echoed responses hide them.
+
+A known value is replaced in these forms:
+
+- raw, including each line of 8 or more bytes of a multi-line value, and the value without surrounding whitespace
+- percent-encoded once or twice, with `+` for a space, in any hex case
+- JSON-escaped once or twice (`\"`, `\/`, `\u0041`), and as `\x41`
+- HTML character references (`&amp;`, `&#38;`, `&#x26;`)
+- hex in any case, for values of at least 4 bytes
+- standard and URL-safe Base64, padded or not, also wrapped over lines, and inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes
+
+The search for a value with hundreds of backslashes in a row is limited: past a fixed amount of work, suzi replaces the rest of the text with one `***`.
+
+There is **no minimum length for a value suzi resolved, captured, or received as a cookie**: a one-character secret is replaced everywhere it occurs, which can hide unrelated text. Use real-length secrets.
+
+```text
+$ suzi run api.http --dry-run --request login
+DRY-RUN  login
+  POST http://localhost:3000/auth/login
+  Content-Type: application/json
+
+  {"user": "me", "api_key": "***"}
+Summary: 1 passed, 0 failed, 1 total
+```
+
+## Response credential scanning
+
+After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run's known values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
+
+Sensitive headers (case-insensitive):
+
+- `authorization` and `proxy-authorization`: the credential after the scheme
+- `set-cookie`: cookie values, also unquoted and percent-decoded
+- `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `x-refresh-token`, `x-session-token`, `x-csrf-token`, `x-xsrf-token`, `x-amz-security-token`
+
+Patterns, in the body and in every response header except authentication challenges:
+
+- `Bearer <token>` values of at least 8 characters, and `Basic <token>` that decodes to `user:password`
+- Tokens with the prefix of a known issuer: GitHub, GitLab, AWS access key ID, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, SendGrid, Shopify, DigitalOcean, and Hugging Face
+- JWTs: `eyJ...` with three dot-separated segments
+- Private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+- Passwords in URLs (`scheme://user:password@host`) and URL signatures of 16 or more characters (`X-Amz-Signature`, `X-Goog-Signature`, `sig`, `signature`)
+- JSON strings, and arrays of strings, under sensitive keys, ignoring case, `_`, and `-`: `password`, `passwd`, `passphrase`, `secret`, `client_secret`, `secret_key`, `secret_access_key`, `access_token`, `refresh_token`, `id_token`, `session_token`, `auth_token`, `bearer_token`, `api_key`, `authorization`, `private_key`, `token`. JSON inside a JSON string is read up to three levels deep. In text that is not one JSON document, such as NDJSON or a script, quoted `"key": "value"` pairs are used.
+- Form and URL `key=value` pairs, including in redirect targets and URL fragments, for `password`, `passwd`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `authorization`, `private_key`, `token`, with their percent-decoded values
+
+JSON high-entropy values under any key (including nested objects and arrays): string values of 24–512 bytes consisting only of `[A-Za-z0-9+/=_-]`, with at least one ASCII letter and one digit and Shannon entropy of at least 4.0 bits/char. Skipped by this rule: pure ASCII hex, canonical UUIDs, ULIDs, `***`, empty strings, prose/non-token strings, and values shorter than 24 or longer than 512 bytes.
+
+Base64/Base64url-decoded credentials: JSON string values of 24–512 bytes in that token charset (including low-entropy ones) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with the existing heuristics above only (token patterns, sensitive form pairs + percent-decoded values, JSON string values under sensitive keys; **no** recursive entropy or Base64 scanning). If anything matches, the original Base64 string and every decoded matched value are added as known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path.
+
+Small or ordinary values are not added: empty values, values shorter than 6 characters for generic JSON/form/header findings, values with no ASCII alphanumeric, and `***` are ignored so short words are not redacted.
+
+## Limits and raw artifacts
+
+The [threat model](#threat-model) lists what redaction does not cover.
+
+**Sensitive raw artifacts:**
+
+- `# @download` writes exact raw response bytes with no redaction or scrubbing; files are written to a random temp file with mode `0600` on Unix (preserving a restrictive existing mode), but the saved file may contain sensitive data.
+- `--record` fixtures have placeholders for known values, but can hold personal data and other values suzi does not know. With `--record-raw`, or when recorded before v2.3.0, they hold raw secrets. See [Record and replay](fixtures.html). Fixtures use a random temp file with mode `0600` on Unix (preserving a restrictive existing mode).
+- `--session` directories contain raw tokens and cookies. Never commit, copy, or print them.
+
+## Threat model
+
+**Goal:** someone who reads suzi's output (a coding agent, a CI log, a pasted report) should not learn a credential from it. The server may echo, re-encode, or transform what it receives.
+
+**Trusted:** the machine, the user running suzi, the `.http` files, and the configuration. A process that runs as you can read the secret store or send a secret to a server of its choice. Redaction does not prevent that.
+
+**Tested:** `tests/redaction.rs` runs the real binary against loopback servers and checks each form above in human, verbose, JSON, `--error-json`, JUnit, stream, MCP, and UI output. Dry runs, transport errors, redirects, OAuth responses, cookies, curl import, and parse errors have their own cases, and ordinary JSON with ids, hashes, UUIDs, and dates must come through unchanged.
+
+**Not covered:**
+
+- A known value whose letter case the server changed, such as an uppercased token, or that it reversed.
+- Other transformations of a known value: hashes, encryption, compression, Base64 of Base64, hex with separators, three or more levels of escaping.
+- Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
+- A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
+- Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
+- Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Use `{{secret:NAME}}`.
+- Side channels: the length of a body, whether an assertion passed, and timing.
+- The raw artifacts listed above.
+
+## How other tools document this
+
+Checked in December 2026 against each project's own documentation. "Not documented" means we did not find a statement, not that the tool lacks the behavior.
+
+| Tool | Documented behavior |
+| --- | --- |
+| Hurl | Redacts `--secret` values and captures marked `redact` from standard error logs and reports, by exact match; a transformed value must be added as another secret. Responses on standard output, `--json` output, and response files of the JSON report are not redacted. [Templates](https://hurl.dev/docs/templates.html), [captures](https://hurl.dev/docs/capturing-response.html) |
+| hen | Masks authorization, cookie, and API-key headers and values from `secret.env` and `secret.file`; `redact_header` and `redact_capture` add rules. Encoded forms are not documented. [Syntax reference](https://docs.rs/crate/hen/0.23.0/source/syntax-reference.md) |
+| httpYac | No secret-masking option is documented on the configuration page; its example shows a custom logging hook that removes the authorization header. [Configuration](https://httpyac.github.io/config/) |
+| Bruno | Masks secret variables as `****` in reports; CLI options omit headers or bodies from reports. Encoded forms are not documented. [Secret variables](https://docs.usebruno.com/secrets-management/secret-variables), [CLI options](https://docs.usebruno.com/bru-cli/commandOptions) |
+| Postman | Masks local vault secrets in the Postman Console by default; this can be turned off. Masking inside responses is not documented there. [Vault secrets](https://learning.postman.com/docs/use/postman-vault/use-vault-secrets) |
+| suzi | Redacts known values in the forms listed above, and credentials found by scanning, in all rendered output including response bodies, and in recorded fixtures. Raw artifacts are not redacted. |

@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Quickstart - suzi docs</title>
+<meta name="description" content="Write a .http request, store a secret, run it, and connect a coding agent.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="quickstart.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide" aria-current="page">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html" aria-current="page">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Start</span><a href="quickstart.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="quickstart">Quickstart</h1>
+<p>This page takes you from an installed binary to a tested request with a secret in it. If you do not have suzi yet, <a href="install.html">install it</a> first.</p>
+<h2 id="start-in-a-minute">Start in a minute</h2>
+<p>In a project folder, two commands reach a passing request, offline:</p>
+<pre><code class="language-bash">suzi init
+suzi run example.http <span class="t-name">--replay</span> example-fixtures
+</code></pre>
+<pre><code class="language-text"><span class="t-key">PASS</span>  health  200  0ms
+Summary: 1 passed, 0 failed, 1 total
+</code></pre>
+<p><code>suzi init</code> adds a small example and never overwrites a file. If something does not work, <a href="cli.html#suzi-doctor"><code>suzi doctor</code></a> lists every setup problem at once, with a fix for each.</p>
+<h2 id="write-a-request">Write a request</h2>
+<p>Create <code>api.http</code> next to your code. This one logs in, keeps the token, and uses it in a second request:</p>
+<pre><code class="language-http"><span class="t-name">@base</span> = http://localhost:3000
+
+<span class="t-key">### login</span>
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @capture</span> token = jsonpath $.access_token
+<span class="t-key">POST</span> <span class="t-var">{{base}}</span>/login
+<span class="t-name">Content-Type</span>: application/json
+
+{<span class="t-name">&quot;user&quot;</span>: <span class="t-str">&quot;ada&quot;</span>, <span class="t-name">&quot;password&quot;</span>: <span class="t-str">&quot;<span class="t-secret">{{secret:api_password}}</span>&quot;</span>}
+
+<span class="t-key">### profile</span>
+<span class="t-key"># @tag</span> smoke
+<span class="t-key"># @assert</span> status == 200
+<span class="t-key"># @assert</span> jsonpath $.name == Ada
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/me
+<span class="t-name">Authorization</span>: Bearer <span class="t-var">{{token}}</span>
+</code></pre>
+<ul>
+<li><code>@base</code> is a variable for the whole file.</li>
+<li><code>###</code> starts a new request and names it.</li>
+<li>Lines that start with <code># @</code> are directives: <a href="assertions.html">assertions and captures</a>, tags, <a href="http-files.html#request-directives">retries, and more</a>.</li>
+</ul>
+<p><code>suzi check api.http</code> reports every syntax error and likely mistake without sending anything.</p>
+<h2 id="store-the-secret">Store the secret</h2>
+<p>The file holds only the name <code>api_password</code>. Store the value on your machine:</p>
+<pre><code class="language-bash">suzi secret set api_password   <span class="t-com"># asks for the value without showing it</span>
+</code></pre>
+<p>It goes into <code>.suzi/</code>, which suzi keeps out of git, or into your <a href="secrets.html#keyring-backend">OS keyring</a>. In CI, set the environment variable <code>SUZI_SECRET_API_PASSWORD</code> instead.</p>
+<h2 id="run-it">Run it</h2>
+<p>Look at a request first; a dry run sends nothing:</p>
+<pre><code class="language-bash">suzi run api.http <span class="t-name">--request</span> login <span class="t-name">--dry-run</span>
+</code></pre>
+<pre><code class="language-text">DRY-RUN  login
+  POST http://localhost:3000/login
+  Content-Type: application/json
+
+  {&quot;user&quot;: &quot;ada&quot;, &quot;password&quot;: &quot;<span class="t-secret">***</span>&quot;}
+Summary: 1 passed, 0 failed, 1 total
+</code></pre>
+<p>Then run the file:</p>
+<pre><code class="language-bash">suzi run api.http
+</code></pre>
+<pre><code class="language-text"><span class="t-key">PASS</span>  login  200  2ms
+<span class="t-key">PASS</span>  profile  200  1ms
+Summary: 2 passed, 0 failed, 2 total
+</code></pre>
+<p>The password and the captured token never appear in the output. Add <code>--verbose</code> to see each response.</p>
+<h2 id="everyday-commands">Everyday commands</h2>
+<pre><code class="language-bash">suzi run .                            <span class="t-com"># every .http file below this folder</span>
+suzi run . <span class="t-name">--tag</span> smoke                <span class="t-com"># only requests with this tag</span>
+suzi run api.http <span class="t-name">--request</span> profile <span class="t-name">--with-deps</span>   <span class="t-com"># also run the login it needs</span>
+suzi run api.http <span class="t-name">--env</span> dev           <span class="t-com"># an environment from suzi.toml</span>
+suzi run . <span class="t-name">--junit</span> report.xml         <span class="t-com"># a report for CI</span>
+suzi run . <span class="t-name">--json</span>                     <span class="t-com"># one JSON document for scripts</span>
+</code></pre>
+<p>The exit code is <code>0</code> when everything passed, <code>1</code> when a request failed, and <code>2</code> for a usage, parse, or configuration error.</p>
+<p>In a monorepo, <code>--discover-config</code> uses the closest parent <code>suzi.toml</code> and stops at the nearest <code>.git</code> boundary. An explicit <code>--config</code> always wins.</p>
+<h2 id="connect-a-coding-agent">Connect a coding agent</h2>
+<pre><code class="language-bash">suzi install
+</code></pre>
+<p>This adds the suzi skill, the MCP server, or both to the agents you choose. The agent can then run your requests and sees <code>***</code> where a secret was. See <a href="agents.html">Set up coding agents</a>.</p>
+<h2 id="already-have-requests-somewhere-else">Already have requests somewhere else?</h2>
+<pre><code class="language-bash">suzi import openapi spec.yaml <span class="t-name">--out</span> requests
+</code></pre>
+<p>Suzi also <a href="import-export.html">imports</a> Postman collections, HAR archives, and curl commands.</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="install.html"><span>Previous</span> Install</a>
+<a rel="next" href="overview.html"><span>Next</span> How suzi works</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#start-in-a-minute">Start in a minute</a></li>
+<li class="depth-2"><a href="#write-a-request">Write a request</a></li>
+<li class="depth-2"><a href="#store-the-secret">Store the secret</a></li>
+<li class="depth-2"><a href="#run-it">Run it</a></li>
+<li class="depth-2"><a href="#everyday-commands">Everyday commands</a></li>
+<li class="depth-2"><a href="#connect-a-coding-agent">Connect a coding agent</a></li>
+<li class="depth-2"><a href="#already-have-requests-somewhere-else">Already have requests somewhere else?</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="quickstart.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>

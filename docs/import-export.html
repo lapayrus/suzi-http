@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Import and export - suzi docs</title>
+<meta name="description" content="Import OpenAPI, Postman, HAR, and curl into .http files, and export a request as curl.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/markdown" href="import-export.md" title="This page as Markdown">
+<script>(function(d){
+var get=function(k){try{return localStorage.getItem(k)}catch(e){return null}};
+var theme=get('suzi-docs-theme');
+if(theme==='dark'||theme==='light')d.querySelector('meta[name="color-scheme"]').content=theme;
+d.documentElement.classList.add('js');
+var q=new URLSearchParams(location.search),from='';
+try{from=new URL(d.referrer).hostname}catch(e){}
+var hunt=q.get('ref')==='producthunt'||q.get('utm_source')==='producthunt'||/(^|\.)producthunt\.com$/.test(from);
+if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-hunt');
+})(document)</script>
+<link rel="stylesheet" href="assets/docs.css">
+<script src="assets/docs.js" defer></script>
+</head>
+<body class="doc">
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="hunt" id="hunt" aria-label="Welcome from the maker">
+<p>Welcome, hunters. I'm Suryapal Rao, and I built suzi so coding agents can test APIs without seeing your secrets. <a href="https://github.com/lapayrus/suzi-http">See the source on GitHub</a></p>
+<button type="button" id="hunt-dismiss" class="icon-button" aria-label="Dismiss welcome message"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+</aside>
+<header class="site-header">
+<div class="header-inner">
+<button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+<a class="brand" href="index.html">suzi</a>
+<a class="version" href="versions.html">v2.3.0</a>
+<nav class="header-nav" aria-label="Main">
+<a href="quickstart.html" class="wide">Developers</a>
+<a href="for-agents.html">Agents</a>
+<a href="reference.html" class="wide">Reference</a>
+<a href="https://github.com/lapayrus/suzi-http" class="wide">GitHub</a>
+</nav>
+<button type="button" id="search-open" class="search-button needs-js" aria-label="Search" aria-keyshortcuts="/"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+<button type="button" id="theme-toggle" class="icon-button needs-js" aria-label="Switch colour theme"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" fill="currentColor"/></svg></button>
+</div>
+</header>
+<div class="layout">
+<nav id="sidebar" class="sidebar" popover aria-label="Documentation">
+<p class="nav-label">Start</p>
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="quickstart.html">Quickstart</a></li>
+<li><a href="overview.html">How suzi works</a></li>
+</ul>
+<p class="nav-label">Guides</p>
+<ul>
+<li><a href="http-files.html">.http files</a></li>
+<li><a href="assertions.html">Assertions and captures</a></li>
+<li><a href="auth.html">Authentication and sessions</a></li>
+<li><a href="run.html">Run requests</a></li>
+<li><a href="secrets.html">Secrets and redaction</a></li>
+<li><a href="configuration.html">Configuration</a></li>
+<li><a href="fixtures.html">Record and replay</a></li>
+<li><a href="checks.html">Check files and coverage</a></li>
+<li><a href="import-export.html" aria-current="page">Import and export</a></li>
+<li><a href="ui.html">Local UI</a></li>
+</ul>
+<p class="nav-label">Agents</p>
+<ul>
+<li><a href="for-agents.html">For agents</a></li>
+<li><a href="agents.html">Set up coding agents</a></li>
+</ul>
+<p class="nav-label">Look up</p>
+<ul>
+<li><a href="cli.html">Commands</a></li>
+<li><a href="reference.html">Reference</a></li>
+</ul>
+<p class="nav-label">Project</p>
+<ul>
+<li><a href="versions.html">Versions</a></li>
+<li><a href="contributing.html">Contributing</a></li>
+</ul>
+<p class="nav-extra"><a href="https://github.com/lapayrus/suzi-http">GitHub</a></p>
+</nav>
+<main id="main" tabindex="-1">
+<p class="page-meta"><span>Guides</span><a href="import-export.md">Markdown</a><button type="button" class="contents-button" popovertarget="contents">On this page</button></p>
+<h1 id="import-and-export">Import and export</h1>
+<p>Bring existing requests into <code>.http</code> files, or hand one to someone who does not use suzi. Neither direction copies a secret.</p>
+<h2 id="suzi-import">suzi import</h2>
+<p><code>suzi import &lt;openapi|postman|har|curl&gt; &lt;FILE|-&gt; [--out &lt;DIR&gt;]</code> bootstraps <code>.http</code> files from an OpenAPI JSON/YAML document, a Postman v2.1 collection, or a HAR archive. Without <code>--out</code>, the generated source is written to stdout; with <code>--out DIR</code>, the directory is created if needed and the file is written to <code>&lt;sanitized-input-stem&gt;.http</code>. Existing files are never overwritten (exit <code>2</code>).</p>
+<pre><code class="language-bash">suzi import openapi spec.yaml <span class="t-name">--out</span> requests
+suzi import postman collection.json
+suzi import har session.har <span class="t-name">--out</span> requests
+pbpaste | suzi import curl - &gt; login.http   <span class="t-com"># or: wl-paste, xclip -o</span>
+</code></pre>
+<ul>
+<li>Generated files contain <code># @name</code>, tags, headers, example bodies, status assertions (<code># @assert status == N</code>), and file variables such as <code>@base</code>; output is validated by the normal parser before anything is written and works with <code>suzi list</code> and <code>suzi run --dry-run</code> once referenced <code>{{secret:NAME}}</code> values are configured.</li>
+<li>Secrets are never copied. Sensitive headers, auth schemes, URL userinfo and sensitive query values, Postman variables, and sensitive JSON/form body fields become deterministic <code>{{secret:NAME}}</code> placeholders; set them with <code>suzi secret set NAME</code> or <code>SUZI_SECRET_&lt;NAME&gt;</code>.</li>
+<li>Unsupported constructs (cookies, unsupported body media types, unresolved/external references, callbacks, and similar) are skipped with <code>warning: ...</code> lines on stderr.</li>
+<li>Exit <code>0</code> on success; <code>2</code> for malformed input, no importable requests, invalid generated output, or output-path errors. With <code>--error-json</code>, structured errors include <code>context.command = &quot;import&quot;</code>.</li>
+</ul>
+<p><code>curl</code> reads one or more pasted curl commands (terminal history, API docs, browser &quot;Copy as cURL&quot;). Shell <code>$NAME</code> references outside single quotes become <code>{{NAME}}</code>; <code>-u</code> becomes <code># @auth basic</code> (a user without a password is commonly an API key, so it becomes a placeholder too), <code>-F</code> becomes form directives, <code>-d @file</code> becomes <code># @body-file</code>, and <code>-m</code> becomes <code># @timeout</code>. Credentials become <code>{{secret:NAME}}</code> placeholders, and ignored options warn by name only.</p>
+<h2 id="suzi-export">suzi export</h2>
+<p><code>suzi export curl [PATH|-] --request &lt;NAME&gt;</code> prints one request as a <code>curl</code> command, to share it with someone who does not use suzi. It sends nothing and never resolves a secret.</p>
+<pre><code class="language-bash">suzi export curl api.http <span class="t-name">--request</span> create-user
+</code></pre>
+<pre><code class="language-sh">: <span class="t-str">&quot;${api_token:?}&quot;</span> &amp;&amp;
+curl https://api.example.com/users \
+  <span class="t-name">--header</span> <span class="t-str">&quot;Authorization: Bearer ${api_token}&quot;</span> \
+  <span class="t-name">--header</span> <span class="t-str">'Content-Type: application/json'</span> \
+  <span class="t-name">--data-raw</span> <span class="t-str">'{&quot;name&quot;:&quot;Ada&quot;}'</span> \
+  <span class="t-name">--compressed</span> \
+  <span class="t-name">--location</span>
+</code></pre>
+<p>The output is for POSIX <code>sh</code> (also bash and zsh), not PowerShell, <code>cmd</code>, or fish. The first line stops the command when a variable is not set.</p>
+<ul>
+<li><strong>Secrets:</strong> <code>{{secret:NAME}}</code> becomes <code>${NAME}</code>, or <code>${SUZI_SECRET_NAME}</code> when another value or the shell itself uses that name.</li>
+<li><strong>Plain variables:</strong> values from the <code>.http</code> file, the <code>--env</code> environment in <code>suzi.toml</code>, or a <code>??</code> fallback are copied. Captured values and values from the process or an env file stay <code>${NAME}</code>. Precedence is that of <code>suzi run --request</code>.</li>
+<li><strong>Literal credentials:</strong> what <code>suzi import</code> would replace, such as an <code>Authorization</code> header or a JSON <code>password</code>, becomes a variable too, with a warning. So does what a dry run hides, such as <code>Bearer &lt;token&gt;</code> in any header or body, and a variable with a name such as <code>token</code>.</li>
+<li><strong>Transforms and built-ins:</strong> <code>base64</code>, <code>urlencode</code>, and <code>json</code> of a variable, <code>$uuid</code>, and the timestamps are computed in the shell with <code>base64</code>, <code>od</code>, <code>awk</code>, <code>tr</code>, and <code>date</code>. <code>$randomInt</code> is generated once, with a warning.</li>
+<li><strong>Not exported:</strong> <code>@oauth</code> (the command expects an access token in a variable), <code>@assert</code>, <code>@snapshot</code>, <code>@capture</code>, <code>@retry</code>, <code>@poll</code>, <code>@download</code>, and sessions. Each prints a <code>warning: ...</code> line on stderr.</li>
+<li><strong>Differences:</strong> curl adds its own <code>User-Agent</code>, and a <code>Content-Type</code> to each <code>@form-file</code> part. It repeats methods such as <code>PUT</code> after a <code>303</code> redirect, where suzi switches to <code>GET</code>; the last two print a warning. It follows more than suzi&#39;s 10 redirects unless <code># @redirects</code> is set, and has no 30-second default timeout.</li>
+</ul>
+<p>File paths are relative to the current directory. Exit <code>0</code> on success; <code>2</code> when no request or several requests have the name, or the request cannot be exported.</p>
+<nav class="pager" aria-label="Previous and next page">
+<a rel="prev" href="checks.html"><span>Previous</span> Check files and coverage</a>
+<a rel="next" href="ui.html"><span>Next</span> Local UI</a>
+</nav>
+</main>
+<nav id="contents" class="contents" popover aria-labelledby="contents-label">
+<p id="contents-label" class="nav-label">On this page</p>
+<ul>
+<li class="depth-2"><a href="#suzi-import">suzi import</a></li>
+<li class="depth-2"><a href="#suzi-export">suzi export</a></li>
+</ul>
+</nav>
+</div>
+<footer class="site-footer">
+<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="import-export.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
+</footer>
+<dialog id="search" class="search" aria-label="Search the documentation">
+<form method="dialog" role="search">
+<input id="search-input" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
+<button class="search-close" aria-label="Close search">Esc</button>
+</form>
+<p id="search-status" role="status"></p>
+<ol id="search-results"></ol>
+</dialog>
+</body>
+</html>
