@@ -42,7 +42,7 @@
 
 ## Errors and limits
 
-- Tool errors (`isError: true`) carry the `{"error":{...}}` envelope with `context.tool`, and `hint` says how to fix the call when suzi knows. Codes are in [run](run.md#exit-codes-and-structured-errors); invalid argument values show as `***`.
+- Tool errors (`isError: true`) carry the `{"error":{...}}` envelope with `context.tool`, and `hint` says how to fix the call when suzi knows. Codes are in [run](run.md#exit-codes-and-structured-errors); invalid argument values show as `***`, and an unknown argument name is an error that lists the accepted ones.
 - Bad config, unknown `env`, invalid arguments, an empty selection, and dependency errors fail before any request runs.
 - Per-request failures (missing variable, transport, assertion, capture, fixture) stay inside a successful result with `isError: false`. For per-request codes use the CLI with `--error-json`.
 - Cancellation takes effect between requests; HTTP already in flight is not aborted. Tool calls can run in parallel.

@@ -368,6 +368,33 @@ fn real_results_match_the_declared_output_schemas() {
     assert!(!mcp.printed.contains(CAPTURED));
 }
 
+/// Ignoring a misspelled filter would run every request instead of the one the agent meant.
+#[test]
+fn unknown_arguments_are_rejected_without_running_or_echoing_anything() {
+    let base = serve();
+    let file = format!("### ping\nGET {base}/ok\n");
+    let mut mcp = Mcp::new(&[("a.http", file.as_str())]);
+    let sneaky = format!("{SECRET}`, expected `{SECRET}");
+    for name in ["file", "allow-mutating", SECRET, sneaky.as_str()] {
+        let error = mcp.error("run_requests", json!({ name: "a.http" }));
+        let message = error["message"].as_str().unwrap();
+        assert_eq!(error["code"], "usage", "{error}");
+        assert!(message.contains("unknown argument"), "{message}");
+        assert!(message.contains("`pattern`"), "{message}");
+    }
+    let error = mcp.error("list_requests", json!({"names": ["ping"]}));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("`request`"), "{message}");
+    let error = mcp.error("list_secrets", json!({"pattern": "x"}));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("takes none"), "{message}");
+    mcp.error(
+        "list_secrets",
+        json!({ format!("x, expected {SECRET}"): 1 }),
+    );
+    assert!(!mcp.printed.contains(SECRET), "{}", mcp.printed);
+}
+
 #[test]
 fn broken_rules_say_how_to_fix_the_call() {
     let oauth = "GET https://x.invalid/\n";

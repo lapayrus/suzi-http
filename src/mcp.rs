@@ -112,13 +112,27 @@ struct ArgumentProblem {
 }
 
 fn argument_error(tool: &str, problem: ArgumentProblem) -> SuziError {
-    let sanitized = replace_quoted_values(&problem.message);
+    let sanitized = match unknown_argument(&problem.message) {
+        Some(message) => message,
+        None => replace_quoted_values(&problem.message),
+    };
     let error = SuziError::usage(format!("invalid arguments for tool `{tool}`: {sanitized}"))
         .with_tool(tool);
     match problem.argument {
         Some(argument) => error.with_argument(argument),
         None => error,
     }
+}
+
+/// Rewrites serde's "unknown field" message to list the accepted names without repeating the one sent.
+/// The last `, expected ` is serde's own, so text after it never contains input.
+fn unknown_argument(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("unknown field `")?;
+    if rest.ends_with("there are no fields") {
+        return Some("unknown argument, this tool takes none".to_string());
+    }
+    let at = rest.rfind(", expected ")?;
+    Some(format!("unknown argument{}", &rest[at..]))
 }
 
 fn replace_quoted_values(message: &str) -> String {
@@ -205,6 +219,7 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for Lenient<T> {
 // argument name already says. Rare rules belong in `rule_hint` and the skill's references/mcp.md.
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListRequestsArgs {
     /// Glob; default **/*.http
     pattern: Option<String>,
@@ -213,6 +228,7 @@ struct ListRequestsArgs {
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ValidateArgs {
     /// Glob; default **/*.http
     pattern: Option<String>,
@@ -222,6 +238,7 @@ struct ValidateArgs {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RunRequestsArgs {
     /// Glob; default **/*.http
     pattern: Option<String>,
@@ -269,22 +286,28 @@ struct RunRequestsArgs {
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListEnvironmentsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListSecretsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListSessionsArgs {}
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct GetSchemaArgs {}
 
-/// Drop generated keywords that do not affect which arguments are valid. `null` stays allowed: strict
-/// clients make every argument required and send `null` for the ones they leave out.
+/// Drop generated keywords that agents do not need. The server still rejects unknown arguments, so
+/// `additionalProperties` would only repeat that. `null` stays allowed: strict clients make every
+/// argument required and send `null` for the ones they leave out.
 fn trim_input_schema(schema: &mut Arc<JsonObject>) {
     let schema = Arc::make_mut(schema);
     schema.remove("$schema");
+    schema.remove("additionalProperties");
     let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
     for property in properties.into_iter().flat_map(|map| map.values_mut()) {
         if let Some(property) = property.as_object_mut() {
