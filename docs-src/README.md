@@ -52,14 +52,3 @@ After a release, add new anchors that people may link to.
 The build writes `../docs/*.html`, a Markdown copy of each page, `../docs/llms.txt`, and `../docs/assets/search.json`. Commit them: GitHub Pages serves `docs/` without a build step. Do not edit them by hand; `../docs/REFERENCE.md` is the only source there.
 
 The welcome banner for Product Hunt visitors shows when the address has `ref=producthunt` or `utm_source=producthunt`, or when the visitor came from producthunt.com. Try it at `http://localhost:8080/?ref=producthunt`; to see it again after closing it, delete `suzi-docs-hunt-dismissed` from local storage.
-
-## Demo video
-
-`demo/scene.html` is the script of the demo video, and `demo/render.mjs` draws it frame by frame. It needs a Chromium browser and `ffmpeg`:
-
-```bash
-node docs-src/demo/render.mjs /path/to/chrome docs/demo.mp4
-node docs-src/demo/render.mjs /path/to/chrome /tmp/frame 10 58    # single moments, as PNG files
-```
-
-Copy command output in the scene from real runs, show no version number, and update the posters, the transcript, and the length in `index.md` and the main `README.md` afterwards.
