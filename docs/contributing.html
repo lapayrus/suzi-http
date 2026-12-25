@@ -167,7 +167,7 @@ packaging/test-generate.sh   <span class="t-com"># Homebrew and AUR files</span>
 packaging/test-install.ps1   <span class="t-com"># docs/install.ps1; runs on Windows in CI</span>
 </code></pre>
 <h2 id="publishing-setup">Publishing setup</h2>
-<p>For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. All three are off, and none has been run yet. For each one, add the account and the secret first, then the variable, under <strong>Settings &gt; Secrets and variables &gt; Actions</strong>. Remove the variable to turn it off again.</p>
+<p>For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. crates.io and Homebrew are on since v2.4.0; the AUR is off. For each one, add the account and the secret first, then the variable, under <strong>Settings &gt; Secrets and variables &gt; Actions</strong>. Remove the variable to turn it off again.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Route</th><th>Account</th><th>Secret</th><th>Variable</th></tr></thead>
 <tbody>

@@ -47,6 +47,8 @@ irm https://lapayrus.github.io/suzi-http/install.ps1 | iex
 
 The script verifies the download against the release's `SHA256SUMS` and installs to `~/.local/bin` (`%LOCALAPPDATA%\Programs\suzi` on Windows) without `sudo`. Set `SUZI_VERSION` or `SUZI_INSTALL_DIR` to change the version or directory. See [Install](https://lapayrus.github.io/suzi-http/install.html) for details.
 
+Or use a package manager: `brew install lapayrus/tap/suzi`, or `cargo install suzi-http --locked` to build from source.
+
 To install by hand, take an archive and `SHA256SUMS` from the [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest): Linux x86_64 and ARM64 (glibc, or static musl for Alpine), macOS Intel and Apple Silicon, and Windows x86_64.
 
 Or build from source with a stable Rust toolchain:

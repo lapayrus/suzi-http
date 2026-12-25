@@ -101,7 +101,7 @@ packaging/test-install.ps1   # docs/install.ps1; runs on Windows in CI
 
 ## Publishing setup
 
-For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. All three are off, and none has been run yet. For each one, add the account and the secret first, then the variable, under **Settings > Secrets and variables > Actions**. Remove the variable to turn it off again.
+For the repository owner. The release workflow can publish to three package managers after the GitHub Release is out. crates.io and Homebrew are on since v2.4.0; the AUR is off. For each one, add the account and the secret first, then the variable, under **Settings > Secrets and variables > Actions**. Remove the variable to turn it off again.
 
 | Route | Account | Secret | Variable |
 | --- | --- | --- | --- |
