@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use super::assertions::resolve_assertions;
 use super::transport::add_cookie_request_values;
-use crate::parser::{AuthDirective, FormPart, Request, confined_file_metadata, read_confined_file};
+use crate::parser::{
+    AuthDirective, FormPart, GRPC, Request, confined_file_metadata, read_confined_file,
+};
 use crate::redact::Redactor;
 use crate::vars::Vars;
 
@@ -20,6 +22,8 @@ pub(super) struct ResolvedRequest {
     pub(super) body: Option<Vec<u8>>,
     pub(super) dry_body: Option<String>,
     pub(super) auth_values: Vec<String>,
+    /// The method a `GRPC` request calls; its `body` is the protobuf message.
+    pub(super) grpc: Option<prost_reflect::MethodDescriptor>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,6 +311,7 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
+            grpc: None,
         });
     }
 
@@ -384,6 +389,7 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
+            grpc: None,
         });
     }
 
@@ -435,10 +441,25 @@ fn resolve_message(
         }
     }
 
+    // A fixture has the response as JSON, so a replay needs no `.proto` file.
+    let mut grpc = None;
+    let mut message = None;
+    if request.method == GRPC && mode != BodyMode::Replay {
+        let proto = request.directives.proto.as_ref();
+        let encoded = crate::grpc::method(base_dir, proto, &url).and_then(|method| {
+            let text = text_body.as_deref().unwrap_or_default();
+            let encoded = crate::grpc::encode(method.input(), text)?;
+            Ok((method, encoded))
+        });
+        let (method, encoded) = encoded.map_err(|err| (err, url.clone()))?;
+        grpc = Some(method);
+        message = Some(encoded);
+    }
+
     let mut body = None;
     let mut dry_body = None;
     match mode {
-        BodyMode::Live => body = text_body.map(String::into_bytes),
+        BodyMode::Live => body = message.or(text_body.map(String::into_bytes)),
         BodyMode::DryRun => dry_body = text_body,
         BodyMode::Replay => {}
     }
@@ -448,6 +469,7 @@ fn resolve_message(
         body,
         dry_body,
         auth_values,
+        grpc,
     })
 }
 

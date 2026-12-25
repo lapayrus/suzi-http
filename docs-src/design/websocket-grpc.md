@@ -1,6 +1,6 @@
 # WebSocket and gRPC support
 
-**Proposal, not implemented.** Nothing here works in suzi today. This file is not a docs page: `docs-src/build.mjs` publishes only the pages in `navGroups`.
+**Status, 2026-12-25:** the owner decided to build both. WebSocket follows this design. gRPC has `.proto` files and unary calls, but over suzi's own HTTP client instead of `tonic`, so TLS, proxies, and redaction are shared. The rest of this file is the proposal as written before that decision. This file is not a docs page: `docs-src/build.mjs` publishes only the pages in `navGroups`.
 
 ## Summary
 

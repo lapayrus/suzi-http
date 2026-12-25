@@ -43,7 +43,7 @@ Each archive is named `suzi-<version>-<target>.tar.gz` (`.zip` for Windows) and 
 
 ```bash
 # Linux x86_64 (replace version as needed)
-version=2.3.0
+version=2.4.0
 target=x86_64-unknown-linux-gnu
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
 curl -LO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS"
@@ -54,7 +54,7 @@ install -m 755 "suzi-${version}-${target}/suzi" ~/.local/bin/suzi
 
 ```powershell
 # Windows x86_64
-$version = "2.3.0"
+$version = "2.4.0"
 $target = "x86_64-pc-windows-msvc"
 $zip = "suzi-$version-$target.zip"
 Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
@@ -83,15 +83,15 @@ cargo build --release
 
 ### Release workflow
 
-`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.3.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, generates the Homebrew and AUR files from `SHA256SUMS`, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (`suzi.rb`, `PKGBUILD`, `SRCINFO`) are left out for pre-release tags such as `v2.3.0-rc.1`. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
+`.github/workflows/release.yml` builds the release assets on every `v*` tag push (for example `v2.4.0`), verifies that the tag and built `--version` match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates `SHA256SUMS`, generates the Homebrew and AUR files from `SHA256SUMS`, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (`suzi.rb`, `PKGBUILD`, `SRCINFO`) are left out for pre-release tags such as `v2.3.0-rc.1`. Running the workflow manually (`workflow_dispatch`) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.
 
 Manual tag workflow check:
 
 ```bash
 gh workflow run release.yml --ref master   # dry build: inspect the uploaded artifacts, no release
-git tag v2.3.0
-git push origin v2.3.0                     # build and publish the GitHub Release
-gh release view v2.3.0                     # confirm archives, LICENSE, README, SHA256SUMS
+git tag v2.4.0
+git push origin v2.4.0                     # build and publish the GitHub Release
+gh release view v2.4.0                     # confirm archives, LICENSE, README, SHA256SUMS
 ```
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in `packaging/`, and builds the crate package.
@@ -208,6 +208,7 @@ suzi session list
 suzi session rm NAME
 suzi skill [--stdout [--reference <NAME>]] [--check] [--harness <NAME>]...
 suzi install [--harness <NAME>]... [--project|--global] [--skill] [--mcp]
+suzi update [--check|--skills] [--json]
 suzi completions <SHELL>
 suzi mcp
 suzi ui [PATH] [--port <PORT>]
@@ -229,7 +230,7 @@ suzi ui [PATH] [--port <PORT>]
 - `run -` and `list -`: reads `.http` source from stdin. Results use the file name `stdin.http`, and relative file directives resolve from the current directory.
 - `--var <NAME=VALUE>`: overrides a plain variable for this run (repeatable). The value is literal and beats file variables, process environment, `suzi.toml`, and env files; only captures beat it. Values are not redacted, so never pass secrets this way.
 - `--data <FILE>`: runs the selection once per row of a CSV, JSON, or NDJSON file, with its columns as variables. See [Data-driven runs](#data-driven-runs).
-- `--watch`: re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, `--spec`, or `--data` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, or `@assert schema` are not watched. Cannot combine with stdin (`-`).
+- `--watch`: re-runs whenever a matched `.http` file, `suzi.toml`, `--config`, `--env-file`, `--spec`, or `--data` changes, until interrupted. With `--json`, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by `@body-file`, `@form-file`, `@proto`, or `@assert schema` are not watched. Cannot combine with stdin (`-`).
 - `suzi mock <DIR> [--port <PORT>]`: serves fixtures written by `suzi run --record` on `127.0.0.1` and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return `404`, and recorded paths with another method return `405`. Where a fixture has a [placeholder](#record-and-replay-fixtures) in its path or query, any value matches, after exact matches. Fixtures load once at startup, `Host` must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits `2`.
 - `--tag <tag>` (repeatable) selects requests having any listed tag; `--request <name>` (repeatable) selects requests whose name equals any listed name. With both flags, a request must match at least one tag AND at least one name. Selection is applied after all files parse (parse errors still abort before any HTTP call); if no requests match, suzi exits `2` naming the filters before any HTTP call. Selection does not auto-run capture dependencies by default: running a later request without its earlier capture fails like any missing variable. `--with-deps` (opt-in, default off, only meaningful with selection flags) statically derives plain dependency names from declared capture references (`{{name}}` templates; file variables, built-ins, and `{{secret:NAME}}` are not dependencies) and transitively prepends the latest earlier same-file producer for each selected request, preserving order and deduplicating. Dependency resolution fails closed with exit `2` and an actionable error before any HTTP request when a needed capture is produced only later in the same file (ordering conflict/cycle), by the request itself (self-cycle), or only in another file (cross-file boundary); a name with no producer anywhere is treated as an external variable and fails normally at run time if unresolved. Added potentially mutating requests (non-GET, `@download`, or `@oauth` without an explicit `Authorization` header) produce redacted warnings: human output prints `WARN  ...` lines before the summary and `--json` includes a top-level `warnings` array only when non-empty. CLI runs continue with the warning; MCP's live mutation guard still rejects the added mutating request unless `allow_mutating=true`, and dry runs proceed with warnings. The UI has no mutation guard and surfaces warnings in its result document. With `--record`/`--replay`, duplicate-key validation and recording/replaying apply only to selected requests (including expanded dependencies). Without selection flags, `run` keeps its existing all-requests behavior.
 - `list` parses `.http` files and prints matching requests without resolving variables or sending HTTP. `--json` prints an array of `{file,name,method,url,tags}`; URLs mask `{{secret:NAME}}` as `***` and keep plain placeholders literal. Human output is one line per request: `<file>  <name>  <METHOD>  <url>`, followed by `  tags=<comma-joined>` when tags exist. `list` exits `0` even when no request matches; parse or I/O errors, and a directory without `.http` files, exit `2`. `--detailed` requires `--json` and returns masked metadata per request: `file`, 1-based `index`, `name`, `method`, redacted `url`, `tags`, `headers` (`[{name,value}]`), `body_type` (`none`/`json`/`text`/`graphql`/`form`/`body_file`), `body_template`, `required_variables` (`[{name,secret}]`), `provided_variables` (`[{name,source}]` with `file`/`capture`), `requires` (sorted unique plain dependency names from request templates, excluding file variables, built-ins, and secrets), `provides` (sorted unique declared capture names), `assertions` (`[{expr}]`), `captures` (`[{name,kind,expr}]`), masked `auth`, `oauth`, `graphql`, `form`, `download`, `body_file`, `timeout`, `redirects`, `retry`, and `mutating` (non-GET, `@download`, or `@oauth` without an explicit `Authorization` header). Secret placeholders are `***` throughout; OAuth client secrets, refresh tokens, codes, and code verifiers are always `***` when present. No variable or secret is resolved.
@@ -318,7 +319,7 @@ suzi run example.http --replay example-fixtures
 ```json
 {
   "ok": false,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "files": 1,
   "requests": 2,
   "environments": ["dev"],
@@ -347,6 +348,21 @@ Every finding has a `fix`; `file` and `line` are `null` when they do not apply. 
 - `.gitignore` files, `.git/info/exclude`, and global excludes count for what git ignores. `doctor` does not notice files that are already committed.
 - The skill is checked for every harness that has it installed in the project, not in the home directory.
 - With `--error-json`, each error is also written to stderr as an error envelope.
+
+## Updating
+
+`suzi update [--check|--skills] [--json]` replaces the running binary with the latest GitHub Release and refreshes the skills suzi installed.
+
+- **Binary:** the archive is downloaded over HTTPS, must match the release's `SHA256SUMS`, and must run and report its version before it takes the old binary's place. On any error the old binary stays. The checksum comes from the same release, so it does not prove who built the archive; see the install guide to verify the attestation.
+- **Other installers:** a binary from Homebrew, Nix, a system package, `cargo install`, or a source build is not replaced. The command exits `2` and says how to update it.
+- **Skills:** every skill already installed in the current project or the home directory is brought to the new version; none is added. A skill you edited, or one installed by a later suzi, is left alone and reported. suzi records the version and file hashes in `.suzi-skill.json` next to `SKILL.md`; commit it with the skill.
+- `--check` only reports whether a newer release exists: exit `0` when up to date, `1` when there is one.
+- `--skills` only refreshes skills, with no network access. Run it after updating with a package manager.
+- `--json` prints `{version, previous, updated, skills}`; with `--check`, `{version, latest, update_available}`; with `--skills`, `{version, skills}`. Each skill has `harness`, `scope`, `path`, `status` (`up_to_date`, `updated`, `edited`, `newer`, or `error`), and sometimes `detail`.
+- Exit `0` on success, `2` on an error, including a skill that could not be refreshed.
+- Restart running agents afterwards: a running `suzi mcp` keeps the old version.
+
+**Update notice.** At most once a day, `suzi run` asks GitHub for the latest version number and prints one line on stderr when there is a newer one. It installs nothing and sends no data about you, your project, or your version. It runs only when stdout and stderr are terminals, and never with `CI` set, `--json`, `--error-json`, `--dry-run`, `--replay`, or `--watch`, or in `suzi mcp`. Set `SUZI_NO_UPDATE_CHECK=1` to turn it off.
 
 ## Checking files
 
@@ -476,6 +492,57 @@ GET {{base}}/users/{{id}}
 
 - `--stream` auto-detects live SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) responses and emits redacted events incrementally; other content types run buffered. `# @stream` before a request line requires streaming and fails the request on other content types; it cannot combine with `@download`. `--dry-run` and `--replay` never stream.
 - Each complete event is emitted as `STREAM  <request>  event=<1-based index>  +<elapsed_ms>ms` followed by two-space-indented redacted data lines. Incremental events go to stdout in human mode and to stderr with `--json` so stdout stays one JSON document; with `--json --error-json` incremental lines are omitted so stderr stays JSON-only. Events are redacted with known values and response credentials; if any selected request has `@capture`, incremental output is suppressed for the whole run (final output is still redacted). MCP `run_requests` with `stream=true` returns only the aggregated `response.stream` object (`content_type`, `event_count`, `events` with `index`, `elapsed_ms`, `data`); JSON responses include `response.stream` and `response.body` remains the aggregated raw body.
+
+## WebSocket
+
+`WEBSOCKET <url>` runs a scripted exchange. The body is a list of steps: text is one message to send; `===` ends a message; `=== wait-for-server` waits for the next message; `=== expect <name> <condition>` waits for a message that meets a `jsonpath`, `body`, or `schema` condition, skips others, and names it; `=== expect-close [code]` waits for the server to close and must be last. Each step continues after the last message received. HTTP bodies that contain `===` are unchanged.
+
+- **Handshake:** suzi sets `Upgrade`, `Connection`, and the `Sec-WebSocket-*` key and version, rejects files that set them, and checks the reply. `Sec-WebSocket-Protocol` is yours to set. `ws`, `wss`, `http`, and `https` URLs work. It uses HTTP/1.1, does not follow redirects, and offers no compression. `--cacert`, client certificates, cookies, `@auth`, `@oauth`, and proxies apply; a rejected OAuth token is not refreshed. `wss` goes through a proxy with `CONNECT`; `ws` through `HTTP_PROXY` is a plain `GET`, which some proxies refuse.
+- **Variables:** all steps are resolved before connecting, so a message cannot use a value received in the same exchange.
+- **Checks:** each `expect` and `expect-close` adds a result to `assertions`. `# @assert message <name> (jsonpath|body|schema) ...` and `# @capture <var> = message <name> (jsonpath <expr> | body regex <pattern>)` read a named message. `status`, `header`, and `duration` work as usual. If a step fails, the assertions and captures of the request are not evaluated.
+- **Refused upgrade:** any status other than `101` is an ordinary response. Without steps its assertions decide; with steps the request fails.
+- **Timeouts and retries:** `# @timeout`, `--timeout`, or the default covers the whole exchange. `# @retry` repeats only the handshake.
+- **Ending:** after the last step suzi closes with code `1000` and waits up to one second for the reply.
+- **Limits:** received messages may total 4 MiB and 10,000. Only text can be sent. A binary message is reported by size and matches no condition.
+- **Not supported:** `@body-file`, `@form-*`, `@download`, `@graphql`, `@stream`, `@redirects`, `@poll`, and `@snapshot` are parse errors. `suzi export` refuses these requests, and `suzi coverage` and `--spec` ignore them.
+- **MCP:** every `WEBSOCKET` request needs `allow_mutating=true`.
+
+JSON output has `status: 101`, an empty `body`, and a `websocket` object. `--compact` drops `messages` of passing requests, and `--body-limit` covers the total message text:
+
+```json
+"websocket": {
+  "sent_count": 1,
+  "received_count": 1,
+  "close": {"code": 1000, "reason": "", "by": "client"},
+  "messages": [
+    {"index": 1, "direction": "sent", "elapsed_ms": 4, "data": "{\"type\":\"init\"}"},
+    {"index": 2, "direction": "received", "elapsed_ms": 9, "name": "ack", "data": "{\"type\":\"ack\"}"}
+  ]
+}
+```
+
+Binary messages have `binary_bytes` instead of `data`. Human output shows counts, and the last message of a failed request; `--verbose` lists all messages. Messages appear when the request ends, not live. `--dry-run` lists the resolved steps in `request.steps`, and `suzi list --detailed --json` in `steps`.
+
+**Redaction:** each whole message and the close reason are scanned and redacted, after all values of the run are known. If a known value is split over several messages of one direction, all text in that direction is shown as `***`. A value split between JSON wrappers is not detected.
+
+**Fixtures:** `--record` saves the received messages and the server's close, not the sent ones. An exchange with a failed step is not saved. `--replay` runs the steps against them with no network. `suzi mock` skips them.
+
+## gRPC
+
+`GRPC (http|https)://<host>/<package.Service>/<Method>` makes a unary call. The body is the request message in the [JSON form of protobuf](https://protobuf.dev/programming-guides/json/); no body means an empty message. Unknown fields are errors.
+
+- **Schema:** `# @proto <file.proto> [<import-dir>...]` is required. Paths are relative to the `.http` file, cannot leave its directory, even through symlinks, and cannot contain spaces. Imports are looked up in the directory of the `.proto` file, then in each directory above it up to the one of the `.http` file, then in the import directories. The standard `google/protobuf` files are built in. Only files that end in `.proto` are read, up to 4 MiB each. Server reflection is not supported.
+- **Status:** `status` is the gRPC code everywhere: in assertions, captures, output, and fixtures. Assertions accept `0` to `16` or a name such as `OK` or `NOT_FOUND`. As with HTTP, an error status fails a request only through an assertion or `--fail-on-status`. An answer that is not gRPC, such as an HTML error page, is an error.
+- **Metadata:** request headers are sent as metadata; the values of `-bin` headers must be Base64. suzi sets `content-type`, `te`, `grpc-timeout`, and the encoding headers, and rejects files that set them. Trailers are added to the response headers, and `grpc-message` is decoded.
+- **Response:** the body is JSON with lowerCamelCase names, 64-bit integers as strings, `bytes` as Base64, enums by name, and fields that have their default value. It is empty when the status is not `OK`.
+- **Transport:** HTTP/2 only, without redirects, cookies, or compression. `--cacert`, client certificates, `@auth`, and `@oauth` apply, and `UNAUTHENTICATED` refreshes an OAuth token as `401` does. `https` goes through a proxy with `CONNECT`. `http` through `HTTP_PROXY` needs a proxy that accepts HTTP/2, which few do; list the host in `NO_PROXY`.
+- **Timeouts and retries:** `# @timeout`, `--timeout`, or the default covers each attempt and is sent as `grpc-timeout`. `# @retry` repeats after transport errors and `UNAVAILABLE`. `# @poll` works as usual.
+- **Limits:** one response message of up to 4 MiB. Streaming methods are errors.
+- **Not supported:** `@body-file`, `@form-*`, `@download`, `@graphql`, `@stream`, and `@redirects` are parse errors. `suzi export` refuses these requests, and `suzi coverage` and `--spec` ignore them.
+- **Offline:** `suzi check` compiles the `.proto` file, and checks the method and, without templates, the body. `--dry-run` checks the resolved body. `--replay` needs neither the server nor the `.proto` file. `suzi mock` skips gRPC fixtures.
+- **MCP:** every `GRPC` request needs `allow_mutating=true`.
+
+**Redaction** works on the JSON and the metadata, and also finds secrets inside Base64 `bytes` fields and `-bin` metadata.
 
 ## Structured errors
 

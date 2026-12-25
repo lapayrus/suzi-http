@@ -299,6 +299,18 @@ pub enum Command {
         #[arg(long)]
         mcp: bool,
     },
+    /// Update suzi to the latest release and refresh the skills it installed
+    Update {
+        /// Only report whether a newer release exists (exit 1 if so)
+        #[arg(long, conflicts_with = "skills")]
+        check: bool,
+        /// Only refresh installed skills to match this binary, without network access
+        #[arg(long)]
+        skills: bool,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve a local browser UI on 127.0.0.1 for the configured path
     Ui {
         /// File or directory to expose (default: current directory)
@@ -430,6 +442,32 @@ pub fn run() -> i32 {
 }
 
 pub fn execute(cli: Cli) -> i32 {
+    let notice = wants_update_notice(&cli)
+        .then(crate::update::Notice::start)
+        .flatten();
+    let code = execute_command(cli);
+    if let Some(notice) = notice {
+        notice.finish();
+    }
+    code
+}
+
+/// Commands whose output is for a person and that do not promise to work offline.
+fn wants_update_notice(cli: &Cli) -> bool {
+    !cli.error_json
+        && matches!(
+            &cli.command,
+            Command::Run {
+                json: false,
+                watch: false,
+                dry_run: false,
+                replay: None,
+                ..
+            }
+        )
+}
+
+fn execute_command(cli: Cli) -> i32 {
     let error_json = cli.error_json;
     match cli.command {
         Command::Run {
@@ -601,6 +639,14 @@ pub fn execute(cli: Cli) -> i32 {
             };
             install::run_with_error_json(&harness, scope, skill, mcp, &root, error_json)
         }
+        Command::Update {
+            check,
+            skills,
+            json,
+        } => match current_root(error_json, "update") {
+            Ok(root) => crate::update::run(check, skills, json, &root, error_json),
+            Err(code) => code,
+        },
         Command::Ui { path, port } => crate::ui::serve_with_error_json(&path, port, error_json),
     }
 }
@@ -690,6 +736,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                     | "completions"
                     | "skill"
                     | "install"
+                    | "update"
                     | "mcp"
                     | "ui"
             );

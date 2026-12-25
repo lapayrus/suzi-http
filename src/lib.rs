@@ -8,6 +8,7 @@ pub mod errors;
 pub mod export;
 #[cfg(unix)]
 mod fs_secure;
+mod grpc;
 mod hints;
 pub mod import;
 pub mod init;
@@ -24,4 +25,5 @@ pub mod secrets;
 pub mod session;
 pub mod skill;
 pub mod ui;
+pub mod update;
 pub mod vars;

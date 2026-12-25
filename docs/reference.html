@@ -31,7 +31,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <div class="header-inner">
 <button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
 <a class="brand" href="index.html">suzi</a>
-<a class="version" href="versions.html">v2.3.0</a>
+<a class="version" href="versions.html">v2.4.0</a>
 <nav class="header-nav" aria-label="Main">
 <a href="quickstart.html" class="wide">Developers</a>
 <a href="for-agents.html">Agents</a>
@@ -118,7 +118,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 </ul>
 <p>Each archive is named <code>suzi-&lt;version&gt;-&lt;target&gt;.tar.gz</code> (<code>.zip</code> for Windows) and contains the <code>suzi</code> binary, <code>README.md</code>, and <code>LICENSE</code>. The release also carries <code>SHA256SUMS</code>. Verify the archive before installing.</p>
 <pre><code class="language-bash"><span class="t-com"># Linux x86_64 (replace version as needed)</span>
-version=2.3.0
+version=2.4.0
 target=x86_64-unknown-linux-gnu
 curl -LO <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz&quot;</span>
 curl -LO <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v${version}/SHA256SUMS&quot;</span>
@@ -127,7 +127,7 @@ tar <span class="t-name">-xzf</span> <span class="t-str">&quot;suzi-${version}-$
 install <span class="t-name">-m</span> 755 <span class="t-str">&quot;suzi-${version}-${target}/suzi&quot;</span> ~/.local/bin/suzi
 </code></pre>
 <pre><code class="language-powershell"><span class="t-com"># Windows x86_64</span>
-<span class="t-var">$version</span> = <span class="t-str">&quot;2.3.0&quot;</span>
+<span class="t-var">$version</span> = <span class="t-str">&quot;2.4.0&quot;</span>
 <span class="t-var">$target</span> = <span class="t-str">&quot;x86_64-pc-windows-msvc&quot;</span>
 <span class="t-var">$zip</span> = <span class="t-str">&quot;suzi-$version-$target.zip&quot;</span>
 Invoke-WebRequest <span class="t-str">&quot;https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip&quot;</span> -OutFile <span class="t-var">$zip</span>
@@ -146,12 +146,12 @@ Expand-Archive <span class="t-var">$zip</span> -DestinationPath .
 <span class="t-com"># binary at target/release/suzi (target\release\suzi.exe on Windows)</span>
 </code></pre>
 <h3 id="release-workflow">Release workflow</h3>
-<p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.3.0</code>), verifies that the tag and built <code>--version</code> match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates <code>SHA256SUMS</code>, generates the Homebrew and AUR files from <code>SHA256SUMS</code>, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (<code>suzi.rb</code>, <code>PKGBUILD</code>, <code>SRCINFO</code>) are left out for pre-release tags such as <code>v2.3.0-rc.1</code>. Running the workflow manually (<code>workflow_dispatch</code>) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.</p>
+<p><code>.github/workflows/release.yml</code> builds the release assets on every <code>v*</code> tag push (for example <code>v2.4.0</code>), verifies that the tag and built <code>--version</code> match the package version, runs an offline smoke test of each binary (musl builds inside Alpine; the cross-compiled macOS ARM64 build gets an architecture check only), creates the archives, generates <code>SHA256SUMS</code>, generates the Homebrew and AUR files from <code>SHA256SUMS</code>, attests every file, and publishes a GitHub Release with generated notes. A failed attestation stops the job before the release is created. The Homebrew and AUR files (<code>suzi.rb</code>, <code>PKGBUILD</code>, <code>SRCINFO</code>) are left out for pre-release tags such as <code>v2.3.0-rc.1</code>. Running the workflow manually (<code>workflow_dispatch</code>) builds, tests, and uploads the archives as workflow artifacts and never creates a release or an attestation, even when run on a tag.</p>
 <p>Manual tag workflow check:</p>
 <pre><code class="language-bash">gh workflow run release.yml <span class="t-name">--ref</span> master   <span class="t-com"># dry build: inspect the uploaded artifacts, no release</span>
-git tag v2.3.0
-git push origin v2.3.0                     <span class="t-com"># build and publish the GitHub Release</span>
-gh release view v2.3.0                     <span class="t-com"># confirm archives, LICENSE, README, SHA256SUMS</span>
+git tag v2.4.0
+git push origin v2.4.0                     <span class="t-com"># build and publish the GitHub Release</span>
+gh release view v2.4.0                     <span class="t-com"># confirm archives, LICENSE, README, SHA256SUMS</span>
 </code></pre>
 <p>CI (<code>.github/workflows/ci.yml</code>) runs <code>cargo fmt --all -- --check</code>, <code>cargo clippy --all-targets --locked -- -D warnings</code>, and <code>cargo test --locked</code> on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in <code>packaging/</code>, and builds the crate package.</p>
 <p>After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (<code>PUBLISH_CRATES_IO</code>, <code>PUBLISH_HOMEBREW</code>, <code>PUBLISH_AUR</code>) is <code>true</code>, and for pre-release tags. None is set up yet; see <a href="https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup">Publishing setup</a>. Apple and Windows code signing are not set up either.</p>
@@ -256,6 +256,7 @@ suzi session list
 suzi session rm NAME
 suzi skill [--stdout [--reference &lt;NAME&gt;]] [--check] [--harness &lt;NAME&gt;]...
 suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]
+suzi update [--check|--skills] [--json]
 suzi completions &lt;SHELL&gt;
 suzi mcp
 suzi ui [PATH] [--port &lt;PORT&gt;]
@@ -285,7 +286,7 @@ suzi ui [PATH] [--port &lt;PORT&gt;]
 </li>
 <li><p><code>--data &lt;FILE&gt;</code>: runs the selection once per row of a CSV, JSON, or NDJSON file, with its columns as variables. See <a href="#data-driven-runs">Data-driven runs</a>.</p>
 </li>
-<li><p><code>--watch</code>: re-runs whenever a matched <code>.http</code> file, <code>suzi.toml</code>, <code>--config</code>, <code>--env-file</code>, <code>--spec</code>, or <code>--data</code> changes, until interrupted. With <code>--json</code>, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by <code>@body-file</code>, <code>@form-file</code>, or <code>@assert schema</code> are not watched. Cannot combine with stdin (<code>-</code>).</p>
+<li><p><code>--watch</code>: re-runs whenever a matched <code>.http</code> file, <code>suzi.toml</code>, <code>--config</code>, <code>--env-file</code>, <code>--spec</code>, or <code>--data</code> changes, until interrupted. With <code>--json</code>, each run prints one JSON line. Live mutating requests are sent again on every change. Files named by <code>@body-file</code>, <code>@form-file</code>, <code>@proto</code>, or <code>@assert schema</code> are not watched. Cannot combine with stdin (<code>-</code>).</p>
 </li>
 <li><p><code>suzi mock &lt;DIR&gt; [--port &lt;PORT&gt;]</code>: serves fixtures written by <code>suzi run --record</code> on <code>127.0.0.1</code> and prints the base URL (default: an ephemeral port). It matches method, path, and query (in any order), then falls back to the first fixture for that method and path. Unknown paths return <code>404</code>, and recorded paths with another method return <code>405</code>. Where a fixture has a <a href="#record-and-replay-fixtures">placeholder</a> in its path or query, any value matches, after exact matches. Fixtures load once at startup, <code>Host</code> must be loopback, and anything on this machine can read the responses. A missing, empty, or malformed fixture directory exits <code>2</code>.</p>
 </li>
@@ -406,7 +407,7 @@ suzi run example.http <span class="t-name">--replay</span> example-fixtures
 <p><code>--json</code> prints one document:</p>
 <pre><code class="language-json">{
   <span class="t-name">&quot;ok&quot;</span>: <span class="t-num">false</span>,
-  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.3.0&quot;</span>,
+  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.4.0&quot;</span>,
   <span class="t-name">&quot;files&quot;</span>: <span class="t-num">1</span>,
   <span class="t-name">&quot;requests&quot;</span>: <span class="t-num">2</span>,
   <span class="t-name">&quot;environments&quot;</span>: [<span class="t-str">&quot;dev&quot;</span>],
@@ -437,6 +438,19 @@ suzi run example.http <span class="t-name">--replay</span> example-fixtures
 <li>The skill is checked for every harness that has it installed in the project, not in the home directory.</li>
 <li>With <code>--error-json</code>, each error is also written to stderr as an error envelope.</li>
 </ul>
+<h2 id="updating">Updating</h2>
+<p><code>suzi update [--check|--skills] [--json]</code> replaces the running binary with the latest GitHub Release and refreshes the skills suzi installed.</p>
+<ul>
+<li><strong>Binary:</strong> the archive is downloaded over HTTPS, must match the release&#39;s <code>SHA256SUMS</code>, and must run and report its version before it takes the old binary&#39;s place. On any error the old binary stays. The checksum comes from the same release, so it does not prove who built the archive; see the install guide to verify the attestation.</li>
+<li><strong>Other installers:</strong> a binary from Homebrew, Nix, a system package, <code>cargo install</code>, or a source build is not replaced. The command exits <code>2</code> and says how to update it.</li>
+<li><strong>Skills:</strong> every skill already installed in the current project or the home directory is brought to the new version; none is added. A skill you edited, or one installed by a later suzi, is left alone and reported. suzi records the version and file hashes in <code>.suzi-skill.json</code> next to <code>SKILL.md</code>; commit it with the skill.</li>
+<li><code>--check</code> only reports whether a newer release exists: exit <code>0</code> when up to date, <code>1</code> when there is one.</li>
+<li><code>--skills</code> only refreshes skills, with no network access. Run it after updating with a package manager.</li>
+<li><code>--json</code> prints <code>{version, previous, updated, skills}</code>; with <code>--check</code>, <code>{version, latest, update_available}</code>; with <code>--skills</code>, <code>{version, skills}</code>. Each skill has <code>harness</code>, <code>scope</code>, <code>path</code>, <code>status</code> (<code>up_to_date</code>, <code>updated</code>, <code>edited</code>, <code>newer</code>, or <code>error</code>), and sometimes <code>detail</code>.</li>
+<li>Exit <code>0</code> on success, <code>2</code> on an error, including a skill that could not be refreshed.</li>
+<li>Restart running agents afterwards: a running <code>suzi mcp</code> keeps the old version.</li>
+</ul>
+<p><strong>Update notice.</strong> At most once a day, <code>suzi run</code> asks GitHub for the latest version number and prints one line on stderr when there is a newer one. It installs nothing and sends no data about you, your project, or your version. It runs only when stdout and stderr are terminals, and never with <code>CI</code> set, <code>--json</code>, <code>--error-json</code>, <code>--dry-run</code>, <code>--replay</code>, or <code>--watch</code>, or in <code>suzi mcp</code>. Set <code>SUZI_NO_UPDATE_CHECK=1</code> to turn it off.</p>
 <h2 id="checking-files">Checking files</h2>
 <p><code>suzi check [PATH|-] [--json] [--no-ignore]</code> reports every problem in the matching <code>.http</code> files at once, where <code>run</code> and <code>list</code> stop at the first parse error. It sends no requests and never opens the secret store. After an error it recovers at the next directive, header, or <code>###</code>. Exit <code>2</code> when there are errors, <code>0</code> when there are none; warnings do not change the exit code.</p>
 <p><code>--json</code> prints one document (MCP <code>validate</code> returns the same one):</p>
@@ -553,6 +567,48 @@ abc,4xx
 <li><code>--stream</code> auto-detects live SSE (<code>text/event-stream</code>) and NDJSON (<code>application/x-ndjson</code>) responses and emits redacted events incrementally; other content types run buffered. <code># @stream</code> before a request line requires streaming and fails the request on other content types; it cannot combine with <code>@download</code>. <code>--dry-run</code> and <code>--replay</code> never stream.</li>
 <li>Each complete event is emitted as <code>STREAM  &lt;request&gt;  event=&lt;1-based index&gt;  +&lt;elapsed_ms&gt;ms</code> followed by two-space-indented redacted data lines. Incremental events go to stdout in human mode and to stderr with <code>--json</code> so stdout stays one JSON document; with <code>--json --error-json</code> incremental lines are omitted so stderr stays JSON-only. Events are redacted with known values and response credentials; if any selected request has <code>@capture</code>, incremental output is suppressed for the whole run (final output is still redacted). MCP <code>run_requests</code> with <code>stream=true</code> returns only the aggregated <code>response.stream</code> object (<code>content_type</code>, <code>event_count</code>, <code>events</code> with <code>index</code>, <code>elapsed_ms</code>, <code>data</code>); JSON responses include <code>response.stream</code> and <code>response.body</code> remains the aggregated raw body.</li>
 </ul>
+<h2 id="websocket">WebSocket</h2>
+<p><code>WEBSOCKET &lt;url&gt;</code> runs a scripted exchange. The body is a list of steps: text is one message to send; <code>===</code> ends a message; <code>=== wait-for-server</code> waits for the next message; <code>=== expect &lt;name&gt; &lt;condition&gt;</code> waits for a message that meets a <code>jsonpath</code>, <code>body</code>, or <code>schema</code> condition, skips others, and names it; <code>=== expect-close [code]</code> waits for the server to close and must be last. Each step continues after the last message received. HTTP bodies that contain <code>===</code> are unchanged.</p>
+<ul>
+<li><strong>Handshake:</strong> suzi sets <code>Upgrade</code>, <code>Connection</code>, and the <code>Sec-WebSocket-*</code> key and version, rejects files that set them, and checks the reply. <code>Sec-WebSocket-Protocol</code> is yours to set. <code>ws</code>, <code>wss</code>, <code>http</code>, and <code>https</code> URLs work. It uses HTTP/1.1, does not follow redirects, and offers no compression. <code>--cacert</code>, client certificates, cookies, <code>@auth</code>, <code>@oauth</code>, and proxies apply; a rejected OAuth token is not refreshed. <code>wss</code> goes through a proxy with <code>CONNECT</code>; <code>ws</code> through <code>HTTP_PROXY</code> is a plain <code>GET</code>, which some proxies refuse.</li>
+<li><strong>Variables:</strong> all steps are resolved before connecting, so a message cannot use a value received in the same exchange.</li>
+<li><strong>Checks:</strong> each <code>expect</code> and <code>expect-close</code> adds a result to <code>assertions</code>. <code># @assert message &lt;name&gt; (jsonpath|body|schema) ...</code> and <code># @capture &lt;var&gt; = message &lt;name&gt; (jsonpath &lt;expr&gt; | body regex &lt;pattern&gt;)</code> read a named message. <code>status</code>, <code>header</code>, and <code>duration</code> work as usual. If a step fails, the assertions and captures of the request are not evaluated.</li>
+<li><strong>Refused upgrade:</strong> any status other than <code>101</code> is an ordinary response. Without steps its assertions decide; with steps the request fails.</li>
+<li><strong>Timeouts and retries:</strong> <code># @timeout</code>, <code>--timeout</code>, or the default covers the whole exchange. <code># @retry</code> repeats only the handshake.</li>
+<li><strong>Ending:</strong> after the last step suzi closes with code <code>1000</code> and waits up to one second for the reply.</li>
+<li><strong>Limits:</strong> received messages may total 4 MiB and 10,000. Only text can be sent. A binary message is reported by size and matches no condition.</li>
+<li><strong>Not supported:</strong> <code>@body-file</code>, <code>@form-*</code>, <code>@download</code>, <code>@graphql</code>, <code>@stream</code>, <code>@redirects</code>, <code>@poll</code>, and <code>@snapshot</code> are parse errors. <code>suzi export</code> refuses these requests, and <code>suzi coverage</code> and <code>--spec</code> ignore them.</li>
+<li><strong>MCP:</strong> every <code>WEBSOCKET</code> request needs <code>allow_mutating=true</code>.</li>
+</ul>
+<p>JSON output has <code>status: 101</code>, an empty <code>body</code>, and a <code>websocket</code> object. <code>--compact</code> drops <code>messages</code> of passing requests, and <code>--body-limit</code> covers the total message text:</p>
+<pre><code class="language-json"><span class="t-name">&quot;websocket&quot;</span>: {
+  <span class="t-name">&quot;sent_count&quot;</span>: <span class="t-num">1</span>,
+  <span class="t-name">&quot;received_count&quot;</span>: <span class="t-num">1</span>,
+  <span class="t-name">&quot;close&quot;</span>: {<span class="t-name">&quot;code&quot;</span>: <span class="t-num">1000</span>, <span class="t-name">&quot;reason&quot;</span>: <span class="t-str">&quot;&quot;</span>, <span class="t-name">&quot;by&quot;</span>: <span class="t-str">&quot;client&quot;</span>},
+  <span class="t-name">&quot;messages&quot;</span>: [
+    {<span class="t-name">&quot;index&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;direction&quot;</span>: <span class="t-str">&quot;sent&quot;</span>, <span class="t-name">&quot;elapsed_ms&quot;</span>: <span class="t-num">4</span>, <span class="t-name">&quot;data&quot;</span>: <span class="t-str">&quot;{\&quot;type\&quot;:\&quot;init\&quot;}&quot;</span>},
+    {<span class="t-name">&quot;index&quot;</span>: <span class="t-num">2</span>, <span class="t-name">&quot;direction&quot;</span>: <span class="t-str">&quot;received&quot;</span>, <span class="t-name">&quot;elapsed_ms&quot;</span>: <span class="t-num">9</span>, <span class="t-name">&quot;name&quot;</span>: <span class="t-str">&quot;ack&quot;</span>, <span class="t-name">&quot;data&quot;</span>: <span class="t-str">&quot;{\&quot;type\&quot;:\&quot;ack\&quot;}&quot;</span>}
+  ]
+}
+</code></pre>
+<p>Binary messages have <code>binary_bytes</code> instead of <code>data</code>. Human output shows counts, and the last message of a failed request; <code>--verbose</code> lists all messages. Messages appear when the request ends, not live. <code>--dry-run</code> lists the resolved steps in <code>request.steps</code>, and <code>suzi list --detailed --json</code> in <code>steps</code>.</p>
+<p><strong>Redaction:</strong> each whole message and the close reason are scanned and redacted, after all values of the run are known. If a known value is split over several messages of one direction, all text in that direction is shown as <code>***</code>. A value split between JSON wrappers is not detected.</p>
+<p><strong>Fixtures:</strong> <code>--record</code> saves the received messages and the server&#39;s close, not the sent ones. An exchange with a failed step is not saved. <code>--replay</code> runs the steps against them with no network. <code>suzi mock</code> skips them.</p>
+<h2 id="grpc">gRPC</h2>
+<p><code>GRPC (http|https)://&lt;host&gt;/&lt;package.Service&gt;/&lt;Method&gt;</code> makes a unary call. The body is the request message in the <a href="https://protobuf.dev/programming-guides/json/">JSON form of protobuf</a>; no body means an empty message. Unknown fields are errors.</p>
+<ul>
+<li><strong>Schema:</strong> <code># @proto &lt;file.proto&gt; [&lt;import-dir&gt;...]</code> is required. Paths are relative to the <code>.http</code> file, cannot leave its directory, even through symlinks, and cannot contain spaces. Imports are looked up in the directory of the <code>.proto</code> file, then in each directory above it up to the one of the <code>.http</code> file, then in the import directories. The standard <code>google/protobuf</code> files are built in. Only files that end in <code>.proto</code> are read, up to 4 MiB each. Server reflection is not supported.</li>
+<li><strong>Status:</strong> <code>status</code> is the gRPC code everywhere: in assertions, captures, output, and fixtures. Assertions accept <code>0</code> to <code>16</code> or a name such as <code>OK</code> or <code>NOT_FOUND</code>. As with HTTP, an error status fails a request only through an assertion or <code>--fail-on-status</code>. An answer that is not gRPC, such as an HTML error page, is an error.</li>
+<li><strong>Metadata:</strong> request headers are sent as metadata; the values of <code>-bin</code> headers must be Base64. suzi sets <code>content-type</code>, <code>te</code>, <code>grpc-timeout</code>, and the encoding headers, and rejects files that set them. Trailers are added to the response headers, and <code>grpc-message</code> is decoded.</li>
+<li><strong>Response:</strong> the body is JSON with lowerCamelCase names, 64-bit integers as strings, <code>bytes</code> as Base64, enums by name, and fields that have their default value. It is empty when the status is not <code>OK</code>.</li>
+<li><strong>Transport:</strong> HTTP/2 only, without redirects, cookies, or compression. <code>--cacert</code>, client certificates, <code>@auth</code>, and <code>@oauth</code> apply, and <code>UNAUTHENTICATED</code> refreshes an OAuth token as <code>401</code> does. <code>https</code> goes through a proxy with <code>CONNECT</code>. <code>http</code> through <code>HTTP_PROXY</code> needs a proxy that accepts HTTP/2, which few do; list the host in <code>NO_PROXY</code>.</li>
+<li><strong>Timeouts and retries:</strong> <code># @timeout</code>, <code>--timeout</code>, or the default covers each attempt and is sent as <code>grpc-timeout</code>. <code># @retry</code> repeats after transport errors and <code>UNAVAILABLE</code>. <code># @poll</code> works as usual.</li>
+<li><strong>Limits:</strong> one response message of up to 4 MiB. Streaming methods are errors.</li>
+<li><strong>Not supported:</strong> <code>@body-file</code>, <code>@form-*</code>, <code>@download</code>, <code>@graphql</code>, <code>@stream</code>, and <code>@redirects</code> are parse errors. <code>suzi export</code> refuses these requests, and <code>suzi coverage</code> and <code>--spec</code> ignore them.</li>
+<li><strong>Offline:</strong> <code>suzi check</code> compiles the <code>.proto</code> file, and checks the method and, without templates, the body. <code>--dry-run</code> checks the resolved body. <code>--replay</code> needs neither the server nor the <code>.proto</code> file. <code>suzi mock</code> skips gRPC fixtures.</li>
+<li><strong>MCP:</strong> every <code>GRPC</code> request needs <code>allow_mutating=true</code>.</li>
+</ul>
+<p><strong>Redaction</strong> works on the JSON and the metadata, and also finds secrets inside Base64 <code>bytes</code> fields and <code>-bin</code> metadata.</p>
 <h2 id="structured-errors">Structured errors</h2>
 <p>CLI commands accept a global <code>--error-json</code> flag (alias <code>--json-errors</code>) before or after the subcommand. By default errors remain human-readable <code>error: ...</code> lines on stderr (some followed by a <code>hint:</code> line) and exit codes are unchanged (<code>0</code> success, <code>1</code> request failure/missing variable, <code>2</code> usage/parse/config/no-match). With <code>--error-json</code>, errors are emitted as one JSON object per stderr line with the envelope:</p>
 <pre><code class="language-json">{<span class="t-name">&quot;error&quot;</span>:{<span class="t-name">&quot;code&quot;</span>:<span class="t-str">&quot;parse&quot;</span>,<span class="t-name">&quot;message&quot;</span>:<span class="t-str">&quot;bad.http:1: ...&quot;</span>,<span class="t-name">&quot;context&quot;</span>:{<span class="t-name">&quot;command&quot;</span>:<span class="t-str">&quot;run&quot;</span>,<span class="t-name">&quot;file&quot;</span>:<span class="t-str">&quot;bad.http&quot;</span>,<span class="t-name">&quot;line&quot;</span>:<span class="t-num">1</span>}}}
@@ -851,10 +907,13 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 <li class="depth-2"><a href="#cli">CLI</a></li>
 <li class="depth-2"><a href="#starting-a-project">Starting a project</a></li>
 <li class="depth-2"><a href="#checking-the-setup">Checking the setup</a></li>
+<li class="depth-2"><a href="#updating">Updating</a></li>
 <li class="depth-2"><a href="#checking-files">Checking files</a></li>
 <li class="depth-2"><a href="#coverage-and-response-checks">Coverage and response checks</a></li>
 <li class="depth-2"><a href="#data-driven-runs">Data-driven runs</a></li>
 <li class="depth-2"><a href="#streaming">Streaming</a></li>
+<li class="depth-2"><a href="#websocket">WebSocket</a></li>
+<li class="depth-2"><a href="#grpc">gRPC</a></li>
 <li class="depth-2"><a href="#structured-errors">Structured errors</a></li>
 <li class="depth-2"><a href="#project-config">Project config</a></li>
 <li class="depth-2"><a href="#transport">Transport</a></li>
@@ -875,7 +934,7 @@ query GetUser($id: ID!, $token: String!) { user(id: $id) { name } }
 </nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p>suzi v2.4.0, MIT licensed, made by Suryapal Rao.</p>
 <p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="REFERENCE.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
 <dialog id="search" class="search" aria-label="Search the documentation">

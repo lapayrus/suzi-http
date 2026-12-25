@@ -31,7 +31,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <div class="header-inner">
 <button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
 <a class="brand" href="index.html">suzi</a>
-<a class="version" href="versions.html">v2.3.0</a>
+<a class="version" href="versions.html">v2.4.0</a>
 <nav class="header-nav" aria-label="Main">
 <a href="quickstart.html" class="wide">Developers</a>
 <a href="for-agents.html">Agents</a>
@@ -181,7 +181,7 @@ suzi skill <span class="t-name">--check</span> <span class="t-name">--harness</s
 <li><code>--stdout</code> prints the core Markdown, which is useful for piping into custom agents or prompts. Add <code>--reference &lt;NAME&gt;</code> to print a reference; the core tells agents to use this command when the files are not installed.</li>
 <li><code>--check</code> defaults to Claude Code&#39;s <code>.claude/skills/suzi/SKILL.md</code>: exit <code>0</code> when <code>SKILL.md</code> and every reference match the embedded skill, <code>1</code> when any is missing or stale (stderr names the first such file and says to run <code>suzi skill</code>), and <code>2</code> for usage errors such as <code>--stdout --check</code>, <code>--harness</code> without <code>--check</code>, or read/config errors. Pass repeatable or comma-separated <code>--harness &lt;NAME&gt;</code> (aliases accepted) to check each selected harness&#39;s project skill path instead; errors for non-Claude harnesses suggest <code>suzi install --harness &lt;harness&gt; --skill</code>.</li>
 <li>The embedded skill carries portable frontmatter (<code>name: suzi</code>, <code>description: ...</code>), the agent workflow, and the safety rules. Its references hold the <code>.http</code> syntax, command details, and redaction limits.</li>
-<li>The canonical source is <a href="https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md"><code>src/skill/skill.md</code></a> and <code>src/skill/references/</code>. <code>suzi skill --stdout</code> is always the version compiled into your binary; reinstall after upgrading to refresh installed copies.</li>
+<li>The canonical source is <a href="https://github.com/lapayrus/suzi-http/blob/master/src/skill/skill.md"><code>src/skill/skill.md</code></a> and <code>src/skill/references/</code>. <code>suzi skill --stdout</code> is always the version compiled into your binary; <code>suzi update</code> refreshes installed copies when it upgrades suzi, and <code>suzi update --skills</code> does it alone. Both keep skills you edited.</li>
 </ul>
 <h2 id="mcp-server">MCP server</h2>
 <p><code>suzi mcp</code> runs a stdio Model Context Protocol server from the working directory. It exposes eight tools:</p>
@@ -256,7 +256,7 @@ suzi skill <span class="t-name">--check</span> <span class="t-name">--harness</s
 </nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p>suzi v2.4.0, MIT licensed, made by Suryapal Rao.</p>
 <p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="agents.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
 <dialog id="search" class="search" aria-label="Search the documentation">

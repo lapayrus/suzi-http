@@ -14,6 +14,7 @@ suzi --version                  # is it installed?
 suzi install --harness claude   # add the skill and MCP server to this project
 suzi init                       # add an example file to a new project
 suzi doctor --json              # list every setup problem with its fix
+suzi update --check --json      # is there a newer release? ask before you install it
 ```
 
 - Windows and manual downloads: [Install](install.md).

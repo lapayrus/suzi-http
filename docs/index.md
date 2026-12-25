@@ -88,18 +88,20 @@ The file names the password but does not contain it. The captured token goes int
 
 ## Demo
 
-[Download the 80-second demo (MP4)](demo.mp4)
+[Download the 96-second demo (MP4)](demo.mp4)
 
-80 seconds, 21 MB. It loads when you press play.
+Eight steps in 96 seconds, 2 MB, no sound. It loads when you press play.
 
 Demo transcript
 
-- **Write and run:** author `api.http` with file variables, assertions, and captures, then run it in verbose mode.
-- **Debug:** a failed JSONPath assertion shows the expression and actual value; fix the assertion and rerun.
-- **Agent:** a coding agent calls `list_requests`, `describe_requests`, and `run_requests` over MCP and reports only redacted values.
-- **Secrets:** `{{secret:api_token}}` resolves locally from a project secret store; known values are redacted in raw, URL-encoded, JSON-escaped, and Base64 forms.
-- **Every surface:** the local browser UI and CI output (JUnit, JSON, record, and replay) share the same pipeline.
-- **Outro:** download suzi and start with `suzi install`.
+1. **Install:** run the install script. suzi is one small program.
+2. **Write a request:** create `api.http` with a name, an `@assert status == 200` check, and `GET {{base}}/users`.
+3. **Run it:** `suzi run api.http` sends the request and prints `PASS`.
+4. **Catch a mistake:** a check for the wrong name fails and shows the actual value. Fix it and run again.
+5. **Use a secret:** save a token with `suzi secret set api_token`, refer to it as `{{secret:api_token}}`, and see `***` in the output.
+6. **Chain requests:** `@capture` takes the new user's ID, and the next request uses `{{id}}`.
+7. **Ask your agent:** `suzi install --harness claude` connects a coding agent. It runs the same tests and never sees the token.
+8. **Run it in CI:** the same command, with the token from the CI secrets.
 
 ## Project
 

@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use crate::errors::SuziError;
 use crate::import::{HTTP_METHODS, parse_openapi, percent_decode, substitute_server_vars};
 use crate::jsonschema::{Dialect, resolve_ref, validate_openapi};
-use crate::parser::{Request, RequestFile, template_ranges};
+use crate::parser::{GRPC, Request, RequestFile, template_ranges};
 use crate::redact::Redactor;
 use crate::run::{AssertionResult, RequestResult};
 
@@ -478,6 +478,10 @@ pub fn report(args: &CoverageArgs) -> Result<CoverageReport, SuziError> {
         &[],
         args.no_ignore,
         |file, _, file_vars, request| {
+            // An OpenAPI document does not describe WebSocket exchanges or gRPC calls.
+            if request.steps.is_some() || request.method == GRPC {
+                return;
+            }
             requests += 1;
             let file = redactor.redact(file);
             let name = redactor.redact(&request.name);
@@ -661,7 +665,7 @@ impl Contract {
     /// Add the outcome for `result.response` to its assertions. Whatever cannot be checked becomes
     /// a warning, never a passed assertion.
     pub(crate) fn check(&self, file: &RequestFile, request: &Request, result: &mut RequestResult) {
-        if result.response.is_none() {
+        if result.response.is_none() || request.steps.is_some() || request.method == GRPC {
             return;
         }
         let mut assertions = Vec::new();

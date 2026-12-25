@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-25
+
+### Added
+
+- `WEBSOCKET` requests test WebSocket servers: send messages, wait for the expected ones with `=== expect <name> <condition>`, and assert on or capture from them with `message <name>`. They work with `--dry-run`, `--record`, `--replay`, `--jobs`, and MCP.
+- `GRPC` requests call unary gRPC methods. `# @proto <file.proto>` names the schema, the body and response are JSON, and `status` is the gRPC code, as in `# @assert status == NOT_FOUND`. `suzi check` finds unknown methods and fields without a server. Streaming methods and server reflection are not supported.
+- `suzi update` installs the latest release after verifying its checksum, and refreshes the agent skills suzi installed. It keeps skills you edited and leaves binaries from package managers alone. `--check` only reports, and `--skills` only refreshes skills.
+- `suzi run` on a terminal says when a newer release exists, at most once a day. `SUZI_NO_UPDATE_CHECK=1` turns it off, and it never runs in CI.
+- `suzi doctor` also checks skills installed in the home directory.
+
+### Changed
+
+- Large responses need far less memory and time: a run with 20 JSON responses of 3.6 MB peaks at 19 MB instead of 146 MB, and is about four times faster.
+- The demo video is a step-by-step walkthrough, from installing suzi to running it in CI.
+- GitHub release notes contain the changelog of the version.
+
 ## [2.3.0] - 2026-12-25
 
 Read the entries marked **Behavior change** before upgrading. The [upgrade notes](https://lapayrus.github.io/suzi-http/versions.html#upgrading) say what to do about each.
@@ -134,7 +150,8 @@ Initial public release.
 - Embedded agent skill (`suzi skill`), stdio MCP server (`suzi mcp`), and loopback-only browser UI (`suzi ui`).
 - Cross-platform CI (Linux, macOS, Windows) and tag-driven release workflow producing prebuilt archives and `SHA256SUMS`.
 
-[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.3.0...master
+[Unreleased]: https://github.com/lapayrus/suzi-http/compare/v2.4.0...master
+[2.4.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.4.0
 [2.3.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.3.0
 [2.2.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.2.0
 [2.1.0]: https://github.com/lapayrus/suzi-http/releases/tag/v2.1.0

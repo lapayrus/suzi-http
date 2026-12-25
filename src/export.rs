@@ -13,7 +13,8 @@ use crate::config::ConfigSettings;
 use crate::errors::{ErrorCode, SuziError};
 use crate::import::{is_sensitive_key, percent_decode, sanitize_secret_name};
 use crate::parser::{
-    FormPart, Request, RequestFile, confined_file_metadata, is_valid_ident, template_ranges_checked,
+    FormPart, GRPC, Request, RequestFile, confined_file_metadata, is_valid_ident,
+    template_ranges_checked,
 };
 use crate::redact::{Redactor, collect_request_credentials};
 use crate::run::{self, RunFailure, RunOptions, normalize_display_path};
@@ -166,6 +167,21 @@ fn export_selected(
             matches.len()
         )));
     };
+
+    if request.method == GRPC {
+        return Err(SuziError::usage(format!(
+            "request `{name}` is a gRPC call, which curl commands cannot express"
+        ))
+        .with_file(file.path.clone())
+        .with_request(request.name.clone()));
+    }
+    if request.steps.is_some() {
+        return Err(SuziError::usage(format!(
+            "request `{name}` is a WebSocket exchange, which curl commands cannot express"
+        ))
+        .with_file(file.path.clone())
+        .with_request(request.name.clone()));
+    }
 
     let mut exporter = Exporter {
         file_vars: &file.file_vars,

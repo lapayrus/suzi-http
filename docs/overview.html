@@ -31,7 +31,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <div class="header-inner">
 <button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
 <a class="brand" href="index.html">suzi</a>
-<a class="version" href="versions.html">v2.3.0</a>
+<a class="version" href="versions.html">v2.4.0</a>
 <nav class="header-nav" aria-label="Main">
 <a href="quickstart.html" class="wide">Developers</a>
 <a href="for-agents.html">Agents</a>
@@ -117,6 +117,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <tr><td>Auth</td><td>OAuth 2 <code>client_credentials</code>, <code>refresh_token</code>, <code>authorization_code</code>, and browser PKCE login; token caching, refresh on expiry or <code>401</code>; secret-safe <code>@auth basic</code>; nested template transforms (<code>base64</code>, <code>urlencode</code>, <code>json</code>); opt-in persisted sessions</td></tr>
 <tr><td>Transport</td><td>HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries</td></tr>
 <tr><td>Payloads</td><td>JSON, GraphQL, raw binary <code>@body-file</code>, <code>multipart/form-data</code> fields and files, streamed private-temp <code>@download</code> responses</td></tr>
+<tr><td>Protocols</td><td>HTTP/1.1, HTTP/2, <a href="http-files.html#websocket">WebSocket</a> exchanges, and unary <a href="http-files.html#grpc">gRPC</a> calls</td></tr>
 <tr><td>Output and CI</td><td>Human output, <code>--json</code> (<code>--compact</code> for short passing results), <code>--verbose</code>, DNS/connect/headers/download timing, <code>--junit</code>, body limits, <code>--fail-fast</code>, <code>--fail-on-status</code>, structured <code>--error-json</code> envelopes, opt-in parallel requests (<code>--jobs N</code>, ordered output, captures and cookies follow dependencies), opt-in SSE/NDJSON streaming (<code>--stream</code>, <code>@stream</code>), stable exit codes (<code>0</code> pass, <code>1</code> request failure, <code>2</code> usage/config)</td></tr>
 <tr><td>Fixtures and replay</td><td><code>--record</code> writes private-temp response fixtures; <code>--replay</code> evaluates assertions and captures offline with no network calls</td></tr>
 <tr><td>Secrets</td><td>File store (<code>0600</code>, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning</td></tr>
@@ -150,7 +151,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 </nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p>suzi v2.4.0, MIT licensed, made by Suryapal Rao.</p>
 <p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="overview.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
 <dialog id="search" class="search" aria-label="Search the documentation">

@@ -61,6 +61,8 @@ Turn every failure into a regression test in the normal test suite. Seeds hold f
 | `src/run/discovery.rs`, `src/run/select.rs`, `src/run/describe.rs` | File discovery, tag/name selection with dependencies, request listing and details |
 | `src/run/body.rs`, `src/run/client.rs` | Request, body, and multipart resolution; HTTP client and TLS setup |
 | `src/run/transport.rs`, `src/run/stream.rs`, `src/run/download.rs` | Live sends, SSE/NDJSON streaming, `@download` |
+| `src/run/websocket.rs` | WebSocket exchanges, live and replayed |
+| `src/grpc.rs`, `src/run/grpc.rs` | `.proto` files and JSON conversion; unary gRPC calls |
 | `src/run/oauth.rs`, `src/run/retry.rs` | OAuth grants and token cache; retries, backoff, and poll waits |
 | `src/run/data.rs` | `--data` files: CSV, JSON, and NDJSON rows |
 | `src/run/timing.rs` | DNS and connection timing inside the HTTP client |
@@ -81,6 +83,7 @@ Turn every failure into a regression test in the normal test suite. Seeds hold f
 | `src/ui.rs`, `src/ui/index.html` | Loopback-only browser UI |
 | `src/export.rs` | `suzi export curl` command generation and shell quoting |
 | `src/install.rs` | Agent harness installer (`suzi install`) |
+| `src/update.rs` | `suzi update`: release download, binary replacement, update notice |
 | `tests/integration.rs` | End-to-end tests against in-process loopback servers |
 | `fuzz/` | Fuzz targets and seeds, a crate of its own |
 | `benches/` | Speed comparison of two suzi binaries |

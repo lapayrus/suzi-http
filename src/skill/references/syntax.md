@@ -56,6 +56,49 @@
 
 For `@assert` and `@capture` see [assertions](assertions.md). For `@auth` and `@oauth` see [auth](auth.md).
 
+## WebSocket
+
+```http
+# @name updates
+# @assert message update jsonpath $.status == PAID
+# @capture id = message update jsonpath $.id
+WEBSOCKET {{base}}/feed
+
+{"type": "init"}
+=== expect ack jsonpath $.type == ack
+{"type": "subscribe"}
+=== expect update jsonpath $.type == next
+```
+
+- After the headers, text is one message to send. A line starting `===` ends it and may be a step:
+  - `=== wait-for-server`: wait for the next message.
+  - `=== expect <name> (jsonpath|body|schema) ...`: wait for a matching message, skip others, name it.
+  - `=== expect-close [code]`: wait for the server to close. Must be last.
+- Bare `jsonpath`, `body`, and `schema` assertions need `message <name>` in front. `status` is `101`.
+- `@timeout` covers the whole exchange. A message cannot use a value received in the same exchange.
+- A refused upgrade is an ordinary response: check it with `# @assert status == 401` and no steps.
+- Over MCP it always needs `allow_mutating=true`. Results are in `response.websocket.messages`.
+
+## gRPC
+
+```http
+# @name get-user
+# @proto protos/users.proto
+# @assert status == OK
+# @capture id = jsonpath $.userId
+GRPC {{base}}/acme.users.Users/Get
+Authorization: Bearer {{secret:TOKEN}}
+
+{"userId": "u1"}
+```
+
+- Unary methods only. The URL is `http://` (plaintext) or `https://`, the host, and `/package.Service/Method`.
+- `# @proto <file.proto> [<import-dir>...]`: relative to the `.http` file and inside its directory. Add import directories for imports not found next to or above the file.
+- `status` is the gRPC code: `OK`, `NOT_FOUND`, or `0` to `16`. Never `200`.
+- Body and response are JSON: lowerCamelCase names, 64-bit integers as strings, `bytes` as Base64. Default values are included.
+- Trailers count as headers: `# @assert header grpc-message contains missing`.
+- `suzi check` validates the method and body without a server. Over MCP it always needs `allow_mutating=true`.
+
 ## GraphQL
 
 ```http

@@ -9,10 +9,11 @@ use serde_json::Value;
 
 use super::assertions::{evaluate_assertions, evaluate_response};
 use super::body::{ResolvedRequest, set_authorization_header};
-use super::charset::decode_body;
+use super::charset::decode_body_owned;
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
+use super::grpc::Channel;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
 use super::results::{
     DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
@@ -26,7 +27,7 @@ use super::stream::{
     StreamMode, StreamRead, read_stream_body, stream_format, unsupported_stream_content_type,
 };
 use super::timing::{HttpClient, millis};
-use crate::parser::Request;
+use crate::parser::{Assertion, Request};
 use crate::redact::{
     Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
     collect_response_credentials, insert_cookie_value,
@@ -56,8 +57,9 @@ fn read_capped_body(
     response: &mut reqwest::blocking::Response,
     limit: usize,
 ) -> Result<Vec<u8>, BodyReadError> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let expected = response.content_length().unwrap_or(0);
+    let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(limit).min(limit));
+    let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = match response.read(&mut chunk) {
             Ok(0) => return Ok(bytes),
@@ -80,7 +82,23 @@ pub(super) enum TargetSendError {
     Cancelled,
 }
 
-fn request_error_message(err: &reqwest::Error) -> String {
+/// Headers by lowercase name, repeated ones joined.
+pub(super) fn joined_headers(received: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in received {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        headers
+            .entry(name.as_str().to_ascii_lowercase())
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    headers
+}
+
+pub(super) fn request_error_message(err: &reqwest::Error) -> String {
     let mut message = format!("request failed: {err}");
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
@@ -184,18 +202,7 @@ fn send_target_request(
             }
         }
 
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in response.headers() {
-            let name = name.as_str().to_ascii_lowercase();
-            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            headers
-                .entry(name)
-                .and_modify(|existing| {
-                    existing.push_str(", ");
-                    existing.push_str(&value);
-                })
-                .or_insert(value);
-        }
+        let headers = joined_headers(response.headers());
 
         if let Some(stream_ctx) = stream.as_deref_mut() {
             stream_ctx
@@ -336,6 +343,7 @@ pub(super) fn run_live_resolved(
     root: &Path,
     record: bool,
     confine_download: bool,
+    grpc: Option<&Channel<'_>>,
     stream_mode: StreamMode,
     stream_sink: Option<&StreamSink>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
@@ -363,6 +371,11 @@ pub(super) fn run_live_resolved(
     let request_timeout = request.directives.timeout.map(Duration::from_secs);
     let mut elapsed = Duration::ZERO;
     let mut retried_after_401 = false;
+    let unauthorized = if grpc.is_some() {
+        crate::grpc::UNAUTHENTICATED
+    } else {
+        401
+    };
     let poll = request.directives.poll.as_ref();
     let mut polls_left = poll.map_or(0, |poll| poll.attempts - 1);
     let poll_interval = Duration::from_millis(poll.map_or(0, |poll| poll.interval_ms));
@@ -385,7 +398,20 @@ pub(super) fn run_live_resolved(
                 raw_path,
                 confine: confine_download,
             });
-        let sent = {
+        let sent = if let Some(channel) = grpc {
+            channel
+                .send(request, &resolved)
+                .map(|reply| TargetResponse {
+                    status: reply.status,
+                    headers: reply.headers,
+                    set_cookies: Vec::new(),
+                    body_len: reply.body.len(),
+                    bytes: reply.body,
+                    download: None,
+                    stream: None,
+                    read_error: None,
+                })
+        } else {
             let mut stream_ctx = (stream_mode != StreamMode::Off).then_some(StreamRead {
                 mode: stream_mode,
                 sink: stream_sink,
@@ -433,7 +459,7 @@ pub(super) fn run_live_resolved(
             }
         };
 
-        if response.status == 401
+        if response.status == unauthorized
             && !retried_after_401
             && let Some(session) = oauth.as_ref()
         {
@@ -479,19 +505,25 @@ pub(super) fn run_live_resolved(
                 body,
                 download: None,
                 stream: response.stream,
+                websocket: None,
+                body_cut: false,
             });
             return Ok((result, None));
         }
-        let body = decode_body(&response.bytes, &response.headers, &*known_values);
+        let record_body = record.then(|| response.bytes.clone());
+        let body = decode_body_owned(response.bytes, &response.headers, &*known_values);
         if polls_left > 0 {
-            let json: Option<Value> = serde_json::from_str(&body).ok();
+            let assertions = &request.directives.assertions;
+            let json: Option<Value> = (assertions.iter().any(Assertion::reads_json))
+                .then(|| serde_json::from_str(&body).ok())
+                .flatten();
             let ready = evaluate_assertions(
                 response.status,
                 &body,
                 json.as_ref(),
                 &response.headers,
                 duration_ms,
-                &request.directives.assertions,
+                assertions,
             )
             .iter()
             .all(|assertion| assertion.passed);
@@ -541,7 +573,6 @@ pub(super) fn run_live_resolved(
         };
 
         let stream_result = response.stream;
-        let record_body = record.then_some(response.bytes);
         let mut result = base(resolved.url);
         result.status = Some(response.status);
         result.duration_ms = duration_ms;
@@ -554,6 +585,8 @@ pub(super) fn run_live_resolved(
             body: response_body,
             download,
             stream: stream_result,
+            websocket: None,
+            body_cut: false,
         });
         return Ok((result, record_body));
     }

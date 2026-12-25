@@ -31,7 +31,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <div class="header-inner">
 <button type="button" class="icon-button menu-button" popovertarget="sidebar" aria-label="Menu"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
 <a class="brand" href="index.html">suzi</a>
-<a class="version" href="versions.html">v2.3.0</a>
+<a class="version" href="versions.html">v2.4.0</a>
 <nav class="header-nav" aria-label="Main">
 <a href="quickstart.html" class="wide">Developers</a>
 <a href="for-agents.html">Agents</a>
@@ -116,6 +116,7 @@ suzi session rm NAME
 
 suzi skill [--stdout [--reference &lt;NAME&gt;]] [--check] [--harness &lt;NAME&gt;]...
 suzi install [--harness &lt;NAME&gt;]... [--project|--global] [--skill] [--mcp]
+suzi update [--check|--skills] [--json]
 suzi completions &lt;SHELL&gt;
 suzi mcp
 suzi ui [PATH] [--port &lt;PORT&gt;]
@@ -193,7 +194,7 @@ suzi run example.http <span class="t-name">--replay</span> example-fixtures
 <p><code>--json</code> prints one document:</p>
 <pre><code class="language-json">{
   <span class="t-name">&quot;ok&quot;</span>: <span class="t-num">false</span>,
-  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.3.0&quot;</span>,
+  <span class="t-name">&quot;version&quot;</span>: <span class="t-str">&quot;2.4.0&quot;</span>,
   <span class="t-name">&quot;files&quot;</span>: <span class="t-num">1</span>,
   <span class="t-name">&quot;requests&quot;</span>: <span class="t-num">2</span>,
   <span class="t-name">&quot;environments&quot;</span>: [<span class="t-str">&quot;dev&quot;</span>],
@@ -281,6 +282,12 @@ suzi install <span class="t-name">--harness</span> cursor <span class="t-name">-
 <li>Supported harnesses, path table, aliases, merge behavior, and defaults are in <a href="agents.html">Coding agents</a>.</li>
 <li>OpenCode <code>.jsonc</code> configs accept <code>//</code> and <code>/* */</code> comments and trailing commas (rewritten as strict JSON on install). GitHub Copilot CLI global skill/MCP paths honor <code>$COPILOT_HOME</code> when set (empty ignored), otherwise <code>~/.copilot</code>.</li>
 </ul>
+<h2 id="suzi-update">suzi update</h2>
+<pre><code class="language-bash">suzi update            <span class="t-com"># install the latest release, then refresh installed skills</span>
+suzi update <span class="t-name">--check</span>    <span class="t-com"># only report: exit 1 when there is a newer release</span>
+suzi update <span class="t-name">--skills</span>   <span class="t-com"># only refresh skills, offline (after brew, pacman, or cargo)</span>
+</code></pre>
+<p>The download must match the release&#39;s <code>SHA256SUMS</code> and run before it replaces the old binary. Skills you edited are kept and reported. See <a href="reference.html#updating">Updating</a> for package managers, JSON output, and the daily update notice.</p>
 <h2 id="suzi-mcp">suzi mcp</h2>
 <p><code>suzi mcp</code> runs a stdio MCP server exposing <code>list_requests</code>, <code>describe_requests</code>, <code>run_requests</code>, <code>validate</code> (the <code>suzi check --json</code> document), <code>get_schema</code> (the <code>suzi schema --json</code> document), and read-only names-only <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, <code>structuredContent</code>; <code>describe_requests</code> returns the same masked metadata objects as <code>suzi list --detailed --json</code> and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (<code>config</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>), config-derived paths, and <code>@download</code> destinations are confined to the server working directory. Live non-GET requests, GET requests with <code>@download</code>, and requests that acquire an OAuth token require <code>allow_mutating: true</code>; browser OAuth is refused unless <code>no_browser: false</code> and <code>allow_mutating: true</code> are passed. Run options mirror <code>suzi run</code> flags (<code>env_file</code>, <code>session</code>, <code>timeout</code>, <code>body_limit</code>, <code>cacert</code>, <code>client_cert</code>/<code>client_key</code>, <code>record</code>, <code>replay</code>, <code>no_browser</code>, <code>oauth_login_timeout</code>), plus <code>discover_config</code> (default <code>false</code>, confined to the server root). <code>list_environments</code>, <code>list_secrets</code>, and <code>list_sessions</code> are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (<code>{&quot;environments&quot;:[...]}</code>, <code>{&quot;secrets&quot;:[...]}</code>, <code>{&quot;sessions&quot;:[...]}</code>), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See <a href="agents.html#mcp-server">Coding agents</a> for tool schemas, annotations, and examples.</p>
 <h3 id="mcp-structured-errors">MCP structured errors</h3>
@@ -327,6 +334,7 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 <li class="depth-2"><a href="#suzi-secret-and-session">suzi secret and session</a></li>
 <li class="depth-2"><a href="#suzi-skill">suzi skill</a></li>
 <li class="depth-2"><a href="#suzi-install">suzi install</a></li>
+<li class="depth-2"><a href="#suzi-update">suzi update</a></li>
 <li class="depth-2"><a href="#suzi-mcp">suzi mcp</a></li>
 <li class="depth-3"><a href="#mcp-structured-errors">MCP structured errors</a></li>
 <li class="depth-2"><a href="#suzi-ui">suzi ui</a></li>
@@ -335,7 +343,7 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 </nav>
 </div>
 <footer class="site-footer">
-<p>suzi v2.3.0, MIT licensed, made by Suryapal Rao.</p>
+<p>suzi v2.4.0, MIT licensed, made by Suryapal Rao.</p>
 <p><a href="https://github.com/lapayrus/suzi-http">Source</a> <a href="https://github.com/lapayrus/suzi-http/releases">Releases</a> <a href="https://github.com/lapayrus/suzi-http/issues">Issues</a> <a href="cli.md">This page as Markdown</a> <a href="llms.txt">llms.txt</a></p>
 </footer>
 <dialog id="search" class="search" aria-label="Search the documentation">

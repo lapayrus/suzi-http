@@ -27,8 +27,41 @@ pub struct Request {
     pub url_template: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// Steps of a `WEBSOCKET` request, which has these instead of a body.
+    pub steps: Option<Vec<Step>>,
     pub tags: Vec<String>,
     pub directives: Directives,
+}
+
+impl Request {
+    /// Whether nothing about the response is checked, apart from a snapshot.
+    pub(crate) fn has_no_assertions(&self) -> bool {
+        self.directives.assertions.is_empty()
+            && !self
+                .steps
+                .iter()
+                .flatten()
+                .any(|step| matches!(step, Step::Expect { .. } | Step::ExpectClose(_)))
+    }
+}
+
+/// The method of a request that is a WebSocket exchange.
+pub const WEBSOCKET: &str = "WEBSOCKET";
+
+/// The method of a request that is a gRPC call.
+pub const GRPC: &str = "GRPC";
+
+/// One step of a WebSocket exchange. Steps run in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Send a text message.
+    Send(String),
+    /// Wait for the next message, whatever it is.
+    Wait,
+    /// Wait for a message that meets the condition, skipping others, and name it.
+    Expect { name: String, condition: Assertion },
+    /// Wait for the server to close the connection, with this code if there is one.
+    ExpectClose(Option<u16>),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -56,8 +89,18 @@ pub struct Directives {
     pub download: Option<String>,
     /// Stream SSE/NDJSON responses live (`# @stream`).
     pub stream: bool,
+    /// Where the messages of a `GRPC` request are defined (`# @proto`).
+    pub proto: Option<ProtoDirective>,
     /// Compare the response with a saved copy (`# @snapshot`).
     pub snapshot: Option<SnapshotDirective>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtoDirective {
+    /// The `.proto` file, relative to the `.http` file.
+    pub path: String,
+    /// More directories to find its imports in, relative to the `.http` file.
+    pub imports: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -135,6 +178,8 @@ pub enum OAuthGrant {
 pub struct Assertion {
     /// Directive text after `@assert `, trimmed, as written.
     pub expr: String,
+    /// The named WebSocket message this is about; otherwise the response.
+    pub message: Option<String>,
     pub target: AssertTarget,
     /// Set when a value with templates is resolved, to show if the assertion fails.
     pub expected: Option<String>,
@@ -250,7 +295,10 @@ impl AssertSubject {
                 }
                 _ => AssertTarget::Status {
                     op,
-                    code: value.parse().ok()?,
+                    code: match value.parse() {
+                        Ok(code) => code,
+                        Err(_) => crate::grpc::status_code(value)?,
+                    },
                 },
             },
             Self::Jsonpath { expr, op } => AssertTarget::Jsonpath {
@@ -295,6 +343,38 @@ impl AssertSubject {
 }
 
 impl Assertion {
+    /// Whether this needs the body as parsed JSON.
+    pub(crate) fn reads_json(&self) -> bool {
+        self.is_about_text()
+            && !matches!(
+                &self.target,
+                AssertTarget::BodyContains { .. }
+                    | AssertTarget::BodyMatches { .. }
+                    | AssertTarget::Template {
+                        subject: AssertSubject::BodyContains,
+                        ..
+                    }
+            )
+    }
+
+    /// Whether this checks a body or message, not the status, headers, or duration.
+    pub(crate) fn is_about_text(&self) -> bool {
+        !matches!(
+            &self.target,
+            AssertTarget::Status { .. }
+                | AssertTarget::StatusClass { .. }
+                | AssertTarget::Header { .. }
+                | AssertTarget::HeaderMatches { .. }
+                | AssertTarget::Duration { .. }
+                | AssertTarget::Template {
+                    subject: AssertSubject::Status(_)
+                        | AssertSubject::Header { .. }
+                        | AssertSubject::Duration(_),
+                    ..
+                }
+        )
+    }
+
     /// The value, if it has templates to resolve.
     pub(crate) fn template(&self) -> Option<&str> {
         match &self.target {
@@ -433,6 +513,8 @@ impl PartialEq for AssertRegex {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Capture {
     pub name: String,
+    /// The named WebSocket message this reads; otherwise the response.
+    pub message: Option<String>,
     pub source: CaptureSource,
 }
 
@@ -832,13 +914,13 @@ fn parse_segment(
 
     // Headers until a blank line, then body until next separator/EOF.
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut body_lines: Vec<&str> = Vec::new();
+    let mut body_lines: Vec<(usize, &str)> = Vec::new();
     let mut in_body = false;
     while idx < lines.len() {
         let (line_no, line) = lines[idx];
         idx += 1;
         if in_body {
-            body_lines.push(line);
+            body_lines.push((line_no, line));
             continue;
         }
         let trimmed = line.trim();
@@ -858,7 +940,7 @@ fn parse_segment(
             sink.report(line_no, "malformed header: expected `Name: value`")?;
             if starts_like_body(trimmed) {
                 in_body = true;
-                body_lines.push(line);
+                body_lines.push((line_no, line));
             }
             continue;
         };
@@ -871,7 +953,7 @@ fn parse_segment(
             sink.report(line_no, "malformed header: invalid header name")?;
             if starts_like_body(trimmed) {
                 in_body = true;
-                body_lines.push(line);
+                body_lines.push((line_no, line));
             }
             continue;
         }
@@ -885,16 +967,26 @@ fn parse_segment(
         headers.push((header_name.to_string(), header_value.trim().to_string()));
     }
 
-    // Trim leading/trailing blank body lines.
-    let body = match (
-        body_lines.iter().position(|l| !l.trim().is_empty()),
-        body_lines.iter().rposition(|l| !l.trim().is_empty()),
-    ) {
-        (Some(start), Some(end)) => Some(body_lines[start..=end].join("\n")),
-        _ => None,
+    let steps = if method == WEBSOCKET {
+        Some(parse_steps(&body_lines, base_dir, sink)?)
+    } else {
+        None
+    };
+    if let Some(message) = websocket_problem(method, url, &headers, steps.as_deref(), &directives) {
+        sink.report(req_line_no, message)?;
+    }
+    if let Some(message) = grpc_problem(method, url, &headers, &directives) {
+        sink.report(req_line_no, message)?;
+    }
+    let body = if steps.is_some() {
+        None
+    } else {
+        let text: Vec<&str> = body_lines.iter().map(|(_, line)| *line).collect();
+        trim_blank_lines(&text)
     };
 
-    if directives.graphql && body.as_deref().is_none_or(|b| b.trim().is_empty()) {
+    if directives.graphql && steps.is_none() && body.as_deref().is_none_or(|b| b.trim().is_empty())
+    {
         sink.report(req_line_no, "empty @graphql query body")?;
     }
 
@@ -925,6 +1017,7 @@ fn parse_segment(
         url_template: url.to_string(),
         headers,
         body,
+        steps,
         tags,
         directives,
     });
@@ -1197,6 +1290,23 @@ fn parse_directive(
             directives.graphql_operation = Some(rest.to_string());
             directive_lines.graphql_operation = Some(line_no);
         }
+        "proto" => {
+            if directives.proto.is_some() {
+                return Err((line_no, "duplicate @proto directive".to_string()));
+            }
+            let mut paths = rest.split_whitespace().map(str::to_string);
+            let Some(path) = paths.next().filter(|path| path.ends_with(".proto")) else {
+                return Err((
+                    line_no,
+                    "malformed @proto directive: expected a .proto file".to_string(),
+                ));
+            };
+            let imports: Vec<String> = paths.collect();
+            for path in imports.iter().chain([&path]) {
+                validate_relative_path(path, "@proto").map_err(|message| (line_no, message))?;
+            }
+            directives.proto = Some(ProtoDirective { path, imports });
+        }
         "body-file" => {
             if directives.body_file.is_some() {
                 return Err((line_no, "duplicate @body-file directive".to_string()));
@@ -1312,7 +1422,7 @@ fn parse_directive(
     Ok(())
 }
 
-fn validate_relative_path(path: &str, directive: &str) -> Result<(), String> {
+pub(crate) fn validate_relative_path(path: &str, directive: &str) -> Result<(), String> {
     if path.contains('\0') {
         return Err(format!("invalid {directive} path `{path}`"));
     }
@@ -1619,6 +1729,17 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
         AssertRegex::compile(pattern)
             .map_err(|err| format!("invalid regex in @assert directive: `{pattern}`: {err}"))
     };
+    if let Some((name, condition)) = split_message(expr).ok_or_else(malformed)? {
+        let inner = parse_assert(condition, base_dir)?;
+        if inner.message.is_some() || !inner.is_about_text() {
+            return Err(malformed());
+        }
+        return Ok(Assertion {
+            expr: expr.to_string(),
+            message: Some(name.to_string()),
+            ..inner
+        });
+    }
     let target = if let Some(schema_rest) = expr.strip_prefix("schema") {
         if !schema_rest.starts_with(char::is_whitespace) {
             return Err(malformed());
@@ -1764,6 +1885,7 @@ fn parse_assert(rest: &str, base_dir: &Path) -> Result<Assertion, String> {
     };
     Ok(Assertion {
         expr: expr.to_string(),
+        message: None,
         target,
         expected: None,
     })
@@ -1828,6 +1950,10 @@ fn parse_capture(rest: &str) -> Result<Capture, String> {
     let after_name = after_name.trim_start();
     let after_eq = after_name.strip_prefix('=').ok_or_else(malformed)?;
     let after_eq = after_eq.trim_start();
+    let (message, after_eq) = match split_message(after_eq).ok_or_else(malformed)? {
+        Some((message, source)) => (Some(message.to_string()), source),
+        None => (None, after_eq),
+    };
     let source = if after_eq == "status" {
         CaptureSource::Status
     } else if let Some(header_rest) = after_eq.strip_prefix("header") {
@@ -1866,10 +1992,250 @@ fn parse_capture(rest: &str) -> Result<Capture, String> {
     } else {
         return Err(malformed());
     };
+    if message.is_some() && matches!(source, CaptureSource::Status | CaptureSource::Header(_)) {
+        return Err(malformed());
+    }
     Ok(Capture {
         name: name.to_string(),
+        message,
         source,
     })
+}
+
+/// Split `message <name> <rest>`. `Some(None)` when the text does not start with `message`, `None`
+/// when it does but is malformed.
+fn split_message(text: &str) -> Option<Option<(&str, &str)>> {
+    let Some(rest) = text.strip_prefix("message") else {
+        return Some(None);
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (name, rest) = split_first_token(rest)?;
+    let rest = rest.trim();
+    (is_valid_ident(name) && !rest.is_empty()).then_some(Some((name, rest)))
+}
+
+/// Parse the part of a `WEBSOCKET` request after its headers.
+fn parse_steps(
+    lines: &[(usize, &str)],
+    base_dir: &Path,
+    sink: &mut ErrorSink,
+) -> Result<Vec<Step>, Stopped> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let mut text: Vec<&str> = Vec::new();
+    let flush = |text: &mut Vec<&str>, steps: &mut Vec<Step>| {
+        if let Some(message) = trim_blank_lines(text) {
+            steps.push(Step::Send(message));
+        }
+        text.clear();
+    };
+    for &(line_no, line) in lines {
+        let after_close = matches!(steps.last(), Some(Step::ExpectClose(_)));
+        if after_close && !line.trim().is_empty() {
+            sink.report(line_no, "`=== expect-close` must be the last step")?;
+            break;
+        }
+        let Some(marker) = line.strip_prefix("===") else {
+            text.push(line);
+            continue;
+        };
+        flush(&mut text, &mut steps);
+        let marker = marker.trim();
+        let (keyword, rest) = marker
+            .split_once(char::is_whitespace)
+            .unwrap_or((marker, ""));
+        let rest = rest.trim();
+        match keyword {
+            "" => {}
+            "wait-for-server" if rest.is_empty() => steps.push(Step::Wait),
+            "expect" => {
+                let Some((name, condition)) =
+                    split_first_token(rest).filter(|(name, _)| is_valid_ident(name))
+                else {
+                    sink.report(line_no, MALFORMED_STEP)?;
+                    continue;
+                };
+                if !names.insert(name) {
+                    sink.report(line_no, format!("message name `{name}` is already used"))?;
+                }
+                match parse_assert(condition, base_dir) {
+                    Ok(condition) if condition.message.is_none() && condition.is_about_text() => {
+                        steps.push(Step::Expect {
+                            name: name.to_string(),
+                            condition,
+                        });
+                    }
+                    Ok(_) => sink.report(
+                        line_no,
+                        "`=== expect` needs a `jsonpath`, `body`, or `schema` condition",
+                    )?,
+                    Err(message) => sink.report(
+                        line_no,
+                        message.replace("@assert directive", "`=== expect` condition"),
+                    )?,
+                }
+            }
+            "expect-close" if rest.is_empty() => steps.push(Step::ExpectClose(None)),
+            "expect-close" => match rest.parse::<u16>() {
+                Ok(code @ 1000..=4999) => steps.push(Step::ExpectClose(Some(code))),
+                _ => sink.report(line_no, "`=== expect-close` needs a code from 1000 to 4999")?,
+            },
+            _ => sink.report(line_no, MALFORMED_STEP)?,
+        }
+    }
+    flush(&mut text, &mut steps);
+    Ok(steps)
+}
+
+const MALFORMED_STEP: &str = "malformed WebSocket step: expected `===`, `=== wait-for-server`, `=== expect <name> <condition>`, or `=== expect-close [code]`";
+
+/// Why a request with these parts cannot be a WebSocket exchange, or refers to messages it has not.
+fn websocket_problem(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    steps: Option<&[Step]>,
+    directives: &Directives,
+) -> Option<String> {
+    let mut messages = (directives.assertions.iter().map(|a| a.message.as_deref()))
+        .chain(directives.captures.iter().map(|c| c.message.as_deref()));
+    let Some(steps) = steps else {
+        if messages.any(|message| message.is_some()) {
+            return Some("`message` needs a WEBSOCKET request".to_string());
+        }
+        let lower = url.to_ascii_lowercase();
+        return (lower.starts_with("ws://") || lower.starts_with("wss://"))
+            .then(|| format!("use {WEBSOCKET} instead of {method} for a ws:// or wss:// URL"));
+    };
+    let unsupported = [
+        ("@body-file", directives.body_file.is_some()),
+        ("form directives", !directives.form.is_empty()),
+        ("@download", directives.download.is_some()),
+        ("@graphql", directives.graphql),
+        ("@stream", directives.stream),
+        ("@redirects", directives.redirects.is_some()),
+        ("@poll", directives.poll.is_some()),
+        ("@snapshot", directives.snapshot.is_some()),
+    ];
+    if let Some((directive, _)) = unsupported.iter().find(|(_, used)| *used) {
+        return Some(format!("{directive} cannot be used with {WEBSOCKET}"));
+    }
+    const OWN_HEADERS: [&str; 6] = [
+        "upgrade",
+        "connection",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-accept",
+        "sec-websocket-extensions",
+    ];
+    if let Some((name, _)) = headers
+        .iter()
+        .find(|(name, _)| OWN_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+    {
+        return Some(format!(
+            "suzi sets the `{name}` header of a {WEBSOCKET} request"
+        ));
+    }
+    let known = |name: &str| {
+        steps
+            .iter()
+            .any(|step| matches!(step, Step::Expect { name: known, .. } if known == name))
+    };
+    if let Some(name) = messages.flatten().find(|name| !known(name)) {
+        return Some(format!("no `=== expect {name}` step names this message"));
+    }
+    let about_body = directives
+        .assertions
+        .iter()
+        .any(|a| a.message.is_none() && a.is_about_text())
+        || directives.captures.iter().any(|c| {
+            c.message.is_none()
+                && matches!(
+                    c.source,
+                    CaptureSource::BodyRegex(_) | CaptureSource::Jsonpath(_)
+                )
+        });
+    (about_body && !steps.is_empty()).then(|| {
+        "a WebSocket exchange has no body: use `message <name>` before `jsonpath`, `body`, or `schema`"
+            .to_string()
+    })
+}
+
+/// Why a request with these parts cannot be a gRPC call, or needs one.
+fn grpc_problem(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    directives: &Directives,
+) -> Option<String> {
+    if method != GRPC {
+        if directives.proto.is_some() {
+            return Some("@proto needs a GRPC request".to_string());
+        }
+        let named = |assertion: &Assertion| {
+            matches!(assertion.target, AssertTarget::Status { .. })
+                && assertion.expr.ends_with(|c: char| !c.is_ascii_digit())
+        };
+        return directives
+            .assertions
+            .iter()
+            .any(named)
+            .then(|| "status names such as NOT_FOUND need a GRPC request".to_string());
+    }
+    if directives.proto.is_none() {
+        return Some("a GRPC request needs `# @proto <file.proto>`".to_string());
+    }
+    let unsupported = [
+        ("@body-file", directives.body_file.is_some()),
+        ("form directives", !directives.form.is_empty()),
+        ("@download", directives.download.is_some()),
+        ("@graphql", directives.graphql),
+        ("@stream", directives.stream),
+        ("@redirects", directives.redirects.is_some()),
+    ];
+    if let Some((directive, _)) = unsupported.iter().find(|(_, used)| *used) {
+        return Some(format!("{directive} cannot be used with {GRPC}"));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !["http://", "https://", "{{"]
+        .iter()
+        .any(|start| lower.starts_with(start))
+    {
+        return Some(
+            "a GRPC URL must start with http:// (plaintext) or https:// (TLS)".to_string(),
+        );
+    }
+    const OWN_HEADERS: [&str; 5] = [
+        "content-type",
+        "te",
+        "grpc-timeout",
+        "grpc-encoding",
+        "grpc-accept-encoding",
+    ];
+    if let Some((name, _)) = headers
+        .iter()
+        .find(|(name, _)| OWN_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+    {
+        return Some(format!("suzi sets the `{name}` header of a {GRPC} request"));
+    }
+    let http_status = |assertion: &Assertion| match assertion.target {
+        AssertTarget::Status { code, .. } => code > crate::grpc::UNAUTHENTICATED,
+        AssertTarget::StatusClass { .. } => true,
+        _ => false,
+    };
+    directives.assertions.iter().any(http_status).then(|| {
+        "the status of a GRPC request is a gRPC code: 0 to 16, or a name such as OK or NOT_FOUND"
+            .to_string()
+    })
+}
+
+/// The lines without blank ones at the start and end; `None` if nothing is left.
+fn trim_blank_lines(lines: &[&str]) -> Option<String> {
+    let start = lines.iter().position(|line| !line.trim().is_empty())?;
+    let end = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    Some(lines[start..=end].join("\n"))
 }
 
 fn parse_snapshot(rest: &str) -> Result<SnapshotDirective, String> {
@@ -2224,6 +2590,7 @@ GET https://a.example/x
             d.captures,
             vec![Capture {
                 name: "token".into(),
+                message: None,
                 source: CaptureSource::Jsonpath("$.access_token".into()),
             }]
         );
@@ -2497,10 +2864,12 @@ GET https://x
             vec![
                 Capture {
                     name: "session".into(),
+                    message: None,
                     source: CaptureSource::Header("Set-Cookie".into()),
                 },
                 Capture {
                     name: "token".into(),
+                    message: None,
                     source: CaptureSource::Jsonpath("$.token".into()),
                 },
             ]
@@ -2522,6 +2891,7 @@ GET https://x
             d.captures[0],
             Capture {
                 name: "code".into(),
+                message: None,
                 source: CaptureSource::Status,
             }
         );
@@ -3649,6 +4019,252 @@ GET https://x/login
                     .starts_with(&format!("bad-auth.http:{line}: ")),
                 "{err}"
             );
+        }
+    }
+
+    const EXCHANGE: &str = "\
+### updates
+# @assert message update jsonpath $.status == PAID
+# @capture id = message update jsonpath $.id
+WEBSOCKET wss://example.com/feed
+Sec-WebSocket-Protocol: json
+
+{\"type\": \"init\"}
+
+=== expect ack jsonpath $.type == ack
+first line
+
+second line
+===
+again
+=== wait-for-server
+=== expect update body contains {{word}}
+=== expect-close 1000
+";
+
+    #[test]
+    fn websocket_steps() {
+        let file = parse_str("a.http", EXCHANGE).unwrap();
+        let request = &file.requests[0];
+        assert_eq!(request.body, None);
+        let steps: Vec<String> = request
+            .steps
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|step| match step {
+                Step::Send(text) => format!("send {text}"),
+                Step::Wait => "wait".to_string(),
+                Step::Expect { name, condition } => format!("expect {name}: {}", condition.expr),
+                Step::ExpectClose(code) => format!("close {code:?}"),
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "send {\"type\": \"init\"}",
+                "expect ack: jsonpath $.type == ack",
+                "send first line\n\nsecond line",
+                "send again",
+                "wait",
+                "expect update: body contains {{word}}",
+                "close Some(1000)",
+            ]
+        );
+        let assertion = &request.directives.assertions[0];
+        assert_eq!(assertion.message.as_deref(), Some("update"));
+        assert_eq!(assertion.expr, "message update jsonpath $.status == PAID");
+        assert_eq!(
+            request.directives.captures[0].message.as_deref(),
+            Some("update")
+        );
+    }
+
+    #[test]
+    fn websocket_needs_no_steps_and_http_bodies_keep_separators() {
+        let file = parse_str("a.http", "# @assert body contains no\nWEBSOCKET ws://h/\n").unwrap();
+        assert_eq!(file.requests[0].steps.as_deref(), Some(&[][..]));
+        let file = parse_str("a.http", "POST http://h/\n\na\n=== expect\nb\n").unwrap();
+        assert_eq!(file.requests[0].body.as_deref(), Some("a\n=== expect\nb"));
+        assert_eq!(file.requests[0].steps, None);
+    }
+
+    #[test]
+    fn grpc_requests() {
+        let source = "# @proto a/b.proto third_party vendor\n# @assert status == NOT_FOUND\n# @assert status != 0\nGRPC {{host}}/p.S/M\n\n{\"a\": 1}\n";
+        let file = parse_str("a.http", source).unwrap();
+        let directives = &file.requests[0].directives;
+        let proto = directives.proto.as_ref().unwrap();
+        assert_eq!(proto.path, "a/b.proto");
+        assert_eq!(proto.imports, ["third_party", "vendor"]);
+        assert_eq!(
+            directives.assertions[0].target,
+            AssertTarget::Status {
+                op: CmpOp::Eq,
+                code: 5
+            }
+        );
+        assert_eq!(file.requests[0].body.as_deref(), Some("{\"a\": 1}"));
+
+        const URL: &str = "GRPC http://h/p.S/M\n";
+        for (source, line, expected) in [
+            (URL.to_string(), 1, "needs `# @proto"),
+            (
+                "# @proto a.proto\nGET http://h/\n".to_string(),
+                2,
+                "needs a GRPC request",
+            ),
+            (
+                "# @assert status == OK\nGET http://h/\n".to_string(),
+                2,
+                "need a GRPC request",
+            ),
+            (
+                format!("# @proto notes.env\n{URL}"),
+                1,
+                "expected a .proto file",
+            ),
+            (format!("# @proto\n{URL}"), 1, "expected a .proto file"),
+            (
+                format!("# @proto ../a.proto\n{URL}"),
+                1,
+                "escapes the request directory",
+            ),
+            (
+                format!("# @proto a.proto /usr\n{URL}"),
+                1,
+                "must be relative",
+            ),
+            (
+                format!("# @proto a.proto\n# @proto b.proto\n{URL}"),
+                2,
+                "duplicate @proto",
+            ),
+            (
+                format!("# @proto a.proto\n# @stream\n{URL}"),
+                3,
+                "@stream cannot be used",
+            ),
+            (
+                format!("# @proto a.proto\n# @assert status == 200\n{URL}"),
+                3,
+                "0 to 16",
+            ),
+            (
+                format!("# @proto a.proto\n# @assert status == 2xx\n{URL}"),
+                3,
+                "0 to 16",
+            ),
+            (
+                "# @proto a.proto\nGRPC h:1/p.S/M\n".to_string(),
+                2,
+                "must start with http://",
+            ),
+            (
+                format!("# @proto a.proto\n{URL}TE: x\n"),
+                2,
+                "suzi sets the `TE` header",
+            ),
+        ] {
+            let report = parse_all("a.http", Path::new("."), &source);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|error| error.line == line && error.message.contains(expected)),
+                "{source}{:?}",
+                report.errors
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_errors_name_the_line() {
+        for (source, line, expected) in [
+            (
+                "WEBSOCKET ws://h/\n\n=== nope\n",
+                3,
+                "malformed WebSocket step",
+            ),
+            (
+                "WEBSOCKET ws://h/\n\n=== expect 1a body contains x\n",
+                3,
+                "malformed WebSocket step",
+            ),
+            (
+                "WEBSOCKET ws://h/\n\n=== expect a status == 200\n",
+                3,
+                "needs a `jsonpath`",
+            ),
+            (
+                "WEBSOCKET ws://h/\n\n=== expect a jsonpath\n",
+                3,
+                "malformed `=== expect` condition",
+            ),
+            (
+                "WEBSOCKET ws://h/\n\n=== expect-close 99\n",
+                3,
+                "1000 to 4999",
+            ),
+            (
+                "WEBSOCKET ws://h/\n\n=== expect-close\n\nlate\n",
+                5,
+                "must be the last step",
+            ),
+            (
+                "WEBSOCKET ws://h/\n\n=== expect a body contains x\n=== expect a body contains y\n",
+                4,
+                "already used",
+            ),
+            (
+                "# @assert message a body contains x\nWEBSOCKET ws://h/\n",
+                2,
+                "no `=== expect a` step",
+            ),
+            (
+                "# @assert message a body contains x\nGET http://h/\n",
+                2,
+                "needs a WEBSOCKET request",
+            ),
+            (
+                "# @assert message a status == 1\nWEBSOCKET ws://h/\n",
+                1,
+                "malformed @assert",
+            ),
+            (
+                "# @capture x = message a status\nWEBSOCKET ws://h/\n",
+                1,
+                "malformed @capture",
+            ),
+            (
+                "# @assert body contains x\nWEBSOCKET ws://h/\n\nhi\n",
+                2,
+                "has no body",
+            ),
+            (
+                "# @stream\nWEBSOCKET ws://h/\n",
+                2,
+                "@stream cannot be used",
+            ),
+            (
+                "# @graphql\nWEBSOCKET ws://h/\n",
+                2,
+                "@graphql cannot be used",
+            ),
+            (
+                "WEBSOCKET ws://h/\nUpgrade: x\n",
+                1,
+                "suzi sets the `Upgrade` header",
+            ),
+            ("GET wss://h/\n", 1, "use WEBSOCKET instead of GET"),
+        ] {
+            let error = parse_str("a.http", source).unwrap_err();
+            assert!(
+                error.message.contains(expected),
+                "{source}: {}",
+                error.message
+            );
+            assert_eq!(error.line, line, "{source}");
         }
     }
 }

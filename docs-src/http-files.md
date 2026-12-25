@@ -246,7 +246,69 @@ MCP never emits incremental lines; it returns the aggregated JSON document. In f
 }
 ```
 
-`response.body` is the aggregated raw body redacted and truncated by the usual body limit. `# @stream` cannot combine with `@download` (config error exit `2` before any request). WebSocket and gRPC streaming are intentionally out of scope.
+`response.body` is the aggregated raw body redacted and truncated by the usual body limit. `# @stream` cannot combine with `@download` (config error exit `2` before any request).
+
+## WebSocket
+
+A `WEBSOCKET` request connects, sends messages, waits for the ones you expect, and closes. It passes or fails like any other request.
+
+```http
+### order-updates
+# @timeout 20
+# @assert message update jsonpath $.payload.status == PAID
+# @capture order_id = message update jsonpath $.payload.id
+WEBSOCKET {{base}}/feed
+Authorization: Bearer {{token}}
+
+{"type": "connection_init"}
+=== expect ack jsonpath $.type == connection_ack
+{"type": "subscribe", "topic": "orders"}
+=== expect update jsonpath $.type == next
+```
+
+After the headers and a blank line come the steps. Text is sent as one message, and a line that starts with `===` ends it:
+
+| Step | Meaning |
+| --- | --- |
+| `===` | The text below is another message |
+| `=== wait-for-server` | Wait for the next message |
+| `=== expect <name> <condition>` | Wait for a message that meets the condition, skipping others, and name it |
+| `=== expect-close [code]` | Wait for the server to close. Must be last |
+
+- The condition is a `jsonpath`, `body`, or `schema` [assertion](assertions.html). `# @assert message <name> ...` and `# @capture <var> = message <name> ...` read a named message.
+- The URL can use `ws`, `wss`, `http`, or `https`, so an existing `base` works.
+- `# @timeout` covers the whole exchange. The error names the step that was waiting.
+- A server that refuses the upgrade gives an ordinary response: without steps, check it with `# @assert status == 401`.
+- Secrets and captured values are hidden in every message, sent or received. If one is split over several messages, suzi hides all text in that direction. It cannot detect a value split between JSON wrappers, such as `{"d":"abc"}` then `{"d":"def"}`.
+- A message cannot use a value received earlier in the same exchange, and only text can be sent.
+
+See the [reference](reference.html#websocket) for limits, output, and fixtures.
+
+## gRPC
+
+A `GRPC` request calls a unary method. You write the message as JSON, and suzi converts it with your `.proto` file.
+
+```http
+### get-user
+# @proto protos/acme/users.proto
+# @assert status == OK
+# @assert jsonpath $.kind == KIND_ADMIN
+# @capture user_id = jsonpath $.userId
+GRPC {{base}}/acme.users.Users/Get
+Authorization: Bearer {{token}}
+
+{"userId": "u1"}
+```
+
+- The URL is `http://` (plaintext) or `https://` (TLS), the host, and `/package.Service/Method`.
+- `# @proto <file.proto> [<import-dir>...]` is relative to the `.http` file and must stay inside its directory. suzi looks for imports next to the `.proto` file, in the directories above it, and then in the import directories. `google/protobuf` files are built in.
+- `status` is the gRPC code, not the HTTP one: `status == OK`, `status == NOT_FOUND`, or `status == 5`.
+- Headers are metadata. `header` assertions and captures also read trailers, such as `grpc-message`.
+- The response is JSON, so `jsonpath`, `schema`, `body`, and `@snapshot` work as usual. Field names are lowerCamelCase, 64-bit integers are strings, `bytes` are Base64, and fields with their default value are included.
+- `suzi check` finds a missing `.proto` file, an unknown method, and a wrong field name without a server.
+- Streaming methods and server reflection are not supported.
+
+See the [reference](reference.html#grpc) for limits and fixtures.
 
 ## Downloads
 

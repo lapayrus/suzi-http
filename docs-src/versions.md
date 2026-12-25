@@ -1,11 +1,12 @@
 # Versions
 
-The current release is **suzi v2.3.0**. This documentation site is built for v2.3.0.
+The current release is **suzi v2.4.0**. This documentation site is built for v2.4.0.
 
 ## Release history
 
 | Version | Date | Highlights | Release |
 | --- | --- | --- | --- |
+| **v2.4.0** | 2026-12-25 | `suzi update` for the binary and the agent skills together, [WebSocket](http-files.html#websocket) exchanges, and unary [gRPC](http-files.html#grpc) calls. | [v2.4.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.4.0) |
 | **v2.3.0** | 2026-12-25 | Faster, safer testing for developers and agents: one-off runs (`suzi run -`), `@poll`, `--watch`, `--data`, `@snapshot`, `suzi check`, `init`, `doctor`, `mock`, `coverage`, `import curl`, and `export curl`; much wider redaction; a small agent skill and MCP definitions; faster `--jobs`; Linux ARM64 and static builds, install scripts, and build attestations. | [v2.3.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.3.0) |
 | **v2.2.0** | 2026-12-24 | Feature release: `suzi import` for OpenAPI/Postman/HAR, JSONPath exists/type assertions and JSON Schema validation, structured `--error-json` envelopes, env/config inspection, dependency-aware selection (`--with-deps`), detailed request metadata, secret-safe `@auth basic` and template transforms, opt-in parallel requests (`--jobs`), SSE/NDJSON streaming (`--stream`/`@stream`), hardened concurrent sessions/UI, and the GitHub Pages documentation site. | [v2.2.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.2.0) |
 | **v2.1.0** | 2026-12-22 | Agent-first `suzi install` for skill and/or MCP across 10 coding-agent harnesses with project/global scopes and atomic config merges; redesigned local UI with light/dark themes, badges, accessible controls, responsive mobile cards, filtering, and a redacted result panel; portable skill frontmatter and documentation updates. | [v2.1.0 release](https://github.com/lapayrus/suzi-http/releases/tag/v2.1.0) |
@@ -21,23 +22,25 @@ suzi follows [Semantic Versioning](https://semver.org/):
 - **Minor** versions add backward-compatible commands, flags, directives, configuration, integrations, and UI improvements.
 - **Patch** versions ship backward-compatible bug and security fixes.
 
-Compatibility surfaces include the CLI (`run`, `list`, `check`, `init`, `doctor`, `coverage`, `import`, `export`, `mock`, `schema`, `env`, `config`, `secret`, `session`, `skill`, `install`, `mcp`, `ui`, `completions`), `.http` files and directives, `suzi.toml`, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including `describe_requests`), and the `/api/*` JSON endpoints. Release tags use the `vMAJOR.MINOR.PATCH` format; pushing a `v*` tag runs the release workflow, which builds the platform archives, generates `SHA256SUMS`, attests the release files, and publishes the GitHub Release.
+Compatibility surfaces include the CLI (`run`, `list`, `check`, `init`, `doctor`, `update`, `coverage`, `import`, `export`, `mock`, `schema`, `env`, `config`, `secret`, `session`, `skill`, `install`, `mcp`, `ui`, `completions`), `.http` files and directives, `suzi.toml`, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including `describe_requests`), and the `/api/*` JSON endpoints. Release tags use the `vMAJOR.MINOR.PATCH` format; pushing a `v*` tag runs the release workflow, which builds the platform archives, generates `SHA256SUMS`, attests the release files, and publishes the GitHub Release.
 
 ## Supported platforms and release assets
 
-| Platform | Rust target | Archive (v2.3.0) |
+| Platform | Rust target | Archive (v2.4.0) |
 | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.3.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | `suzi-2.3.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux x86_64, static (Alpine) | `x86_64-unknown-linux-musl` | `suzi-2.3.0-x86_64-unknown-linux-musl.tar.gz` |
-| Linux ARM64, static (Alpine) | `aarch64-unknown-linux-musl` | `suzi-2.3.0-aarch64-unknown-linux-musl.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `suzi-2.3.0-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.3.0-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.3.0-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.4.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | `suzi-2.4.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux x86_64, static (Alpine) | `x86_64-unknown-linux-musl` | `suzi-2.4.0-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64, static (Alpine) | `aarch64-unknown-linux-musl` | `suzi-2.4.0-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `suzi-2.4.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.4.0-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.4.0-x86_64-pc-windows-msvc.zip` |
 
 Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The `-musl` builds are static and run on any distribution, including Alpine and older glibc systems. Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. The binary is built with `rustls`, so OpenSSL is not required. Installation and checksum verification commands are on the [Install](install.html#prebuilt-binaries) page.
 
 ## Upgrading
+
+From v2.4.0 on, run `suzi update`: it does all of this. From an earlier version:
 
 1. Run the [install script](install.html#install-script) again and go to step 3, or download the archive for your platform and `SHA256SUMS` from the latest [GitHub Release](https://github.com/lapayrus/suzi-http/releases/latest).
 2. Verify the checksum, extract the archive, and replace the `suzi` binary on your `PATH` with the new one.
@@ -52,6 +55,13 @@ Releases from v2.3.0 on attach all seven archives plus `SHA256SUMS`. The `-gnu` 
    suzi install --harness <NAME>
    ```
    `suzi install` overwrites a stale installed skill and merges the MCP entry while preserving your other harness settings. MCP entries point at the `suzi` command, so replacing the binary updates MCP tool behavior automatically; refreshing the skill keeps its agent instructions in sync with the new binary.
+
+### v2.3.0 → v2.4.0
+
+Nothing changes for existing files and settings. v2.3.0 has no `suzi update` yet, so install this version with the steps above. Then:
+
+- Run `suzi update --skills` once if you use the agent skill. From then on, `suzi update` refreshes it.
+- `suzi run` on a terminal now asks GitHub for the latest version number, at most once a day. Set `SUZI_NO_UPDATE_CHECK=1` to turn that off.
 
 ### v2.2.0 → v2.3.0
 

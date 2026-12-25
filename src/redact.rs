@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use regex::Regex;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 const SPARSE_POPCOUNT: usize = 64;
@@ -1376,11 +1377,9 @@ fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) {
     }
     scan_existing_body_patterns(body, known);
     let trimmed = body.trim_start();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(value) = serde_json::from_str::<Value>(body)
-    {
-        scan_json_value(&value, MAX_NESTED_JSON, known);
-    } else {
+    let is_json = (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && scan_json_text(body, MAX_NESTED_JSON, known);
+    if !is_json {
         scan_quoted_pairs(body, known);
     }
 }
@@ -1497,31 +1496,114 @@ fn insert_sensitive_value(value: &Value, known: &mut BTreeSet<String>) -> bool {
     }
 }
 
-fn scan_json_value(value: &Value, depth: usize, known: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, nested) in map {
-                if is_sensitive_key(key) {
-                    insert_sensitive_value(nested, known);
-                }
-                scan_json_value(nested, depth, known);
-            }
+/// Scan JSON text without building it in memory. `false`, with nothing learned, if it is not JSON.
+fn scan_json_text(text: &str, depth: usize, known: &mut BTreeSet<String>) -> bool {
+    let mut found = BTreeSet::new();
+    let mut source = serde_json::Deserializer::from_str(text);
+    let scan = JsonScan {
+        place: Place::Ordinary,
+        depth,
+        known: &mut found,
+    };
+    let valid = scan.deserialize(&mut source).is_ok() && source.end().is_ok();
+    if valid {
+        known.append(&mut found);
+    }
+    valid
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Ordinary,
+    /// The value of a sensitive key.
+    Sensitive,
+    /// An item of an array that is the value of a sensitive key.
+    SensitiveItem,
+}
+
+struct JsonScan<'a> {
+    place: Place,
+    /// How many levels of JSON inside strings to scan.
+    depth: usize,
+    known: &'a mut BTreeSet<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonScan<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonScan<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<(), E> {
+        if self.place != Place::Ordinary {
+            insert_credential(text, self.known);
         }
-        Value::Array(items) => {
-            for item in items {
-                scan_json_value(item, depth, known);
-            }
+        scan_json_string_candidate(text, self.known);
+        if self.depth > 0 && text.starts_with(['{', '[']) {
+            scan_json_text(text, self.depth - 1, self.known);
         }
-        Value::String(text) => {
-            scan_json_string_candidate(text, known);
-            if depth > 0
-                && text.starts_with(['{', '['])
-                && let Ok(nested) = serde_json::from_str::<Value>(text)
-            {
-                scan_json_value(&nested, depth - 1, known);
-            }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        let place = match self.place {
+            Place::Sensitive => Place::SensitiveItem,
+            _ => Place::Ordinary,
+        };
+        while items
+            .next_element_seed(JsonScan {
+                place,
+                depth: self.depth,
+                known: &mut *self.known,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+        while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
+            let place = if is_sensitive_key(&key) {
+                Place::Sensitive
+            } else {
+                Place::Ordinary
+            };
+            entries.next_value_seed(JsonScan {
+                place,
+                depth: self.depth,
+                known: &mut *self.known,
+            })?;
         }
-        _ => {}
+        Ok(())
     }
 }
 
@@ -1737,6 +1819,24 @@ mod tests {
         for spelling in ["dummy&amp;word", "dummy&amp;amp;word", "dummy&#38;amp;word"] {
             assert_eq!(redactor.redact(&format!("<b>{spelling}</b>")), "<b>***</b>");
         }
+    }
+
+    #[test]
+    fn json_scan_follows_places_and_learns_nothing_from_broken_json() {
+        let scan = |text: &str| {
+            let mut known = BTreeSet::new();
+            let valid = scan_json_text(text, MAX_NESTED_JSON, &mut known);
+            (valid, known.into_iter().collect::<Vec<_>>())
+        };
+        let words = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (valid, known) = scan(
+            r#"{"password": ["fake-pw-one", ["plain-nested"], {"note": "plain-object"}],
+                "n": [1, -2, 3.5, true, null], "outer": "{\"api_key\": \"fake-key-two\"}"}"#,
+        );
+        assert!(valid);
+        assert_eq!(known, words(&["fake-key-two", "fake-pw-one"]));
+        assert_eq!(scan(r#"{"password": "fake-pw-one""#), (false, vec![]));
+        assert_eq!(scan(r#"{"password": "fake-pw-one"} x"#), (false, vec![]));
     }
 
     #[test]

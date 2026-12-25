@@ -1365,6 +1365,12 @@
     if (request.body != null) {
       lines.push("", request.body + (request.truncated ? "\n[truncated]" : ""));
     }
+    (request.steps || []).forEach(function (step) {
+      var parts = [step.step, step.name, step.condition, step.code, step.data].filter(function (part) {
+        return part != null;
+      });
+      lines.push("=== " + parts.join(" "));
+    });
     return lines.length === 0 ? "No headers or body" : lines.join("\n").replace(/^\n/, "");
   }
 

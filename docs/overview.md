@@ -37,6 +37,7 @@ Secret values never belong in `.http` files, `suzi.toml`, git, or agent chat. Us
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, refresh on expiry or `401`; secret-safe `@auth basic`; nested template transforms (`base64`, `urlencode`, `json`); opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
+| Protocols | HTTP/1.1, HTTP/2, [WebSocket](http-files.md#websocket) exchanges, and unary [gRPC](http-files.md#grpc) calls |
 | Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, DNS/connect/headers/download timing, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, structured `--error-json` envelopes, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), opt-in SSE/NDJSON streaming (`--stream`, `@stream`), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
 | Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |

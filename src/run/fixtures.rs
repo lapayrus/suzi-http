@@ -19,6 +19,7 @@ use super::execute::failure_result;
 use super::results::{AssertionResult, DownloadResult, RequestResult, ResponseResult, RunFailure};
 use super::scrub::{MIN_LEARNED_CHARS, Scrubber};
 use super::transport::add_set_cookie_value;
+use super::websocket::RecordedExchange;
 use crate::parser::{AssertTarget, Request, RequestFile};
 use crate::redact::Redactor;
 
@@ -39,6 +40,9 @@ pub(crate) struct Fixture {
     /// Size of a binary body that was left out because it cannot be checked for secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_omitted: Option<usize>,
+    /// Messages the server sent, for a WebSocket exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) websocket: Option<RecordedExchange>,
     /// Every placeholder in this fixture that stands for a secret or captured value.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) redacted: BTreeSet<String>,
@@ -98,6 +102,7 @@ pub(super) fn recording_from_result<'a>(
             body,
             body_base64,
             body_omitted: None,
+            websocket: response.websocket.as_ref().map(RecordedExchange::new),
             redacted: BTreeSet::new(),
         },
         auth_values,
@@ -127,6 +132,10 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
     for value in fixture.headers.values_mut() {
         *value = redactor.redact(value);
     }
+    if let Some(exchange) = &mut fixture.websocket {
+        let redact = |text: &str| redactor.redact(text);
+        exchange.rewrite(redact, |text| redactor.redact(text) == text);
+    }
     Ok(fixture)
 }
 
@@ -141,6 +150,7 @@ pub(super) fn scrubbed_fixtures(
     for recording in &recordings {
         secrets.extend(recording.auth_values.iter().cloned());
     }
+    let known_values = Scrubber::new(known, &secrets).into_redactor();
     let mut scrubber = Scrubber::new(known, &secrets);
     let mut fixtures = Vec::with_capacity(recordings.len());
     let mut warnings = Vec::new();
@@ -157,6 +167,13 @@ pub(super) fn scrubbed_fixtures(
             .map(|(name, value)| (name.clone(), scrubber.text(value, &mut used)))
             .collect();
         let body = scrubber.body(&raw, &fixture.headers, &mut used);
+        let mut websocket = fixture.websocket.clone();
+        if let Some(exchange) = &mut websocket {
+            exchange.rewrite(
+                |text| scrubber.text(text, &mut used),
+                |text| known_values.redact(text) == text,
+            );
+        }
         let body_omitted = body.is_none().then_some(raw.len());
         let (body, body_base64) = body_fields(request, &body.unwrap_or_default(), &headers);
         let scrubbed = Fixture {
@@ -165,6 +182,7 @@ pub(super) fn scrubbed_fixtures(
             body,
             body_base64: body_base64.filter(|_| body_omitted.is_none()),
             body_omitted,
+            websocket,
             redacted: used,
             ..fixture.clone()
         };
@@ -198,6 +216,17 @@ fn replay_differences(
     let evaluate = |fixture: &Fixture| -> Result<_, RunFailure> {
         let raw = fixture.raw_body().map_err(RunFailure::Config)?;
         let mut captures = BTreeMap::new();
+        if let Some(exchange) = &fixture.websocket {
+            let (_, assertions, _) = super::websocket::replay(
+                exchange,
+                fixture.status,
+                &fixture.headers,
+                request,
+                &mut captures,
+                &mut BTreeSet::new(),
+            );
+            return Ok((assertions, captures));
+        }
         let (assertions, _) = evaluate_response(
             fixture.status,
             &decode_body(&raw, &fixture.headers, []),
@@ -482,15 +511,39 @@ pub(super) fn replay_response(
     } else {
         fixture.body
     };
-    let (assertions, capture_error) = evaluate_response(
-        fixture.status,
-        &text,
-        &fixture.headers,
-        0,
-        &request.directives,
-        captures,
-        known_values,
-    );
+    let (websocket, assertions, capture_error) = match &fixture.websocket {
+        Some(exchange) => {
+            let (websocket, assertions, error) = super::websocket::replay(
+                exchange,
+                fixture.status,
+                &fixture.headers,
+                request,
+                captures,
+                known_values,
+            );
+            (Some(websocket), assertions, error)
+        }
+        None if request.steps.is_some() => {
+            return failure_result(
+                &file.path,
+                request,
+                resolved.url,
+                format!("fixture `{display}` is not a WebSocket exchange"),
+            );
+        }
+        None => {
+            let (assertions, error) = evaluate_response(
+                fixture.status,
+                &text,
+                &fixture.headers,
+                0,
+                &request.directives,
+                captures,
+                known_values,
+            );
+            (None, assertions, error)
+        }
+    };
     hide_expected_values(request, &assertions, &fixture.redacted, known_values);
     let download = request
         .directives
@@ -522,6 +575,8 @@ pub(super) fn replay_response(
             body,
             download,
             stream: None,
+            websocket,
+            body_cut: false,
         }),
         unasserted: false,
         dry_run_request: None,

@@ -10,6 +10,7 @@ mod discovery;
 mod download;
 mod execute;
 mod fixtures;
+mod grpc;
 mod oauth;
 mod options;
 mod queue;
@@ -21,6 +22,7 @@ mod snapshot;
 mod stream;
 mod timing;
 mod transport;
+mod websocket;
 
 pub use assertions::{evaluate_assertions, evaluate_response, render_json_value};
 pub use describe::{
@@ -35,9 +37,10 @@ pub use options::{
     parse_var_override, validate_oauth_login_timeout, validate_var_name,
 };
 pub use results::{
-    AssertionResult, DownloadResult, DryRunRequest, EmittedStreamEvent, MAX_IN_MEMORY_BODY_BYTES,
-    RequestResult, RequestTiming, ResponseResult, RunFailure, RunOutput, StreamEvent, StreamResult,
-    StreamSink, Summary,
+    AssertionResult, Direction, DownloadResult, DryRunRequest, EmittedStreamEvent,
+    MAX_IN_MEMORY_BODY_BYTES, MessageData, RequestResult, RequestTiming, ResponseResult,
+    RunFailure, RunOutput, ShownStep, StreamEvent, StreamResult, StreamSink, Summary,
+    WebSocketClose, WebSocketMessage, WebSocketResult,
 };
 pub use select::{ListedRequest, RequestTarget, selection_matches};
 

@@ -20,11 +20,11 @@ The script picks the archive for your system, downloads it from the GitHub Relea
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `SUZI_VERSION` | Version to install, for example `2.3.0` | The latest release |
+| `SUZI_VERSION` | Version to install, for example `2.4.0` | The latest release |
 | `SUZI_INSTALL_DIR` | Directory for the binary | `~/.local/bin`, or `%LOCALAPPDATA%\Programs\suzi` on Windows |
 
 ```bash
-curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | SUZI_VERSION=2.3.0 SUZI_INSTALL_DIR="$HOME/bin" sh
+curl --proto '=https' -fsSL https://lapayrus.github.io/suzi-http/install.sh | SUZI_VERSION=2.4.0 SUZI_INSTALL_DIR="$HOME/bin" sh
 ```
 
 On Linux the script uses the static `-musl` build when glibc is older than 2.39 or absent. Linux ARM64 and static builds start with v2.3.0; for earlier releases the script stops and says that the archive does not exist.
@@ -33,15 +33,15 @@ The checksum catches a damaged or incomplete download. It comes from the same re
 
 ## Prebuilt binaries
 
-| Platform | Rust target | Archive (v2.3.0) |
+| Platform | Rust target | Archive (v2.4.0) |
 | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.3.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | `suzi-2.3.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux x86_64, static (Alpine) | `x86_64-unknown-linux-musl` | `suzi-2.3.0-x86_64-unknown-linux-musl.tar.gz` |
-| Linux ARM64, static (Alpine) | `aarch64-unknown-linux-musl` | `suzi-2.3.0-aarch64-unknown-linux-musl.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `suzi-2.3.0-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.3.0-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.3.0-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `suzi-2.4.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | `suzi-2.4.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux x86_64, static (Alpine) | `x86_64-unknown-linux-musl` | `suzi-2.4.0-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64, static (Alpine) | `aarch64-unknown-linux-musl` | `suzi-2.4.0-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `suzi-2.4.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `suzi-2.4.0-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | `suzi-2.4.0-x86_64-pc-windows-msvc.zip` |
 
 Every archive contains the `suzi` binary (or `suzi.exe`), `README.md`, and `LICENSE`. Download the archive and `SHA256SUMS` from the same release, verify the checksum, then put the binary on your `PATH`.
 
@@ -67,7 +67,7 @@ The macOS binaries are not signed with an Apple Developer ID or notarized, and t
 The `-gnu` builds need glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). The `-musl` builds are static and run on any distribution, including Alpine and older glibc systems. ARM64 and static archives start with v2.3.0.
 
 ```bash
-version=2.3.0
+version=2.4.0
 # v2.3.0 and later also have aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl.
 target=x86_64-unknown-linux-gnu
 curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
@@ -83,7 +83,7 @@ suzi --version
 ### macOS
 
 ```bash
-version=2.3.0
+version=2.4.0
 # Use x86_64-apple-darwin on Intel Macs.
 target=aarch64-apple-darwin
 curl -fLO "https://github.com/lapayrus/suzi-http/releases/download/v${version}/suzi-${version}-${target}.tar.gz"
@@ -99,7 +99,7 @@ On macOS, verify with `shasum -a 256` against the matching line in `SHA256SUMS` 
 ### Windows (PowerShell)
 
 ```powershell
-$version = "2.3.0"
+$version = "2.4.0"
 $target = "x86_64-pc-windows-msvc"
 $zip = "suzi-$version-$target.zip"
 Invoke-WebRequest "https://github.com/lapayrus/suzi-http/releases/download/v$version/$zip" -OutFile $zip
@@ -151,7 +151,8 @@ PowerShell and Elvish users can write the output of `suzi completions powershell
 
 ## Update or remove
 
-- **Update:** run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.md) and `CHANGELOG.md` for user-visible changes.
+- **Update:** run `suzi update`. It installs the latest release after checking its checksum, and refreshes the agent skills suzi installed. suzi v2.3.0 and earlier do not have this command: run the [install script](#install-script) again, or download the newer archive and `SHA256SUMS`, verify, and replace the binary on your `PATH`. Project data (`.suzi/` secret stores and sessions) stays in your projects; check [Versions](versions.md) and `CHANGELOG.md` for user-visible changes.
+- **Update notice:** `suzi run` on a terminal checks for a newer release at most once a day and prints one line. Set `SUZI_NO_UPDATE_CHECK=1` to turn it off; it never runs in CI. [Details](REFERENCE.md#updating).
 - **Uninstall:** remove the `suzi` binary and any completion script you installed. Remove `.suzi/` directories and harness-installed skill/MCP entries separately if you no longer want them. Installed artifacts such as fixtures, downloads, and session directories may contain sensitive data.
 
 ## Next steps

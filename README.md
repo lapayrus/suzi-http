@@ -11,7 +11,7 @@
 
 [![Watch the demo](docs/demo-poster.png)](docs/demo.mp4)
 
-_Watch the [product demo (MP4)](docs/demo.mp4): write, debug, agent MCP, and secret redaction in one 80-second run._
+_Watch the [demo (MP4)](docs/demo.mp4): from install to CI in eight steps and 96 seconds._
 
 ## Why suzi
 
@@ -113,6 +113,7 @@ suzi run api.http --json              # machine-readable result document
 suzi list api.http --tag smoke        # inspect matching requests without sending
 suzi list api.http --detailed --json  # masked request metadata
 suzi doctor                           # every setup problem at once: config, secrets, gitignore, skill
+suzi update                           # latest release, plus the agent skills it installed
 suzi check api.http                   # every parse error and likely mistake at once
 suzi coverage --spec openapi.yaml     # operations that no request tests
 suzi run api.http --spec openapi.yaml # check responses against the OpenAPI document
@@ -146,6 +147,8 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Auth | OAuth 2 `client_credentials`, `refresh_token`, `authorization_code`, and browser PKCE login; token caching, automatic refresh on expiry or `401`; opt-in persisted sessions |
 | Transport | HTTP/2 via ALPN, gzip/deflate/brotli decoding, system proxies, custom CA bundles, mutual TLS, redirect policy, per-request timeouts and retries, `# @poll` until assertions pass |
 | Streaming | Opt-in SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) via `--stream` (auto-detect) or `# @stream` (required): incremental redacted events with timestamps and 1-based indexes, aggregated `response.stream` JSON, timeout/disconnect keeps completed events and fails the request |
+| WebSocket | `WEBSOCKET` requests that send messages, wait for expected ones with `=== expect`, and assert on or capture from them; redacted, recordable, and replayable |
+| gRPC | `GRPC` requests for unary methods: JSON in and out with your `.proto` file, gRPC status names in assertions, and offline checks of methods and fields |
 | Payloads | JSON, GraphQL, raw binary `@body-file`, `multipart/form-data` fields and files, streamed private-temp `@download` responses |
 | Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, DNS/connect/headers/download timing, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls; `suzi mock` serves the same fixtures over loopback HTTP |
@@ -225,7 +228,7 @@ cargo test --locked
 - [docs-src/](docs-src/): Markdown sources for the documentation site; build with `npm --prefix docs-src ci && npm --prefix docs-src run build`.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and project layout.
 - [CHANGELOG.md](CHANGELOG.md): release history.
-- [docs/demo.mp4](docs/demo.mp4): 80-second product demo video; poster at [docs/demo-poster.png](docs/demo-poster.png).
+- [docs/demo.mp4](docs/demo.mp4): 96-second step-by-step demo video, rendered from [docs-src/demo](docs-src/demo); poster at [docs/demo-poster.png](docs/demo-poster.png).
 - [src/skill/skill.md](src/skill/skill.md) or `suzi skill --stdout`: agent-facing workflow and safety rules, with topic files in [src/skill/references](src/skill/references) (`--reference <name>`). Install it into your harnesses with `suzi install`.
 - Release workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds archives and `SHA256SUMS` from `v*` tags. `packaging/` holds the Homebrew and AUR file generator and the install script tests.
 

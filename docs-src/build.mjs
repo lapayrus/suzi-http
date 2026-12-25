@@ -9,7 +9,7 @@ import { renderPage, repoUrl } from './layout.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.resolve(here, '../docs');
 const siteUrl = 'https://lapayrus.github.io/suzi-http/';
-const version = '2.3.0';
+const version = '2.4.0';
 
 // The sidebar, the previous/next links, and llms.txt all follow this order.
 // `title` is the short name in links; `heading` replaces it in the browser title.

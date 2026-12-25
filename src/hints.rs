@@ -30,6 +30,10 @@ pub(crate) fn expected_syntax(line: &str, message: &str) -> Option<String> {
     if message.starts_with("malformed request line") {
         return Some("METHOD URL".to_string());
     }
+    // Errors about WebSocket steps say what they expect.
+    if line.starts_with("===") {
+        return None;
+    }
     if message.starts_with("malformed header") {
         return Some("Name: value".to_string());
     }

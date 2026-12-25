@@ -3,10 +3,11 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 
+use crate::parser::GRPC;
 use crate::redact::Redactor;
 use crate::run::{
-    DryRunRequest, EmittedStreamEvent, ListedRequest, RequestResult, RequestTiming, ResponseResult,
-    RunOutput, row_suffix,
+    Direction, DryRunRequest, EmittedStreamEvent, ListedRequest, MessageData, RequestResult,
+    RequestTiming, ResponseResult, RunOutput, WebSocketMessage, WebSocketResult, row_suffix,
 };
 
 pub const BODY_LIMIT_BYTES: usize = 4096;
@@ -132,6 +133,22 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
                         redactor.redact(value)
                     ));
                 }
+                for step in request.steps.iter().flatten() {
+                    let step = step.map(|text| redactor.redact(text));
+                    let code = step.code.map(|code| code.to_string());
+                    let parts = [
+                        Some(step.step.to_string()),
+                        step.name,
+                        step.condition,
+                        code,
+                        step.data,
+                    ];
+                    let line: Vec<String> = parts.into_iter().flatten().collect();
+                    lines.push(format!(
+                        "  === {}",
+                        line.join(" ").replace('\n', "\n      ")
+                    ));
+                }
                 if let Some(body) = &request.body {
                     lines.push(String::new());
                     let redacted_body = redactor.redact(body);
@@ -212,6 +229,7 @@ fn shown_name(result: &RequestResult, redactor: &Redactor) -> String {
 fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: &Redactor) {
     let label = if result.passed() { "PASS" } else { "FAIL" };
     let status_or_error = match (&result.status, &result.error) {
+        (Some(status), _) if result.method == GRPC => crate::grpc::shown_status(*status),
         (Some(status), _) => status.to_string(),
         (None, Some(error)) => redactor.redact(error),
         (None, None) => String::new(),
@@ -249,6 +267,34 @@ fn push_result_lines(lines: &mut Vec<String>, result: &RequestResult, redactor: 
             stream.event_count()
         ));
     }
+    if let Some(websocket) = result
+        .response
+        .as_ref()
+        .and_then(|response| response.websocket.as_ref())
+    {
+        let close = match &websocket.close {
+            Some(close) => format!(
+                ", closed by {} with code {}",
+                if close.by_server { "server" } else { "client" },
+                close.code
+            ),
+            None => String::new(),
+        };
+        lines.push(format!(
+            "  websocket: {} sent, {} received{close}",
+            websocket.sent_count(),
+            websocket.received_count()
+        ));
+        if !result.passed() {
+            let messages = websocket_messages(websocket, redactor, BodyLimit::default());
+            let last = messages
+                .iter()
+                .rfind(|shown| shown.message.direction == Direction::Received);
+            if let Some(last) = last {
+                lines.push(format!("  last message:{}", &websocket_line(last)[1..]));
+            }
+        }
+    }
     if result.status.is_some()
         && let Some(error) = &result.error
     {
@@ -277,6 +323,20 @@ fn timing_line(timing: &RequestTiming) -> String {
     .filter_map(|(phase, ms)| Some(format!("{phase} {}ms", ms?)))
     .collect();
     format!("  timing: {}", phases.join(", "))
+}
+
+/// The redacted body of a response, and whether some of it is left out.
+fn render_response_body(
+    redactor: &Redactor,
+    response: &ResponseResult,
+    limit: BodyLimit,
+) -> (String, bool) {
+    if response.body_cut {
+        // The cut may have split a secret, which then no longer matches as a whole.
+        let body = redactor.redact_cut_tail(&response.body);
+        return (render_redacted_body(redactor, &body, limit).0, true);
+    }
+    render_redacted_body(redactor, &response.body, limit)
 }
 
 fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (String, bool) {
@@ -316,7 +376,13 @@ fn push_verbose_response_lines(
     if response.stream.is_some() {
         return;
     }
-    let (body, _) = render_redacted_body(redactor, &response.body, limit);
+    if let Some(websocket) = &response.websocket {
+        for shown in websocket_messages(websocket, redactor, limit) {
+            lines.push(websocket_line(&shown));
+        }
+        return;
+    }
+    let (body, _) = render_response_body(redactor, response, limit);
     if !body.is_empty() {
         lines.push(String::new());
         for body_line in body.split('\n') {
@@ -351,7 +417,15 @@ fn dry_run_request_json(
         }
         None => (None, false),
     };
-    json!({"headers": headers, "body": body, "truncated": truncated})
+    let mut shown = json!({"headers": headers, "body": body, "truncated": truncated});
+    if let Some(steps) = &request.steps {
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|step| step.map(|text| redactor.redact(text)))
+            .collect();
+        shown["steps"] = json!(steps);
+    }
+    shown
 }
 
 /// Build the JSON document value with all known values redacted and bodies truncated.
@@ -468,7 +542,7 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                     )
                 } else {
                     let (body, truncated) =
-                        render_redacted_body(&redactor, &response.body, output.body_limit);
+                        render_response_body(&redactor, response, output.body_limit);
                     (body, truncated, None)
                 };
                 let mut response_obj = serde_json::Map::new();
@@ -499,6 +573,15 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                             "events": events,
                         }),
                     );
+                }
+                if let Some(websocket) = &response.websocket {
+                    let mut summary = websocket_summary(websocket, &redactor);
+                    summary["messages"] =
+                        websocket_messages(websocket, &redactor, output.body_limit)
+                            .iter()
+                            .map(ShownMessage::to_json)
+                            .collect();
+                    response_obj.insert("websocket".into(), summary);
                 }
                 obj.insert("response".into(), Value::Object(response_obj));
             }
@@ -554,7 +637,129 @@ fn brief_response(
             }),
         );
     }
+    if let Some(websocket) = &response.websocket {
+        summary.insert("websocket".into(), websocket_summary(websocket, redactor));
+    }
     summary
+}
+
+fn websocket_summary(websocket: &WebSocketResult, redactor: &Redactor) -> Value {
+    json!({
+        "sent_count": websocket.sent_count(),
+        "received_count": websocket.received_count(),
+        "close": websocket.close.as_ref().map(|close| json!({
+            "code": close.code,
+            "reason": redactor.redact(&close.reason),
+            "by": if close.by_server { "server" } else { "client" },
+        })),
+    })
+}
+
+/// A WebSocket message as output shows it: redacted, and cut at the body limit.
+struct ShownMessage<'a> {
+    message: &'a WebSocketMessage,
+    name: Option<String>,
+    text: Option<String>,
+    truncated: bool,
+}
+
+impl ShownMessage<'_> {
+    fn to_json(&self) -> Value {
+        let mut fields = json!({
+            "index": self.message.index,
+            "direction": direction(self.message),
+            "elapsed_ms": self.message.elapsed_ms,
+        });
+        if self.name.is_some() {
+            fields["name"] = json!(self.name);
+        }
+        match (&self.message.data, &self.text) {
+            (MessageData::Binary(size), _) => fields["binary_bytes"] = json!(size),
+            (MessageData::Text(_), text) => fields["data"] = json!(text),
+        }
+        if self.truncated {
+            fields["truncated"] = json!(true);
+        }
+        fields
+    }
+}
+
+fn direction(message: &WebSocketMessage) -> &'static str {
+    match message.direction {
+        Direction::Sent => "sent",
+        Direction::Received => "received",
+    }
+}
+
+/// The messages with known values redacted. The body limit covers their total text. When a known
+/// value is split over several messages of one direction, all text in that direction is hidden.
+fn websocket_messages<'a>(
+    websocket: &'a WebSocketResult,
+    redactor: &Redactor,
+    limit: BodyLimit,
+) -> Vec<ShownMessage<'a>> {
+    let is_split = |direction: Direction| {
+        let texts: Vec<&str> = websocket
+            .messages
+            .iter()
+            .filter(|message| message.direction == direction)
+            .filter_map(|message| match &message.data {
+                MessageData::Text(text) => Some(text.as_str()),
+                MessageData::Binary(_) => None,
+            })
+            .collect();
+        let separate: String = texts.iter().map(|text| redactor.redact(text)).collect();
+        redactor.redact(&texts.concat()) != separate
+    };
+    let split_sent = is_split(Direction::Sent);
+    let split_received = is_split(Direction::Received);
+    let mut left = match limit {
+        BodyLimit::Bytes(max) => Some(max),
+        BodyLimit::Full => None,
+    };
+    websocket
+        .messages
+        .iter()
+        .map(|message| {
+            let hidden = match message.direction {
+                Direction::Sent => split_sent,
+                Direction::Received => split_received,
+            };
+            let (text, truncated) = match &message.data {
+                MessageData::Binary(_) => (None, false),
+                MessageData::Text(_) if hidden => (Some("***".to_string()), false),
+                MessageData::Text(text) => {
+                    let limit = left.map_or(BodyLimit::Full, BodyLimit::Bytes);
+                    let (text, truncated) = render_redacted_body(redactor, text, limit);
+                    left = left.map(|left| left.saturating_sub(text.len()));
+                    (Some(text), truncated)
+                }
+            };
+            ShownMessage {
+                message,
+                name: message.name.as_deref().map(|name| redactor.redact(name)),
+                text,
+                truncated,
+            }
+        })
+        .collect()
+}
+
+fn websocket_line(shown: &ShownMessage<'_>) -> String {
+    let arrow = match shown.message.direction {
+        Direction::Sent => "->",
+        Direction::Received => "<-",
+    };
+    let name = match &shown.name {
+        Some(name) => format!(" [{name}]"),
+        None => String::new(),
+    };
+    let text = match (&shown.message.data, &shown.text) {
+        (MessageData::Binary(size), _) => format!("({size} binary bytes)"),
+        (_, text) => text.as_deref().unwrap_or_default().replace('\n', "\n     "),
+    };
+    let cut = if shown.truncated { " [truncated]" } else { "" };
+    format!("  {arrow} {}ms{name} {text}{cut}", shown.message.elapsed_ms)
 }
 
 pub fn render_json(output: &RunOutput) -> String {
@@ -724,7 +929,45 @@ mod tests {
             body: body.into(),
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         }
+    }
+
+    #[test]
+    fn a_cut_body_shows_the_same_text_and_no_part_of_a_secret() {
+        let limit = BodyLimit::Bytes(100);
+        let shown = |body: &str, known: &[String]| {
+            let redactor = Redactor::new(known.iter().cloned());
+            let full = render_response_body(&redactor, &response(body), limit);
+            let mut cut = response(body);
+            cut.cut_body(limit);
+            assert!(cut.body_cut && cut.body.len() < body.len());
+            (full, render_response_body(&redactor, &cut, limit))
+        };
+        let filler = "lorem ipsum ".repeat(20_000);
+        let (full, cut) = shown(
+            &format!("a fake-secret-1 {filler}"),
+            &["fake-secret-1".into()],
+        );
+        assert_eq!(full, cut);
+        assert!(cut.1);
+
+        // A known value that reaches past the kept part, as `@capture x = body regex` can make.
+        let long: String = (0..40_000).map(|n| format!("{n:x}-")).collect();
+        for body in [long.clone(), format!("id={long} end")] {
+            let (full, cut) = shown(&body, std::slice::from_ref(&long));
+            assert!(!cut.0.contains("1-2-3"), "{}", cut.0);
+            assert!(
+                cut.0.contains("***") && full.0.starts_with(&cut.0),
+                "{cut:?}"
+            );
+        }
+
+        let mut full = response(&filler);
+        full.cut_body(BodyLimit::Full);
+        assert!(!full.body_cut);
+        assert_eq!(full.body, filler);
     }
 
     #[test]
@@ -754,6 +997,8 @@ mod tests {
             body: "boom".into(),
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![ok, bad],
@@ -811,6 +1056,7 @@ mod tests {
         dry.dry_run_request = Some(DryRunRequest {
             headers: vec![("Authorization".into(), "Bearer s3cr3t".into())],
             body: Some("{\"secret\":\"s3cr3t\",\"line2\":\"cap123\"}".into()),
+            steps: None,
         });
         let mut missing = base_result();
         missing.name = "missing".into();
@@ -919,6 +1165,8 @@ Summary: 1 passed, 1 failed, 2 total
             body: "{\"x\":\"z\"}".into(),
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -971,6 +1219,8 @@ Summary: 1 passed, 1 failed, 2 total
             body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1015,6 +1265,8 @@ Summary: 1 passed, 1 failed, 2 total
             body: raw_body,
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1307,6 +1559,8 @@ Summary: 1 passed, 1 failed, 2 total
             body: "{\"a\":\"s3cr3t\",\"b\":\"cap123\"}".into(),
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         });
         let output = RunOutput {
             results: vec![result],
@@ -1365,6 +1619,7 @@ Summary: 1 passed, 1 failed, 2 total
         dry.dry_run_request = Some(DryRunRequest {
             headers: vec![("X-Test".into(), "value".into())],
             body: None,
+            steps: None,
         });
         let dry_output = RunOutput {
             results: vec![dry],
@@ -1397,6 +1652,8 @@ Summary: 1 passed, 1 failed, 2 total
             body: "{\"password\":\"pass+word\"}".into(),
             download: None,
             stream: None,
+            websocket: None,
+            body_cut: false,
         });
         let known = BTreeSet::from([
             "s3cr3t".to_string(),
@@ -1448,6 +1705,7 @@ Summary: 1 passed, 1 failed, 2 total
                 ("X-MixedCaseTok-Dry".into(), "pass+word".into()),
             ],
             body: Some("pass+word".into()),
+            steps: None,
         });
         let dry_output = RunOutput {
             results: vec![dry],
