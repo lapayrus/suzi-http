@@ -30,8 +30,10 @@ async function open(index) {
   let id = 0;
   socket.onmessage = ({ data }) => {
     const { id: reply, result, error } = JSON.parse(data);
-    waiting.get(reply)?.(error ? Promise.reject(new Error(error.message)) : result);
+    const settle = waiting.get(reply);
+    if (typeof settle !== 'function') return; // An event, not a reply.
     waiting.delete(reply);
+    settle(error ? Promise.reject(new Error(error.message)) : result);
   };
   const call = (method, params = {}) => new Promise((resolve) => {
     waiting.set(++id, resolve);
