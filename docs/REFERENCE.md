@@ -30,6 +30,20 @@ The scripts are `docs/install.sh` (POSIX `sh`; needs `curl`, `tar`, and `sha256s
 - use no `sudo` and change no shell profile or `PATH`;
 - do nothing if the script itself was only partly downloaded.
 
+### Package managers
+
+Homebrew, on macOS and Linux:
+
+```bash
+brew install lapayrus/tap/suzi
+```
+
+[crates.io](https://crates.io/crates/suzi-http), which builds from source and needs a current stable Rust and a C compiler:
+
+```bash
+cargo install suzi-http --locked
+```
+
 ### Prebuilt binaries
 
 Every GitHub Release publishes prebuilt binaries (built with rustls, so no OpenSSL is required):
@@ -96,7 +110,7 @@ gh release view v2.4.0                     # confirm archives, LICENSE, README, 
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in `packaging/`, and builds the crate package.
 
-After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (`PUBLISH_CRATES_IO`, `PUBLISH_HOMEBREW`, `PUBLISH_AUR`) is `true`, and for pre-release tags. None is set up yet; see [Publishing setup](https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup). Apple and Windows code signing are not set up either.
+After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (`PUBLISH_CRATES_IO`, `PUBLISH_HOMEBREW`, `PUBLISH_AUR`) is `true`, and for pre-release tags. crates.io and Homebrew are set up, the AUR is not; see [Publishing setup](https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup). Apple and Windows code signing are not set up either.
 
 ## Quick start
 

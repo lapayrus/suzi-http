@@ -104,6 +104,14 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 </code></pre>
 <p>On Linux the script uses the static <code>-musl</code> build when glibc is older than 2.39 or absent. Linux ARM64 and static builds start with v2.3.0; for earlier releases the script stops and says that the archive does not exist.</p>
 <p>The checksum catches a damaged or incomplete download. It comes from the same release as the archive, so it does not prove who built it; for that, download the archive yourself and <a href="#verify-who-built-it">verify its attestation</a>.</p>
+<h2 id="package-managers">Package managers</h2>
+<p>Homebrew, on macOS and Linux:</p>
+<pre><code class="language-bash">brew install lapayrus/tap/suzi
+</code></pre>
+<p><a href="https://crates.io/crates/suzi-http">crates.io</a>, which builds from source and needs a current stable Rust and a C compiler:</p>
+<pre><code class="language-bash">cargo install suzi-http <span class="t-name">--locked</span>
+</code></pre>
+<p>Both start with v2.4.0. Update with <code>brew upgrade suzi</code>, or run the <code>cargo install</code> command again, then refresh the agent skills with <code>suzi update --skills</code>.</p>
 <h2 id="prebuilt-binaries">Prebuilt binaries</h2>
 <div class="table-wrap"><table>
 <thead><tr><th>Platform</th><th>Rust target</th><th>Archive (v2.4.0)</th></tr></thead>
@@ -175,7 +183,6 @@ cargo build <span class="t-name">--release</span> <span class="t-name">--locked<
 <span class="t-com"># binary: target/release/suzi (target\release\suzi.exe on Windows)</span>
 </code></pre>
 <p>Copy <code>target/release/suzi</code> to a directory on your <code>PATH</code>, or run it directly with <code>cargo run -- --help</code>. The test suite and release build work offline against loopback servers; see <a href="contributing.html">Contributing</a> for the full check list.</p>
-<p>suzi is not on Homebrew, the AUR, or crates.io yet.</p>
 <h2 id="shell-completions">Shell completions</h2>
 <p><code>suzi completions &lt;SHELL&gt;</code> prints a completion script to stdout and exits. Supported shells are <code>bash</code>, <code>zsh</code>, <code>fish</code>, <code>powershell</code>, and <code>elvish</code> (exact lowercase):</p>
 <pre><code class="language-bash"><span class="t-com"># bash: install for future shells</span>
@@ -215,6 +222,7 @@ suzi completions fish &gt; ~/.config/fish/completions/suzi.fish
 <p id="contents-label" class="nav-label">On this page</p>
 <ul>
 <li class="depth-2"><a href="#install-script">Install script</a></li>
+<li class="depth-2"><a href="#package-managers">Package managers</a></li>
 <li class="depth-2"><a href="#prebuilt-binaries">Prebuilt binaries</a></li>
 <li class="depth-3"><a href="#verify-who-built-it">Verify who built it</a></li>
 <li class="depth-3"><a href="#no-apple-or-windows-code-signing">No Apple or Windows code signing</a></li>

@@ -31,6 +31,22 @@ On Linux the script uses the static `-musl` build when glibc is older than 2.39 
 
 The checksum catches a damaged or incomplete download. It comes from the same release as the archive, so it does not prove who built it; for that, download the archive yourself and [verify its attestation](#verify-who-built-it).
 
+## Package managers
+
+Homebrew, on macOS and Linux:
+
+```bash
+brew install lapayrus/tap/suzi
+```
+
+[crates.io](https://crates.io/crates/suzi-http), which builds from source and needs a current stable Rust and a C compiler:
+
+```bash
+cargo install suzi-http --locked
+```
+
+Both start with v2.4.0. Update with `brew upgrade suzi`, or run the `cargo install` command again, then refresh the agent skills with `suzi update --skills`.
+
 ## Prebuilt binaries
 
 | Platform | Rust target | Archive (v2.4.0) |
@@ -124,8 +140,6 @@ cargo build --release --locked
 ```
 
 Copy `target/release/suzi` to a directory on your `PATH`, or run it directly with `cargo run -- --help`. The test suite and release build work offline against loopback servers; see [Contributing](contributing.html) for the full check list.
-
-suzi is not on Homebrew, the AUR, or crates.io yet.
 
 ## Shell completions
 

@@ -108,6 +108,13 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <li>use no <code>sudo</code> and change no shell profile or <code>PATH</code>;</li>
 <li>do nothing if the script itself was only partly downloaded.</li>
 </ul>
+<h3 id="package-managers">Package managers</h3>
+<p>Homebrew, on macOS and Linux:</p>
+<pre><code class="language-bash">brew install lapayrus/tap/suzi
+</code></pre>
+<p><a href="https://crates.io/crates/suzi-http">crates.io</a>, which builds from source and needs a current stable Rust and a C compiler:</p>
+<pre><code class="language-bash">cargo install suzi-http <span class="t-name">--locked</span>
+</code></pre>
 <h3 id="prebuilt-binaries">Prebuilt binaries</h3>
 <p>Every GitHub Release publishes prebuilt binaries (built with rustls, so no OpenSSL is required):</p>
 <ul>
@@ -154,7 +161,7 @@ git push origin v2.4.0                     <span class="t-com"># build and publi
 gh release view v2.4.0                     <span class="t-com"># confirm archives, LICENSE, README, SHA256SUMS</span>
 </code></pre>
 <p>CI (<code>.github/workflows/ci.yml</code>) runs <code>cargo fmt --all -- --check</code>, <code>cargo clippy --all-targets --locked -- -D warnings</code>, and <code>cargo test --locked</code> on Linux, macOS, and Windows for pushes and pull requests. It also tests the install scripts and the Homebrew and AUR file generator in <code>packaging/</code>, and builds the crate package.</p>
-<p>After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (<code>PUBLISH_CRATES_IO</code>, <code>PUBLISH_HOMEBREW</code>, <code>PUBLISH_AUR</code>) is <code>true</code>, and for pre-release tags. None is set up yet; see <a href="https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup">Publishing setup</a>. Apple and Windows code signing are not set up either.</p>
+<p>After the release is published, one job each can publish to crates.io, a Homebrew tap, and the AUR. Each is skipped unless its repository variable (<code>PUBLISH_CRATES_IO</code>, <code>PUBLISH_HOMEBREW</code>, <code>PUBLISH_AUR</code>) is <code>true</code>, and for pre-release tags. crates.io and Homebrew are set up, the AUR is not; see <a href="https://lapayrus.github.io/suzi-http/contributing.html#publishing-setup">Publishing setup</a>. Apple and Windows code signing are not set up either.</p>
 <h2 id="quick-start">Quick start</h2>
 <pre><code class="language-bash"><span class="t-com"># Store a secret locally (hidden prompt on a TTY; one line via pipe otherwise)</span>
 suzi secret set api_token
