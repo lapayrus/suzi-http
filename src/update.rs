@@ -186,6 +186,7 @@ fn unpack(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
         .find(|&index| {
             archive
                 .name_for_index(index)
+                .and_then(Result::ok)
                 .is_some_and(|entry| entry.replace('\\', "/") == format!("{name}/suzi.exe"))
         })
         .ok_or_else(|| format!("{name} does not contain suzi.exe"))?;
