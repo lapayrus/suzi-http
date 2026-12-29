@@ -191,12 +191,8 @@ impl Redactor {
                     pos = bytes.len();
                 }
                 let mut len = pos - start;
-                if found.lead
-                    && out.len() > replaced_to
-                    && out.bytes().next_back().is_some_and(is_base64_byte)
-                {
+                if found.lead && pop_mixed_base64(&mut out, replaced_to) {
                     // This character mixes bits of the value with bits of its neighbor.
-                    out.pop();
                     len += 1;
                 }
                 let matcher = &self.matchers[found.matcher];
@@ -678,11 +674,13 @@ impl ValueMatcher {
     fn match_at(&self, bytes: &[u8], work: &mut usize) -> usize {
         let len = self.match_chars(bytes, work);
         let trail = matches!(self.form, Form::Base64Inner { trail: true, .. });
-        if len > 0 && trail && bytes.get(len).copied().is_some_and(is_base64_byte) {
-            len + 1
-        } else {
-            len
+        if len > 0 && trail {
+            let skip = line_break_len(&bytes[len..]);
+            if bytes.get(len + skip).copied().is_some_and(is_base64_byte) {
+                return len + skip + 1;
+            }
         }
+        len
     }
 
     fn match_chars(&self, bytes: &[u8], work: &mut usize) -> usize {
@@ -932,6 +930,29 @@ impl ValueMatcher {
         }
         by_len
     }
+}
+
+/// Remove the Base64 character whose bits mix the value with its neighbor, even when a line
+/// break separates it from the matched characters. Keep the trailing line break.
+fn pop_mixed_base64(out: &mut String, replaced_to: usize) -> bool {
+    let tail_len = ["\\r\\n", "\\n", "\r\n", "\n"]
+        .into_iter()
+        .find(|line_break| out.ends_with(*line_break))
+        .map_or(0, str::len);
+    let body_len = out.len() - tail_len;
+    if body_len <= replaced_to
+        || !out
+            .as_bytes()
+            .get(body_len - 1)
+            .copied()
+            .is_some_and(is_base64_byte)
+    {
+        return false;
+    }
+    let tail = out.split_off(body_len);
+    out.pop();
+    out.push_str(&tail);
+    true
 }
 
 /// Longest accepted line break inside Base64: an escaped `\r\n`.
@@ -2349,6 +2370,8 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let short = Redactor::new(vec!["a".to_string()]);
         assert_eq!(short.redact("YQ=="), "***");
         assert_eq!(short.redact("YQ"), "***");
+        // `YR` shares the leading bits of `YQ` but has non-zero trailing padding bits.
+        assert_eq!(short.redact("YR"), "YR");
 
         let empty = Redactor::new(vec![String::new()]);
         assert_eq!(empty.redact("YQ== c2VjcmV0"), "YQ== c2VjcmV0");
@@ -2356,6 +2379,19 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let mixed = Redactor::new(vec![String::new(), "secret".to_string()]);
         assert_eq!(mixed.redact("c2VjcmV0"), "***");
         assert_eq!(mixed.redact(""), "");
+    }
+
+    #[test]
+    fn base64_inner_mixed_chars_are_hidden_across_line_breaks() {
+        let r = Redactor::new(vec!["12345".to_string()]);
+        // `ayAxMjM0NT4-` is Base64 for `k 12345>>`; `A` and `T` mix value bits with
+        // neighbors. Wrapping between them and the value must still hide both.
+        for (wrapped, expected) in [
+            ("ayA\nxMjM0N\r\nT4-", "ay\n***4-"),
+            ("ayA\\nxMjM0N\\r\\nT4-", "ay\\n***4-"),
+        ] {
+            assert_eq!(r.redact(wrapped), expected, "{wrapped:?}");
+        }
     }
 
     #[test]
