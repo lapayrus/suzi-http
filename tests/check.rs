@@ -306,6 +306,27 @@ fn slash_comments_are_accepted_by_check_and_run() {
         warnings.iter().all(|warning| warning["line"] != 1),
         "{document}"
     );
+
+    let body_use = TestDir::new(&[(
+        "body.http",
+        "GET https://x.example/send\nX-Test: yes\n\n// uses {{token}}\n",
+    )]);
+    let (code, document) = check(&body_use, &["body.http"], &[], "");
+    assert_eq!(code, 0, "{document}");
+    let warnings = document["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning["code"] == "undefined_variable" && warning["line"] == 4 }),
+        "{document}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .filter(|warning| warning["code"] == "undefined_variable")
+            .all(|warning| warning["line"] == 4),
+        "{document}"
+    );
 }
 
 #[test]
