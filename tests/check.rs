@@ -254,6 +254,43 @@ fn jetbrains_body_syntax_is_a_parse_error_with_a_hint() {
 }
 
 #[test]
+fn slash_comments_are_accepted_by_check_and_run() {
+    let dir = TestDir::new(&[(
+        "comments.http",
+        "// top comment\n// @name ignored\n# @name real\nGET https://x.example/\n// header comment\nX-Ok: yes\n\n// body comment stays text\n",
+    )]);
+    let (code, document) = check(&dir, &["comments.http"], &[], "");
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(document["ok"], true, "{document}");
+    assert_eq!(document["requests"], 1, "{document}");
+    assert_eq!(
+        document["errors"].as_array().unwrap().len(),
+        0,
+        "{document}"
+    );
+
+    let output = suzi(
+        &dir.0,
+        &["run", "comments.http", "--dry-run", "--json"],
+        &[],
+        "",
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["request"]["body"],
+        "// body comment stays text"
+    );
+    assert_eq!(document["results"][0]["name"], "real");
+}
+
+#[test]
 fn undefined_variables_account_for_every_source() {
     let dir = TestDir::new(&[
         (

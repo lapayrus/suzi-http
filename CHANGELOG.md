@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `//` comments are accepted wherever `#` comments are accepted in `.http` files.
+
 ### Fixed
 
 - Literal bodies containing JetBrains file-body (`< path`, `<@ path`) or response-handler (`> {%`, `> file.js`, `>> file`, `< {%`) syntax are rejected at parse time with a hint, instead of being sent to the server as text.

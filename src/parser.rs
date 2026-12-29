@@ -808,7 +808,7 @@ fn parse_segment(
             idx += 1;
             continue;
         }
-        if trimmed.starts_with('#') {
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
             // Comment before request line.
             idx += 1;
             continue;
@@ -933,7 +933,7 @@ fn parse_segment(
             sink.report(line_no, "directive after request line")?;
             continue;
         }
-        if trimmed.starts_with('#') {
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
         let Some((header_name, header_value)) = line.split_once(':') else {
@@ -2672,6 +2672,31 @@ GET https://a.example/y
             let file = parse_str("ok.http", &source).unwrap_or_else(|err| panic!("{body}: {err}"));
             assert_eq!(file.requests[0].body.as_deref(), Some(body), "{body}");
         }
+    }
+
+    #[test]
+    fn slash_comments_ignored_where_hash_comments_are() {
+        let src = "\
+// top comment
+  // indented comment
+// @name ignored
+@base = https://a.example
+// comment after a file variable
+# @name ping
+# hash comment still works
+// @assert status == 200
+GET {{base}}/ping
+// comment in headers
+X-Test: yes
+
+// body comment stays body
+";
+        let file = parse_str("comments.http", src).unwrap();
+        let r = &file.requests[0];
+        assert_eq!(r.name, "ping");
+        assert_eq!(r.headers, vec![("X-Test".to_string(), "yes".to_string())]);
+        assert_eq!(r.body.as_deref(), Some("// body comment stays body"));
+        assert!(r.directives.assertions.is_empty());
     }
 
     #[test]
