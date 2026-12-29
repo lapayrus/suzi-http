@@ -331,8 +331,10 @@ fn in_base64(text: &[u8], secret: &[u8]) -> bool {
                         }
                     }
                     if secret.len() < MIN_INNER_BASE64 {
-                        // Too short to be found inside a larger text.
-                        skip == 0 && bytes == secret
+                        // Too short to be found inside a larger text. A complete Base64 spelling
+                        // also has zero padding bits in its final character.
+                        let leftover_zero = count == 0 || bits & ((1u32 << count) - 1) == 0;
+                        skip == 0 && bytes == secret && leftover_zero
                     } else {
                         contains(&bytes, secret)
                     }
