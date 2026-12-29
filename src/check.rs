@@ -454,7 +454,7 @@ fn reference_lines(
     for number in span.first..=span.last {
         let line = lines.get(number - 1).copied().unwrap_or("");
         let trimmed = line.trim_start();
-        if trimmed.starts_with('#') && !trimmed.starts_with("# @") {
+        if (trimmed.starts_with('#') || trimmed.starts_with("//")) && !trimmed.starts_with("# @") {
             continue;
         }
         // Only the value of an assertion has templates; a path or regular expression is literal.

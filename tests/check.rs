@@ -288,6 +288,24 @@ fn slash_comments_are_accepted_by_check_and_run() {
         "// body comment stays text"
     );
     assert_eq!(document["results"][0]["name"], "real");
+
+    let warned = TestDir::new(&[(
+        "warn.http",
+        "// uses {{token}}\nGET https://x.example/?t={{token}}\n",
+    )]);
+    let (code, document) = check(&warned, &["warn.http"], &[], "");
+    assert_eq!(code, 0, "{document}");
+    let warnings = document["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning["code"] == "undefined_variable" && warning["line"] == 2 }),
+        "{document}"
+    );
+    assert!(
+        warnings.iter().all(|warning| warning["line"] != 1),
+        "{document}"
+    );
 }
 
 #[test]
