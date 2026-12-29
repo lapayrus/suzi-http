@@ -1060,7 +1060,7 @@ fn is_jetbrains_handler(line: &str) -> bool {
     if let Some(rest) = line.strip_prefix('>')
         && rest.starts_with(char::is_whitespace)
     {
-        let rest = rest.trim_start();
+        let rest = rest.trim();
         if rest.starts_with("{%") {
             return true;
         }
@@ -2611,6 +2611,8 @@ GET https://a.example/y
             ("<@ ./body.json", 4, "# @body-file"),
             ("> {% client.test(\"x\", function() {}); %}", 4, "# @assert"),
             ("> ./handlers/auth.js", 4, "# @capture"),
+            ("> ./handlers/auth.js ", 4, "# @capture"),
+            ("> ./handlers/auth.js\t", 4, "# @capture"),
             (">> ./saved-response.txt", 4, "# @assert"),
             (
                 "< {% client.test(\"x\", function() {}); %}",
