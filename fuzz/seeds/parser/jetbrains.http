@@ -1,0 +1,23 @@
+POST https://example.test/upload
+
+< ./body.json
+###
+POST https://example.test/upload
+
+<@ ./body.json
+###
+POST https://example.test/upload
+
+> {% client.test("ok", function () {}); %}
+###
+POST https://example.test/upload
+
+> ./handlers/auth.js
+###
+POST https://example.test/upload
+
+>> ./saved-response.txt
+###
+POST https://example.test/upload
+
+< {% client.assert(true); %}

@@ -972,6 +972,23 @@ fn parse_segment(
     } else {
         None
     };
+    for &(line_no, line) in &body_lines {
+        if is_jetbrains_handler(line) {
+            sink.report(
+                line_no,
+                "unsupported JetBrains response handler syntax: handler lines would be sent as the request body",
+            )?;
+        }
+    }
+    if let Some((line_no, line)) = body_lines.iter().find(|(_, line)| !line.trim().is_empty())
+        && !is_jetbrains_handler(line)
+        && is_jetbrains_file_body(line)
+    {
+        sink.report(
+            *line_no,
+            "unsupported JetBrains file body syntax: a body line starting with `<` would be sent as text",
+        )?;
+    }
     if let Some(message) = websocket_problem(method, url, &headers, steps.as_deref(), &directives) {
         sink.report(req_line_no, message)?;
     }
@@ -1022,6 +1039,38 @@ fn parse_segment(
         directives,
     });
     Ok(())
+}
+
+/// A body line that uses JetBrains HTTP Client request-body file syntax (`< path` or `<@ path`).
+fn is_jetbrains_file_body(line: &str) -> bool {
+    let line = line.trim_start();
+    if let Some(rest) = line.strip_prefix("<@") {
+        return rest.starts_with(char::is_whitespace);
+    }
+    line.strip_prefix('<')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// A body line that uses JetBrains HTTP Client response-handler syntax.
+fn is_jetbrains_handler(line: &str) -> bool {
+    let line = line.trim_start();
+    if let Some(rest) = line.strip_prefix(">>") {
+        return rest.is_empty() || rest.starts_with(char::is_whitespace);
+    }
+    if let Some(rest) = line.strip_prefix('>')
+        && rest.starts_with(char::is_whitespace)
+    {
+        let rest = rest.trim_start();
+        if rest.starts_with("{%") {
+            return true;
+        }
+        return !rest.is_empty() && !rest.contains(char::is_whitespace) && rest.ends_with(".js");
+    }
+    line.strip_prefix('<')
+        .and_then(|rest| {
+            (rest.starts_with(char::is_whitespace)).then(|| rest.trim_start().starts_with("{%"))
+        })
+        .unwrap_or(false)
 }
 
 const MALFORMED_REQUEST_LINE: &str = "malformed request line: expected uppercase METHOD and URL";
@@ -2553,6 +2602,74 @@ GET https://a.example/y
         let src = "PUT https://a.example/put\n\nline1\nline2\n";
         let file = parse_str("eof.http", src).unwrap();
         assert_eq!(file.requests[0].body.as_deref(), Some("line1\nline2"));
+    }
+
+    #[test]
+    fn rejects_jetbrains_file_body_and_handler_lines() {
+        for (body, line, expected_hint) in [
+            ("< ./body.json", 4, "# @body-file"),
+            ("<@ ./body.json", 4, "# @body-file"),
+            ("> {% client.test(\"x\", function() {}); %}", 4, "# @assert"),
+            ("> ./handlers/auth.js", 4, "# @capture"),
+            (">> ./saved-response.txt", 4, "# @assert"),
+            (
+                "< {% client.test(\"x\", function() {}); %}",
+                4,
+                "# @capture",
+            ),
+        ] {
+            let source =
+                format!("POST https://x.example/upload\nContent-Type: text/plain\n\n{body}\n");
+            let err = parse_str("bad.http", &source).unwrap_err();
+            assert_eq!(err.line, line, "{body}: {err}");
+            assert!(err.message.contains("JetBrains"), "{body}: {err}");
+            let hint = err.hint.as_deref().unwrap_or("");
+            assert!(hint.contains(expected_hint), "{body}: {hint}");
+            assert!(
+                hint.contains("# @body-file") || hint.contains("# @assert"),
+                "{body}: {hint}"
+            );
+        }
+
+        let source = "POST https://x.example/upload\n\nplain body\n> ./handler.js\n";
+        let err = parse_str("bad.http", source).unwrap_err();
+        assert_eq!(err.line, 4);
+        assert!(err.message.contains("response handler"), "{err}");
+
+        let report = parse_all(
+            "bad.http",
+            Path::new("."),
+            "POST https://x.example/one\n\n< ./body.json\n###\nPOST https://x.example/two\n\n> {% x(); %}\n",
+        );
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        assert!(
+            report.errors[0]
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("# @body-file"))
+        );
+        assert!(
+            report.errors[1]
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("# @assert"))
+        );
+    }
+
+    #[test]
+    fn keeps_xml_and_markdown_quotes_as_valid_bodies() {
+        for body in [
+            "<root><item>text</item></root>",
+            "<tag attr=\"value\">text</tag>\n<child />",
+            "> quoted markdown text\n> second line",
+            "> this sentence mentions file.js without being a handler",
+            "plain body\n< ./not-first.txt",
+        ] {
+            let source =
+                format!("POST https://x.example/upload\nContent-Type: text/plain\n\n{body}\n");
+            let file = parse_str("ok.http", &source).unwrap_or_else(|err| panic!("{body}: {err}"));
+            assert_eq!(file.requests[0].body.as_deref(), Some(body), "{body}");
+        }
     }
 
     #[test]

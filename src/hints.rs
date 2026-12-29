@@ -51,6 +51,14 @@ pub(crate) fn expected_syntax(line: &str, message: &str) -> Option<String> {
 
 /// Hint for a rejected `.http` line. Made of schema text only.
 pub(crate) fn parse_hint(line: &str, message: &str) -> Option<String> {
+    if message.starts_with("unsupported JetBrains file body syntax") {
+        return Some("use `# @body-file path` to load the body from a file".to_string());
+    }
+    if message.starts_with("unsupported JetBrains response handler syntax") {
+        return Some(
+            "use `# @assert` or `# @capture` for response checks and captures".to_string(),
+        );
+    }
     if let Some(expected) = expected_syntax(line, message) {
         return Some(format!("expected syntax: {expected}"));
     }

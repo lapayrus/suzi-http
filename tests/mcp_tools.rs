@@ -136,6 +136,34 @@ fn find<'a>(tools: &'a [Value], name: &str) -> &'a Value {
 /// Agents carry `tools/list` in context for a whole session. Before raising a budget, move the detail
 /// into an error hint or the skill's references/mcp.md.
 #[test]
+fn validate_reports_jetbrains_body_syntax() {
+    let mut mcp = Mcp::new(&[(
+        "bad.http",
+        "POST https://x.example/\nContent-Type: application/json\n\n< ./body.json\n",
+    )]);
+    let result = mcp.call("validate", json!({"pattern": "bad.http"}));
+    assert_eq!(result["isError"], false, "{result}");
+    let document = &result["structuredContent"];
+    assert_eq!(document["ok"], false, "{document}");
+    let error = &document["errors"][0];
+    assert_eq!(error["code"], "parse", "{document}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("JetBrains file body"),
+        "{document}"
+    );
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains("# @body-file path"),
+        "{document}"
+    );
+}
+
+#[test]
 fn tool_definitions_stay_small_and_keep_what_agents_need() {
     let mut tools = Mcp::new(&[]).tools();
     let descriptions = |name: &str| {
