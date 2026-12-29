@@ -3758,9 +3758,12 @@ X-Cap: {{{{cap}}}}
     let results = value["results"].as_array().unwrap();
     assert_eq!(results[0]["status"], 201);
     assert_eq!(results[1]["status"], 200);
-    assert_eq!(
-        results[1]["url"].as_str().unwrap(),
-        format!("{}/redact-echo?cap=***&tricky=***&code=***", server.base())
+    let url = results[1]["url"].as_str().unwrap();
+    // Captured values can occur by chance in the ephemeral port, so only check the host and query.
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert!(
+        url.ends_with("/redact-echo?cap=***&tricky=***&code=***"),
+        "{url}"
     );
     let body = results[1]["response"]["body"].as_str().unwrap();
     assert!(body.contains("***"), "{body}");
