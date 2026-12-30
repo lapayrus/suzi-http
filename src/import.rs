@@ -5068,7 +5068,10 @@ paths:
         )
         .unwrap();
         for secret in ["LiteralNewPass123", "LiteralCsrf123", "LiteralCsrfMid123"] {
-            assert!(!content.contains(secret), "{secret}: {content}");
+            assert!(
+                !content.contains(secret),
+                "generated import leaked a test secret"
+            );
         }
         assert!(content.contains("{{secret:NEWPASSWORD}}"), "{content}");
         assert!(content.contains("{{secret:CSRF}}"), "{content}");
