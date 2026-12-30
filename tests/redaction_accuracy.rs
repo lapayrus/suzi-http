@@ -33,7 +33,6 @@ struct Group {
 #[serde(deny_unknown_fields)]
 struct Case {
     name: String,
-    content_type: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     body: String,
@@ -65,6 +64,8 @@ enum Label {
 struct BaselineScore {
     found: usize,
     left: usize,
+    hide_total: usize,
+    show_total: usize,
 }
 
 #[derive(Default)]
@@ -320,6 +321,26 @@ fn resolve(template: &str, values: &BTreeMap<String, String>) -> String {
     output
 }
 
+fn occurrence_context(template: &str, marker: &str) -> (String, String) {
+    let start = template.find(marker).expect("placeholder in template");
+    assert_eq!(
+        template.matches(marker).count(),
+        1,
+        "placeholder {marker} appears twice in one template"
+    );
+    let raw_before = &template[..start];
+    let before = match raw_before.rfind("}}") {
+        Some(end) => &raw_before[end + 2..],
+        None => raw_before,
+    };
+    let raw_after = &template[start + marker.len()..];
+    let after = match raw_after.find("{{") {
+        Some(next) => &raw_after[..next],
+        None => raw_after,
+    };
+    (before.to_string(), after.to_string())
+}
+
 fn percent(part: usize, total: usize) -> f64 {
     if total == 0 {
         0.0
@@ -341,12 +362,6 @@ fn redaction_accuracy() {
     for group in &corpus.groups {
         let mut score = GroupScore::default();
         for case in &group.cases {
-            assert!(
-                !case.content_type.is_empty(),
-                "{} / {}: missing content type",
-                group.name,
-                case.name
-            );
             let mut generated = BTreeMap::new();
             for (name, spec) in &case.values {
                 let seed = format!("{}/{}/{}", group.name, case.name, name);
@@ -362,33 +377,57 @@ fn redaction_accuracy() {
             let mut known = BTreeSet::new();
             let _ = suzi_http::redact::collect_response_credentials(&body, &headers, &mut known);
             let redactor = suzi_http::redact::Redactor::new(known);
-            let mut rendered = redactor.redact(&body);
-            for (name, value) in &headers {
-                rendered.push('\n');
-                rendered.push_str(name);
-                rendered.push_str(": ");
-                rendered.push_str(&redactor.redact(value));
-            }
+            let redacted_body = redactor.redact(&body);
+            let redacted_headers: BTreeMap<String, String> = headers
+                .iter()
+                .map(|(name, value)| (name.clone(), redactor.redact(value)))
+                .collect();
 
             for (name, spec) in &case.values {
-                let value = &generated[name];
-                assert!(
-                    body.contains(value) || headers.values().any(|header| header.contains(value)),
-                    "{} / {}: generated value {name} is not in the case",
-                    group.name,
-                    case.name
+                let marker = format!("{{{{{name}}}}}");
+                let occurrences = case.body.matches(&marker).count()
+                    + case
+                        .headers
+                        .values()
+                        .map(|value| value.matches(&marker).count())
+                        .sum::<usize>();
+                assert_eq!(
+                    occurrences, 1,
+                    "{} / {}: placeholder {name} must appear exactly once",
+                    group.name, case.name
                 );
-                let visible = rendered.contains(value);
+                let (template, rendered_template) = if case.body.contains(&marker) {
+                    (case.body.as_str(), redacted_body.as_str())
+                } else {
+                    case.headers
+                        .iter()
+                        .find_map(|(header_name, header_value)| {
+                            header_value.contains(&marker).then(|| {
+                                let rendered = redacted_headers
+                                    .get(header_name)
+                                    .expect("rendered header value");
+                                (header_value.as_str(), rendered.as_str())
+                            })
+                        })
+                        .expect("placeholder in a template")
+                };
+                let (before, after) = occurrence_context(template, &marker);
+                let value = &generated[name];
+                let expected = match spec.label {
+                    Label::Hide => format!("{before}***{after}"),
+                    Label::Show => format!("{before}{value}{after}"),
+                };
+                let satisfied = rendered_template.contains(&expected);
                 match spec.label {
                     Label::Hide => {
                         score.hide_total += 1;
-                        if !visible {
+                        if satisfied {
                             score.hide_found += 1;
                         }
                     }
                     Label::Show => {
                         score.show_total += 1;
-                        if visible {
+                        if satisfied {
                             score.show_kept += 1;
                         }
                     }
@@ -431,10 +470,20 @@ fn redaction_accuracy() {
     for (name, score) in &scores {
         match baseline.get(name) {
             Some(expected)
-                if expected.found == score.hide_found && expected.left == score.show_kept => {}
+                if expected.found == score.hide_found
+                    && expected.left == score.show_kept
+                    && expected.hide_total == score.hide_total
+                    && expected.show_total == score.show_total => {}
             Some(expected) => changed.push(format!(
-                "{name}: found {} (baseline {}), left {} (baseline {})",
-                score.hide_found, expected.found, score.show_kept, expected.left
+                "{name}: found {} / {} (baseline {} / {}), left {} / {} (baseline {} / {})",
+                score.hide_found,
+                score.hide_total,
+                expected.found,
+                expected.hide_total,
+                score.show_kept,
+                score.show_total,
+                expected.left,
+                expected.show_total
             )),
             None => changed.push(format!("{name}: missing from baseline")),
         }

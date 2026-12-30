@@ -5,55 +5,46 @@
       "cases": [
         {
           "name": "db_password",
-          "content_type": "application/json",
           "body": "{\"db_password\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "camelCase userPassword",
-          "content_type": "application/json",
           "body": "{\"userPassword\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "camelCase dbPassword",
-          "content_type": "application/json",
           "body": "{\"dbPassword\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "kebab-case DB-PASSWORD",
-          "content_type": "application/json",
           "body": "{\"DB-PASSWORD\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "new_password",
-          "content_type": "application/json",
           "body": "{\"new_password\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "pwd",
-          "content_type": "application/json",
           "body": "{\"pwd\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "webhook_secret",
-          "content_type": "application/json",
           "body": "{\"webhook_secret\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "csrf_token",
-          "content_type": "application/json",
           "body": "{\"csrf_token\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "otp",
-          "content_type": "application/json",
           "body": "{\"otp\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         }
@@ -64,19 +55,16 @@
       "cases": [
         {
           "name": "numeric password",
-          "content_type": "application/json",
           "body": "{\"password\": {{secret}}}",
           "values": {"secret": {"label": "hide", "kind": "numeric", "length": 4}}
         },
         {
           "name": "short password",
-          "content_type": "application/json",
           "body": "{\"password\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "short", "length": 4}}
         },
         {
           "name": "short password near minimum",
-          "content_type": "application/json",
           "body": "{\"password\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "short", "length": 5}}
         }
@@ -87,13 +75,11 @@
       "cases": [
         {
           "name": "key inside credentials",
-          "content_type": "application/json",
           "body": "{\"credentials\": {\"key\": \"{{secret}}\"}}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "name and value pair",
-          "content_type": "application/json",
           "body": "{\"name\": \"DB_PASSWORD\", \"value\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         }
@@ -104,67 +90,56 @@
       "cases": [
         {
           "name": "XML element",
-          "content_type": "application/xml",
           "body": "<account><password>{{secret}}</password></account>",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "YAML pair",
-          "content_type": "application/yaml",
           "body": "database:\n  password: {{secret}}\n",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": ".env line",
-          "content_type": "text/plain",
           "body": "APP_NAME=fake-app\nDB_PASSWORD={{secret}}\n",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "HTML form field",
-          "content_type": "text/html",
           "body": "<form><input type=\"password\" name=\"password\" value=\"{{secret}}\"></form>",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "HTML meta tag",
-          "content_type": "text/html",
           "body": "<meta name=\"csrf-token\" content=\"{{secret}}\">",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "long random token in plain text",
-          "content_type": "text/plain",
           "body": "Your API key is {{secret}}.\n",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 40}}
         },
         {
           "name": "form-urlencoded field",
-          "content_type": "application/x-www-form-urlencoded",
           "body": "user=example&password={{secret}}&remember=true",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "NDJSON line",
-          "content_type": "application/x-ndjson",
           "body": "{\"id\":1}\n{\"db_password\":\"{{secret}}\"}\n",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "INI line",
-          "content_type": "text/plain",
           "body": "[database]\npassword = {{secret}}\n",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "connection string",
-          "content_type": "text/plain",
           "body": "Server=db.example.invalid;Database=app;User Id=app;Password={{secret}};",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         },
         {
           "name": "plain name value line",
-          "content_type": "text/plain",
           "body": "Password: {{secret}}\n",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 16}}
         }
@@ -175,25 +150,21 @@
       "cases": [
         {
           "name": "Azure AccountKey",
-          "content_type": "text/plain",
           "body": "DefaultEndpointsProtocol=https;AccountName=fakeaccount;AccountKey={{secret}};EndpointSuffix=core.windows.net",
           "values": {"secret": {"label": "hide", "kind": "base64_key"}}
         },
         {
           "name": "Slack webhook URL",
-          "content_type": "text/plain",
           "body": "https://hooks.slack.com/services/FAKE00000/FAKE00000/{{secret}}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 32}}
         },
         {
           "name": "Discord webhook URL",
-          "content_type": "text/plain",
           "body": "https://discord.com/api/webhooks/123456789012345678/{{secret}}",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 48}}
         },
         {
           "name": "UUID session id",
-          "content_type": "application/json",
           "body": "{\"session_id\": \"{{secret}}\"}",
           "values": {"secret": {"label": "hide", "kind": "uuid"}}
         }
@@ -204,14 +175,12 @@
       "cases": [
         {
           "name": "X-Vault-Token header",
-          "content_type": "text/plain",
           "headers": {"X-Vault-Token": "{{secret}}"},
           "body": "ok",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 20}}
         },
         {
           "name": "custom secret header",
-          "content_type": "text/plain",
           "headers": {"X-Acme-Secret": "{{secret}}"},
           "body": "ok",
           "values": {"secret": {"label": "hide", "kind": "token", "length": 20}}
@@ -223,31 +192,32 @@
       "cases": [
         {
           "name": "active under token and status",
-          "content_type": "application/json",
-          "body": "{\"token\": \"{{value}}\", \"status\": \"{{value}}\"}",
-          "values": {"value": {"label": "show", "kind": "literal", "value": "active"}}
+          "body": "{\"token\": \"{{token_active}}\", \"status\": \"{{status_active}}\"}",
+          "values": {
+            "token_active": {"label": "hide", "kind": "literal", "value": "active"},
+            "status_active": {"label": "show", "kind": "literal", "value": "active"}
+          }
         },
         {
           "name": "required in error and message",
-          "content_type": "application/json",
-          "body": "{\"errors\": {\"password\": \"{{value}}\"}, \"message\": \"password is {{value}}\"}",
-          "values": {"value": {"label": "show", "kind": "literal", "value": "required"}}
+          "body": "{\"errors\": {\"password\": \"{{error_required}}\"}, \"message\": \"password is {{message_required}}\"}",
+          "values": {
+            "error_required": {"label": "hide", "kind": "literal", "value": "required"},
+            "message_required": {"label": "show", "kind": "literal", "value": "required"}
+          }
         },
         {
           "name": "page cursor",
-          "content_type": "application/json",
           "body": "{\"next_page_token\": \"{{value}}\"}",
           "values": {"value": {"label": "show", "kind": "cursor"}}
         },
         {
           "name": "sha512 integrity",
-          "content_type": "application/json",
           "body": "{\"integrity\": \"{{value}}\"}",
           "values": {"value": {"label": "show", "kind": "integrity"}}
         },
         {
           "name": "word-like order id",
-          "content_type": "application/json",
           "body": "{\"order_id\": \"{{value}}\"}",
           "values": {"value": {"label": "show", "kind": "order_id"}}
         }
@@ -258,127 +228,106 @@
       "cases": [
         {
           "name": "GitHub classic",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "github"}}
         },
         {
           "name": "GitHub fine-grained",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "github-fine-grained"}}
         },
         {
           "name": "AWS access key id",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "aws"}}
         },
         {
           "name": "Slack bot",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "slack"}}
         },
         {
           "name": "Slack app",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "slack-app"}}
         },
         {
           "name": "Stripe secret",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "stripe"}}
         },
         {
           "name": "Stripe webhook",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "stripe-webhook"}}
         },
         {
           "name": "OpenAI project",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "openai"}}
         },
         {
           "name": "OpenAI legacy",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "openai-legacy"}}
         },
         {
           "name": "Anthropic",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "anthropic"}}
         },
         {
           "name": "Google API key",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "google-api-key"}}
         },
         {
           "name": "Google OAuth client secret",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "google-oauth"}}
         },
         {
           "name": "Google access token",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "google-access"}}
         },
         {
           "name": "GitLab",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "gitlab"}}
         },
         {
           "name": "npm",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "npm"}}
         },
         {
           "name": "PyPI",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "pypi"}}
         },
         {
           "name": "SendGrid",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "sendgrid"}}
         },
         {
           "name": "Shopify",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "shopify"}}
         },
         {
           "name": "DigitalOcean",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "digitalocean"}}
         },
         {
           "name": "Hugging Face",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "huggingface"}}
         },
         {
           "name": "JWT",
-          "content_type": "text/plain",
           "body": "issued {{token}} end",
           "values": {"token": {"label": "hide", "kind": "issuer", "issuer": "jwt"}}
         }
@@ -389,7 +338,6 @@
       "cases": [
         {
           "name": "customer list response",
-          "content_type": "application/json",
           "headers": {"X-Request-Id": "{{request_id}}"},
           "body": "{\"data\": [{\"id\": \"{{uuid}}\", \"object\": \"{{object}}\", \"created\": {{created}}, \"email\": \"{{email}}\", \"name\": \"{{name}}\", \"status\": \"{{status}}\", \"token_type\": \"{{token_type}}\", \"max_tokens\": {{max_tokens}}}], \"url\": \"{{url}}\", \"sha256\": \"{{sha256}}\", \"md5\": \"{{md5}}\", \"commit\": \"{{commit}}\", \"ulid\": \"{{ulid}}\", \"version\": \"{{version}}\", \"note\": \"{{note}}\", \"has_more\": false}",
           "values": {
@@ -413,7 +361,6 @@
         },
         {
           "name": "ordinary XML response",
-          "content_type": "application/xml",
           "body": "<customer><id>{{uuid}}</id><name>{{name}}</name><status>{{status}}</status><created>{{timestamp}}</created></customer>",
           "values": {
             "uuid": {"label": "show", "kind": "uuid"},
@@ -424,7 +371,6 @@
         },
         {
           "name": "ordinary plain text response",
-          "content_type": "text/plain",
           "body": "Service status: {{status}}\nBuild: {{build}}\nChecked at {{timestamp}}\nRequest id: {{request_id}}\n",
           "values": {
             "status": {"label": "show", "kind": "literal", "value": "ok"},
