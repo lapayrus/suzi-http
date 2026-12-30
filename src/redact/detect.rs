@@ -900,6 +900,7 @@ impl PartialScanner<'_> {
                 if self.eat(b'}') {
                     return true;
                 }
+                let mut pending_name: Option<String> = None;
                 loop {
                     self.skip_ws();
                     while self.eat(b',') {
@@ -921,14 +922,40 @@ impl PartialScanner<'_> {
                     };
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     let _ = self.eat(b':');
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     let parent_sensitive = path
                         .iter()
                         .any(|step| matches!(step, PathStep::Key(key) if super::keys::is_sensitive_key(key)));
-                    let sensitive = super::keys::is_sensitive_key_under(&key, parent_sensitive);
-                    path.push(PathStep::Key(key.clone()));
-                    let _ =
-                        self.scan_value(path, sensitive.then_some(key.as_str()), false, depth + 1);
-                    path.pop();
+                    if key.eq_ignore_ascii_case("name") {
+                        if self.bytes.get(self.pos) == Some(&b'"') {
+                            pending_name = self.parse_string();
+                        } else {
+                            pending_name = None;
+                            path.push(PathStep::Key(key.clone()));
+                            let _ = self.scan_value(path, None, false, depth + 1);
+                            path.pop();
+                        }
+                    } else {
+                        let pair_sensitive = key.eq_ignore_ascii_case("value")
+                            && pending_name.as_deref().is_some_and(|name| {
+                                super::keys::is_sensitive_key_under(name, parent_sensitive)
+                            });
+                        let sensitive = super::keys::is_sensitive_key_under(&key, parent_sensitive)
+                            || pair_sensitive;
+                        let rule_key = if pair_sensitive {
+                            pending_name.as_deref().unwrap_or(&key).to_string()
+                        } else {
+                            key.clone()
+                        };
+                        path.push(PathStep::Key(key.clone()));
+                        let _ = self.scan_value(
+                            path,
+                            sensitive.then_some(rule_key.as_str()),
+                            false,
+                            depth + 1,
+                        );
+                        path.pop();
+                    }
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
                         continue;

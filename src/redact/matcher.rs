@@ -7,6 +7,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use regex::Regex;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::detect::{
     Finding, Findings, Location, PathStep, Strength, field_strength, is_json_number_token,
@@ -1231,7 +1232,10 @@ static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static FORM_PAIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[?&#;\s"']|\\u0026)([A-Za-z0-9_.-]+)=([^&\s;"'<>]+)"#).unwrap()
+    Regex::new(
+        r#"(?i)(?:^|[?&#;\s"']|\\u0026)((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&\s;"'<>]+)"#,
+    )
+    .unwrap()
 });
 /// Signatures that make a URL usable by whoever holds it.
 static URL_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1780,6 +1784,23 @@ fn collect_content_disposition_fields(
 }
 
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
+fn scan_request_json_raw(
+    raw: &str,
+    sensitive: bool,
+    depth: usize,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let mut source = serde_json::Deserializer::from_str(raw);
+    let scan = RequestJsonScan {
+        sensitive,
+        depth,
+        known,
+        literals,
+    };
+    scan.deserialize(&mut source).unwrap_or(false)
+}
+
 fn scan_request_json(
     text: &str,
     known: &mut Findings,
@@ -1899,28 +1920,46 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<bool, A::Error> {
         let known = self.known;
         let literals = self.literals;
+        let depth = self.depth;
+        let base_sensitive = self.sensitive;
         let mut matched = false;
         let mut pending_name: Option<String> = None;
+        let mut deferred: Vec<Box<RawValue>> = Vec::new();
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
             if key.eq_ignore_ascii_case("name") {
-                let value: Value = entries.next_value()?;
-                pending_name = value.as_str().map(str::to_string);
+                let raw = entries.next_value_seed(RawValueSeed)?;
+                let raw_text = raw.get();
+                let sensitive = base_sensitive || is_sensitive_key_under("name", base_sensitive);
+                matched |=
+                    scan_request_json_raw(raw_text, sensitive, depth, &mut *known, &mut *literals);
+                pending_name = raw_text
+                    .trim_start()
+                    .starts_with('"')
+                    .then(|| serde_json::from_str::<String>(raw_text).ok())
+                    .flatten();
                 continue;
             }
             let pair_sensitive = key.eq_ignore_ascii_case("value")
                 && pending_name.as_deref().is_some_and(is_sensitive_key);
             let sensitive =
-                self.sensitive || is_sensitive_key_under(&key, self.sensitive) || pair_sensitive;
-            if key.eq_ignore_ascii_case("value") {
-                pending_name = None;
+                base_sensitive || is_sensitive_key_under(&key, base_sensitive) || pair_sensitive;
+            if key.eq_ignore_ascii_case("value") && !sensitive {
+                deferred.push(entries.next_value_seed(RawValueSeed)?);
+                continue;
             }
             let value = entries.next_value_seed(RequestJsonScan {
                 sensitive,
-                depth: self.depth,
+                depth,
                 known: &mut *known,
                 literals: &mut *literals,
             })?;
             matched |= value;
+        }
+        for raw in deferred {
+            let pair_sensitive = pending_name.as_deref().is_some_and(is_sensitive_key);
+            let sensitive =
+                base_sensitive || is_sensitive_key_under("value", base_sensitive) || pair_sensitive;
+            matched |= scan_request_json_raw(raw.get(), sensitive, depth, known, literals);
         }
         Ok(matched)
     }
@@ -1929,6 +1968,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
 fn collect_xml_attribute_values(
     text: &str,
     tag_sensitive: bool,
+    parent_sensitive: bool,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
@@ -1993,7 +2033,7 @@ fn collect_xml_attribute_values(
                 .unwrap_or(bytes.len());
             (&text[value_start..end], end)
         };
-        if tag_sensitive || is_sensitive_key(name) {
+        if tag_sensitive || is_sensitive_key_under(name, parent_sensitive) {
             matched |= register_xml_value(raw, known, literals, depth);
         }
         index = next;
@@ -2165,12 +2205,14 @@ fn collect_sensitive_xml_elements(
         }
         let name = &text[name_start..cursor];
         let local = name.rsplit(':').next().unwrap_or(name);
-        let tag_sensitive = is_sensitive_key(local);
+        let parent_sensitive = active_sensitive_end.is_some();
+        let tag_sensitive = is_sensitive_key_under(local, parent_sensitive);
         let Some(tag_end) = find_xml_tag_end(text, cursor) else {
             if cursor < text.len() {
                 matched |= collect_xml_attribute_values(
                     &text[cursor..],
                     tag_sensitive,
+                    parent_sensitive,
                     known,
                     literals,
                     depth,
@@ -2184,6 +2226,7 @@ fn collect_sensitive_xml_elements(
             matched |= collect_xml_attribute_values(
                 &text[cursor..attributes_end],
                 tag_sensitive,
+                parent_sensitive,
                 known,
                 literals,
                 depth,
@@ -2802,6 +2845,10 @@ fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
             }
         }
         matched |= scan_quoted_pairs(body, known, &mut covered);
+        if !json_like {
+            let mut literals = BTreeSet::new();
+            matched |= collect_sensitive_xml_elements(body, known, &mut literals, 0);
+        }
     }
     matched
 }
@@ -3153,6 +3200,40 @@ impl Place {
     }
 }
 
+struct RawValueSeed;
+
+impl<'de> DeserializeSeed<'de> for RawValueSeed {
+    type Value = Box<RawValue>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        serde::Deserialize::deserialize(deserializer)
+    }
+}
+
+fn scan_json_raw(
+    raw: &str,
+    place: Place,
+    key: Option<String>,
+    path: Vec<PathStep>,
+    depth: usize,
+    contextual: bool,
+    known: &mut Findings,
+) {
+    let mut source = serde_json::Deserializer::from_str(raw);
+    let scan = JsonScan {
+        place,
+        key,
+        path,
+        depth,
+        contextual,
+        known,
+    };
+    let _ = scan.deserialize(&mut source);
+}
+
 struct JsonScan<'a> {
     place: Place,
     /// The sensitive key for this value, when `place` is not ordinary.
@@ -3330,38 +3411,61 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
         let mut scan = self;
         let mut pending_name: Option<String> = None;
+        let mut deferred: Vec<(Box<RawValue>, Vec<PathStep>)> = Vec::new();
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
             let key_text = key.into_owned();
             let parent_sensitive = scan
                 .path
                 .iter()
                 .any(|step| matches!(step, PathStep::Key(key) if is_sensitive_key(key)));
-            let pair_sensitive = key_text.eq_ignore_ascii_case("value")
-                && pending_name
-                    .as_deref()
-                    .is_some_and(|name| is_sensitive_key_under(name, parent_sensitive));
             if key_text.eq_ignore_ascii_case("name") {
-                let name_value: Value = entries.next_value()?;
-                if let Value::String(name) = name_value {
-                    scan_json_string_candidate(&name, scan.known);
-                    pending_name = Some(name);
-                } else {
-                    pending_name = None;
-                }
+                let raw = entries.next_value_seed(RawValueSeed)?;
+                let raw_text = raw.get();
+                let sensitive = is_sensitive_key_under(&key_text, parent_sensitive);
+                scan.path.push(PathStep::Key(key_text.clone()));
+                let path = scan.path.clone();
+                scan.path.pop();
+                let depth = scan.depth;
+                let contextual = scan.contextual;
+                let known = &mut *scan.known;
+                scan_json_raw(
+                    raw_text,
+                    if sensitive {
+                        Place::Sensitive
+                    } else {
+                        Place::Ordinary
+                    },
+                    sensitive.then_some(key_text),
+                    path,
+                    depth,
+                    contextual,
+                    known,
+                );
+                pending_name = raw_text
+                    .trim_start()
+                    .starts_with('"')
+                    .then(|| serde_json::from_str::<String>(raw_text).ok())
+                    .flatten();
                 continue;
             }
+            let pair_name = pending_name
+                .as_deref()
+                .filter(|name| is_sensitive_key_under(name, parent_sensitive));
+            let pair_sensitive = key_text.eq_ignore_ascii_case("value") && pair_name.is_some();
             let sensitive = is_sensitive_key_under(&key_text, parent_sensitive) || pair_sensitive;
             let rule_key = if pair_sensitive {
-                pending_name.take().unwrap_or(key_text.clone())
+                pair_name.unwrap_or(&key_text).to_string()
             } else {
-                if key_text.eq_ignore_ascii_case("value") {
-                    pending_name = None;
-                }
                 key_text.clone()
             };
-            scan.path.push(PathStep::Key(key_text));
+            scan.path.push(PathStep::Key(key_text.clone()));
             let path = scan.path.clone();
             scan.path.pop();
+            if key_text.eq_ignore_ascii_case("value") && !sensitive {
+                let raw = entries.next_value_seed(RawValueSeed)?;
+                deferred.push((raw, path));
+                continue;
+            }
             let depth = scan.depth;
             let contextual = scan.contextual;
             let known = &mut *scan.known;
@@ -3377,6 +3481,37 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                 contextual,
                 known,
             })?;
+        }
+        let parent_sensitive = scan
+            .path
+            .iter()
+            .any(|step| matches!(step, PathStep::Key(key) if is_sensitive_key(key)));
+        for (raw, path) in deferred {
+            let pair_sensitive = pending_name
+                .as_deref()
+                .is_some_and(|name| is_sensitive_key_under(name, parent_sensitive));
+            let sensitive = is_sensitive_key_under("value", parent_sensitive) || pair_sensitive;
+            let rule_key = if pair_sensitive {
+                pending_name.clone().unwrap_or_else(|| "value".to_string())
+            } else {
+                "value".to_string()
+            };
+            let depth = scan.depth;
+            let contextual = scan.contextual;
+            let known = &mut *scan.known;
+            scan_json_raw(
+                raw.get(),
+                if sensitive {
+                    Place::Sensitive
+                } else {
+                    Place::Ordinary
+                },
+                sensitive.then_some(rule_key),
+                path,
+                depth,
+                contextual,
+                known,
+            );
         }
         Ok(())
     }
@@ -3406,12 +3541,12 @@ fn scan_json_sensitive_under(value: &Value, known: &mut Findings, parent_sensiti
                     };
                     matched |= insert_sensitive_value(nested, known, rule_key);
                 }
-                matched |= scan_json_sensitive_under(nested, known, sensitive);
+                matched |= scan_json_sensitive_under(nested, known, parent_sensitive || sensitive);
             }
         }
         Value::Array(items) => {
             for item in items {
-                matched |= scan_json_sensitive_under(item, known, false);
+                matched |= scan_json_sensitive_under(item, known, parent_sensitive);
             }
         }
         _ => {}
@@ -3783,6 +3918,13 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert!(known.contains("form-secret-123"), "{known:?}");
         assert!(known.contains("url-secret-123"), "{known:?}");
         assert!(!known.contains("req-12345"), "{known:?}");
+        let mut known = Findings::new();
+        collect_response_credentials(
+            "db%5Fpassword=encoded-secret-123",
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("encoded-secret-123"), "{known:?}");
 
         let mut known = Findings::new();
         let mut literals = BTreeSet::new();
@@ -3794,6 +3936,35 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             &mut literals,
         ));
         assert!(known.contains("pair-secret-123"), "{known:?}");
+        for body in [
+            r#"{"value":"rev-secret-123","name":"DB_PASSWORD"}"#,
+            r#"{"name":{"password":"nested-name-secret-123"}}"#,
+            r#"{"name":"{"password":"nested-string-secret-123"}"}"#,
+        ] {
+            let mut known = Findings::new();
+            collect_response_credentials(body, &BTreeMap::new(), &mut known);
+            let expected = if body.contains("rev-secret-123") {
+                "rev-secret-123"
+            } else if body.contains("nested-name-secret-123") {
+                "nested-name-secret-123"
+            } else {
+                "nested-string-secret-123"
+            };
+            assert!(known.contains(expected), "{body}: {known:?}");
+            let mut request_known = Findings::new();
+            let mut literals = BTreeSet::new();
+            assert!(request_has_credentials(
+                "",
+                &[],
+                Some(body),
+                &mut request_known,
+                &mut literals,
+            ));
+            assert!(
+                request_known.contains(expected),
+                "{body}: {request_known:?}"
+            );
+        }
 
         let mut known = Findings::new();
         let mut literals = BTreeSet::new();
@@ -3807,6 +3978,36 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         ));
         let redacted = Redactor::new(known.iter().cloned()).redact(xml);
         assert!(!redacted.contains("xml-secret-123"), "{redacted}");
+
+        let mut known = Findings::new();
+        let mut literals = BTreeSet::new();
+        let xml = r#"<credentials><entry key="xml-attr-secret-123"/></credentials>"#;
+        assert!(request_has_credentials(
+            "",
+            &[],
+            Some(xml),
+            &mut known,
+            &mut literals,
+        ));
+        let redacted = Redactor::new(known.iter().cloned()).redact(xml);
+        assert!(!redacted.contains("xml-attr-secret-123"), "{redacted}");
+
+        let mut known = Findings::new();
+        collect_response_credentials(
+            r#"<account><password>xml-response-secret-123</password></account>"#,
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("xml-response-secret-123"), "{known:?}");
+
+        let encoded = STANDARD.encode(r#"{"credentials":{"data":{"key":"base64-secret-123"}}}"#);
+        let mut known = Findings::new();
+        collect_response_credentials(
+            &format!(r#"{{"blob":"{encoded}"}}"#),
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("base64-secret-123"), "{known:?}");
     }
 
     #[test]

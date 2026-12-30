@@ -17,6 +17,10 @@ const SECRET_WORDS: &[&str] = &[
     "privatekey",
     "secretkey",
     "sessionid",
+    "csrf",
+    "xsrf",
+    "csrftoken",
+    "xsrftoken",
     "clientsecret",
     "accesstoken",
     "refreshtoken",
@@ -40,7 +44,8 @@ const SECRET_WORDS: &[&str] = &[
 /// Words that turn an otherwise secret-looking name into ordinary metadata.
 const CANCEL_WORDS: &[&str] = &[
     "type", "count", "max", "min", "limit", "length", "size", "expires", "expiry", "ttl", "public",
-    "policy", "next", "page", "total", "num", "number", "status", "enabled",
+    "policy", "next", "page", "total", "num", "number", "status", "enabled", "endpoint", "url",
+    "uri",
 ];
 
 /// Weak nouns made secret only by a qualifying neighbour or sensitive ancestor.
@@ -116,6 +121,40 @@ pub(crate) fn is_sensitive_key_under(key: &str, parent_sensitive: bool) -> bool 
     }) {
         return true;
     }
+    if words.len() == 1 {
+        let word = words[0].as_str();
+        if word == "session"
+            || [
+                "token",
+                "secret",
+                "password",
+                "passwd",
+                "pwd",
+                "signature",
+                "sessionid",
+                "apikey",
+                "secretaccesskey",
+                "accesskeyid",
+                "secretkey",
+                "credential",
+                "credentials",
+                "csrf",
+                "xsrf",
+                "auth",
+            ]
+            .iter()
+            .any(|suffix| word.ends_with(suffix))
+        {
+            return true;
+        }
+        if word.ends_with("key")
+            && ["api", "secret", "access", "private", "signing", "auth"]
+                .iter()
+                .any(|prefix| word.starts_with(prefix))
+        {
+            return true;
+        }
+    }
     parent_sensitive && words.iter().any(|word| word == "key")
 }
 
@@ -151,6 +190,12 @@ mod tests {
             "private_key",
             "credentials",
             "session_id",
+            "newpassword",
+            "confirmpassword",
+            "resetpassword",
+            "csrfmiddlewaretoken",
+            "csrf",
+            "xsrf",
         ] {
             assert!(is_sensitive_key(key), "{key}");
         }
@@ -168,6 +213,10 @@ mod tests {
             "integrity",
             "order_id",
             "status",
+            "authorization_endpoint",
+            "token_endpoint",
+            "auth_url",
+            "token_url",
         ] {
             assert!(!is_sensitive_key(key), "{key}");
         }

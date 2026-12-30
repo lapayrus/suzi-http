@@ -5045,6 +5045,41 @@ paths:
     }
 
     #[test]
+    fn old_concatenated_sensitive_names_are_redacted() {
+        for name in [
+            "newpassword",
+            "confirmpassword",
+            "resetpassword",
+            "csrfmiddlewaretoken",
+            "csrf",
+            "_csrf",
+            "xsrf",
+            "session",
+        ] {
+            assert!(is_sensitive_key(name), "{name}");
+        }
+        assert!(!is_sensitive_key("key"));
+        let command = r#"curl https://api.test/x -H 'Content-Type: application/json' -d '{"newpassword":"LiteralNewPass123","csrf":"LiteralCsrf123","csrfmiddlewaretoken":"LiteralCsrfMid123"}'"#;
+        let (content, warnings) = generate(
+            ImportFormat::Curl,
+            command,
+            Path::new("cmd"),
+            "curl command 1",
+        )
+        .unwrap();
+        for secret in ["LiteralNewPass123", "LiteralCsrf123", "LiteralCsrfMid123"] {
+            assert!(!content.contains(secret), "{secret}: {content}");
+        }
+        assert!(content.contains("{{secret:NEWPASSWORD}}"), "{content}");
+        assert!(content.contains("{{secret:CSRF}}"), "{content}");
+        assert!(
+            content.contains("{{secret:CSRFMIDDLEWARETOKEN}}"),
+            "{content}"
+        );
+        assert!(warnings.iter().all(|w| !w.contains("sensitive position")));
+    }
+
+    #[test]
     fn postman_query_variable_pair_and_apikey_auth_key_are_resolved() {
         let query = r##"{
             "variable": [

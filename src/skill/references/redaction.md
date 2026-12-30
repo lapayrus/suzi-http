@@ -25,7 +25,8 @@ After each response, suzi looks for credentials it was not told about and redact
 
 - Sensitive headers: `authorization`, `proxy-authorization`, `set-cookie`, `x-api-key`, `x-amz-security-token`, and `x-auth-`, `x-access-`, `x-refresh-`, `x-session-`, `x-csrf-`, and `x-xsrf-token`.
 - Token patterns: `Bearer <token>` of 8 or more characters, `Basic` tokens, JWTs, private key blocks, URL passwords and signatures, and tokens with a known issuer prefix (GitHub, GitLab, AWS, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, and others).
-- JSON strings, headers, form fields, URL parameters, and XML elements under sensitive names. Names split into words (`db_password`, `dbPassword`, `DB-PASSWORD`): secret words include `password`, `pwd`, `secret`, `token`, `credential`, `apikey`, `otp`, `pin`, and `signature`. Cancel words such as `type`, `count`, `expires`, `public`, `policy`, `next`, and `page` keep `token_type`, `next_page_token`, and `public_key` ordinary.
+- JSON strings, headers, form fields, URL parameters, and XML elements under sensitive names. Names split into words (`db_password`, `dbPassword`, `DB-PASSWORD`): secret words include `password`, `pwd`, `secret`, `token`, `credential`, `apikey`, `otp`, `pin`, and `signature`.
+- Cancel words such as `type`, `count`, `expires`, `public`, `policy`, `next`, `page`, `endpoint`, and `url` keep `token_type`, `next_page_token`, `public_key`, and `token_endpoint` ordinary. Concatenated forms such as `newpassword` and `csrfmiddlewaretoken` are sensitive.
 - `key` alone is ordinary unless qualified (`api_key`) or inside a sensitive parent (`credentials.key`); in `{"name": "DB_PASSWORD", "value": ...}` the name marks the value sensitive.
 - Any JSON string of 24 to 512 characters from `[A-Za-z0-9+/=_-]` with a letter, a digit, and entropy of at least 4.0 bits per character.
 - Such strings are also Base64-decoded; if the text matches a rule above, both forms are redacted.

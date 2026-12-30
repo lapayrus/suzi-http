@@ -1168,7 +1168,7 @@ fn ordinary_json_is_left_alone() {
 
 #[test]
 fn key_name_scoring_hides_sensitive_fields_only() {
-    let body = r#"{"db_password":"secret-12345","credentials":{"key":"nested-key"},"key":"nested-key","next_page_token":"next-page-cursor","token_type":"bearer","public_key":"public-key-value","password_policy":"policy-value","items":[{"name":"DB_PASSWORD","value":"active"}],"status":"active"}"#;
+    let body = r#"{"db_password":"secret-12345","credentials":{"key":"nested-key"},"key":"nested-key","next_page_token":"next-page-cursor","token_type":"bearer","public_key":"public-key-value","password_policy":"policy-value","authorization_endpoint":"https://id.example/authorize","token_endpoint":"https://id.example/token","auth_url":"https://id.example/auth","token_url":"https://id.example/token2","items":[{"name":"DB_PASSWORD","value":"active"},{"value":"rev-secret-123","name":"DB_PASSWORD"}],"status":"active"}"#;
     let server = Server::one(
         reply(body)
             .header("X-Vault-Token", "active")
@@ -1188,10 +1188,117 @@ fn key_name_scoring_hides_sensitive_fields_only() {
     let response = &document["results"][0]["response"];
     assert_eq!(
         response["body"],
-        r#"{"db_password":"***","credentials":{"key":"***"},"key":"nested-key","next_page_token":"next-page-cursor","token_type":"bearer","public_key":"public-key-value","password_policy":"policy-value","items":[{"name":"DB_PASSWORD","value":"***"}],"status":"active"}"#
+        r#"{"db_password":"***","credentials":{"key":"***"},"key":"nested-key","next_page_token":"next-page-cursor","token_type":"bearer","public_key":"public-key-value","password_policy":"policy-value","authorization_endpoint":"https://id.example/authorize","token_endpoint":"https://id.example/token","auth_url":"https://id.example/auth","token_url":"https://id.example/token2","items":[{"name":"DB_PASSWORD","value":"***"},{"value":"***","name":"DB_PASSWORD"}],"status":"active"}"#
     );
     assert_eq!(response["headers"]["x-vault-token"], "***");
     assert_eq!(response["headers"]["x-request-id"], "req-12345");
+}
+
+#[test]
+fn name_value_pairs_and_nested_name_fields_are_redacted() {
+    let body = r#"{"name":{"password":"nested-secret-12345"},"name":"{\"password\":\"nested-json-secret-123\"}","trunc":{"name":"DB_PASSWORD","value":"pair-value-123"}}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("name-value-pairs");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(
+        !response_body.contains("nested-secret-12345"),
+        "{response_body}"
+    );
+    assert!(
+        !response_body.contains("nested-json-secret-123"),
+        "{response_body}"
+    );
+    assert!(!response_body.contains("pair-value-123"), "{response_body}");
+
+    let truncated = r#"{"name":"DB_PASSWORD","value":"trunc-secret-123""#;
+    let server = Server::one(reply(truncated));
+    let dir = TestDir::new("name-value-truncated");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(
+        !response_body.contains("trunc-secret-123"),
+        "{response_body}"
+    );
+    assert!(
+        response_body.contains(r#""value":"***""#),
+        "{response_body}"
+    );
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    assert!(
+        !fixture["body"]
+            .as_str()
+            .unwrap()
+            .contains("trunc-secret-123")
+    );
+}
+
+#[test]
+fn xml_response_sensitive_elements_and_parent_attributes_hide() {
+    for (body, secret) in [
+        (
+            "<account><password>xmlresp-secret-123</password></account>",
+            "xmlresp-secret-123",
+        ),
+        (
+            r#"<credentials><entry key="xmlattr-secret-123"/></credentials>"#,
+            "xmlattr-secret-123",
+        ),
+    ] {
+        let server = Server::one(reply(body).header("Content-Type", "application/xml"));
+        let dir = TestDir::new("xml-response");
+        dir.write(
+            "api.http",
+            &format!(
+                "GET http://{}/x\nContent-Type: application/xml\n",
+                server.addr
+            ),
+        );
+        let out = command(
+            &dir.0,
+            &["run", "api.http", "--json", "--body-limit", "full"],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+        assert!(!response_body.contains(secret), "{response_body}");
+        assert!(response_body.contains("***"), "{response_body}");
+    }
 }
 
 #[test]
