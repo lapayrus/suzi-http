@@ -246,7 +246,7 @@ fn generate(kind: &str, spec: &ValueSpec, seed: &str) -> String {
             }
         },
         "integrity" => {
-            let encoded = STANDARD.encode(rng.bytes(48));
+            let encoded = STANDARD.encode(rng.bytes(64));
             format!("sha512-{encoded}")
         }
         // Keep the entropy above 4 bits/char so this is a false positive for the old
