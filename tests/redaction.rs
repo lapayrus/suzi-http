@@ -2364,6 +2364,26 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"password":[/* c */ "***"]}"#,
             &["4930"][..],
         ),
+        (
+            r#"{"password" /* c */ : "open-Sesame-42"}"#,
+            r#"{"password" /* c */ : "***"}"#,
+            &["open-Sesame-42"][..],
+        ),
+        (
+            r#"{"password" /* c */ : 4930}"#,
+            r#"{"password" /* c */ : "***"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{"a":1 /* } */, "password": 4930}"#,
+            r#"{"a":1 /* } */, "password": "***"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{"token":[4930 /* c */, 5]}"#,
+            r#"{"token":["***" /* c */, "***"]}"#,
+            &["4930"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2606,6 +2626,11 @@ fn sse_comments_and_fields_hide_contextual_values() {
         (
             "event: {\"token\":4930}\n\n",
             "event: {\"token\":\"***\"}\n\n",
+            "4930",
+        ),
+        (
+            "foo: {\"token\":4930}\n\n",
+            "foo: {\"token\":\"***\"}\n\n",
             "4930",
         ),
     ] {

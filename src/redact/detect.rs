@@ -582,7 +582,7 @@ impl JsonScanner<'_> {
                         continue;
                     };
                     let key: String = serde_json::from_str(&self.text[key_start..key_end]).ok()?;
-                    self.skip_ws();
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if !self.eat(b':') {
                         continue;
                     }
@@ -590,7 +590,7 @@ impl JsonScanner<'_> {
                     path.push(PathStep::Key(key));
                     let _ = self.scan_value(path, depth + 1);
                     path.pop();
-                    self.skip_ws();
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
                         continue;
                     }
@@ -637,7 +637,7 @@ impl JsonScanner<'_> {
                     let complete = self.scan_value(path, depth + 1).is_some();
                     path.pop();
                     index += 1;
-                    self.skip_ws();
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
                         self.skip_ws();
                         continue;
@@ -799,7 +799,7 @@ impl PartialScanner<'_> {
                         self.pos += ch.len_utf8();
                         continue;
                     };
-                    self.skip_ws();
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if !self.eat(b':') {
                         continue;
                     }
@@ -807,7 +807,7 @@ impl PartialScanner<'_> {
                     path.push(PathStep::Key(key.clone()));
                     let _ = self.scan_value(path, Some(&key), depth + 1);
                     path.pop();
-                    self.skip_ws();
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
                         continue;
                     }
@@ -854,7 +854,7 @@ impl PartialScanner<'_> {
                     let complete = self.scan_value(path, sensitive, depth + 1);
                     path.pop();
                     index += 1;
-                    self.skip_ws();
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
                         continue;
                     }

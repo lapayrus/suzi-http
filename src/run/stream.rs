@@ -239,7 +239,12 @@ fn sse_field_value(content: &str) -> (&str, &str) {
         return ("", rest.strip_prefix(' ').unwrap_or(rest));
     }
     match content.split_once(':') {
-        Some((field, rest)) if matches!(field, "data" | "event" | "id" | "retry") => {
+        Some((field, rest))
+            if !field.is_empty()
+                && field
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
+        {
             (field, rest.strip_prefix(' ').unwrap_or(rest))
         }
         _ => ("", content),
