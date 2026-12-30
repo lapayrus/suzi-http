@@ -5,7 +5,10 @@ pub use detect::{
     ContextualFinding, Finding, Findings, Location, PathStep, Strength, field_strength,
     redact_contextual_header, redact_contextual_text,
 };
-pub(crate) use detect::{partial_json_contextual, replace_contextual_json_with};
+pub(crate) use detect::{
+    partial_json_contextual, replace_contextual_json_with,
+    replace_contextual_json_with_preserving_lines,
+};
 pub use matcher::{
     Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
     collect_response_credentials, insert_cookie_value, register_file_body_bytes,

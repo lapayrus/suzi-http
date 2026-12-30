@@ -303,7 +303,24 @@ pub fn redact_contextual_text(text: &str, findings: &[ContextualFinding]) -> Str
 pub(crate) fn replace_contextual_json_with(
     text: &str,
     findings: &[ContextualFinding],
+    replacement: impl FnMut(&ContextualFinding, bool) -> String,
+) -> Option<String> {
+    replace_contextual_json_with_impl(text, findings, replacement, false)
+}
+
+pub(crate) fn replace_contextual_json_with_preserving_lines(
+    text: &str,
+    findings: &[ContextualFinding],
+    replacement: impl FnMut(&ContextualFinding, bool) -> String,
+) -> Option<String> {
+    replace_contextual_json_with_impl(text, findings, replacement, true)
+}
+
+fn replace_contextual_json_with_impl(
+    text: &str,
+    findings: &[ContextualFinding],
     mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
+    preserve_lines: bool,
 ) -> Option<String> {
     let mut targets: BTreeMap<Vec<PathStep>, Vec<usize>> = BTreeMap::new();
     for (index, finding) in findings.iter().enumerate() {
@@ -314,9 +331,13 @@ pub(crate) fn replace_contextual_json_with(
     if targets.is_empty() {
         return Some(text.to_string());
     }
-    map_json_paths(text, &targets, findings, |index, is_string| {
-        replacement(&findings[index], is_string)
-    })
+    map_json_paths(
+        text,
+        &targets,
+        findings,
+        preserve_lines,
+        |index, is_string| replacement(&findings[index], is_string),
+    )
 }
 
 pub fn redact_contextual_header<'a>(
@@ -339,6 +360,7 @@ fn map_json_paths(
     text: &str,
     targets: &BTreeMap<Vec<PathStep>, Vec<usize>>,
     findings: &[ContextualFinding],
+    preserve_lines: bool,
     mut replace: impl FnMut(usize, bool) -> String,
 ) -> Option<String> {
     let mut scanner = JsonScanner {
@@ -376,7 +398,14 @@ fn map_json_paths(
             continue;
         }
         out.push_str(&text[cursor..start]);
-        out.push_str(&replace(index, is_string));
+        let mut replaced = replace(index, is_string);
+        if preserve_lines {
+            let newlines = text[start..end].matches('\n').count();
+            if newlines > 0 {
+                replaced.push_str(&"\n".repeat(newlines));
+            }
+        }
+        out.push_str(&replaced);
         cursor = end;
     }
     out.push_str(&text[cursor..]);
@@ -488,6 +517,46 @@ pub(crate) fn skip_comments_and_space(bytes: &[u8], pos: &mut usize) {
     }
 }
 
+fn skip_nested_value(bytes: &[u8], pos: &mut usize) {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&byte) = bytes.get(*pos) {
+        if in_string {
+            *pos += 1;
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                *pos += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                *pos += 1;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                *pos += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => *pos += 1,
+        }
+    }
+}
+
 struct JsonScanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -557,7 +626,8 @@ impl JsonScanner<'_> {
         match *self.bytes.get(self.pos)? {
             b'{' => {
                 if depth >= MAX_SCAN_DEPTH {
-                    return None;
+                    skip_nested_value(self.bytes, &mut self.pos);
+                    return Some(());
                 }
                 self.pos += 1;
                 self.skip_ws();
@@ -584,10 +654,7 @@ impl JsonScanner<'_> {
                     let key: String = serde_json::from_str(&self.text[key_start..key_end])
                         .unwrap_or_else(|_| self.text[key_start + 1..key_end - 1].to_string());
                     skip_comments_and_space(self.bytes, &mut self.pos);
-                    if !self.eat(b':') {
-                        continue;
-                    }
-                    self.skip_ws();
+                    let _ = self.eat(b':');
                     path.push(PathStep::Key(key));
                     let _ = self.scan_value(path, depth + 1);
                     path.pop();
@@ -616,7 +683,8 @@ impl JsonScanner<'_> {
             }
             b'[' => {
                 if depth >= MAX_SCAN_DEPTH {
-                    return None;
+                    skip_nested_value(self.bytes, &mut self.pos);
+                    return Some(());
                 }
                 self.pos += 1;
                 self.skip_ws();
@@ -704,7 +772,7 @@ pub(crate) fn partial_json_contextual(text: &str) -> Vec<ContextualFinding> {
             break;
         }
         let start = scanner.pos;
-        let _ = scanner.scan_value(&mut path, None, 0);
+        let _ = scanner.scan_value(&mut path, None, false, 0);
         if scanner.pos == start {
             let Some(ch) = scanner.text[scanner.pos..].chars().next() else {
                 break;
@@ -768,6 +836,7 @@ impl PartialScanner<'_> {
         &mut self,
         path: &mut Vec<PathStep>,
         sensitive: Option<&str>,
+        array_item: bool,
         depth: usize,
     ) -> bool {
         skip_comments_and_space(self.bytes, &mut self.pos);
@@ -777,7 +846,8 @@ impl PartialScanner<'_> {
         match byte {
             b'{' => {
                 if depth >= MAX_SCAN_DEPTH {
-                    return false;
+                    skip_nested_value(self.bytes, &mut self.pos);
+                    return true;
                 }
                 self.pos += 1;
                 self.skip_ws();
@@ -804,12 +874,9 @@ impl PartialScanner<'_> {
                         continue;
                     };
                     skip_comments_and_space(self.bytes, &mut self.pos);
-                    if !self.eat(b':') {
-                        continue;
-                    }
-                    self.skip_ws();
+                    let _ = self.eat(b':');
                     path.push(PathStep::Key(key.clone()));
-                    let _ = self.scan_value(path, Some(&key), depth + 1);
+                    let _ = self.scan_value(path, Some(&key), false, depth + 1);
                     path.pop();
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
@@ -836,13 +903,15 @@ impl PartialScanner<'_> {
             }
             b'[' => {
                 if depth >= MAX_SCAN_DEPTH {
-                    return false;
+                    skip_nested_value(self.bytes, &mut self.pos);
+                    return true;
                 }
                 self.pos += 1;
                 self.skip_ws();
                 if self.eat(b']') {
                     return true;
                 }
+                let item_sensitive = if array_item { None } else { sensitive };
                 let mut index = 0;
                 loop {
                     self.skip_ws();
@@ -855,7 +924,7 @@ impl PartialScanner<'_> {
                     }
                     let start = self.pos;
                     path.push(PathStep::Index(index));
-                    let complete = self.scan_value(path, sensitive, depth + 1);
+                    let complete = self.scan_value(path, item_sensitive, true, depth + 1);
                     path.pop();
                     index += 1;
                     skip_comments_and_space(self.bytes, &mut self.pos);
@@ -899,7 +968,10 @@ impl PartialScanner<'_> {
                     return false;
                 }
                 if let Some(key) = sensitive {
-                    self.record(self.text[start..self.pos].to_string(), key, path, false);
+                    let token = self.text[start..self.pos].to_string();
+                    if !matches!(token.as_str(), "true" | "false" | "null") {
+                        self.record(token, key, path, false);
+                    }
                 }
                 true
             }

@@ -10,7 +10,7 @@ use super::results::{
 use super::transport::{TargetSendError, body_too_large_message};
 use crate::redact::{
     ContextualFinding, Findings, Redactor, collect_response_credentials, redact_contextual_text,
-    replace_contextual_json_with,
+    replace_contextual_json_with, replace_contextual_json_with_preserving_lines,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,7 @@ struct StreamDecoder {
     format: StreamFormat,
     data_lines: Vec<String>,
     has_data: bool,
+    first_line: bool,
 }
 
 impl StreamDecoder {
@@ -73,10 +74,17 @@ impl StreamDecoder {
             format,
             data_lines: Vec::new(),
             has_data: false,
+            first_line: true,
         }
     }
 
     fn decode_line(&mut self, line: &str) -> Option<String> {
+        let line = if self.first_line {
+            self.first_line = false;
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
         match self.format {
             StreamFormat::Ndjson => (!line.trim().is_empty()).then(|| line.trim_end().to_string()),
             StreamFormat::Sse => {
@@ -204,7 +212,12 @@ pub(super) fn collect_stream_credentials(
     match media.as_str() {
         "application/x-ndjson" => {
             let mut matched = false;
-            for line in text.lines() {
+            for (index, line) in text.lines().enumerate() {
+                let line = if index == 0 {
+                    line.strip_prefix('\u{feff}').unwrap_or(line)
+                } else {
+                    line
+                };
                 if !line.trim().is_empty() {
                     matched |= collect_response_credentials(line, &empty, known);
                 }
@@ -235,10 +248,11 @@ pub(super) fn collect_stream_credentials(
 }
 
 fn sse_field_value(content: &str) -> (&str, &str) {
-    if let Some(rest) = content.strip_prefix(':') {
+    let line = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if let Some(rest) = line.strip_prefix(':') {
         return ("", rest.strip_prefix(' ').unwrap_or(rest));
     }
-    match content.split_once(':') {
+    match line.split_once(':') {
         Some((field, rest))
             if !field.is_empty()
                 && field
@@ -310,17 +324,29 @@ fn sanitize_ndjson(
 ) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
     let mut findings = std::collections::BTreeSet::new();
-    for (content, _) in &mut lines {
+    for (index, (content, _)) in lines.iter_mut().enumerate() {
         if content.trim().is_empty() {
             continue;
         }
-        let contextual = stream_contextual(content);
+        let (bom, scan) = match (index == 0)
+            .then(|| content.strip_prefix('\u{feff}'))
+            .flatten()
+        {
+            Some(rest) => (true, rest),
+            None => (false, content.as_str()),
+        };
+        let contextual = stream_contextual(scan);
         if !contextual.is_empty() {
             findings.extend(contextual.iter().cloned());
-            *content = replace_contextual_json_with(content, &contextual, |finding, is_string| {
+            let updated = replace_contextual_json_with(scan, &contextual, |finding, is_string| {
                 replacement(finding, is_string)
             })
-            .unwrap_or_else(|| content.clone());
+            .unwrap_or_else(|| scan.to_string());
+            *content = if bom {
+                format!("\u{feff}{updated}")
+            } else {
+                updated
+            };
         }
     }
     (join_lines(&lines), findings.into_iter().collect())
@@ -394,9 +420,11 @@ fn sanitize_sse_block(
         return;
     }
     findings.extend(contextual.iter().cloned());
-    let redacted = replace_contextual_json_with(&combined, &contextual, |finding, is_string| {
-        replacement(finding, is_string)
-    })
+    let redacted = replace_contextual_json_with_preserving_lines(
+        &combined,
+        &contextual,
+        |finding, is_string| replacement(finding, is_string),
+    )
     .unwrap_or(combined);
     let replacements: Vec<&str> = redacted.split('\n').collect();
     if replacements.len() != data_lines.len() {

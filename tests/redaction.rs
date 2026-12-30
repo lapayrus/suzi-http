@@ -2404,6 +2404,21 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"password":"***"}"#,
             &["a\nbc"][..],
         ),
+        (
+            r#"{"password" "oldpw","status":"active"}"#,
+            r#"{"password" "***","status":"active"}"#,
+            &["oldpw"][..],
+        ),
+        (
+            r#"{"password" 4930,"status":"active"}"#,
+            r#"{"password" "***","status":"active"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{"password"/*c*/"oldpw"}"#,
+            r#"{"password"/*c*/"***"}"#,
+            &["oldpw"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -3151,6 +3166,207 @@ fn text_snapshot_diff_hides_old_contextual_values() {
     let output = text(&out);
     assert!(!output.contains("oldpw"), "{output}");
     assert!(output.contains("***"), "{output}");
+}
+
+#[test]
+fn deep_values_keep_later_sensitive_fields_hidden() {
+    for depth in [128usize, 200] {
+        for (field, value) in [("password", "oldpw"), ("token", "abc")] {
+            let body = format!(
+                "{{\"a\":{}{},\"{field}\":\"{value}\"}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let server = Server::one(reply(body));
+            let dir = TestDir::new("deep-value-later-field");
+            dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+            let out = command(
+                &dir.0,
+                &[
+                    "run",
+                    "api.http",
+                    "--record",
+                    "fixtures",
+                    "--json",
+                    "--body-limit",
+                    "full",
+                ],
+                &[],
+            )
+            .output()
+            .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+            let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+            assert!(
+                response_body.contains(&format!("\"{field}\":\"***\"")),
+                "depth={depth}: {response_body}"
+            );
+            assert!(
+                !response_body.contains(value),
+                "depth={depth}: {response_body}"
+            );
+            let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let fixture: Value =
+                serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+            let fixture_body = fixture["body"].as_str().unwrap();
+            assert!(!fixture_body.contains(value), "{fixture_body}");
+            assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn multiline_sse_value_is_sanitized_in_output_and_fixtures() {
+    let body = "data: {\"password\":\"a\ndata: bc\"}\n\n";
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("sse-multiline-value");
+    dir.write(
+        "api.http",
+        &format!("# @name sse\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("bc"), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    assert!(!response["body"].as_str().unwrap().contains("bc"));
+    assert_eq!(
+        response["stream"]["events"][0]["data"],
+        r#"{"password":"***"}"#
+    );
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(!fixture_body.contains("bc"), "{fixture_body}");
+    assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn utf8_bom_stream_lines_are_sanitized() {
+    for (content_type, body) in [
+        (
+            "text/event-stream",
+            "\u{feff}data: {\"password\":\"oldpw\"}\n\n",
+        ),
+        ("application/x-ndjson", "\u{feff}{\"password\":\"oldpw\"}\n"),
+    ] {
+        for stream in [false, true] {
+            let server = Server::one(reply(body).header("Content-Type", content_type));
+            let dir = TestDir::new("stream-bom");
+            dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+            let mut args = vec![
+                "run",
+                "api.http",
+                "--record",
+                "fixtures",
+                "--json",
+                "--body-limit",
+                "full",
+            ];
+            if stream {
+                args.push("--stream");
+            }
+            let out = command(&dir.0, &args, &[]).output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{content_type} stream={stream}: {}",
+                text(&out)
+            );
+            let rendered = text(&out);
+            assert!(
+                !rendered.contains("oldpw"),
+                "{content_type} stream={stream}: {rendered}"
+            );
+            let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+            assert!(!response_body.contains("oldpw"), "{response_body}");
+            let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let fixture: Value =
+                serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+            let fixture_body = fixture["body"].as_str().unwrap();
+            assert!(!fixture_body.contains("oldpw"), "{fixture_body}");
+            assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn malformed_scanner_matches_valid_non_contextual_values() {
+    for (valid, malformed) in [
+        (
+            r#"{"token":true,"status":"active"}"#,
+            r#"{"token":true,"status":"active"} x"#,
+        ),
+        (r#"{"password":null}"#, r#"{"password":null} x"#),
+        (r#"{"password":[["abc"]]}"#, r#"{"password":[["abc"]]} x"#),
+    ] {
+        for (body, expect_equal) in [(valid, valid), (malformed, malformed)] {
+            let server = Server::one(reply(body));
+            let dir = TestDir::new("malformed-non-contextual");
+            dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+            let out = command(
+                &dir.0,
+                &[
+                    "run",
+                    "api.http",
+                    "--record",
+                    "fixtures",
+                    "--json",
+                    "--body-limit",
+                    "full",
+                ],
+                &[],
+            )
+            .output()
+            .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+            let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(document["results"][0]["response"]["body"], expect_equal);
+            let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let fixture: Value =
+                serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+            assert_eq!(fixture["body"], expect_equal);
+            assert!(fixture["redacted"].as_array().is_none_or(Vec::is_empty));
+        }
+    }
 }
 
 #[test]
