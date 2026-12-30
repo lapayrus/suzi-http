@@ -13,7 +13,7 @@
 - The body runs to the next `###` or end of file. Leading and trailing blank lines are trimmed. A method-looking line inside a body is body text.
   - A first body line starting `< path` or `<@ path` is a parse error; use `# @body-file <path>`.
   - Lines starting `> {%`, `> file.js`, `>> file`, or `< {%` are parse errors; use `# @assert` or `# @capture`. XML (`<tag>`) and Markdown quotes (`> text`) are valid body text.
-- Directives are `# @...` lines before the request line. Other `#` lines are comments.
+- Directives are `# @...` lines before the request line. Other `#` lines and lines starting with `//` are comments.
 
 ## Variables
 

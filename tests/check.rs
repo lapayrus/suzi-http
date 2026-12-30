@@ -254,6 +254,82 @@ fn jetbrains_body_syntax_is_a_parse_error_with_a_hint() {
 }
 
 #[test]
+fn slash_comments_are_accepted_by_check_and_run() {
+    let dir = TestDir::new(&[(
+        "comments.http",
+        "// top comment\n// @name ignored\n# @name real\nGET https://x.example/\n// header comment\nX-Ok: yes\n\n// body comment stays text\n",
+    )]);
+    let (code, document) = check(&dir, &["comments.http"], &[], "");
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(document["ok"], true, "{document}");
+    assert_eq!(document["requests"], 1, "{document}");
+    assert_eq!(
+        document["errors"].as_array().unwrap().len(),
+        0,
+        "{document}"
+    );
+
+    let output = suzi(
+        &dir.0,
+        &["run", "comments.http", "--dry-run", "--json"],
+        &[],
+        "",
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["request"]["body"],
+        "// body comment stays text"
+    );
+    assert_eq!(document["results"][0]["name"], "real");
+
+    let warned = TestDir::new(&[(
+        "warn.http",
+        "// uses {{token}}\nGET https://x.example/?t={{token}}\n",
+    )]);
+    let (code, document) = check(&warned, &["warn.http"], &[], "");
+    assert_eq!(code, 0, "{document}");
+    let warnings = document["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning["code"] == "undefined_variable" && warning["line"] == 2 }),
+        "{document}"
+    );
+    assert!(
+        warnings.iter().all(|warning| warning["line"] != 1),
+        "{document}"
+    );
+
+    let body_use = TestDir::new(&[(
+        "body.http",
+        "GET https://x.example/send\nX-Test: yes\n\n// uses {{token}}\n",
+    )]);
+    let (code, document) = check(&body_use, &["body.http"], &[], "");
+    assert_eq!(code, 0, "{document}");
+    let warnings = document["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning["code"] == "undefined_variable" && warning["line"] == 4 }),
+        "{document}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .filter(|warning| warning["code"] == "undefined_variable")
+            .all(|warning| warning["line"] == 4),
+        "{document}"
+    );
+}
+
+#[test]
 fn undefined_variables_account_for_every_source() {
     let dir = TestDir::new(&[
         (

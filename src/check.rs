@@ -451,10 +451,18 @@ fn reference_lines(
     request: &Request,
 ) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
+    let mut in_body = false;
     for number in span.first..=span.last {
         let line = lines.get(number - 1).copied().unwrap_or("");
         let trimmed = line.trim_start();
-        if trimmed.starts_with('#') && !trimmed.starts_with("# @") {
+        if number > span.line && line.trim().is_empty() {
+            in_body = true;
+            continue;
+        }
+        if !in_body
+            && (trimmed.starts_with('#') || trimmed.starts_with("//"))
+            && !trimmed.starts_with("# @")
+        {
             continue;
         }
         // Only the value of an assertion has templates; a path or regular expression is literal.
