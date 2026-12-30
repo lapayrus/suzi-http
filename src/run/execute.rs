@@ -1061,7 +1061,7 @@ pub fn run_file_groups_with_cancel(
                 });
             }
         }
-        known_values.extend(secret_values.iter().cloned());
+        known_values.merge(&secret_values);
     }
     let mut state = RequestState {
         captures,
@@ -1123,9 +1123,7 @@ pub fn run_file_groups_with_cancel(
                 for handoff in needs[index].iter().filter_map(|need| handoffs[*need].get()) {
                     state.captures.extend(handoff.captures.clone());
                     state.cookie_jar.inherit(&handoff.cookies);
-                    state
-                        .known_values
-                        .extend(handoff.known_values.iter().cloned());
+                    state.known_values.merge(&handoff.known_values);
                     state
                         .sensitive_literals
                         .extend(handoff.sensitive_literals.iter().cloned());
@@ -1161,7 +1159,7 @@ pub fn run_file_groups_with_cancel(
             },
         )?;
         for (result, recording, known, sensitive_literals) in outcomes {
-            state.known_values.extend(known);
+            state.known_values.merge(&known);
             state.sensitive_literals.extend(sensitive_literals);
             if let Some(recording) = recording {
                 recorded.push(results.len());

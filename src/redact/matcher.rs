@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::detect::{Findings, Location, PathStep, Strength, field_strength};
+use super::detect::{Finding, Findings, Location, PathStep, Strength, field_strength};
 
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
@@ -1309,7 +1309,7 @@ pub fn collect_response_credentials(
                     .split_once(char::is_whitespace)
                     .map(|(_, rest)| rest.trim())
                     .unwrap_or(trimmed);
-                matched |= insert_header_field(&name, credential, known);
+                matched |= insert_header_field(&name, trimmed, credential, known);
             }
             "set-cookie" => {
                 for captures in SET_COOKIE_VALUE.captures_iter(value) {
@@ -1320,7 +1320,6 @@ pub fn collect_response_credentials(
                         && trimmed != "***"
                         && trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
                     {
-                        known.add_likely(trimmed.to_string(), "header:set-cookie");
                         insert_cookie_value(cookie, known);
                         matched = true;
                     }
@@ -1329,7 +1328,7 @@ pub fn collect_response_credentials(
             // Challenges name schemes and parameters, not credentials.
             "www-authenticate" | "proxy-authenticate" => continue,
             _ if SENSITIVE_HEADERS.contains(&name.as_str()) => {
-                matched |= insert_header_field(&name, value, known);
+                matched |= insert_header_field(&name, value, value, known);
             }
             _ => {}
         }
@@ -1338,25 +1337,31 @@ pub fn collect_response_credentials(
     matched
 }
 
-fn insert_header_field(name: &str, value: &str, known: &mut Findings) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed == "***"
-        || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+fn insert_header_field(
+    name: &str,
+    display_value: &str,
+    credential: &str,
+    known: &mut Findings,
+) -> bool {
+    let display = display_value.trim();
+    let credential = credential.trim();
+    if credential.is_empty()
+        || credential == "***"
+        || !credential.chars().any(|ch| ch.is_ascii_alphanumeric())
     {
         return false;
     }
     let rule = format!("header:{name}");
-    match field_strength(trimmed) {
+    match field_strength(credential) {
         Strength::Contextual => {
             known.add_contextual(
-                trimmed.to_string(),
+                display.to_string(),
                 rule,
                 Location::Header(name.to_ascii_lowercase()),
             );
             true
         }
-        strength => known.add_global(trimmed.to_string(), strength, rule),
+        strength => known.add_global(credential.to_string(), strength, rule),
     }
 }
 
@@ -2782,13 +2787,23 @@ pub fn collect_error_credentials(message: &str, known: &mut Findings) {
 
 /// Add the lowercase form of known values that appear lowercased in `text`.
 pub fn collect_lowercased_values(text: &str, known: &mut Findings) {
-    let lowercased: Vec<String> = known
-        .iter()
-        .filter(|value| value.len() >= MIN_LOWERCASED_LEN)
-        .map(|value| value.to_lowercase())
-        .filter(|value| text.contains(value.as_str()))
+    let additions: Vec<Finding> = known
+        .findings()
+        .filter_map(|mut finding| {
+            if finding.value.len() < MIN_LOWERCASED_LEN {
+                return None;
+            }
+            let lower = finding.value.to_lowercase();
+            if lower == finding.value || !text.contains(&lower) {
+                return None;
+            }
+            finding.value = lower;
+            Some(finding)
+        })
         .collect();
-    known.extend(lowercased);
+    for finding in additions {
+        known.add_global(finding.value, finding.strength, finding.rule);
+    }
 }
 
 const MIN_ENTROPY_TOKEN_LEN: usize = 24;
@@ -3457,7 +3472,6 @@ fn hex_value(byte: u8) -> Option<u8> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::detect::Finding;
     use super::*;
 
     /// Limit for redactions that take under a second even in a debug build, but minutes if their
@@ -3504,6 +3518,27 @@ mod tests {
         }));
         assert!(!scan(r#"{"password": "fake-pw-one""#).0);
         assert!(!scan(r#"{"password": "fake-pw-one"} x"#).0);
+    }
+
+    #[test]
+    fn many_contextual_fields_do_not_stall() {
+        let mut body = String::from("{\"items\":[");
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("{{\"password\":{index}}}"));
+        }
+        body.push_str("]}");
+        let start = std::time::Instant::now();
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert_eq!(known.contextual().len(), 20_000);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "scanning 20k contextual fields took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

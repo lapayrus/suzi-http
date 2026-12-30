@@ -1242,6 +1242,171 @@ fn contextual_fields_hide_in_recorded_fixtures_and_snapshots() {
 }
 
 #[test]
+fn repeated_contextual_responses_are_hidden_each_time() {
+    let body = r#"{"token":"abc","password":4930}"#;
+    let server = Server::one(reply(body).header("X-Api-Key", "abc123"));
+    let dir = TestDir::new("contextual-repeat");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name one\nGET http://{}/x\n###\n# @name two\nGET http://{}/x\n",
+            server.addr, server.addr
+        ),
+    );
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for result in document["results"].as_array().unwrap() {
+        assert_eq!(
+            result["response"]["body"],
+            r#"{"token":"***","password":"***"}"#
+        );
+        assert_eq!(result["response"]["headers"]["x-api-key"], "***");
+    }
+    assert!(!text(&out).contains(r#""token":"abc""#), "{}", text(&out));
+}
+
+#[test]
+fn short_authorization_header_credentials_are_hidden() {
+    let server = Server::one(reply("ok").header("Authorization", "Bearer abcdef"));
+    let dir = TestDir::new("contextual-auth-header");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    for (surface, output) in all_surfaces(&dir, &[]) {
+        assert!(!output.contains("abcdef"), "{surface}: {output}");
+    }
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["headers"]["authorization"],
+        "***"
+    );
+}
+
+#[test]
+fn stream_body_and_fixture_hide_contextual_fields() {
+    let body = "data: {\"token\":\"abc\",\"password\":4930}\n\ndata: {\"token\":\"abc\",\"password\":4930}\n\n";
+    let server = Server::one(
+        reply(body)
+            .header("Content-Type", "text/event-stream")
+            .header("X-Api-Key", "abc123"),
+    );
+    let dir = TestDir::new("contextual-stream");
+    dir.write(
+        "api.http",
+        &format!("# @name sse\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--record",
+            "fixtures",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    let rendered = text(&out);
+    assert!(!rendered.contains(r#""token":"abc""#), "{rendered}");
+    assert!(!rendered.contains("4930"), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    let expected = r#"{"token":"***","password":"***"}"#;
+    let events = response["stream"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event["data"], expected);
+    }
+    let sanitized_body = body
+        .replace("\"token\":\"abc\"", "\"token\":\"***\"")
+        .replace("\"password\":4930", "\"password\":\"***\"");
+    assert_eq!(response["body"], sanitized_body);
+    assert_eq!(response["headers"]["x-api-key"], "***");
+
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert_eq!(fixture_body, sanitized_body);
+    assert!(!fixture_body.contains("4930"), "{fixture_body}");
+    assert_eq!(fixture["headers"]["x-api-key"], "***");
+}
+
+#[test]
+fn assertion_on_parent_object_hides_contextual_actual() {
+    let body = r#"{"errors":{"password":"required"},"nested":{"token":"active"}}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("contextual-parent");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @assert jsonpath $.errors == nope\n# @assert jsonpath $.nested == nope\nGET http://{}/x\n",
+            server.addr
+        ),
+    );
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let assertions = document["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 2);
+    for assertion in assertions {
+        assert_eq!(assertion["actual"], "***");
+    }
+}
+
+#[test]
+fn parallel_runs_keep_finding_metadata() {
+    use suzi_http::redact::{Location, Strength};
+    use suzi_http::run::{RunOptions, run_path};
+
+    let body = r#"{"access_token":"long-secret-12345","token":"active","password":4930}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("parallel-findings");
+    let file = dir.0.join("api.http");
+    fs::write(
+        &file,
+        format!(
+            "# @name one\nGET http://{}/x\n###\n# @name two\nGET http://{}/x\n",
+            server.addr, server.addr
+        ),
+    )
+    .unwrap();
+    let mut options = RunOptions::new(dir.0.clone());
+    options.jobs = 2;
+    let output = run_path(&file, &options).unwrap();
+    let global = output
+        .findings
+        .findings()
+        .find(|finding| finding.value == "long-secret-12345")
+        .expect("long finding preserved");
+    assert_eq!(global.rule, "key:access_token");
+    assert_eq!(global.strength, Strength::Likely);
+    assert!(output.findings.contextual().iter().any(|finding| {
+        finding.value == "active"
+            && finding.rule == "key:token"
+            && finding.location
+                == Location::Json(vec![suzi_http::redact::PathStep::Key("token".to_string())])
+    }));
+}
+
+#[test]
 fn parse_errors_do_not_quote_credentials() {
     let literal = "typed-Literal-9";
     let mut leaks = Vec::new();

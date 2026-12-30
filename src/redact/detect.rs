@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 /// How far a finding is hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,7 +73,7 @@ impl fmt::Display for Location {
 }
 
 /// One value hidden only at `location`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContextualFinding {
     pub value: String,
     pub rule: String,
@@ -88,6 +88,7 @@ pub struct Findings {
     /// Rule and strength for global values.
     global: BTreeMap<String, Finding>,
     contextual: Vec<ContextualFinding>,
+    contextual_set: BTreeSet<ContextualFinding>,
 }
 
 impl Findings {
@@ -97,7 +98,9 @@ impl Findings {
 
     pub fn from_values(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let mut findings = Self::new();
-        findings.extend(values.into_iter().map(Into::into));
+        for value in values {
+            findings.insert(value.into());
+        }
         findings
     }
 
@@ -116,6 +119,10 @@ impl Findings {
         }
         debug_assert_ne!(strength, Strength::Contextual);
         let added = self.values.insert(value.clone());
+        if !self.contextual.is_empty() {
+            self.contextual.retain(|finding| finding.value != value);
+            self.contextual_set = self.contextual.iter().cloned().collect();
+        }
         match self.global.get_mut(&value) {
             Some(existing) if existing.strength.rank() < strength.rank() => {
                 existing.strength = strength;
@@ -151,7 +158,7 @@ impl Findings {
             rule: rule.into(),
             location,
         };
-        if !self.contextual.contains(&finding) {
+        if self.contextual_set.insert(finding.clone()) {
             self.contextual.push(finding);
         }
     }
@@ -159,12 +166,6 @@ impl Findings {
     /// Compatibility insert: a value known as a secret or capture.
     pub fn insert(&mut self, value: String) -> bool {
         self.add_certain(value, "known")
-    }
-
-    pub fn extend(&mut self, values: impl IntoIterator<Item = String>) {
-        for value in values {
-            self.insert(value);
-        }
     }
 
     /// Merge another set of findings into this one.
@@ -178,7 +179,7 @@ impl Findings {
             }
         }
         for finding in &other.contextual {
-            if !self.contextual.contains(finding) {
+            if self.contextual_set.insert(finding.clone()) {
                 self.contextual.push(finding.clone());
             }
         }
@@ -211,16 +212,13 @@ impl Findings {
         })
     }
 
-    pub fn contextual_since(&self, start: usize) -> &[ContextualFinding] {
-        &self.contextual[start..]
-    }
-
-    pub fn contextual_text(&self, text: &str) -> String {
-        redact_contextual_text(text, &self.contextual)
-    }
-
-    pub fn contextual_header<'a>(&self, name: &str, value: &'a str) -> &'a str {
-        redact_contextual_header(name, value, &self.contextual)
+    /// Keep only global values for which `keep` is true.
+    pub fn retain(&mut self, keep: impl Fn(&String) -> bool) {
+        self.values.retain(|value| keep(value));
+        self.global.retain(|value, _| self.values.contains(value));
+        self.contextual
+            .retain(|finding| !self.values.contains(&finding.value));
+        self.contextual_set = self.contextual.iter().cloned().collect();
     }
 }
 
@@ -229,12 +227,6 @@ impl Deref for Findings {
 
     fn deref(&self) -> &Self::Target {
         &self.values
-    }
-}
-
-impl DerefMut for Findings {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.values
     }
 }
 
@@ -294,7 +286,7 @@ pub fn redact_contextual_header<'a>(
 ) -> &'a str {
     if findings.iter().any(|finding| {
         matches!(&finding.location, Location::Header(header)
-            if header.eq_ignore_ascii_case(name) && finding.value == value)
+            if header.eq_ignore_ascii_case(name) && finding.value.trim() == value.trim())
     }) {
         "***"
     } else {

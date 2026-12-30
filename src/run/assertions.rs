@@ -70,7 +70,9 @@ fn resolve_assertion(
                 )
             })?;
             if sensitive {
-                known.extend(number_spellings(&target));
+                for spelling in number_spellings(&target) {
+                    known.add_certain(spelling, "assertion");
+                }
             }
             Some(target)
         }
@@ -120,6 +122,18 @@ fn number_spellings(target: &AssertTarget) -> Vec<String> {
     }
 }
 
+/// Whether `selected` is `target` or contains it below (an object or array).
+fn contains_node(selected: &Value, target: &Value) -> bool {
+    if std::ptr::eq(selected, target) {
+        return true;
+    }
+    match selected {
+        Value::Object(fields) => fields.values().any(|value| contains_node(value, target)),
+        Value::Array(items) => items.iter().any(|value| contains_node(value, target)),
+        _ => false,
+    }
+}
+
 /// Hide `actual` when an assertion reads a field whose value is contextual.
 pub(super) fn hide_contextual_actuals(
     assertions: &mut [AssertionResult],
@@ -144,7 +158,7 @@ pub(super) fn hide_contextual_actuals(
                     Location::Json(path) => {
                         let field = Location::Json(path.clone()).to_string();
                         query_first(json, &field)
-                            .is_some_and(|target| std::ptr::eq(selected, target))
+                            .is_some_and(|target| contains_node(selected, target))
                     }
                     Location::Header(_) => false,
                 })
@@ -178,9 +192,32 @@ pub fn evaluate_response(
     captures: &mut BTreeMap<String, String>,
     known_values: &mut Findings,
 ) -> (Vec<AssertionResult>, Option<String>) {
-    let contextual_start = known_values.contextual().len();
-    collect_response_credentials(body, headers, known_values);
-    let contextual = known_values.contextual_since(contextual_start).to_vec();
+    let (assertions, error, _) = evaluate_response_with_findings(
+        status,
+        body,
+        headers,
+        duration_ms,
+        directives,
+        captures,
+        known_values,
+    );
+    (assertions, error)
+}
+
+/// Like [`evaluate_response`], also returning the contextual findings of this response.
+pub(super) fn evaluate_response_with_findings(
+    status: u16,
+    body: &str,
+    headers: &BTreeMap<String, String>,
+    duration_ms: u64,
+    directives: &Directives,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut Findings,
+) -> (Vec<AssertionResult>, Option<String>, Vec<ContextualFinding>) {
+    let mut local = Findings::new();
+    collect_response_credentials(body, headers, &mut local);
+    let contextual = local.contextual().to_vec();
+    known_values.merge(&local);
     // A parsed body takes many times the memory of its text.
     let reads_json = directives.assertions.iter().any(Assertion::reads_json)
         || (directives.captures.iter()).any(|c| matches!(c.source, CaptureSource::Jsonpath(_)));
@@ -207,7 +244,7 @@ pub fn evaluate_response(
     let capture_error = store_captures(directives, captures, known_values, |capture| {
         evaluate_capture(status, body, &json, headers, capture)
     });
-    (assertions, capture_error)
+    (assertions, capture_error, contextual)
 }
 
 /// Evaluate captures in order, stopping at the first error, which is returned.
@@ -221,7 +258,7 @@ fn store_captures(
         match evaluate(capture) {
             Ok(value) => {
                 if !value.is_empty() {
-                    known_values.insert(value.clone());
+                    known_values.add_certain(value.clone(), format!("capture:{}", capture.name));
                 }
                 captures.insert(capture.name.clone(), value);
             }

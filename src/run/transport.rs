@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use super::assertions::{evaluate_assertions, evaluate_response};
+use super::assertions::{evaluate_assertions, evaluate_response_with_findings};
 use super::body::{ResolvedRequest, set_authorization_header};
 use super::charset::{decode_body_owned, rewrite_encoded};
 use super::discovery::normalize_display_path;
@@ -27,7 +27,8 @@ use super::retry::{
     retry_jitter_seed,
 };
 use super::stream::{
-    StreamMode, StreamRead, read_stream_body, stream_format, unsupported_stream_content_type,
+    StreamMode, StreamRead, read_stream_body, sanitize_stream_body, stream_format,
+    unsupported_stream_content_type,
 };
 use super::timing::{HttpClient, millis};
 use crate::parser::{Assertion, Request};
@@ -535,9 +536,10 @@ pub(super) fn run_live_resolved(
         let duration_ms = elapsed.as_millis() as u64;
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
-            let contextual_start = known_values.contextual().len();
-            collect_response_credentials(&body, &response.headers, known_values);
-            let contextual = known_values.contextual_since(contextual_start).to_vec();
+            let mut local = Findings::new();
+            collect_response_credentials(&body, &response.headers, &mut local);
+            let contextual = local.contextual().to_vec();
+            known_values.merge(&local);
             let body = redact_contextual_text(&body, &contextual);
             let body = Redactor::new(known_values.iter().cloned()).redact_cut_tail(&body);
             let mut headers = response.headers;
@@ -588,8 +590,7 @@ pub(super) fn run_live_resolved(
             }
         }
 
-        let contextual_start = known_values.contextual().len();
-        let (assertions, capture_error) = evaluate_response(
+        let (assertions, capture_error, contextual) = evaluate_response_with_findings(
             response.status,
             &body,
             &response.headers,
@@ -598,7 +599,6 @@ pub(super) fn run_live_resolved(
             captures,
             known_values,
         );
-        let contextual = known_values.contextual_since(contextual_start).to_vec();
         let mut headers = response.headers;
         if !contextual.is_empty() {
             let contextual_body = redact_contextual_text(&body, &contextual);
@@ -644,13 +644,21 @@ pub(super) fn run_live_resolved(
             (Some(capture), Some(download)) => Some(format!("{capture}; {download}")),
             (capture, download) => capture.or(download),
         };
+        let stream_result = response.stream;
+        if let Some(stream) = &stream_result {
+            let sanitized = sanitize_stream_body(&body, &stream.content_type);
+            if sanitized != body {
+                if let Some(raw) = record_body.as_mut() {
+                    *raw = sanitized.as_bytes().to_vec();
+                }
+                body = sanitized;
+            }
+        }
         let response_body = if download.is_some() {
             String::new()
         } else {
             body
         };
-
-        let stream_result = response.stream;
         let mut result = base(resolved.url);
         result.status = Some(response.status);
         result.duration_ms = duration_ms;

@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_acc
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 
-use super::assertions::{evaluate_assertions, evaluate_exchange, evaluate_response};
+use super::assertions::{evaluate_assertions, evaluate_exchange, evaluate_response_with_findings};
 use super::body::ResolvedRequest;
 use super::charset::decode_body;
 use super::client::{ClientIdentity, async_client};
@@ -247,23 +247,27 @@ impl Exchange {
     fn finish(
         mut self,
         status: u16,
-        headers: &BTreeMap<String, String>,
+        headers: &mut BTreeMap<String, String>,
         duration_ms: u64,
         request: &Request,
         captures: &mut BTreeMap<String, String>,
         known_values: &mut Findings,
     ) -> Self {
+        let mut header_findings = Findings::new();
+        collect_response_credentials("", headers, &mut header_findings);
+        let header_contextual = header_findings.contextual().to_vec();
+        known_values.merge(&header_findings);
         let mut message_contextual: BTreeMap<usize, Vec<ContextualFinding>> = BTreeMap::new();
-        collect_response_credentials("", headers, known_values);
         for message in &self.result.messages {
             let MessageData::Text(text) = &message.data else {
                 continue;
             };
             match message.direction {
                 Direction::Received => {
-                    let start = known_values.contextual().len();
-                    collect_response_credentials(text, &BTreeMap::new(), known_values);
-                    let contextual = known_values.contextual_since(start).to_vec();
+                    let mut local = Findings::new();
+                    collect_response_credentials(text, &BTreeMap::new(), &mut local);
+                    let contextual = local.contextual().to_vec();
+                    known_values.merge(&local);
                     if !contextual.is_empty() {
                         message_contextual.insert(message.index, contextual);
                     }
@@ -273,8 +277,12 @@ impl Exchange {
                 }
             }
         }
+        let mut close_contextual = Vec::new();
         if let Some(close) = &self.result.close {
-            collect_response_credentials(&close.reason, &BTreeMap::new(), known_values);
+            let mut local = Findings::new();
+            collect_response_credentials(&close.reason, &BTreeMap::new(), &mut local);
+            close_contextual = local.contextual().to_vec();
+            known_values.merge(&local);
         }
         if self.succeeded() {
             let (assertions, error) = evaluate_exchange(
@@ -295,6 +303,15 @@ impl Exchange {
                 && let MessageData::Text(text) = &mut message.data
             {
                 *text = redact_contextual_text(text, contextual);
+            }
+        }
+        if let Some(close) = &mut self.result.close {
+            close.reason = redact_contextual_text(&close.reason, &close_contextual);
+        }
+        for (name, value) in headers.iter_mut() {
+            let redacted = redact_contextual_header(name, value, &header_contextual);
+            if redacted != value {
+                *value = redacted.to_string();
             }
         }
         self
@@ -552,9 +569,10 @@ pub(super) fn run_live(
         };
         let mut body = decode_body(&bytes, &headers, &*known_values);
         if read_error.is_some() || !steps.is_empty() {
-            let contextual_start = known_values.contextual().len();
-            collect_response_credentials(&body, &headers, known_values);
-            let contextual = known_values.contextual_since(contextual_start).to_vec();
+            let mut local = Findings::new();
+            collect_response_credentials(&body, &headers, &mut local);
+            let contextual = local.contextual().to_vec();
+            known_values.merge(&local);
             body = redact_contextual_text(&body, &contextual);
             for (name, value) in headers.iter_mut() {
                 let redacted = redact_contextual_header(name, value, &contextual);
@@ -566,8 +584,7 @@ pub(super) fn run_live(
                 read_error.unwrap_or_else(|| format!("WebSocket upgrade refused: status {status}")),
             );
         } else {
-            let contextual_start = known_values.contextual().len();
-            (result.assertions, result.error) = evaluate_response(
+            let (assertions, error, contextual) = evaluate_response_with_findings(
                 status,
                 &body,
                 &headers,
@@ -576,7 +593,8 @@ pub(super) fn run_live(
                 captures,
                 known_values,
             );
-            let contextual = known_values.contextual_since(contextual_start).to_vec();
+            result.assertions = assertions;
+            result.error = error;
             body = redact_contextual_text(&body, &contextual);
             for (name, value) in headers.iter_mut() {
                 let redacted = redact_contextual_header(name, value, &contextual);
@@ -646,22 +664,14 @@ pub(super) fn run_live(
     };
     let duration_ms = millis(started.elapsed());
     let complete = exchange.succeeded();
-    let contextual_start = known_values.contextual().len();
     let exchange = exchange.finish(
         status,
-        &headers,
+        &mut headers,
         duration_ms,
         request,
         captures,
         known_values,
     );
-    let contextual = known_values.contextual_since(contextual_start).to_vec();
-    for (name, value) in headers.iter_mut() {
-        let redacted = redact_contextual_header(name, value, &contextual);
-        if redacted != value {
-            *value = redacted.to_string();
-        }
-    }
     result.duration_ms = duration_ms;
     result.assertions = exchange.assertions;
     result.error = exchange.error;
@@ -823,6 +833,7 @@ pub(super) fn replay(
     for message in &mut exchange.result.messages {
         message.elapsed_ms = 0;
     }
-    let done = exchange.finish(status, headers, 0, request, captures, known_values);
+    let mut headers = headers.clone();
+    let done = exchange.finish(status, &mut headers, 0, request, captures, known_values);
     (done.result, done.assertions, done.error)
 }

@@ -582,7 +582,11 @@ fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut
     {
         known_values.insert(refresh_token.clone());
     }
-    known_values.extend(response.id_token.clone());
+    if let Some(id_token) = response.id_token.clone()
+        && !id_token.is_empty()
+    {
+        known_values.add_certain(id_token, "oauth");
+    }
 }
 
 fn request_refreshed_oauth_token(

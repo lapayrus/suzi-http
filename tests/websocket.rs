@@ -172,6 +172,34 @@ WEBSOCKET {url}/again
 }
 
 #[test]
+fn repeated_contextual_messages_are_hidden_each_time() {
+    let body = r#"{"token":"abc","password":4930}"#;
+    let url = serve(move |socket| {
+        let _ = read(socket);
+        send(socket, body);
+        send(socket, body);
+        finish(socket);
+    });
+    let project = Project::new(&format!(
+        "WEBSOCKET {url}/repeat\n\nhello\n=== wait-for-server\n=== wait-for-server\n"
+    ));
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 0, "{json:#}");
+    let messages = json["results"][0]["response"]["websocket"]["messages"]
+        .as_array()
+        .unwrap();
+    let received: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["data"].as_str())
+        .filter(|data| *data == r#"{"token":"***","password":"***"}"#)
+        .collect();
+    assert_eq!(received.len(), 2, "{json:#}");
+    let text = json.to_string();
+    assert!(!text.contains(r#""token":"abc""#), "{text}");
+    assert!(!text.contains("4930"), "{text}");
+}
+
+#[test]
 fn failures_name_the_step() {
     let url = serve(|socket| {
         let mode = read(socket);

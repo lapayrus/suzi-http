@@ -148,7 +148,9 @@ pub(super) fn scrubbed_fixtures(
     mut secrets: Findings,
 ) -> Result<(Vec<Fixture>, Vec<String>), RunFailure> {
     for recording in &recordings {
-        secrets.extend(recording.auth_values.iter().cloned());
+        for value in &recording.auth_values {
+            secrets.add_certain(value.clone(), "auth");
+        }
     }
     let known_values = Scrubber::new(known, &secrets).into_redactor();
     let mut scrubber = Scrubber::new(known, &secrets);
@@ -247,7 +249,7 @@ fn replay_differences(
         .map(|(live, _)| format!("`@assert {}`", live.expr))
         .collect();
     for (name, value) in &live_captures {
-        let expected = scrubber.text(value, &mut Findings::new());
+        let expected = scrubber.text(value, &mut BTreeSet::new());
         if captures.get(name) != Some(&expected) {
             changed.push(format!("`@capture {name}`"));
         }
@@ -500,7 +502,9 @@ pub(super) fn replay_response(
         }
     };
     // Placeholders are hidden like the values they stand for, so output matches the live run.
-    known_values.extend(fixture.redacted.iter().cloned());
+    for value in &fixture.redacted {
+        known_values.add_certain(value.clone(), "fixture");
+    }
     for (name, value) in &fixture.headers {
         if name.eq_ignore_ascii_case("set-cookie") {
             add_set_cookie_value(value, known_values);

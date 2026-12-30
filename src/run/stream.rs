@@ -8,7 +8,9 @@ use super::results::{
     EmittedStreamEvent, MAX_IN_MEMORY_BODY_BYTES, StreamEvent, StreamResult, StreamSink,
 };
 use super::transport::{TargetSendError, body_too_large_message};
-use crate::redact::{Findings, Redactor, collect_response_credentials, redact_contextual_text};
+use crate::redact::{
+    ContextualFinding, Findings, Redactor, collect_response_credentials, redact_contextual_text,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StreamMode {
@@ -115,10 +117,11 @@ fn push_stream_event(
         return Err(TargetSendError::Cancelled);
     }
     let empty_headers = BTreeMap::new();
-    let contextual_start = stream.known_values.contextual().len();
-    collect_response_credentials(&data, &empty_headers, stream.known_values);
-    let contextual = stream.known_values.contextual_since(contextual_start);
-    let data = redact_contextual_text(&data, contextual);
+    let mut local = Findings::new();
+    collect_response_credentials(&data, &empty_headers, &mut local);
+    let contextual = local.contextual().to_vec();
+    stream.known_values.merge(&local);
+    let data = redact_contextual_text(&data, &contextual);
     let redactor = Redactor::new(stream.known_values.iter().cloned());
     let index = events.len() + 1;
     let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -148,6 +151,124 @@ fn push_stream_event(
     Ok(())
 }
 
+/// Hide contextual JSON findings inside an aggregated SSE or NDJSON stream body.
+pub(super) fn sanitize_stream_body(text: &str, content_type: &str) -> String {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    if media == "application/x-ndjson" {
+        sanitize_ndjson(text)
+    } else if media == "text/event-stream" {
+        sanitize_sse(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn stream_contextual(text: &str) -> Vec<ContextualFinding> {
+    let mut local = Findings::new();
+    collect_response_credentials(text, &BTreeMap::new(), &mut local);
+    local.contextual().to_vec()
+}
+
+fn split_lines(text: &str) -> Vec<(String, String)> {
+    text.split_inclusive('\n')
+        .map(|line| {
+            if let Some(content) = line.strip_suffix("\r\n") {
+                (content.to_string(), "\r\n".to_string())
+            } else if let Some(content) = line.strip_suffix('\n') {
+                (content.to_string(), "\n".to_string())
+            } else {
+                (line.to_string(), String::new())
+            }
+        })
+        .collect()
+}
+
+fn join_lines(lines: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (content, ending) in lines {
+        out.push_str(content);
+        out.push_str(ending);
+    }
+    out
+}
+
+fn sanitize_ndjson(text: &str) -> String {
+    let mut lines = split_lines(text);
+    for (content, _) in &mut lines {
+        if content.trim().is_empty() {
+            continue;
+        }
+        let contextual = stream_contextual(content);
+        if !contextual.is_empty() {
+            *content = redact_contextual_text(content, &contextual);
+        }
+    }
+    join_lines(&lines)
+}
+
+fn sanitize_sse(text: &str) -> String {
+    let mut lines = split_lines(text);
+    let flushes: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, (content, _))| content.trim().is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    let mut start = 0;
+    for index in flushes {
+        sanitize_sse_block(&mut lines[start..=index]);
+        start = index + 1;
+    }
+    if start < lines.len() {
+        sanitize_sse_block(&mut lines[start..]);
+    }
+    join_lines(&lines)
+}
+
+fn sanitize_sse_block(lines: &mut [(String, String)]) {
+    let mut data_lines = Vec::new();
+    for (index, (content, _)) in lines.iter().enumerate() {
+        if content.is_empty() || content.starts_with(':') {
+            continue;
+        }
+        let (field, value) = match content.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (content.as_str(), ""),
+        };
+        if field == "data" {
+            let prefix = content.len() - value.len();
+            data_lines.push((index, prefix, value.to_string()));
+        }
+    }
+    if data_lines.is_empty() {
+        return;
+    }
+    let combined = data_lines
+        .iter()
+        .map(|(_, _, value)| value.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let contextual = stream_contextual(&combined);
+    if contextual.is_empty() {
+        return;
+    }
+    let redacted = redact_contextual_text(&combined, &contextual);
+    let replacements: Vec<&str> = redacted.split('\n').collect();
+    if replacements.len() != data_lines.len() {
+        return;
+    }
+    for ((index, prefix, _), replacement) in data_lines.into_iter().zip(replacements) {
+        let content = &lines[index].0;
+        let updated = format!("{}{}", &content[..prefix], replacement);
+        lines[index].0 = updated;
+    }
+}
+
 pub(super) fn read_stream_body(
     response: &mut reqwest::blocking::Response,
     format: StreamFormat,
@@ -156,7 +277,9 @@ pub(super) fn read_stream_body(
     headers: &BTreeMap<String, String>,
     stream: &mut StreamRead<'_>,
 ) -> Result<(Vec<u8>, StreamResult, Option<String>), TargetSendError> {
-    collect_response_credentials("", headers, stream.known_values);
+    let mut header_findings = Findings::new();
+    collect_response_credentials("", headers, &mut header_findings);
+    stream.known_values.merge(&header_findings);
     let start = Instant::now();
     let mut bytes = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
