@@ -753,10 +753,14 @@ impl<'a> Hider<'a> {
             return json!(IGNORED);
         }
         let contextual = self.contextual_paths.contains(path)
-            || path.iter().any(|step| match step {
-                PathStep::Key(key) => crate::redact::is_sensitive_key(key),
-                PathStep::Index(_) => false,
-            });
+            || path
+                .iter()
+                .rev()
+                .find_map(|step| match step {
+                    PathStep::Key(key) => Some(crate::redact::is_sensitive_key(key)),
+                    PathStep::Index(_) => None,
+                })
+                .unwrap_or(false);
         match value {
             Value::String(text) => {
                 if contextual {

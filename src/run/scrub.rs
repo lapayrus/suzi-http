@@ -36,6 +36,7 @@ pub(super) struct Scrubber {
     /// What each value is a spelling of; values with the same key share a placeholder.
     keys: Vec<String>,
     trimmed: Vec<String>,
+    reserved: BTreeSet<String>,
     redactor: Redactor,
     placeholders: BTreeMap<String, String>,
     next: usize,
@@ -80,6 +81,7 @@ impl Scrubber {
             values,
             keys,
             trimmed,
+            reserved: BTreeSet::new(),
             placeholders: BTreeMap::new(),
             next: 1,
         }
@@ -90,17 +92,21 @@ impl Scrubber {
         self.redactor
     }
 
+    pub(super) fn set_reserved(&mut self, reserved: BTreeSet<String>) {
+        self.reserved = reserved;
+    }
+
     /// A placeholder for a contextual field value, keeping its JSON kind and length.
     pub(super) fn contextual_placeholder(
         &mut self,
         value: &str,
         used: &mut BTreeSet<String>,
-        reserved: &BTreeSet<String>,
     ) -> String {
         let trimmed = value.trim();
         let key = percent_decode(trimmed).unwrap_or_else(|| trimmed.to_string());
-        if let Some(placeholder) = self.placeholders.get(&key) {
-            let placeholder = placeholder.clone();
+        if let Some(placeholder) = self.placeholders.get(&key).cloned()
+            && !self.reserved.contains(placeholder.as_str())
+        {
             used.insert(placeholder.clone());
             return placeholder;
         }
@@ -109,7 +115,7 @@ impl Scrubber {
             .find(|(_, candidate)| {
                 self.redactor.redact(candidate) == *candidate
                     && !used.contains(candidate)
-                    && !reserved.contains(candidate.as_str())
+                    && !self.reserved.contains(candidate.as_str())
                     && candidate != &key
                     && candidate != trimmed
             });
@@ -210,13 +216,16 @@ impl Scrubber {
     fn placeholder(&mut self, source: usize, redactor: &Redactor) -> String {
         let key = &self.keys[source];
         let original = &self.trimmed[source];
-        if let Some(placeholder) = self.placeholders.get(key) {
-            return placeholder.clone();
+        if let Some(placeholder) = self.placeholders.get(key).cloned()
+            && !self.reserved.contains(placeholder.as_str())
+        {
+            return placeholder;
         }
         let numbered = (self.next..self.next + MAX_CANDIDATES)
             .map(|number| (number, placeholder_like(key, number)))
             .find(|(_, candidate)| {
                 redactor.redact(candidate) == *candidate
+                    && !self.reserved.contains(candidate.as_str())
                     && candidate.as_str() != key.as_str()
                     && candidate.as_str() != original.as_str()
             });
@@ -357,12 +366,12 @@ mod tests {
     fn placeholders_never_repeat_the_original_value() {
         let mut state = scrubber(&[], &[]);
         let used = &mut BTreeSet::new();
-        let placeholder = state.contextual_placeholder("1001", used, &BTreeSet::new());
+        let placeholder = state.contextual_placeholder("1001", used);
         assert_eq!(placeholder, "1002");
         assert_ne!(placeholder, "1001");
-        let reserved = BTreeSet::from(["1002".to_string()]);
         let mut state = scrubber(&[], &[]);
-        let placeholder = state.contextual_placeholder("1001", used, &reserved);
+        state.set_reserved(BTreeSet::from(["1002".to_string()]));
+        let placeholder = state.contextual_placeholder("1001", used);
         assert_ne!(placeholder, "1002");
         assert_eq!(placeholder, "1003");
 

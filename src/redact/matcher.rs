@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::detect::{
     Finding, Findings, Location, PathStep, Strength, field_strength, partial_json_contextual,
+    skip_comments_and_space,
 };
 
 const SPARSE_POPCOUNT: usize = 64;
@@ -2817,8 +2818,10 @@ fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
         return false;
     }
     let mut matched = scan_existing_body_patterns(body, known);
-    let trimmed = body.trim_start();
-    let json_like = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let bytes = body.as_bytes();
+    let mut pos = 0;
+    skip_comments_and_space(bytes, &mut pos);
+    let json_like = matches!(bytes.get(pos), Some(b'{' | b'['));
     let is_json = json_like && scan_json_text(body, MAX_NESTED_JSON, known);
     if !is_json {
         let mut covered: BTreeMap<(String, String), usize> = BTreeMap::new();

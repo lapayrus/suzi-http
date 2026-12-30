@@ -2339,6 +2339,31 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"a":1, /* c */ "password":"***"}"#,
             &["abc"][..],
         ),
+        (
+            r#"{"password": /* c */ 4930}"#,
+            r#"{"password": /* c */ "***"}"#,
+            &["4930"][..],
+        ),
+        (
+            "{\"password\": // c\n4930}",
+            "{\"password\": // c\n\"***\"}",
+            &["4930"][..],
+        ),
+        (
+            r#"/* c */ {"password":4930}"#,
+            r#"/* c */ {"password":"***"}"#,
+            &["4930"][..],
+        ),
+        (
+            "// c\n{\"password\":\"abc\"}",
+            "// c\n{\"password\":\"***\"}",
+            &["abc"][..],
+        ),
+        (
+            r#"{"password":[/* c */ 4930]}"#,
+            r#"{"password":[/* c */ "***"]}"#,
+            &["4930"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2522,6 +2547,137 @@ fn fixture_placeholders_never_repeat_original_values() {
     let parsed: Value = serde_json::from_str(fixture_body).unwrap();
     assert_ne!(parsed["password"], 1001);
     assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn fixture_placeholders_reserve_values_across_recordings() {
+    let server = Server::start(BTreeMap::from([
+        ("one".to_string(), reply(r#"{"token":1001}"#)),
+        (
+            "two".to_string(),
+            reply(r#"{"token":1001,"password":1002}"#),
+        ),
+    ]));
+    let dir = TestDir::new("fixture-reserved-multi");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name one\nGET http://{}/one\n###\n# @name two\nGET http://{}/two\n",
+            server.addr, server.addr
+        ),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let mut fixtures = 0;
+    for entry in fs::read_dir(dir.0.join("fixtures")).unwrap() {
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap();
+        let body = fixture["body"].as_str().unwrap();
+        assert!(!body.contains("1001"), "{body}");
+        assert!(!body.contains("1002"), "{body}");
+        assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+        fixtures += 1;
+    }
+    assert_eq!(fixtures, 2);
+}
+
+#[test]
+fn sse_comments_and_fields_hide_contextual_values() {
+    for (body, expected_body, secret) in [
+        (
+            ": {\"token\":\"abc\"}\n\ndata: {\"status\":\"ok\"}\n\n",
+            ": {\"token\":\"***\"}\n\ndata: {\"status\":\"ok\"}\n\n",
+            "abc",
+        ),
+        (
+            "event: {\"token\":4930}\n\n",
+            "event: {\"token\":\"***\"}\n\n",
+            "4930",
+        ),
+    ] {
+        let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+        let dir = TestDir::new("sse-comment-field");
+        dir.write(
+            "api.http",
+            &format!("# @name sse\nGET http://{}/x\n", server.addr),
+        );
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--record",
+                "fixtures",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        assert!(!rendered.contains(secret), "{rendered}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(document["results"][0]["response"]["body"], expected_body);
+        let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+        let fixture_body = fixture["body"].as_str().unwrap();
+        assert!(!fixture_body.contains(secret), "{fixture_body}");
+        assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn snapshot_keeps_ordinary_fields_under_sensitive_objects() {
+    let server = Server::one(reply(r#"{"token":{"hint":"abc","n":5}}"#));
+    let dir = TestDir::new("snapshot-sensitive-object");
+    dir.write(
+        "api.http",
+        &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(&dir.0, &["run", "api.http", "--update-snapshots"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let snapshot_path = dir.0.join("api.http.snapshots/saved.json");
+    let snapshot: Value =
+        serde_json::from_str(&fs::read_to_string(snapshot_path).unwrap()).unwrap();
+    assert_eq!(snapshot["json"]["token"]["hint"], "abc");
+    assert_eq!(snapshot["json"]["token"]["n"], 5);
+
+    let server = Server::one(reply(r#"{"token":{"hint":"xyz","n":6}}"#));
+    dir.write(
+        "api.http",
+        &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let output = text(&out);
+    assert!(output.contains(".token.hint"), "{output}");
 }
 
 #[test]

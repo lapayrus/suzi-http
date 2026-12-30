@@ -234,6 +234,18 @@ pub(super) fn collect_stream_credentials(
     }
 }
 
+fn sse_field_value(content: &str) -> (&str, &str) {
+    if let Some(rest) = content.strip_prefix(':') {
+        return ("", rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    match content.split_once(':') {
+        Some((field, rest)) if matches!(field, "data" | "event" | "id" | "retry") => {
+            (field, rest.strip_prefix(' ').unwrap_or(rest))
+        }
+        _ => ("", content),
+    }
+}
+
 fn collect_sse_block_credentials(
     lines: &[(String, String)],
     empty: &BTreeMap<String, String>,
@@ -245,18 +257,11 @@ fn collect_sse_block_credentials(
         if content.is_empty() {
             continue;
         }
-        if content.starts_with(':') {
-            matched |= collect_response_credentials(content, empty, known);
-            continue;
-        }
-        let (field, value) = match content.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (content.as_str(), ""),
-        };
+        let (field, value) = sse_field_value(content);
         if field == "data" {
             data_lines.push(value);
         } else {
-            matched |= collect_response_credentials(content, empty, known);
+            matched |= collect_response_credentials(value, empty, known);
         }
     }
     if !data_lines.is_empty() {
@@ -347,32 +352,29 @@ fn sanitize_sse_block(
     let mut data_lines = Vec::new();
     let mut plain_lines = Vec::new();
     for (index, (content, _)) in lines.iter().enumerate() {
-        if content.is_empty() || content.starts_with(':') {
+        if content.is_empty() {
             continue;
         }
-        let (field, value) = match content.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (content.as_str(), ""),
-        };
+        let (field, value) = sse_field_value(content);
+        let prefix = content.len() - value.len();
         if field == "data" {
-            let prefix = content.len() - value.len();
             data_lines.push((index, prefix, value.to_string()));
         } else {
-            plain_lines.push(index);
+            plain_lines.push((index, prefix, value.to_string()));
         }
     }
-    for index in plain_lines {
-        let content = lines[index].0.clone();
-        let contextual = stream_contextual(&content);
+    for (index, prefix, value) in plain_lines {
+        let contextual = stream_contextual(&value);
         if contextual.is_empty() {
             continue;
         }
         findings.extend(contextual.iter().cloned());
-        let updated = replace_contextual_json_with(&content, &contextual, |finding, is_string| {
+        let updated = replace_contextual_json_with(&value, &contextual, |finding, is_string| {
             replacement(finding, is_string)
         })
-        .unwrap_or(content);
-        lines[index].0 = updated;
+        .unwrap_or(value);
+        let content = &lines[index].0;
+        lines[index].0 = format!("{}{}", &content[..prefix], updated);
     }
     if data_lines.is_empty() {
         return;

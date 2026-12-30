@@ -456,7 +456,7 @@ fn skip_separator(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn skip_comments_and_space(bytes: &[u8], pos: &mut usize) {
+pub(crate) fn skip_comments_and_space(bytes: &[u8], pos: &mut usize) {
     loop {
         while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             *pos += 1;
@@ -553,6 +553,7 @@ impl JsonScanner<'_> {
     }
 
     fn scan_value(&mut self, path: &mut Vec<PathStep>, depth: usize) -> Option<()> {
+        skip_comments_and_space(self.bytes, &mut self.pos);
         match *self.bytes.get(self.pos)? {
             b'{' => {
                 if depth >= MAX_SCAN_DEPTH {
@@ -627,6 +628,7 @@ impl JsonScanner<'_> {
                     while self.eat(b',') {
                         self.skip_ws();
                     }
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b']') {
                         return Some(());
                     }
@@ -764,7 +766,7 @@ impl PartialScanner<'_> {
         sensitive: Option<&str>,
         depth: usize,
     ) -> bool {
-        self.skip_ws();
+        skip_comments_and_space(self.bytes, &mut self.pos);
         let Some(&byte) = self.bytes.get(self.pos) else {
             return false;
         };
@@ -843,6 +845,7 @@ impl PartialScanner<'_> {
                     while self.eat(b',') {
                         self.skip_ws();
                     }
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b']') {
                         return true;
                     }
