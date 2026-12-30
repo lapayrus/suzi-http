@@ -152,7 +152,10 @@ fn push_stream_event(
 }
 
 /// Hide contextual JSON findings inside an aggregated SSE or NDJSON stream body.
-pub(super) fn sanitize_stream_body(text: &str, content_type: &str) -> String {
+pub(super) fn sanitize_stream_body(
+    text: &str,
+    content_type: &str,
+) -> (String, Vec<ContextualFinding>) {
     let media = content_type
         .split(';')
         .next()
@@ -164,7 +167,7 @@ pub(super) fn sanitize_stream_body(text: &str, content_type: &str) -> String {
     } else if media == "text/event-stream" {
         sanitize_sse(text)
     } else {
-        text.to_string()
+        (text.to_string(), Vec::new())
     }
 }
 
@@ -197,40 +200,46 @@ fn join_lines(lines: &[(String, String)]) -> String {
     out
 }
 
-fn sanitize_ndjson(text: &str) -> String {
+fn sanitize_ndjson(text: &str) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
+    let mut findings = std::collections::BTreeSet::new();
     for (content, _) in &mut lines {
         if content.trim().is_empty() {
             continue;
         }
         let contextual = stream_contextual(content);
         if !contextual.is_empty() {
+            findings.extend(contextual.iter().cloned());
             *content = redact_contextual_text(content, &contextual);
         }
     }
-    join_lines(&lines)
+    (join_lines(&lines), findings.into_iter().collect())
 }
 
-fn sanitize_sse(text: &str) -> String {
+fn sanitize_sse(text: &str) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
+    let mut findings = std::collections::BTreeSet::new();
     let flushes: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, (content, _))| content.trim().is_empty())
+        .filter(|(_, (content, _))| content.is_empty())
         .map(|(index, _)| index)
         .collect();
     let mut start = 0;
     for index in flushes {
-        sanitize_sse_block(&mut lines[start..=index]);
+        sanitize_sse_block(&mut lines[start..=index], &mut findings);
         start = index + 1;
     }
     if start < lines.len() {
-        sanitize_sse_block(&mut lines[start..]);
+        sanitize_sse_block(&mut lines[start..], &mut findings);
     }
-    join_lines(&lines)
+    (join_lines(&lines), findings.into_iter().collect())
 }
 
-fn sanitize_sse_block(lines: &mut [(String, String)]) {
+fn sanitize_sse_block(
+    lines: &mut [(String, String)],
+    findings: &mut std::collections::BTreeSet<ContextualFinding>,
+) {
     let mut data_lines = Vec::new();
     for (index, (content, _)) in lines.iter().enumerate() {
         if content.is_empty() || content.starts_with(':') {
@@ -257,6 +266,7 @@ fn sanitize_sse_block(lines: &mut [(String, String)]) {
     if contextual.is_empty() {
         return;
     }
+    findings.extend(contextual.iter().cloned());
     let redacted = redact_contextual_text(&combined, &contextual);
     let replacements: Vec<&str> = redacted.split('\n').collect();
     if replacements.len() != data_lines.len() {

@@ -11,17 +11,23 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
-use super::assertions::evaluate_response;
+use super::assertions::{evaluate_response, evaluate_response_with_findings};
 use super::body::{ResolvedRequest, sanitize_fixture_bytes};
-use super::charset::{decode_body, redact_encoded};
+use super::charset::{decode_body, redact_encoded, rewrite_encoded};
 use super::discovery::normalize_display_path;
 use super::execute::failure_result;
-use super::results::{AssertionResult, DownloadResult, RequestResult, ResponseResult, RunFailure};
+use super::results::{
+    AssertionResult, DownloadResult, RecordedResponse, RequestResult, ResponseResult, RunFailure,
+};
 use super::scrub::{MIN_LEARNED_CHARS, Scrubber};
+use super::stream::sanitize_stream_body;
 use super::transport::add_set_cookie_value;
 use super::websocket::RecordedExchange;
 use crate::parser::{AssertTarget, Request, RequestFile};
-use crate::redact::{Findings, Redactor};
+use crate::redact::{
+    ContextualFinding, Findings, Location, Redactor, redact_contextual_header,
+    redact_contextual_text, replace_contextual_json_with,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Fixture {
@@ -54,6 +60,7 @@ pub(super) struct Recording<'a> {
     request: &'a Request,
     fixture: Fixture,
     auth_values: Vec<String>,
+    contextual: Vec<ContextualFinding>,
 }
 
 impl Fixture {
@@ -85,11 +92,12 @@ fn body_fields(
 pub(super) fn recording_from_result<'a>(
     request: &'a Request,
     result: &RequestResult,
-    raw_body: Option<&[u8]>,
+    recorded: Option<&RecordedResponse>,
     auth_values: Vec<String>,
 ) -> Option<Recording<'a>> {
     let response = result.response.as_ref()?;
-    let (body, body_base64) = body_fields(request, raw_body?, &response.headers);
+    let recorded = recorded?;
+    let (body, body_base64) = body_fields(request, &recorded.raw_body, &recorded.raw_headers);
     Some(Recording {
         request,
         fixture: Fixture {
@@ -98,7 +106,7 @@ pub(super) fn recording_from_result<'a>(
             method: result.method.clone(),
             url: result.url.clone(),
             status: response.status,
-            headers: response.headers.clone(),
+            headers: recorded.raw_headers.clone(),
             body,
             body_base64,
             body_omitted: None,
@@ -106,6 +114,7 @@ pub(super) fn recording_from_result<'a>(
             redacted: BTreeSet::new(),
         },
         auth_values,
+        contextual: recorded.contextual.clone(),
     })
 }
 
@@ -119,6 +128,7 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
         request,
         mut fixture,
         auth_values,
+        contextual: _,
     } = recording;
     if auth_values.is_empty() {
         return Ok(fixture);
@@ -139,6 +149,34 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
     Ok(fixture)
 }
 
+fn apply_contextual_body(
+    scrubber: &mut Scrubber,
+    used: &mut BTreeSet<String>,
+    raw: &[u8],
+    headers: &BTreeMap<String, String>,
+    contextual: &[ContextualFinding],
+) -> Vec<u8> {
+    if !contextual
+        .iter()
+        .any(|finding| matches!(finding.location, Location::Json(_)))
+    {
+        return raw.to_vec();
+    }
+    let mut rewrite = |text: &str| {
+        replace_contextual_json_with(text, contextual, |finding, _| {
+            scrubber.contextual_placeholder(&finding.value, used)
+        })
+        .unwrap_or_else(|| text.to_string())
+    };
+    if let Some(bytes) = rewrite_encoded(raw, headers, &[], &mut rewrite) {
+        return bytes;
+    }
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return rewrite(text).into_bytes();
+    }
+    raw.to_vec()
+}
+
 /// Fixtures with a placeholder for every known value, and a warning for each one that will not
 /// replay like the live response. `known` and `secrets` must be complete: a value captured by the
 /// last request can be part of the first response.
@@ -157,17 +195,56 @@ pub(super) fn scrubbed_fixtures(
     let mut fixtures = Vec::with_capacity(recordings.len());
     let mut warnings = Vec::new();
     for Recording {
-        request, fixture, ..
+        request,
+        fixture,
+        contextual,
+        ..
     } in recordings
     {
         let raw = fixture.raw_body().map_err(RunFailure::Config)?;
         let mut used = BTreeSet::new();
         let url = scrubber.url(&fixture.url, &mut used);
-        let headers: BTreeMap<String, String> = fixture
+        let stream_type = fixture
             .headers
             .iter()
-            .map(|(name, value)| (name.clone(), scrubber.text(value, &mut used)))
-            .collect();
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone())
+            .filter(|value| {
+                let media = value
+                    .split(';')
+                    .next()
+                    .unwrap_or(value)
+                    .trim()
+                    .to_ascii_lowercase();
+                matches!(media.as_str(), "text/event-stream" | "application/x-ndjson")
+            });
+        let raw = if let Some(content_type) = &stream_type {
+            let text = decode_body(&raw, &fixture.headers, []);
+            sanitize_stream_body(&text, content_type).0.into_bytes()
+        } else {
+            raw
+        };
+        let raw = apply_contextual_body(
+            &mut scrubber,
+            &mut used,
+            &raw,
+            &fixture.headers,
+            &contextual,
+        );
+        let mut headers = BTreeMap::new();
+        for (name, value) in &fixture.headers {
+            let contextual_header = contextual.iter().find(|finding| match &finding.location {
+                Location::Header(header) => {
+                    header.eq_ignore_ascii_case(name) && finding.value.trim() == value.trim()
+                }
+                Location::Json(_) => false,
+            });
+            let scrubbed = match contextual_header {
+                Some(finding) => scrubber.contextual_placeholder(&finding.value, &mut used),
+                None => scrubber.text(value, &mut used),
+            };
+            headers.insert(name.clone(), scrubbed);
+        }
         let body = scrubber.body(&raw, &fixture.headers, &mut used);
         let mut websocket = fixture.websocket.clone();
         if let Some(exchange) = &mut websocket {
@@ -219,10 +296,11 @@ fn replay_differences(
         let raw = fixture.raw_body().map_err(RunFailure::Config)?;
         let mut captures = BTreeMap::new();
         if let Some(exchange) = &fixture.websocket {
+            let mut headers = fixture.headers.clone();
             let (_, assertions, _) = super::websocket::replay(
                 exchange,
                 fixture.status,
-                &fixture.headers,
+                &mut headers,
                 request,
                 &mut captures,
                 &mut Findings::new(),
@@ -505,27 +583,28 @@ pub(super) fn replay_response(
     for value in &fixture.redacted {
         known_values.add_certain(value.clone(), "fixture");
     }
+    let mut headers = fixture.headers.clone();
     for (name, value) in &fixture.headers {
         if name.eq_ignore_ascii_case("set-cookie") {
             add_set_cookie_value(value, known_values);
         }
     }
-    let text = if fixture.body_base64.is_some() {
+    let mut text = if fixture.body_base64.is_some() {
         decode_body(&raw_body, &fixture.headers, &*known_values)
     } else {
         fixture.body
     };
-    let (websocket, assertions, capture_error) = match &fixture.websocket {
+    let (websocket, assertions, capture_error, contextual) = match &fixture.websocket {
         Some(exchange) => {
             let (websocket, assertions, error) = super::websocket::replay(
                 exchange,
                 fixture.status,
-                &fixture.headers,
+                &mut headers,
                 request,
                 captures,
                 known_values,
             );
-            (Some(websocket), assertions, error)
+            (Some(websocket), assertions, error, Vec::new())
         }
         None if request.steps.is_some() => {
             return failure_result(
@@ -536,18 +615,42 @@ pub(super) fn replay_response(
             );
         }
         None => {
-            let (assertions, error) = evaluate_response(
+            let (assertions, error, contextual) = evaluate_response_with_findings(
                 fixture.status,
                 &text,
-                &fixture.headers,
+                &headers,
                 0,
                 &request.directives,
                 captures,
                 known_values,
             );
-            (None, assertions, error)
+            (None, assertions, error, contextual)
         }
     };
+    if !contextual.is_empty() {
+        text = redact_contextual_text(&text, &contextual);
+        for (name, value) in headers.iter_mut() {
+            let redacted = redact_contextual_header(name, value, &contextual);
+            if redacted != value {
+                *value = redacted.to_string();
+            }
+        }
+    }
+    if let Some(content_type) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+    {
+        let media = content_type
+            .split(';')
+            .next()
+            .unwrap_or(&content_type)
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(media.as_str(), "text/event-stream" | "application/x-ndjson") {
+            text = sanitize_stream_body(&text, &content_type).0;
+        }
+    }
     hide_expected_values(request, &assertions, &fixture.redacted, known_values);
     let download = request
         .directives
@@ -575,7 +678,7 @@ pub(super) fn replay_response(
         error: capture_error,
         response: Some(ResponseResult {
             status: fixture.status,
-            headers: fixture.headers,
+            headers,
             body,
             download,
             stream: None,

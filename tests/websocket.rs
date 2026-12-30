@@ -57,6 +57,13 @@ type Socket = WebSocket<TcpStream>;
 
 /// Accept connections and run `talk` on each; returns the server's `ws://` URL.
 fn serve(talk: impl Fn(&mut Socket) + Send + Sync + 'static) -> String {
+    serve_with_headers(talk, &[])
+}
+
+fn serve_with_headers(
+    talk: impl Fn(&mut Socket) + Send + Sync + 'static,
+    extra_headers: &'static [(&'static str, &'static str)],
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -66,6 +73,12 @@ fn serve(talk: impl Fn(&mut Socket) + Send + Sync + 'static) -> String {
                 if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
                     let name = "sec-websocket-protocol";
                     response.headers_mut().insert(name, protocol.clone());
+                }
+                for (name, value) in extra_headers {
+                    response.headers_mut().insert(
+                        tokio_tungstenite::tungstenite::http::HeaderName::from_static(name),
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(value),
+                    );
                 }
                 Ok(response)
             };
@@ -197,6 +210,33 @@ fn repeated_contextual_messages_are_hidden_each_time() {
     let text = json.to_string();
     assert!(!text.contains(r#""token":"abc""#), "{text}");
     assert!(!text.contains("4930"), "{text}");
+}
+
+#[test]
+fn websocket_header_assertion_actual_hides_contextual_value() {
+    let url = serve_with_headers(
+        |socket| {
+            let _ = read(socket);
+            send(socket, r#"{"type":"ack"}"#);
+            finish(socket);
+        },
+        &[("x-api-key", "active")],
+    );
+    let project = Project::new(&format!(
+        "### headers\n# @assert header x-api-key == nope\nWEBSOCKET {url}/headers\n\nhello\n=== expect ack jsonpath $.type == ack\n"
+    ));
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 1, "{json:#}");
+    let result = &json["results"][0];
+    assert_eq!(result["response"]["headers"]["x-api-key"], "***");
+    let header_assertion = result["assertions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|assertion| assertion["expr"] == "header x-api-key == nope")
+        .expect("header assertion");
+    assert_eq!(header_assertion["actual"], "***");
+    assert!(!json.to_string().contains("active"), "{json:#}");
 }
 
 #[test]

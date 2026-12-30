@@ -1,7 +1,7 @@
 //! Assertion and capture evaluation.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use jsonpath_rust::JsonPath;
 use serde_json::{Number, Value};
@@ -122,18 +122,6 @@ fn number_spellings(target: &AssertTarget) -> Vec<String> {
     }
 }
 
-/// Whether `selected` is `target` or contains it below (an object or array).
-fn contains_node(selected: &Value, target: &Value) -> bool {
-    if std::ptr::eq(selected, target) {
-        return true;
-    }
-    match selected {
-        Value::Object(fields) => fields.values().any(|value| contains_node(value, target)),
-        Value::Array(items) => items.iter().any(|value| contains_node(value, target)),
-        _ => false,
-    }
-}
-
 /// Hide `actual` when an assertion reads a field whose value is contextual.
 pub(super) fn hide_contextual_actuals(
     assertions: &mut [AssertionResult],
@@ -141,6 +129,20 @@ pub(super) fn hide_contextual_actuals(
     json: Option<&Value>,
     contextual: &[ContextualFinding],
 ) {
+    let contextual_targets: Vec<*const Value> = json
+        .map(|json| {
+            contextual
+                .iter()
+                .filter_map(|finding| match &finding.location {
+                    Location::Json(path) => {
+                        let field = Location::Json(path.clone()).to_string();
+                        query_first(json, &field).map(std::ptr::from_ref)
+                    }
+                    Location::Header(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     for (assertion, result) in assertion_specs.iter().zip(assertions.iter_mut()) {
         let hidden = match &assertion.target {
             AssertTarget::Jsonpath { expr, .. }
@@ -149,25 +151,26 @@ pub(super) fn hide_contextual_actuals(
             | AssertTarget::JsonpathLength { expr, .. }
             | AssertTarget::JsonpathExists { expr }
             | AssertTarget::JsonpathType { expr, .. } => {
-                let (Some(json), Some(selected)) =
+                let (Some(_), Some(selected)) =
                     (json, json.and_then(|json| query_first(json, expr)))
                 else {
                     continue;
                 };
-                contextual.iter().any(|finding| match &finding.location {
-                    Location::Json(path) => {
-                        let field = Location::Json(path.clone()).to_string();
-                        query_first(json, &field)
-                            .is_some_and(|target| contains_node(selected, target))
-                    }
-                    Location::Header(_) => false,
-                })
+                if contextual_targets.is_empty() {
+                    false
+                } else {
+                    let mut nodes = HashSet::new();
+                    collect_node_pointers(selected, &mut nodes);
+                    contextual_targets
+                        .iter()
+                        .any(|target| nodes.contains(target))
+                }
             }
             AssertTarget::Header { name, .. } | AssertTarget::HeaderMatches { name, .. } => {
                 contextual.iter().any(|finding| match &finding.location {
                     Location::Header(header) => {
                         header.eq_ignore_ascii_case(name)
-                            && (finding.value == result.actual
+                            && (finding.value.trim() == result.actual.trim()
                                 || result.actual.contains(&finding.value))
                     }
                     Location::Json(_) => false,
@@ -178,6 +181,23 @@ pub(super) fn hide_contextual_actuals(
         if hidden {
             result.actual = "***".to_string();
         }
+    }
+}
+
+fn collect_node_pointers(value: &Value, nodes: &mut HashSet<*const Value>) {
+    nodes.insert(std::ptr::from_ref(value));
+    match value {
+        Value::Object(fields) => {
+            for value in fields.values() {
+                collect_node_pointers(value, nodes);
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                collect_node_pointers(value, nodes);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -277,6 +297,7 @@ pub(super) fn evaluate_exchange(
     duration_ms: u64,
     directives: &Directives,
     exchange: &WebSocketResult,
+    header_contextual: &[ContextualFinding],
     message_contextual: &BTreeMap<usize, Vec<ContextualFinding>>,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut Findings,
@@ -294,17 +315,25 @@ pub(super) fn evaluate_exchange(
         let one = std::slice::from_ref(assertion);
         let mut results =
             evaluate_assertions(status, body, json.as_ref(), headers, duration_ms, one);
-        let contextual = assertion
-            .message
-            .as_deref()
-            .and_then(|name| {
-                exchange
-                    .messages
-                    .iter()
-                    .find(|message| message.name.as_deref() == Some(name))
-            })
-            .and_then(|message| message_contextual.get(&message.index))
-            .map_or(&[][..], Vec::as_slice);
+        let contextual = if matches!(
+            assertion.target,
+            AssertTarget::Header { .. } | AssertTarget::HeaderMatches { .. }
+        ) || assertion.message.is_none()
+        {
+            header_contextual
+        } else {
+            assertion
+                .message
+                .as_deref()
+                .and_then(|name| {
+                    exchange
+                        .messages
+                        .iter()
+                        .find(|message| message.name.as_deref() == Some(name))
+                })
+                .and_then(|message| message_contextual.get(&message.index))
+                .map_or(&[][..], Vec::as_slice)
+        };
         hide_contextual_actuals(&mut results, one, json.as_ref(), contextual);
         assertions.extend(results);
     }
@@ -925,6 +954,48 @@ GET https://x/x
         assert_eq!(captures.get("nested").unwrap(), "y");
         assert!(known.contains("abc"));
         assert!(known.contains("[1,2]"));
+    }
+
+    #[test]
+    fn contextual_actual_hiding_is_linear_on_large_parent_assertion() {
+        let mut body = String::from("{\"big\":[");
+        for index in 0..15_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"a\":1}");
+        }
+        body.push_str("],\"items\":[");
+        for index in 0..15_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"password\":1}");
+        }
+        body.push_str("]}");
+        let src = "# @assert jsonpath $.big == nope\nGET https://x/x\n";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let start = std::time::Instant::now();
+        let mut captures = BTreeMap::new();
+        let mut known = Findings::new();
+        let (assertions, error) = evaluate_response(
+            200,
+            &body,
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
+        assert_eq!(error, None);
+        assert!(!assertions[0].passed);
+        assert_ne!(assertions[0].actual, "***");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "actual hiding took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

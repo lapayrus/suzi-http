@@ -84,6 +84,35 @@ impl Scrubber {
         self.redactor
     }
 
+    /// A placeholder for a contextual field value, keeping its JSON kind and length.
+    pub(super) fn contextual_placeholder(
+        &mut self,
+        value: &str,
+        used: &mut BTreeSet<String>,
+    ) -> String {
+        let key = percent_decode(value.trim()).unwrap_or_else(|| value.trim().to_string());
+        if let Some(placeholder) = self.placeholders.get(&key) {
+            let placeholder = placeholder.clone();
+            used.insert(placeholder.clone());
+            return placeholder;
+        }
+        let numbered = (self.next..self.next + MAX_CANDIDATES)
+            .map(|number| (number, placeholder_like(&key, number)))
+            .find(|(_, candidate)| {
+                self.redactor.redact(candidate) == *candidate && !used.contains(candidate)
+            });
+        let placeholder = match numbered {
+            Some((number, candidate)) => {
+                self.next = number + 1;
+                candidate
+            }
+            None => "***".to_string(),
+        };
+        self.placeholders.insert(key, placeholder.clone());
+        used.insert(placeholder.clone());
+        placeholder
+    }
+
     /// Replace every known value in `text`, adding what was written instead to `used`.
     pub(super) fn text(&mut self, text: &str, used: &mut BTreeSet<String>) -> String {
         let mut out = self.pass(text, used);

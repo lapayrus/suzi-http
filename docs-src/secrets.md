@@ -69,8 +69,8 @@ Summary: 1 passed, 0 failed, 1 total
 After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Each finding records its value, rule, and strength:
 
 - **Certain** findings (issuer tokens, recognizable token formats, resolved secrets, captures, cookies, and user rules) are hidden everywhere, in every supported spelling.
-- **Likely** findings (long random values, and values of 12 or more characters under a sensitive name) are hidden everywhere too.
-- **Contextual** findings (short, common, or numeric values under a sensitive name, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. The same word under an ordinary key or in prose remains readable. When an assertion reads a contextual field, its `actual` value is hidden as well.
+- **Likely** findings (long random values, and values of 12 or more characters under a sensitive JSON key or non-cookie sensitive response header) are hidden everywhere too.
+- **Contextual** findings (short, common, or numeric values under a sensitive JSON key or non-cookie sensitive response header, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. The same word under an ordinary key or in prose remains readable. When an assertion reads a contextual field, its `actual` value is hidden as well. Quoted pairs, form/URL pairs, and `Set-Cookie` values keep global redaction and are not contextual.
 
 Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and are redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
 
@@ -94,7 +94,7 @@ JSON high-entropy values under any key (including nested objects and arrays): st
 
 Base64/Base64url-decoded credentials: JSON string values of 24–512 bytes in that token charset (including low-entropy ones) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with the existing heuristics above only (token patterns, sensitive form pairs + percent-decoded values, JSON string values under sensitive keys; **no** recursive entropy or Base64 scanning). If anything matches, the original Base64 string and every decoded matched value are added as known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path.
 
-Empty values, values with no ASCII alphanumeric, and `***` are ignored. Outside a sensitive field name, generic JSON/form/header values shorter than 6 characters are ignored. Short or numeric values under sensitive names are kept as contextual findings and hidden only in their field.
+Empty values, values with no ASCII alphanumeric, and `***` are ignored. Outside a sensitive field name, generic JSON/form/header values shorter than 6 characters are ignored. Short or numeric values under sensitive JSON keys and non-cookie response headers are kept as contextual findings and hidden only in their field.
 
 ## Limits and raw artifacts
 

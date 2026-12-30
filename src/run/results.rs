@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::output::BodyLimit;
 use crate::parser::ParseError;
-use crate::redact::Findings;
+use crate::redact::{ContextualFinding, Findings};
 
 /// Maximum response bytes buffered in memory per request. Larger bodies fail
 /// unless `@download` streams them to disk.
@@ -296,6 +296,14 @@ impl RequestResult {
     pub fn passed(&self) -> bool {
         self.error.is_none() && self.assertions.iter().all(|a| a.passed)
     }
+}
+
+/// Raw response facts kept for `--record` fixtures, before contextual display redaction.
+#[derive(Debug)]
+pub(crate) struct RecordedResponse {
+    pub raw_body: Vec<u8>,
+    pub raw_headers: BTreeMap<String, String>,
+    pub contextual: Vec<ContextualFinding>,
 }
 
 /// What follows a request name wherever it is shown, to tell the rows of a `--data` run apart.

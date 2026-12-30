@@ -30,7 +30,8 @@ use super::oauth::{
 use super::options::{INLINE_FILE_NAME, RunOptions};
 use super::queue::run_queue;
 use super::results::{
-    DryRunRequest, RequestResult, RunFailure, RunOutput, ShownStep, StreamSink, Summary,
+    DryRunRequest, RecordedResponse, RequestResult, RunFailure, RunOutput, ShownStep, StreamSink,
+    Summary,
 };
 use super::select::select_requests;
 use super::snapshot;
@@ -161,10 +162,11 @@ fn template_replay_warnings<'a>(
                 .unwrap_or(Cow::Borrowed(request))
         };
         let replayed = if let Some(exchange) = &fixture.websocket {
+            let mut headers = fixture.headers.clone();
             let (_, replayed, _) = websocket::replay(
                 exchange,
                 fixture.status,
-                &fixture.headers,
+                &mut headers,
                 &resolved,
                 &mut captures,
                 &mut Findings::new(),
@@ -278,7 +280,7 @@ fn cached_client(clients: &BTreeMap<(u8, bool), HttpClient>, key: (u8, bool)) ->
     clients.get(&key).expect("redirect client built")
 }
 
-type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
+type ExecutedRequest = (RequestResult, Option<RecordedResponse>, Vec<String>);
 
 /// Flag a response nobody asserted on, and fail it on 4xx/5xx when the caller opted in.
 fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunOptions) {
@@ -441,7 +443,7 @@ fn execute_request(
                     cookie_jar: &state.cookie_jar,
                     is_cancelled: ctx.is_cancelled,
                 };
-                let (result, complete) = websocket::run_live(
+                let (result, complete, recorded) = websocket::run_live(
                     file,
                     &request,
                     resolved,
@@ -449,7 +451,10 @@ fn execute_request(
                     &mut state.captures,
                     &mut state.known_values,
                 )?;
-                (result, (complete && ctx.record_fixtures).then(Vec::new))
+                (
+                    result,
+                    (complete && ctx.record_fixtures).then_some(recorded),
+                )
             }
             Ok((mut resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
@@ -1135,10 +1140,10 @@ pub fn run_file_groups_with_cancel(
                 state
                     .captures
                     .retain(|name, _| requires.contains(name) || !provides.contains(name));
-                let (result, raw_body, auth_values) =
+                let (result, record_data, auth_values) =
                     execute_request(&ctx, file, request, row, &mut state)?;
                 let recording =
-                    recording_from_result(request, &result, raw_body.as_deref(), auth_values);
+                    recording_from_result(request, &result, record_data.as_ref(), auth_values);
                 let mut captures = std::mem::take(&mut state.captures);
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
@@ -1181,11 +1186,11 @@ pub fn run_file_groups_with_cancel(
                 if is_cancelled() {
                     return Err(RunFailure::Config("run cancelled".to_string()));
                 }
-                let (result, raw_body, auth_values) =
+                let (result, record_data, auth_values) =
                     execute_request(&ctx, file, request, *row, &mut state)?;
                 row_answered &= result.response.is_some();
                 if let Some(recording) =
-                    recording_from_result(request, &result, raw_body.as_deref(), auth_values)
+                    recording_from_result(request, &result, record_data.as_ref(), auth_values)
                 {
                     recorded.push(results.len());
                     recordings.push(recording);

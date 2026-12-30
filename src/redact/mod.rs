@@ -1,6 +1,7 @@
 mod detect;
 mod matcher;
 
+pub(crate) use detect::replace_contextual_json_with;
 pub use detect::{
     ContextualFinding, Finding, Findings, Location, PathStep, Strength, field_strength,
     redact_contextual_header, redact_contextual_text,

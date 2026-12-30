@@ -20,8 +20,8 @@ Each is matched raw, percent-encoded or JSON-escaped (once or twice), as HTML ch
 
 After each response, suzi looks for credentials it was not told about and redacts findings by strength:
 
-- **Certain** (issuer tokens, recognizable token formats, resolved secrets, captures, cookies, user rules) and **Likely** (long random values, and values of 12+ characters under a sensitive name) are hidden everywhere.
-- **Contextual** (short, common, or numeric values under a sensitive name, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. Assertions reading a contextual field show `***` for `actual`.
+- **Certain** (issuer tokens, recognizable token formats, resolved secrets, captures, cookies, user rules) and **Likely** (long random values, and values of 12+ characters under a sensitive JSON key or non-cookie response header) are hidden everywhere.
+- **Contextual** (short, common, or numeric values under a sensitive JSON key or non-cookie response header, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. Assertions reading a contextual field show `***` for `actual`. Quoted pairs, form/URL pairs, and `Set-Cookie` stay global.
 
 - Sensitive headers: `authorization`, `proxy-authorization`, `set-cookie`, `x-api-key`, `x-amz-security-token`, and `x-auth-`, `x-access-`, `x-refresh-`, `x-session-`, `x-csrf-`, and `x-xsrf-token`.
 - Token patterns: `Bearer <token>` of 8 or more characters, `Basic` tokens, JWTs, private key blocks, URL passwords and signatures, and tokens with a known issuer prefix (GitHub, GitLab, AWS, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, and others).
@@ -35,7 +35,7 @@ After each response, suzi looks for credentials it was not told about and redact
 These are **not scanned** or not detected:
 
 - Unknown low-entropy tokens, pure hex hashes, UUIDs, ULIDs, prose, and Base64 of non-sensitive data.
-- Generic values outside sensitive names that are shorter than 6 characters or have no ASCII letters or digits. Short or numeric values under sensitive names are still hidden in that field. Resolved secrets and captures have no minimum.
+- Generic values outside sensitive names that are shorter than 6 characters or have no ASCII letters or digits. Short or numeric values under sensitive JSON keys and non-cookie response headers are still hidden in that field. Resolved secrets and captures have no minimum.
 - Entropy and Base64 in bodies that are not valid JSON.
 - A known value in another letter case (such as uppercased) or reversed.
 - Hashes, compression, Base64 of Base64, or part of a known value.

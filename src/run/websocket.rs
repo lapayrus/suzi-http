@@ -18,8 +18,9 @@ use super::charset::decode_body;
 use super::client::{ClientIdentity, async_client};
 use super::execute::failure_result;
 use super::results::{
-    AssertionResult, Direction, MAX_IN_MEMORY_BODY_BYTES, MessageData, RequestResult,
-    RequestTiming, ResponseResult, RunFailure, WebSocketClose, WebSocketMessage, WebSocketResult,
+    AssertionResult, Direction, MAX_IN_MEMORY_BODY_BYTES, MessageData, RecordedResponse,
+    RequestResult, RequestTiming, ResponseResult, RunFailure, WebSocketClose, WebSocketMessage,
+    WebSocketResult,
 };
 use super::retry::{is_retryable_status, retry_delay_with_jitter, retry_jitter_seed};
 use super::timing::millis;
@@ -252,7 +253,7 @@ impl Exchange {
         request: &Request,
         captures: &mut BTreeMap<String, String>,
         known_values: &mut Findings,
-    ) -> Self {
+    ) -> (Self, Vec<ContextualFinding>) {
         let mut header_findings = Findings::new();
         collect_response_credentials("", headers, &mut header_findings);
         let header_contextual = header_findings.contextual().to_vec();
@@ -291,6 +292,7 @@ impl Exchange {
                 duration_ms,
                 &request.directives,
                 &self.result,
+                &header_contextual,
                 &message_contextual,
                 captures,
                 known_values,
@@ -314,7 +316,14 @@ impl Exchange {
                 *value = redacted.to_string();
             }
         }
-        self
+        let mut all_contextual = header_contextual;
+        for values in message_contextual.values() {
+            all_contextual.extend(values.iter().cloned());
+        }
+        all_contextual.extend(close_contextual);
+        all_contextual.sort();
+        all_contextual.dedup();
+        (self, all_contextual)
     }
 }
 
@@ -505,7 +514,7 @@ pub(super) fn run_live(
     options: &ConnectOptions<'_>,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut Findings,
-) -> Result<(RequestResult, bool), RunFailure> {
+) -> Result<(RequestResult, bool, RecordedResponse), RunFailure> {
     let steps = request.steps.as_deref().unwrap_or_default();
     collect_request_credentials(&resolved.url, &resolved.headers, None, known_values);
     if let Ok(url) = url::Url::parse(&resolved.url) {
@@ -537,11 +546,20 @@ pub(super) fn run_live(
             collect_error_credentials(&message, known_values);
             result.duration_ms = headers_ms;
             result.error = Some(message);
-            return Ok((result, false));
+            return Ok((
+                result,
+                false,
+                RecordedResponse {
+                    raw_body: Vec::new(),
+                    raw_headers: BTreeMap::new(),
+                    contextual: Vec::new(),
+                },
+            ));
         }
     };
     let status = response.status().as_u16();
     let mut headers = joined_headers(response.headers());
+    let raw_headers = headers.clone();
     for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
         if let Ok(value) = value.to_str() {
             add_set_cookie_value(value, known_values);
@@ -568,21 +586,16 @@ pub(super) fn run_live(
             Err(Interrupted::Failed(message)) => (Vec::new(), Some(message)),
         };
         let mut body = decode_body(&bytes, &headers, &*known_values);
-        if read_error.is_some() || !steps.is_empty() {
+        let contextual = if read_error.is_some() || !steps.is_empty() {
             let mut local = Findings::new();
             collect_response_credentials(&body, &headers, &mut local);
             let contextual = local.contextual().to_vec();
             known_values.merge(&local);
             body = redact_contextual_text(&body, &contextual);
-            for (name, value) in headers.iter_mut() {
-                let redacted = redact_contextual_header(name, value, &contextual);
-                if redacted != value {
-                    *value = redacted.to_string();
-                }
-            }
             result.error = Some(
                 read_error.unwrap_or_else(|| format!("WebSocket upgrade refused: status {status}")),
             );
+            contextual
         } else {
             let (assertions, error, contextual) = evaluate_response_with_findings(
                 status,
@@ -596,11 +609,12 @@ pub(super) fn run_live(
             result.assertions = assertions;
             result.error = error;
             body = redact_contextual_text(&body, &contextual);
-            for (name, value) in headers.iter_mut() {
-                let redacted = redact_contextual_header(name, value, &contextual);
-                if redacted != value {
-                    *value = redacted.to_string();
-                }
+            contextual
+        };
+        for (name, value) in headers.iter_mut() {
+            let redacted = redact_contextual_header(name, value, &contextual);
+            if redacted != value {
+                *value = redacted.to_string();
             }
         }
         result.response = Some(ResponseResult {
@@ -612,7 +626,15 @@ pub(super) fn run_live(
             websocket: None,
             body_cut: false,
         });
-        return Ok((result, false));
+        return Ok((
+            result,
+            false,
+            RecordedResponse {
+                raw_body: Vec::new(),
+                raw_headers,
+                contextual,
+            },
+        ));
     }
 
     let accepted = headers
@@ -664,7 +686,7 @@ pub(super) fn run_live(
     };
     let duration_ms = millis(started.elapsed());
     let complete = exchange.succeeded();
-    let exchange = exchange.finish(
+    let (exchange, contextual) = exchange.finish(
         status,
         &mut headers,
         duration_ms,
@@ -684,7 +706,15 @@ pub(super) fn run_live(
         websocket: Some(exchange.result),
         body_cut: false,
     });
-    Ok((result, complete))
+    Ok((
+        result,
+        complete,
+        RecordedResponse {
+            raw_body: Vec::new(),
+            raw_headers,
+            contextual,
+        },
+    ))
 }
 
 fn read_body(
@@ -816,7 +846,7 @@ impl Peer for ReplayPeer<'_> {
 pub(super) fn replay(
     recorded: &RecordedExchange,
     status: u16,
-    headers: &BTreeMap<String, String>,
+    headers: &mut BTreeMap<String, String>,
     request: &Request,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut Findings,
@@ -833,7 +863,6 @@ pub(super) fn replay(
     for message in &mut exchange.result.messages {
         message.elapsed_ms = 0;
     }
-    let mut headers = headers.clone();
-    let done = exchange.finish(status, &mut headers, 0, request, captures, known_values);
+    let (done, _) = exchange.finish(status, headers, 0, request, captures, known_values);
     (done.result, done.assertions, done.error)
 }

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::assertions::{evaluate_assertions, evaluate_response_with_findings};
 use super::body::{ResolvedRequest, set_authorization_header};
-use super::charset::{decode_body_owned, rewrite_encoded};
+use super::charset::decode_body_owned;
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
@@ -19,8 +19,8 @@ use super::redirect::{
     blocked_redirect_message, blocked_redirect_origin, response_redirect_carries_cookies,
 };
 use super::results::{
-    DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
-    RunFailure, StreamResult, StreamSink,
+    DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RecordedResponse, RequestResult, RequestTiming,
+    ResponseResult, RunFailure, StreamResult, StreamSink,
 };
 use super::retry::{
     is_retryable_status, parse_retry_after_ms, poll_wait, retry_delay_with_jitter,
@@ -368,7 +368,7 @@ pub(super) fn run_live_resolved(
     stream_mode: StreamMode,
     stream_sink: Option<&StreamSink>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(RequestResult, Option<Vec<u8>>), RunFailure> {
+) -> Result<(RequestResult, Option<RecordedResponse>), RunFailure> {
     let base = |url: String| RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
@@ -541,6 +541,11 @@ pub(super) fn run_live_resolved(
             let contextual = local.contextual().to_vec();
             known_values.merge(&local);
             let body = redact_contextual_text(&body, &contextual);
+            let body = if let Some(stream) = &response.stream {
+                sanitize_stream_body(&body, &stream.content_type).0
+            } else {
+                body
+            };
             let body = Redactor::new(known_values.iter().cloned()).redact_cut_tail(&body);
             let mut headers = response.headers;
             for (name, value) in headers.iter_mut() {
@@ -565,7 +570,8 @@ pub(super) fn run_live_resolved(
             });
             return Ok((result, None));
         }
-        let mut record_body = record.then(|| response.bytes.clone());
+        let record_body = record.then(|| response.bytes.clone());
+        let record_headers = record.then(|| response.headers.clone());
         let mut body = decode_body_owned(response.bytes, &response.headers, &*known_values);
         if polls_left > 0 {
             let assertions = &request.directives.assertions;
@@ -599,22 +605,10 @@ pub(super) fn run_live_resolved(
             captures,
             known_values,
         );
+        let mut recorded_contextual = contextual.clone();
         let mut headers = response.headers;
         if !contextual.is_empty() {
-            let contextual_body = redact_contextual_text(&body, &contextual);
-            if contextual_body != body {
-                if let Some(raw) = record_body.as_mut() {
-                    let known_list: Vec<String> = known_values.iter().cloned().collect();
-                    if let Some(rewritten) = rewrite_encoded(raw, &headers, &known_list, |text| {
-                        redact_contextual_text(text, &contextual)
-                    }) {
-                        *raw = rewritten;
-                    } else if let Ok(text) = std::str::from_utf8(raw) {
-                        *raw = redact_contextual_text(text, &contextual).into_bytes();
-                    }
-                }
-                body = contextual_body;
-            }
+            body = redact_contextual_text(&body, &contextual);
             for (name, value) in headers.iter_mut() {
                 let redacted = redact_contextual_header(name, value, &contextual);
                 if redacted != value {
@@ -646,14 +640,19 @@ pub(super) fn run_live_resolved(
         };
         let stream_result = response.stream;
         if let Some(stream) = &stream_result {
-            let sanitized = sanitize_stream_body(&body, &stream.content_type);
-            if sanitized != body {
-                if let Some(raw) = record_body.as_mut() {
-                    *raw = sanitized.as_bytes().to_vec();
-                }
-                body = sanitized;
-            }
+            let (sanitized, stream_contextual) = sanitize_stream_body(&body, &stream.content_type);
+            body = sanitized;
+            recorded_contextual.extend(stream_contextual);
         }
+        recorded_contextual.sort();
+        recorded_contextual.dedup();
+        let recorded = record_body
+            .zip(record_headers)
+            .map(|(raw_body, raw_headers)| RecordedResponse {
+                raw_body,
+                raw_headers,
+                contextual: recorded_contextual,
+            });
         let response_body = if download.is_some() {
             String::new()
         } else {
@@ -674,7 +673,7 @@ pub(super) fn run_live_resolved(
             websocket: None,
             body_cut: false,
         });
-        return Ok((result, record_body));
+        return Ok((result, recorded));
     }
 }
 

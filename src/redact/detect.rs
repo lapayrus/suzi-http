@@ -89,6 +89,7 @@ pub struct Findings {
     global: BTreeMap<String, Finding>,
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
+    contextual_values: BTreeSet<String>,
 }
 
 impl Findings {
@@ -119,7 +120,7 @@ impl Findings {
         }
         debug_assert_ne!(strength, Strength::Contextual);
         let added = self.values.insert(value.clone());
-        if !self.contextual.is_empty() {
+        if self.contextual_values.remove(&value) {
             self.contextual.retain(|finding| finding.value != value);
             self.contextual_set = self.contextual.iter().cloned().collect();
         }
@@ -159,6 +160,7 @@ impl Findings {
             location,
         };
         if self.contextual_set.insert(finding.clone()) {
+            self.contextual_values.insert(finding.value.clone());
             self.contextual.push(finding);
         }
     }
@@ -173,13 +175,9 @@ impl Findings {
         for (value, finding) in &other.global {
             self.add_global(value.clone(), finding.strength, finding.rule.clone());
         }
-        for value in &other.values {
-            if !self.values.contains(value) {
-                self.insert(value.clone());
-            }
-        }
         for finding in &other.contextual {
             if self.contextual_set.insert(finding.clone()) {
+                self.contextual_values.insert(finding.value.clone());
                 self.contextual.push(finding.clone());
             }
         }
@@ -189,11 +187,6 @@ impl Findings {
     pub fn merge_global(&mut self, other: &Findings) {
         for (value, finding) in &other.global {
             self.add_global(value.clone(), finding.strength, finding.rule.clone());
-        }
-        for value in &other.values {
-            if !self.values.contains(value) {
-                self.insert(value.clone());
-            }
         }
     }
 
@@ -219,6 +212,11 @@ impl Findings {
         self.contextual
             .retain(|finding| !self.values.contains(&finding.value));
         self.contextual_set = self.contextual.iter().cloned().collect();
+        self.contextual_values = self
+            .contextual
+            .iter()
+            .map(|finding| finding.value.clone())
+            .collect();
     }
 }
 
@@ -266,17 +264,37 @@ pub fn field_strength(value: &str) -> Strength {
 }
 
 pub fn redact_contextual_text(text: &str, findings: &[ContextualFinding]) -> String {
-    let targets: BTreeMap<Vec<PathStep>, ()> = findings
+    replace_contextual_json_with(text, findings, |_, is_string| {
+        if is_string {
+            "***".to_string()
+        } else {
+            "\"***\"".to_string()
+        }
+    })
+    .unwrap_or_else(|| text.to_string())
+}
+
+/// Replace matching JSON values with `replacement(finding, is_string)`. For a string value the
+/// replacement is the string content without quotes; for other values it is the raw JSON token.
+pub(crate) fn replace_contextual_json_with(
+    text: &str,
+    findings: &[ContextualFinding],
+    mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
+) -> Option<String> {
+    let targets: BTreeMap<Vec<PathStep>, usize> = findings
         .iter()
-        .filter_map(|finding| match &finding.location {
-            Location::Json(path) => Some((path.clone(), ())),
+        .enumerate()
+        .filter_map(|(index, finding)| match &finding.location {
+            Location::Json(path) => Some((path.clone(), index)),
             Location::Header(_) => None,
         })
         .collect();
     if targets.is_empty() {
-        return text.to_string();
+        return Some(text.to_string());
     }
-    redact_json_paths(text, &targets).unwrap_or_else(|| text.to_string())
+    map_json_paths(text, &targets, |index, is_string| {
+        replacement(&findings[index], is_string)
+    })
 }
 
 pub fn redact_contextual_header<'a>(
@@ -295,7 +313,11 @@ pub fn redact_contextual_header<'a>(
 }
 
 /// Replace values at matching JSON paths in `text`, preserving the surrounding bytes.
-fn redact_json_paths(text: &str, targets: &BTreeMap<Vec<PathStep>, ()>) -> Option<String> {
+fn map_json_paths(
+    text: &str,
+    targets: &BTreeMap<Vec<PathStep>, usize>,
+    mut replace: impl FnMut(usize, bool) -> String,
+) -> Option<String> {
     let mut scanner = JsonScanner {
         text,
         bytes: text.as_bytes(),
@@ -313,15 +335,15 @@ fn redact_json_paths(text: &str, targets: &BTreeMap<Vec<PathStep>, ()>) -> Optio
         return Some(text.to_string());
     }
     let mut spans = scanner.spans;
-    spans.sort_by_key(|(start, _, _)| *start);
+    spans.sort_by_key(|(start, _, _, _)| *start);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (start, end, replacement) in spans {
+    for (start, end, is_string, index) in spans {
         if start < cursor || end > text.len() {
             continue;
         }
         out.push_str(&text[cursor..start]);
-        out.push_str(replacement);
+        out.push_str(&replace(index, is_string));
         cursor = end;
     }
     out.push_str(&text[cursor..]);
@@ -332,7 +354,7 @@ struct JsonScanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    spans: Vec<(usize, usize, &'static str)>,
+    spans: Vec<(usize, usize, bool, usize)>,
 }
 
 impl JsonScanner<'_> {
@@ -375,7 +397,7 @@ impl JsonScanner<'_> {
     fn scan_value(
         &mut self,
         path: &mut Vec<PathStep>,
-        targets: &BTreeMap<Vec<PathStep>, ()>,
+        targets: &BTreeMap<Vec<PathStep>, usize>,
     ) -> Option<()> {
         match *self.bytes.get(self.pos)? {
             b'{' => {
@@ -431,8 +453,8 @@ impl JsonScanner<'_> {
             }
             b'"' => {
                 let (start, end) = self.scan_string()?;
-                if targets.contains_key(path) {
-                    self.spans.push((start + 1, end - 1, "***"));
+                if let Some(&index) = targets.get(path) {
+                    self.spans.push((start + 1, end - 1, true, index));
                 }
                 Some(())
             }
@@ -447,8 +469,8 @@ impl JsonScanner<'_> {
                 if self.pos == start {
                     return None;
                 }
-                if targets.contains_key(path) {
-                    self.spans.push((start, self.pos, "\"***\""));
+                if let Some(&index) = targets.get(path) {
+                    self.spans.push((start, self.pos, false, index));
                 }
                 Some(())
             }
