@@ -114,7 +114,7 @@ Choose where secrets are stored with `[secrets] backend`. See [Secrets and redac
 - **Compression:** `Content-Encoding: gzip`, `deflate`, and `brotli` responses are decoded automatically.
 - **Proxies:** standard `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` environment variables are honored; `ALL_PROXY` is also supported by reqwest's system proxy support.
 - **Bodies:** decoded to text with the `Content-Type` charset (for example ISO-8859-1, Shift_JIS, or UTF-16), and a byte-order mark overrides it and is removed. A missing, unknown, or clearly wrong charset means lossy UTF-8. SSE and NDJSON are always UTF-8. Assertions, captures, redaction, and output all use the decoded text; the 4 MiB cap counts received bytes.
-- **Redirects:** default limit `10`; override per request with `# @redirects <N>` (`0..=100`). OAuth token acquisition/refresh always uses the default limit of `10`.
+- **Redirects:** default limit `10`; override per request with `# @redirects <N>` (`0..=100`). Requests carrying secrets, captures, literal credentials, file bodies (`@body-file`/`@form-file`), cookies matching the request or redirect target, or a client-certificate identity stop at cross-origin redirects and follow only same-origin redirects; see the `# @redirects` row in [`.http` files](http-files.html). OAuth token acquisition/refresh always uses the default limit of `10` and applies the same protected policy.
 - **Timeouts:** default `30` seconds, configurable via `--timeout <secs>` or `[defaults] timeout_secs`; a per-request `# @timeout <secs>` overrides both for that request (and its OAuth acquisition/refresh).
 - **Retries:** per-request `# @retry`; semantics and retryable statuses are in [`.http` files](http-files.html#retries).
 

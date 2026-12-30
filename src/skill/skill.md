@@ -32,6 +32,9 @@ With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `va
 - **Prefer `--dry-run` before the first mutating (non-GET) request in a session.** It resolves variables and prints the request without sending; with `--json`, check `request.headers` and `request.body` in each result. Missing variables still fail. It skips `@auth` and `@oauth`.
 - **Do not add features outside the `.http` grammar.** Requests, directives, variables, asserts, and captures are the whole model.
 - Wait for async work with `# @poll`, not sleeps or re-run loops. Never use `--watch`; it does not exit.
+- Cross-origin redirects are protected for secrets/captures, literal credentials, file bodies, applicable stored cookies, and client-certificate identities.
+- Same-origin redirects are allowed. Fresh response cookies are checked before following a redirect.
+- If blocked, review secrets, captures, sessions, and certificate settings; do not bypass the protection.
 
 ## Secret safety
 

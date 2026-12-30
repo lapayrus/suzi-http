@@ -26,6 +26,8 @@ RATIO = 1.5
 FLOOR = 0.005
 
 KEY_LINES = "\n".join(f"{line:02}ZmFrZS1kdW1teS1rZXk" * 3 for line in range(26))
+CHAIN_LENGTH = 100
+CHAIN_COOKIES = 64
 SECRETS = {
     "TOKEN": "dummy-token-Alpha-7391",
     "PASSWORD": 'dummy "pass" & word/55',
@@ -58,13 +60,32 @@ def start_server(body):
         head = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(content)}\r\n\r\n"
         return head.encode() + content
 
+    def redirect_chain(hop):
+        if hop == 0:
+            return response(b'{"ok":true,"done":"redirect-chain"}')
+        cookies = ""
+        if hop == CHAIN_LENGTH:
+            cookies = "".join(
+                f"Set-Cookie: c{index}=dummy-cookie-{index}; Path=/\r\n"
+                for index in range(CHAIN_COOKIES)
+            )
+        return (
+            f"HTTP/1.1 302 Found\r\nLocation: /redirect-chain/{hop - 1}\r\n"
+            f"{cookies}Content-Length: 0\r\n\r\n"
+        ).encode()
+
     large, small = response(body), response(b'{"ok":true}')
 
     async def handle(reader, writer):
         try:
             while True:
                 head = await reader.readuntil(b"\r\n\r\n")
-                if b" /body " in head:
+                parts = head.split(b"\r\n", 1)[0].split()
+                path = parts[1] if len(parts) > 1 else b""
+                if path.startswith(b"/redirect-chain/"):
+                    hop = int(path.rsplit(b"/", 1)[1])
+                    writer.write(redirect_chain(hop))
+                elif b" /body " in head:
                     writer.write(large)
                 else:
                     await asyncio.sleep(0.002)
@@ -111,6 +132,10 @@ def make_cases(root):
             f"# @name job{n}\n# @assert status == 200\nGET {base}/fast?n={n}\n" for n in range(1000)
         )
     )
+    (root / "redirect-chain.http").write_text(
+        f"# @name chain\n# @assert status == 200\n# @redirects {CHAIN_LENGTH}\n"
+        f"GET {base}/redirect-chain/{CHAIN_LENGTH}\n"
+    )
     return [
         Case("Startup, 20 times", ["--version"], "suzi ", repeat=20),
         Case("List 100 requests among 20,000 other files", ["list", "listing"], "listed99"),
@@ -121,6 +146,11 @@ def make_cases(root):
             "row 5999 of",
         ),
         Case("Send 1,000 requests, --jobs 8", ["run", "jobs.http", "--jobs", "8"], "job999"),
+        Case(
+            "Cookies across a 100-hop redirect chain",
+            ["run", "redirect-chain.http", "--json"],
+            "redirect-chain",
+        ),
     ]
 
 

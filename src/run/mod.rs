@@ -14,6 +14,7 @@ mod grpc;
 mod oauth;
 mod options;
 mod queue;
+mod redirect;
 mod results;
 mod retry;
 mod scrub;

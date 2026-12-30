@@ -15,6 +15,9 @@ use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
 use super::grpc::Channel;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
+use super::redirect::{
+    blocked_redirect_message, blocked_redirect_origin, response_redirect_carries_cookies,
+};
 use super::results::{
     DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
     RunFailure, StreamResult, StreamSink,
@@ -79,6 +82,10 @@ pub(super) enum TargetSendError {
         status: Option<u16>,
         message: String,
     },
+    BlockedRedirect {
+        status: Option<u16>,
+        origin: String,
+    },
     Cancelled,
 }
 
@@ -121,6 +128,8 @@ fn send_target_request(
     download: Option<DownloadSpec<'_>>,
     record: bool,
     skip_unauthorized_body: bool,
+    redirects_enabled: bool,
+    cookie_jar: &crate::session::SessionCookieJar,
     mut stream: Option<&mut StreamRead<'_>>,
     timing: &mut Option<RequestTiming>,
 ) -> Result<TargetResponse, TargetSendError> {
@@ -174,6 +183,15 @@ fn send_target_request(
         let received = Instant::now();
         let phases = timing.insert(client.timing(started, received, &response));
         let status = response.status().as_u16();
+        if redirects_enabled
+            && let Some(origin) = blocked_redirect_origin(&response)
+            && (resolved.sensitive || response_redirect_carries_cookies(cookie_jar, &response))
+        {
+            return Err(TargetSendError::BlockedRedirect {
+                status: Some(status),
+                origin,
+            });
+        }
         if attempt < attempts && is_retryable_status(status) {
             retry_after_ms = response
                 .headers()
@@ -334,12 +352,13 @@ pub(super) fn run_live_resolved(
     request: &Request,
     mut resolved: ResolvedRequest,
     client: &HttpClient,
-    oauth_client: &reqwest::blocking::Client,
+    oauth_client: Option<&reqwest::blocking::Client>,
     oauth: Option<OAuthSession>,
     cookie_jar: &crate::session::SessionCookieJar,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
+    sensitive_literals: &BTreeSet<String>,
     root: &Path,
     record: bool,
     confine_download: bool,
@@ -427,6 +446,12 @@ pub(super) fn run_live_resolved(
                 download_spec,
                 record,
                 can_refresh_401,
+                request
+                    .directives
+                    .redirects
+                    .unwrap_or(super::client::DEFAULT_REDIRECTS)
+                    > 0,
+                cookie_jar,
                 stream_ctx.as_mut(),
                 &mut timing,
             )
@@ -454,6 +479,21 @@ pub(super) fn run_live_resolved(
                 result.error = Some(message);
                 return Ok((result, None));
             }
+            Err(TargetSendError::BlockedRedirect { status, origin }) => {
+                let origin = super::redirect::redact_blocked_origin(
+                    &origin,
+                    known_values,
+                    sensitive_literals,
+                );
+                let message = blocked_redirect_message(&origin);
+                let mut result = base(resolved.url);
+                result.status = status;
+                result.duration_ms = elapsed.as_millis() as u64;
+                result.timing = timing;
+                collect_error_credentials(&message, known_values);
+                result.error = Some(message);
+                return Ok((result, None));
+            }
             Err(TargetSendError::Cancelled) => {
                 return Err(RunFailure::Config("run cancelled".to_string()));
             }
@@ -462,6 +502,7 @@ pub(super) fn run_live_resolved(
         if response.status == unauthorized
             && !retried_after_401
             && let Some(session) = oauth.as_ref()
+            && let Some(oauth_client) = oauth_client
         {
             let can_refresh = token_cache
                 .get(&session.cache_key)
@@ -471,6 +512,7 @@ pub(super) fn run_live_resolved(
                 match refresh_cached_oauth_token(
                     &session.cache_key,
                     oauth_client,
+                    cookie_jar,
                     request_timeout,
                     token_cache,
                     known_values,

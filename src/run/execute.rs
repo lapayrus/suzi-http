@@ -91,9 +91,10 @@ struct ExecutionContext<'a> {
 struct RequestState {
     captures: BTreeMap<String, String>,
     known_values: BTreeSet<String>,
+    sensitive_literals: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: BTreeMap<u8, HttpClient>,
+    clients: BTreeMap<(u8, bool), HttpClient>,
 }
 
 impl RequestState {
@@ -101,6 +102,7 @@ impl RequestState {
         Self {
             captures: BTreeMap::new(),
             known_values,
+            sensitive_literals: BTreeSet::new(),
             token_cache: BTreeMap::new(),
             cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
             clients: BTreeMap::new(),
@@ -132,6 +134,8 @@ impl RequestState {
 struct Handoff {
     captures: BTreeMap<String, String>,
     cookies: Vec<crate::session::ReceivedCookie>,
+    known_values: BTreeSet<String>,
+    sensitive_literals: BTreeSet<String>,
 }
 
 /// Warnings for assertions with variables that will not replay like the live response. They are
@@ -245,24 +249,32 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)], rows: usize) -> Vec<
 }
 
 fn ensure_client(
-    clients: &mut BTreeMap<u8, HttpClient>,
+    clients: &mut BTreeMap<(u8, bool), HttpClient>,
     redirect_limit: u8,
+    sensitive: bool,
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
     client_identity: Option<&ClientIdentity>,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<(), RunFailure> {
-    if let std::collections::btree_map::Entry::Vacant(entry) = clients.entry(redirect_limit) {
+    if let std::collections::btree_map::Entry::Vacant(entry) =
+        clients.entry((redirect_limit, sensitive))
+    {
         let client = build_client(
             timeout_secs,
             cacerts,
             client_identity,
             redirect_limit,
+            sensitive,
             cookie_jar,
         )?;
         entry.insert(client);
     }
     Ok(())
+}
+
+fn cached_client(clients: &BTreeMap<(u8, bool), HttpClient>, key: (u8, bool)) -> &HttpClient {
+    clients.get(&key).expect("redirect client built")
 }
 
 type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
@@ -372,25 +384,28 @@ fn execute_request(
                 BodyMode::Live,
             ) {
                 Ok((mut resolved, request)) => {
+                    state
+                        .sensitive_literals
+                        .extend(resolved.sensitive_literals.iter().cloned());
                     let oauth_result = match request.directives.oauth.as_ref() {
                         Some(oauth) => {
                             ensure_client(
                                 &mut state.clients,
                                 DEFAULT_REDIRECTS,
+                                true,
                                 ctx.timeout_secs,
                                 ctx.cacerts,
                                 ctx.client_identity,
                                 &state.cookie_jar,
                             )?;
-                            let oauth_client = state
-                                .clients
-                                .get(&DEFAULT_REDIRECTS)
-                                .expect("default redirect client built");
+                            let oauth_client =
+                                cached_client(&state.clients, (DEFAULT_REDIRECTS, true));
                             apply_oauth(
                                 oauth,
                                 &mut resolved,
                                 &vars,
                                 oauth_client,
+                                &state.cookie_jar,
                                 request.directives.timeout.map(Duration::from_secs),
                                 &mut state.token_cache,
                                 &mut state.known_values,
@@ -401,7 +416,10 @@ fn execute_request(
                         None => Ok(None),
                     };
                     match oauth_result {
-                        Ok(oauth) => Ok((resolved, oauth, request)),
+                        Ok(oauth) => {
+                            resolved.sensitive |= oauth.is_some();
+                            Ok((resolved, oauth, request))
+                        }
                         Err(err) => Err((err, resolved.url)),
                     }
                 }
@@ -432,33 +450,26 @@ fn execute_request(
                 )?;
                 (result, (complete && ctx.record_fixtures).then(Vec::new))
             }
-            Ok((resolved, oauth, request)) => {
+            Ok((mut resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
-                ensure_client(
-                    &mut state.clients,
-                    DEFAULT_REDIRECTS,
-                    ctx.timeout_secs,
-                    ctx.cacerts,
-                    ctx.client_identity,
-                    &state.cookie_jar,
-                )?;
+                // Transport-level credentials are sensitive even when the request template has
+                // no explicit secret: reqwest may attach a client identity.
+                resolved.sensitive |= ctx.client_identity.is_some();
+                let oauth_sensitive = oauth.is_some();
                 ensure_client(
                     &mut state.clients,
                     redirect_limit,
+                    resolved.sensitive,
                     ctx.timeout_secs,
                     ctx.cacerts,
                     ctx.client_identity,
                     &state.cookie_jar,
                 )?;
-                let target_client = state
-                    .clients
-                    .get(&redirect_limit)
-                    .expect("redirect client built");
-                let oauth_client = state
-                    .clients
-                    .get(&DEFAULT_REDIRECTS)
-                    .expect("default redirect client built");
+                let target_client =
+                    cached_client(&state.clients, (redirect_limit, resolved.sensitive));
+                let oauth_client = oauth_sensitive
+                    .then(|| cached_client(&state.clients, (DEFAULT_REDIRECTS, true)));
                 let stream_mode = if request.directives.download.is_some() {
                     StreamMode::Off
                 } else if request.directives.stream {
@@ -483,12 +494,13 @@ fn execute_request(
                     &request,
                     resolved,
                     target_client,
-                    oauth_client,
+                    oauth_client.map(|client| &**client),
                     oauth,
                     &state.cookie_jar,
                     &mut state.token_cache,
                     &mut state.captures,
                     &mut state.known_values,
+                    &state.sensitive_literals,
                     &options.root,
                     ctx.record_fixtures,
                     ctx.confine,
@@ -931,28 +943,16 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let mut clients: BTreeMap<u8, HttpClient> = BTreeMap::new();
-    if options.dry_run || replay_dir.is_some() {
-        if options.dry_run && client_identity.is_some() {
-            build_client(
-                timeout_secs,
-                &cacerts,
-                client_identity.as_ref(),
-                DEFAULT_REDIRECTS,
-                &cookie_jar,
-            )?;
-        }
-    } else {
-        clients.insert(
+    let clients: BTreeMap<(u8, bool), HttpClient> = BTreeMap::new();
+    if options.dry_run && client_identity.is_some() {
+        build_client(
+            timeout_secs,
+            &cacerts,
+            client_identity.as_ref(),
             DEFAULT_REDIRECTS,
-            build_client(
-                timeout_secs,
-                &cacerts,
-                client_identity.as_ref(),
-                DEFAULT_REDIRECTS,
-                &cookie_jar,
-            )?,
-        );
+            false,
+            &cookie_jar,
+        )?;
     }
 
     let captures: BTreeMap<String, String> = BTreeMap::new();
@@ -1065,6 +1065,7 @@ pub fn run_file_groups_with_cancel(
     let mut state = RequestState {
         captures,
         known_values,
+        sensitive_literals: BTreeSet::new(),
         token_cache,
         cookie_jar,
         clients,
@@ -1121,6 +1122,12 @@ pub fn run_file_groups_with_cancel(
                 for handoff in needs[index].iter().filter_map(|need| handoffs[*need].get()) {
                     state.captures.extend(handoff.captures.clone());
                     state.cookie_jar.inherit(&handoff.cookies);
+                    state
+                        .known_values
+                        .extend(handoff.known_values.iter().cloned());
+                    state
+                        .sensitive_literals
+                        .extend(handoff.sensitive_literals.iter().cloned());
                 }
                 // An inherited value this request replaces but does not use may be out of date, and
                 // must not be handed on as its own if its capture fails.
@@ -1136,18 +1143,25 @@ pub fn run_file_groups_with_cancel(
                 let mut captures = std::mem::take(&mut state.captures);
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
-                let _ = handoffs[index].set(Handoff { captures, cookies });
                 let known = std::mem::take(&mut state.known_values);
+                let sensitive_literals = std::mem::take(&mut state.sensitive_literals);
+                let _ = handoffs[index].set(Handoff {
+                    captures,
+                    cookies,
+                    known_values: known.clone(),
+                    sensitive_literals: sensitive_literals.clone(),
+                });
                 // reqwest may still be finishing a timed-out request in the background, where a late
                 // Set-Cookie would land in the next request's jar, so only reuse after a response.
                 if result.response.is_some() {
                     *reuse = Some(state);
                 }
-                Ok((result, recording, known))
+                Ok((result, recording, known, sensitive_literals))
             },
         )?;
-        for (result, recording, known) in outcomes {
+        for (result, recording, known, sensitive_literals) in outcomes {
             state.known_values.extend(known);
+            state.sensitive_literals.extend(sensitive_literals);
             if let Some(recording) = recording {
                 recorded.push(results.len());
                 recordings.push(recording);
@@ -1197,6 +1211,16 @@ pub fn run_file_groups_with_cancel(
             .flat_map(|file| &file.requests)
             .collect();
         explain_uncaptured(&mut results, &tasks);
+    }
+
+    for result in &mut results {
+        if let Some(error) = &mut result.error {
+            *error = super::redirect::redact_blocked_error_message(
+                error,
+                &state.known_values,
+                &state.sensitive_literals,
+            );
+        }
     }
 
     if let (Some(name), true) = (&session_name, live_session) {

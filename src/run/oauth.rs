@@ -12,8 +12,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::body::ResolvedRequest;
+use super::redirect::{
+    blocked_redirect_message, blocked_redirect_origin, redact_blocked_origin,
+    redact_origin_with_literals,
+};
 use crate::parser::{OAuthDirective, OAuthGrant};
-use crate::redact::Redactor;
+use crate::redact::{Redactor, collect_lowercased_values};
 use crate::vars::Vars;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +140,7 @@ pub(super) fn apply_oauth(
     resolved: &mut ResolvedRequest,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
+    cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
@@ -164,6 +169,7 @@ pub(super) fn apply_oauth(
             scope,
             vars,
             client,
+            cookie_jar,
             timeout,
             token_cache,
             known_values,
@@ -176,6 +182,7 @@ pub(super) fn apply_oauth(
                 &token_url,
                 &grant,
                 client,
+                cookie_jar,
                 timeout,
                 token_cache,
                 known_values,
@@ -197,6 +204,7 @@ fn acquire_browser_oauth_token(
     scope: &Option<String>,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
+    cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
@@ -257,6 +265,7 @@ fn acquire_browser_oauth_token(
         token_url.as_str(),
         &grant,
         client,
+        cookie_jar,
         timeout,
         token_cache,
         known_values,
@@ -581,6 +590,7 @@ fn request_refreshed_oauth_token(
     grant: &CachedOAuthGrant,
     refresh_token: Option<&str>,
     client: &reqwest::blocking::Client,
+    cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     known_values: &mut BTreeSet<String>,
 ) -> Result<OAuthTokenResponse, String> {
@@ -611,7 +621,8 @@ fn request_refreshed_oauth_token(
         }
     };
     let form = oauth_form_body(&form_grant);
-    let response = acquire_oauth_token(token_url, &form, client, timeout)?;
+    let response =
+        acquire_oauth_token(token_url, &form, client, cookie_jar, timeout, known_values)?;
     register_oauth_token_values(&response, known_values);
     Ok(response)
 }
@@ -627,6 +638,7 @@ fn apply_refreshed_oauth_token(entry: &mut CachedOAuthToken, response: OAuthToke
 pub(super) fn refresh_cached_oauth_token(
     key: &str,
     client: &reqwest::blocking::Client,
+    cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
@@ -646,6 +658,7 @@ pub(super) fn refresh_cached_oauth_token(
         &grant,
         refresh_token.as_deref(),
         client,
+        cookie_jar,
         timeout,
         known_values,
     )?;
@@ -660,6 +673,7 @@ fn acquire_cached_oauth_token(
     token_url: &str,
     grant: &OAuthGrant,
     client: &reqwest::blocking::Client,
+    cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut BTreeSet<String>,
@@ -673,7 +687,14 @@ fn acquire_cached_oauth_token(
         if !entry.can_refresh() {
             return Err("OAuth token expired and cannot be refreshed".to_string());
         }
-        let token = refresh_cached_oauth_token(&key, client, timeout, token_cache, known_values)?;
+        let token = refresh_cached_oauth_token(
+            &key,
+            client,
+            cookie_jar,
+            timeout,
+            token_cache,
+            known_values,
+        )?;
         return Ok((token, key));
     }
     let cached_grant = cached_oauth_grant(grant)?;
@@ -681,7 +702,8 @@ fn acquire_cached_oauth_token(
         OAuthGrant::RefreshToken { refresh_token, .. } => Some(refresh_token.clone()),
         _ => None,
     };
-    let acquired = acquire_oauth_token(token_url, &form, client, timeout)?;
+    let acquired =
+        acquire_oauth_token(token_url, &form, client, cookie_jar, timeout, known_values)?;
     register_oauth_token_values(&acquired, known_values);
     let access_token = acquired.access_token.clone();
     let refresh_token = acquired.refresh_token.or(initial_refresh_token);
@@ -895,8 +917,18 @@ fn acquire_oauth_token(
     token_url: &str,
     form_body: &str,
     client: &reqwest::blocking::Client,
+    cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
+    known_values: &mut BTreeSet<String>,
 ) -> Result<OAuthTokenResponse, String> {
+    let mut literals = BTreeSet::new();
+    let _ = crate::redact::request_has_credentials(
+        token_url,
+        &[],
+        Some(form_body),
+        known_values,
+        &mut literals,
+    );
     let mut builder = client
         .post(token_url)
         .header(
@@ -907,9 +939,17 @@ fn acquire_oauth_token(
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
-    let response = builder
-        .send()
-        .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    let response = builder.send().map_err(|err| {
+        let message = format!("OAuth token request failed: {err}");
+        redact_origin_with_literals(&message, known_values, &literals)
+    })?;
+    cookie_jar.add_known_values(known_values);
+    if let Some(origin) = blocked_redirect_origin(&response) {
+        let origin = redact_blocked_origin(&origin, known_values, &literals);
+        let message = blocked_redirect_message(&origin);
+        collect_lowercased_values(&message, known_values);
+        return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
+    }
     let status = response.status();
     if !status.is_success() {
         return Err(format!(

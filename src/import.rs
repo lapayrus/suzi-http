@@ -584,8 +584,18 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
     if key.is_empty() {
         return false;
     }
+    if sensitive_compact_key(&key) {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix('x') {
+        return !rest.is_empty() && rest != "key" && sensitive_compact_key(rest);
+    }
+    false
+}
+
+fn sensitive_compact_key(key: &str) -> bool {
     matches!(
-        key.as_str(),
+        key,
         "token"
             | "authorization"
             | "proxyauthorization"

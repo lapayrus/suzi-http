@@ -22,6 +22,11 @@ pub(super) struct ResolvedRequest {
     pub(super) body: Option<Vec<u8>>,
     pub(super) dry_body: Option<String>,
     pub(super) auth_values: Vec<String>,
+    /// True when a secret, capture, or credential is sent in this request.
+    pub(super) sensitive: bool,
+    /// Literal sensitive values for blocked-origin redaction, including values shorter than the
+    /// generic-secret minimum.
+    pub(super) sensitive_literals: BTreeSet<String>,
     /// The method a `GRPC` request calls; its `body` is the protobuf message.
     pub(super) grpc: Option<prost_reflect::MethodDescriptor>,
 }
@@ -58,18 +63,18 @@ fn apply_basic_auth(
     headers: &mut Vec<(String, String)>,
     vars: &Vars<'_>,
     known: &mut BTreeSet<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, bool), String> {
     if has_header(headers, "authorization") {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
-    let user = vars.resolve(&auth.user, known)?;
+    let (user, _) = vars.resolve_inner(&auth.user, known)?;
     known.insert(user.clone());
-    let password = vars.resolve(&auth.password, known)?;
+    let (password, _) = vars.resolve_inner(&auth.password, known)?;
     known.insert(password.clone());
     let token = STANDARD.encode(format!("{user}:{password}"));
     known.insert(token.clone());
     headers.push(("Authorization".to_string(), format!("Basic {token}")));
-    Ok(vec![user, password, token])
+    Ok((vec![user, password, token], true))
 }
 
 pub(super) fn sanitize_fixture_bytes(raw: &[u8], values: &[String]) -> Vec<u8> {
@@ -259,14 +264,18 @@ fn resolve_message(
     mode: BodyMode,
 ) -> Result<ResolvedRequest, (String, String)> {
     // On error, carry the best URL available for the result (raw template if URL failed).
-    let url = match vars.resolve(&request.url_template, known) {
+    let (url, mut sensitive) = match vars.resolve_inner(&request.url_template, known) {
         Ok(url) => url,
         Err(err) => return Err((err, request.url_template.clone())),
     };
+    let mut sensitive_literals = BTreeSet::new();
     let mut headers = Vec::with_capacity(request.headers.len());
     for (name, value) in &request.headers {
-        match vars.resolve(value, known) {
-            Ok(resolved) => {
+        match vars.resolve_inner(value, known) {
+            Ok((resolved, value_sensitive)) => {
+                sensitive |= value_sensitive
+                    || name.eq_ignore_ascii_case("cookie")
+                    || name.eq_ignore_ascii_case("authorization");
                 if name.eq_ignore_ascii_case("cookie") {
                     add_cookie_request_values(&resolved, known);
                 }
@@ -278,10 +287,24 @@ fn resolve_message(
     let auth_values = if mode == BodyMode::Live
         && let Some(auth) = &request.directives.auth
     {
-        apply_basic_auth(auth, &mut headers, vars, known).map_err(|err| (err, url.clone()))?
+        {
+            let (values, auth_sensitive) = apply_basic_auth(auth, &mut headers, vars, known)
+                .map_err(|err| (err, url.clone()))?;
+            sensitive |= auth_sensitive;
+            values
+        }
     } else {
         Vec::new()
     };
+    if mode == BodyMode::Live {
+        sensitive |= crate::redact::request_has_credentials(
+            &url,
+            &headers,
+            None,
+            known,
+            &mut sensitive_literals,
+        );
+    }
 
     if let Some(path) = &request.directives.body_file {
         if !has_header(&headers, "content-type") {
@@ -294,8 +317,15 @@ fn resolve_message(
         let mut dry_body = None;
         match mode {
             BodyMode::Live => {
+                sensitive = true;
                 let bytes = read_confined_file(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
+                crate::redact::register_file_body_bytes(
+                    &bytes,
+                    &headers,
+                    known,
+                    &mut sensitive_literals,
+                );
                 body = Some(bytes);
             }
             BodyMode::DryRun => {
@@ -311,6 +341,8 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
+            sensitive,
+            sensitive_literals,
             grpc: None,
         });
     }
@@ -320,20 +352,38 @@ fn resolve_message(
         for directive in &request.directives.form {
             match directive {
                 FormPart::Field { name, value } => {
-                    let resolved = vars
-                        .resolve(value, known)
+                    let (resolved, value_sensitive) = vars
+                        .resolve_inner(value, known)
                         .map_err(|err| (err, url.clone()))?;
+                    sensitive |= value_sensitive;
+                    if mode == BodyMode::Live {
+                        sensitive |= crate::redact::register_sensitive_form_field(
+                            name,
+                            &resolved,
+                            known,
+                            &mut sensitive_literals,
+                        );
+                    }
                     parts.push(ResolvedFormPart::Field {
                         name: name.clone(),
                         value: resolved,
                     });
                 }
                 FormPart::File { name, path } => {
+                    if mode == BodyMode::Live {
+                        sensitive = true;
+                    }
                     let filename = sanitize_form_filename(path);
                     let (bytes, size) = match mode {
                         BodyMode::Live => {
                             let bytes = read_confined_file(base_dir, path, "form file")
                                 .map_err(|err| (err, url.clone()))?;
+                            crate::redact::register_file_body_bytes(
+                                &bytes,
+                                &headers,
+                                known,
+                                &mut sensitive_literals,
+                            );
                             let size = bytes.len() as u64;
                             (Some(bytes), size)
                         }
@@ -389,13 +439,18 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
+            sensitive,
+            sensitive_literals,
             grpc: None,
         });
     }
 
     let mut text_body = match &request.body {
-        Some(body) => match vars.resolve(body, known) {
-            Ok(resolved) => Some(resolved),
+        Some(body) => match vars.resolve_inner(body, known) {
+            Ok((resolved, body_sensitive)) => {
+                sensitive |= body_sensitive;
+                Some(resolved)
+            }
             Err(err) => return Err((err, url)),
         },
         None => None,
@@ -407,7 +462,10 @@ fn resolve_message(
         }
         let variables = match &request.directives.graphql_variables {
             Some(raw) => {
-                let resolved = vars.resolve(raw, known).map_err(|err| (err, url.clone()))?;
+                let (resolved, value_sensitive) = vars
+                    .resolve_inner(raw, known)
+                    .map_err(|err| (err, url.clone()))?;
+                sensitive |= value_sensitive;
                 let value: Value = serde_json::from_str(&resolved).map_err(|err| {
                     (
                         format!("invalid @graphql-variables JSON: {err}"),
@@ -422,7 +480,13 @@ fn resolve_message(
             None => None,
         };
         let operation = match &request.directives.graphql_operation {
-            Some(raw) => Some(vars.resolve(raw, known).map_err(|err| (err, url.clone()))?),
+            Some(raw) => {
+                let (resolved, value_sensitive) = vars
+                    .resolve_inner(raw, known)
+                    .map_err(|err| (err, url.clone()))?;
+                sensitive |= value_sensitive;
+                Some(resolved)
+            }
             None => None,
         };
         let mut json = format!("{{\"query\":{}", Value::String(query.to_string()));
@@ -439,6 +503,18 @@ fn resolve_message(
         if !has_header(&headers, "content-type") {
             headers.push(("Content-Type".to_string(), "application/json".to_string()));
         }
+    }
+
+    if mode == BodyMode::Live
+        && let Some(body) = text_body.as_deref()
+    {
+        sensitive |= crate::redact::request_has_credentials(
+            "",
+            &headers,
+            Some(body),
+            known,
+            &mut sensitive_literals,
+        );
     }
 
     // A fixture has the response as JSON, so a replay needs no `.proto` file.
@@ -469,6 +545,8 @@ fn resolve_message(
         body,
         dry_body,
         auth_values,
+        sensitive,
+        sensitive_literals,
         grpc,
     })
 }
@@ -483,5 +561,296 @@ pub(super) fn set_authorization_header(resolved: &mut ResolvedRequest, token: &s
         *existing = value;
     } else {
         resolved.headers.push(("Authorization".to_string(), value));
+    }
+}
+
+#[cfg(test)]
+mod sensitivity_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::parser::parse_str;
+
+    fn resolve(
+        source: &str,
+        captures: &BTreeMap<String, String>,
+        store: &BTreeMap<String, String>,
+    ) -> bool {
+        let file = parse_str("sensitive.http", source).unwrap();
+        let vars = Vars::new(captures, &file.file_vars, store);
+        let mut known = BTreeSet::new();
+        let (resolved, _) = resolve_request(
+            &file.requests[0],
+            Path::new("."),
+            &vars,
+            &mut known,
+            BodyMode::Live,
+        )
+        .unwrap();
+        resolved.sensitive
+    }
+
+    #[test]
+    fn secrets_and_captures_are_tracked_in_url_headers_and_body() {
+        let captures = BTreeMap::from([("capture".to_string(), "captured-value".to_string())]);
+        let store = BTreeMap::from([("api".to_string(), "secret-value".to_string())]);
+        for source in [
+            "GET https://example.test/{{secret:api}}\n",
+            "GET https://example.test/\nX-Api-Key: {{secret:api}}\n",
+            "POST https://example.test/\n\n{{secret:api}}\n",
+            "GET https://example.test/{{capture}}\n",
+        ] {
+            assert!(resolve(source, &captures, &store), "{source}");
+        }
+        assert!(!resolve(
+            "GET https://example.test/plain\n",
+            &captures,
+            &store
+        ));
+    }
+
+    #[test]
+    fn literal_and_plain_variable_credentials_are_sensitive() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        for source in [
+            "GET https://example.test/?token=literal-query-secret\n",
+            "GET https://example.test/?token=abc\n",
+            "GET https://example.test/\nX-Api-Key: literal-header-secret\n",
+            "GET https://example.test/\nX-Api-Key: abc\n",
+            "GET https://example.test/\nAuthorization: Bearer literal-token\n",
+            "GET https://example.test/\nX-Password: LowerCase-Header-Secret-91aF\n",
+            "GET https://example.test/\nX-Trace: Bearer raw-header-secret-91\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer raw-body-secret-91\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nIt's {\"password\":\"literal-secret-123\"}\n",
+            "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"oauth2_token\":\"FirstNdjsonSecret\"}\n{\"very_long_client_password\":\"SecondNdjsonSecret\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n\"oauth2_token\":\"FirstTextSecret\" \"very_long_client_password\":\"SecondTextSecret\"\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": literal-secret-91aF}\n",
+            "GET https://example.test/?session_id=LowerCase-Query-Secret-91aF\nX-Trace: Bearer raw-header-secret-91\n",
+            "GET https://example.test/\nX-Password: FirstHeaderSecret-91\nX-Secret: SecondHeaderSecret-91\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n[{\"password\":{\"value\":\"FirstSecret91\"}},{\"password\":{\"value\":\"SecondSecret91\"}}]\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"oauth2_token\":987654321}\n",
+            "GET http://Secret%3931@example.test/go\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npage=1;session_id=LiteralSemiBodySecret91\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npage=1\nsession_id=LiteralLineBodySecret91\n",
+            "GET https://example.test/?a=1;session_id=LiteralSemisSecret91\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"payload\":\"{\\\"password\\\":\\\"LiteralWrapSecret91\\\"}\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"LiteralFirstDup\",\"password\":\"LiteralSecondDup\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer\\u0020rawbodysecret91\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralPrefixedNestedSecret91\"}}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralPrefixedArraySecret91\"]}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix key=LiteralPrefixKeySecret91\n",
+            "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"LiteralGraphqlSecret91\") { ok } }\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": \"LiteralUnterminatedSecret91\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralTruncatedSecret91\"\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralTruncatedArraySecret91\"\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix \"payload\": \"{\\\"password\\\":\\\"LiteralUnterminatedNestedSecret91\\\"\n",
+            "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"\"\"BlockSecret91\"\"\") { ok } }\n",
+            "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"\"\"sécret\"\"\") { ok } }\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": nullSecret91}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": nullSecret91\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npassword = \"MixedCaseFormSecret91\"\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npassword= \"MixedCaseFormSecret91\"\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"pass\\u0077ord\":\"LiteralEscKeySecret91\",}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"pass\\u0077ord\": \"LiteralEscKeySecret91\"}\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>LiteralXmlSecret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password value=\"LiteralXmlValueSecret91\"/></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password value=\"LiteralXmlValueSecret91\"></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login password=\"LiteralXmlAttr91\">\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[LiteralCdata91]]></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- LiteralCommentSecret91 --></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- keep -->LiteralSecret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal]]><![CDATA[Secret91]]></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal<!-- keep -->Secret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal&#88;mlEntity91</password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login password=\"Literal&#88;mlEntity91\">\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request id=\"1\" password=\"LiteralPasswordSecret91\">\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request id=\"1\" session_id = \"LiteralSessionSecret91\">\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix \"oops {\"password\":\"LiteralSecret91\"}\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=boundary\n\n--boundary\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartSecret91\n--boundary--\n",
+            "# @form-field password=;SecretSuffix91\nPOST https://example.test/\n",
+            "# @form-field password=abc&def\nPOST https://example.test/\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><credential value=\"LiteralXmlNestedSecret91\"/></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>LiteralXmlUnclosedElement91\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[LiteralXmlUnclosedCdata91\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>  <![CDATA[LiteralXmlUnclosedCdataWs91\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- LiteralXmlUnclosedComment91\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password value=\"LiteralXmlUnclosedAttr91\"\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><password></password>LiteralAfter91</password></login>\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\ncallback https://user:AbC@example.test/x\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"callback\":\"https://user:AbC@example.test/x\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nHere's the payload: {\"password\": [987654321]}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nHere's the payload: {\"password\": {\"codes\": [987654321]}}\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data\n\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartNoBoundary91\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartNoMarkers91\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\nLiteralMultipartNoBlank91\n--b--\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal</password>Secret91]]></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal<!-- </password> -->Secret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\n--SecretLine91\n--b--\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\nfirstline\n--literalsecret91\n--b--\n",
+            "GET https://example.test/\nX-Access-Key: LiteralXAccessSecret91\n",
+            "GET https://example.test/?x-access-key=LiteralXAccessSecret91\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"x-access-key\":\"LiteralXAccessSecret91\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"session_id\":\"literal-body-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"credentials\":\"literal-body-secret\"}\n{\"x\":1}\n",
+            "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"oauth2_token\":\"literal-ndjson-secret\"}\n{\"x\":1}\n",
+            "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"very_long_client_password\":\"literal-ndjson-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"oauth2_token\":42}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"session_id\":\"literal-body-secret\",}\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\naccessToken=literal-body-secret\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\nsession_id=LowerCase-Form-Secret-91aF\n",
+            "@token = plain-file-variable\nGET https://example.test/?token={{token}}\n",
+            "@api_key = plain-file-variable\nGET https://example.test/\nX-Api-Key: {{api_key}}\n",
+        ] {
+            assert!(resolve(source, &captures, &store), "{source}");
+        }
+        for source in [
+            "GET https://example.test/plain?page=2\n",
+            "GET https://example.test/\nX-Trace: ordinary-value\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"name\":\"ordinary value\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nordinary text\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request é=\"1\">\n",
+        ] {
+            assert!(!resolve(source, &captures, &store), "{source}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_xml_attribute_does_not_panic() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        for source in [
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request é=\"1\">\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n<a é=\"1\"> plain text\n",
+        ] {
+            assert!(!resolve(source, &captures, &store), "{source}");
+        }
+    }
+
+    #[test]
+    fn malformed_multipart_headers_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let mut body = String::new();
+        for _ in 0..2000 {
+            body.push_str("Content-Disposition: form-data; name=\"password\"\n\nx\n");
+        }
+        let source = format!(
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n{body}"
+        );
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed multipart scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_xml_tags_and_entities_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let body = "<password>".repeat(10_000);
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/xml\n\n{body}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed XML tag scan took {:?}",
+            started.elapsed()
+        );
+
+        let nested = format!("{}</password>", "<password>x".repeat(2_000));
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/xml\n\n{nested}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "closed nested XML scan took {:?}",
+            started.elapsed()
+        );
+
+        let entities = format!("<password>{};</password>", "&".repeat(50_000));
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/xml\n\n{entities}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed XML entity scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_json_braces_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let body = "{\"password\": {".repeat(4_000);
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/json\n\n{body}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed JSON brace scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn deeply_wrapped_json_string_credentials_are_sensitive() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let mut payload = r#"{"password":"LiteralDeepSecret91"}"#.to_string();
+        for _ in 0..5 {
+            payload = format!(
+                "{{\"payload\":{}}}",
+                serde_json::to_string(&payload).unwrap()
+            );
+        }
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/json\n\n{payload}\n");
+        assert!(resolve(&source, &captures, &store), "{source}");
+    }
+
+    #[test]
+    fn unterminated_quoted_body_does_not_panic() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let source = "POST https://example.test/\nContent-Type: text/plain\n\n\"password\": \"unterminated\n";
+        assert!(resolve(source, &captures, &store));
+    }
+
+    #[test]
+    fn escaped_quote_body_scans_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let body = "\\\"".repeat(20_000);
+        let source = format!("POST https://example.test/\nContent-Type: text/plain\n\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(!resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "escaped quote scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn large_file_body_does_not_register_whole_text_or_lines() {
+        let mut known = BTreeSet::new();
+        let mut literals = BTreeSet::new();
+        let text = "ordinary line\n".repeat(1000);
+        crate::redact::register_file_body_bytes(text.as_bytes(), &[], &mut known, &mut literals);
+        assert!(known.is_empty(), "{known:?}");
+        assert!(literals.is_empty(), "{literals:?}");
     }
 }

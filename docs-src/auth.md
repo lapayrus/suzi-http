@@ -43,7 +43,7 @@ GET {{base}}/api/profile
 
 How it works:
 
-- Token requests are `application/x-www-form-urlencoded` POSTs to `<token-url>` using the request's effective timeout, `--cacert`, and any configured client certificate/key identity. Token acquisition/refresh redirects always use the default limit of `10`.
+- Token requests are `application/x-www-form-urlencoded` POSTs to `<token-url>` using the request's effective timeout, `--cacert`, and any configured client certificate/key identity. Token acquisition/refresh redirects always use the default limit of `10` and apply the same protected same-origin policy: requests carrying secrets, captures, literal credentials, matching cookies, or a client-certificate identity stop at cross-origin redirects.
 - A non-2xx response, transport error, invalid JSON, or missing/empty `access_token` fails the request (exit `1`). Token response bodies are never printed.
 - Tokens are cached per run by resolved `(token-url, form body)`, so repeated matching requests make one token call; differing grant inputs make separate calls. With `--session`, entries persist across live runs.
 - A numeric `expires_in` sets an absolute expiry 30 seconds early. Expired tokens are renewed in place; a target `401` triggers one refresh/retry when a refresh path exists. A retried `401` is returned normally for assertions; the intermediate response is not evaluated, captured, downloaded, scanned, or recorded.

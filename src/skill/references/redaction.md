@@ -10,7 +10,7 @@ Known values are replaced with `***` in everything suzi renders: URLs, headers, 
 - `@auth` users, passwords, and Basic tokens.
 - OAuth client secrets, codes, verifiers, `state`, and all access and refresh tokens. The printed browser authorization URL is the one exception: see [auth](auth.md#browser).
 - Transform output derived from a secret or capture.
-- Credentials written literally in request headers, under sensitive body keys, or in a token format below. Named URL parameters are not.
+- Credentials written literally in request headers, under sensitive body keys, in a token format below, or in sensitive-named URL query parameters in live requests. Literal credentials shorter than 6 characters are used for redirect protection but not globally redacted (resolved secrets, captures, and cookies have no minimum). Dry runs keep named URL parameters readable unless they match a token pattern.
 
 Each is matched raw, percent-encoded or JSON-escaped (once or twice), as HTML character references, as hex, and as Base64, also inside a larger Base64 text such as a Basic token.
 

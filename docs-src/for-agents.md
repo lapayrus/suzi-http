@@ -41,6 +41,7 @@ printf '# @assert status == 200\nGET http://localhost:3000/health\n' | suzi run 
 - `--compact` leaves out passing responses. Use it when pass or fail is enough; getting a value later means sending the request again.
 - Over MCP, live requests other than `GET`, `@download`, and OAuth token requests are refused unless `allow_mutating: true`. Files must be inside the server's working directory.
 - For work that finishes later, use `# @poll`. `--watch` does not exit.
+- Cross-origin redirects are protected when a request carries resolved secrets/captures, recognizable literal credentials, a file body (`@body-file`/`@form-file`), stored cookies matching the request or redirect target, or a client-certificate identity. Same-origin redirects remain allowed; a fresh cookie set by a response is checked before following its redirect. If suzi reports a blocked redirect, review the request's credentials and use a direct trusted URL when appropriate. Do not disable the protection just to force a redirect.
 
 ## A `.http` file
 

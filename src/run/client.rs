@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::discovery::normalize_display_path;
 use super::options::RunOptions;
+use super::redirect::{redirect_carries_cookies, same_origin};
 use super::results::RunFailure;
 use super::timing::HttpClient;
 
@@ -179,16 +180,31 @@ pub(super) fn build_client(
     cacerts: &[reqwest::Certificate],
     identity: Option<&ClientIdentity>,
     redirect_limit: u8,
+    sensitive: bool,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<HttpClient, RunFailure> {
     let policy = if redirect_limit == 0 {
         reqwest::redirect::Policy::none()
     } else {
-        reqwest::redirect::Policy::limited(redirect_limit as usize)
+        let limited = reqwest::redirect::Policy::limited(redirect_limit as usize);
+        let cookie_jar = Arc::clone(cookie_jar);
+        reqwest::redirect::Policy::custom(move |attempt| {
+            // Reqwest stores Set-Cookie headers before invoking the redirect policy. Check only
+            // cookies that match the immediate request or redirect target, not the whole jar.
+            if let Some(previous) = attempt.previous().last()
+                && !same_origin(previous, attempt.url())
+                && (sensitive || redirect_carries_cookies(&cookie_jar, previous, attempt.url()))
+            {
+                attempt.stop()
+            } else {
+                limited.redirect(attempt)
+            }
+        })
     };
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .cookie_provider(Arc::clone(cookie_jar))
+        .referer(false)
         .redirect(policy);
     for cert in cacerts {
         builder = builder.add_root_certificate(cert.clone());

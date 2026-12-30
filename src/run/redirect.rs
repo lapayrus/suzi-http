@@ -1,0 +1,269 @@
+//! Redirect policy helpers for requests that carry credentials or captured values.
+
+use std::collections::BTreeSet;
+
+use crate::session::SessionCookieJar;
+use reqwest::blocking::Response;
+use url::{Host, Url};
+
+pub(super) fn same_origin(left: &Url, right: &Url) -> bool {
+    left.origin() == right.origin()
+}
+
+fn followed_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn redirect_target(response: &Response) -> Option<Url> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    response.url().join(location).ok()
+}
+
+/// Return a safe origin label for a cross-origin redirect response. Never include its path,
+/// query, fragment, or userinfo: any of those may contain credentials.
+pub(super) fn blocked_redirect_origin(response: &Response) -> Option<String> {
+    if !followed_redirect_status(response.status().as_u16()) {
+        return None;
+    }
+    let target = redirect_target(response)?;
+    if same_origin(response.url(), &target) {
+        return None;
+    }
+    Some(origin_label(&target))
+}
+
+/// True when a stored cookie would be attached to the request or its redirect target.
+pub(super) fn redirect_carries_cookies(
+    cookie_jar: &SessionCookieJar,
+    previous: &Url,
+    next: &Url,
+) -> bool {
+    cookie_jar.has_cookies_for(previous) || cookie_jar.has_cookies_for(next)
+}
+
+/// True when a response redirect would carry a stored or freshly set cookie.
+pub(super) fn response_redirect_carries_cookies(
+    cookie_jar: &SessionCookieJar,
+    response: &Response,
+) -> bool {
+    redirect_target(response)
+        .is_some_and(|next| redirect_carries_cookies(cookie_jar, response.url(), &next))
+}
+
+fn origin_label(url: &Url) -> String {
+    let host = match url.host() {
+        Some(Host::Domain(host)) => host.to_string(),
+        Some(Host::Ipv4(host)) => host.to_string(),
+        Some(Host::Ipv6(host)) => format!("[{host}]"),
+        None => "unknown host".to_string(),
+    };
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    format!("{}://{authority}", url.scheme())
+}
+
+const MIN_BOUNDED_LITERAL_LEN: usize = 6;
+
+/// Redact known values from rendered text, matching case-insensitively without adding short
+/// lowercase strings to the run's global known values. Host parsing lowercases hostnames.
+pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<String>) -> String {
+    let mut needles: Vec<String> = known_values
+        .iter()
+        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    let mut redacted = text.to_string();
+    for needle in &needles {
+        redacted = if needle.len() < MIN_BOUNDED_LITERAL_LEN {
+            replace_case_insensitive_bounded(&redacted, needle)
+        } else {
+            replace_case_insensitive(&redacted, needle)
+        };
+    }
+    redacted
+}
+
+/// Redact only the attacker-controlled blocked-redirect origin, leaving the static hint prose intact.
+pub(super) fn redact_blocked_error_message(
+    error: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    const PREFIX: &str = "blocked redirect to `";
+    let Some(start) = error.find(PREFIX) else {
+        return error.to_string();
+    };
+    let origin_start = start + PREFIX.len();
+    let Some(relative_end) = error[origin_start..].find('`') else {
+        return error.to_string();
+    };
+    let origin_end = origin_start + relative_end;
+    let redacted = redact_blocked_origin(&error[origin_start..origin_end], known_values, literals);
+    let mut out = String::with_capacity(error.len());
+    out.push_str(&error[..origin_start]);
+    out.push_str(&redacted);
+    out.push_str(&error[origin_end..]);
+    out
+}
+
+/// Redact literal sensitive values from blocked-redirect origins, allowing over-redaction inside
+/// the attacker-controlled origin label so embedded short values are still hidden.
+pub(super) fn redact_blocked_origin(
+    text: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    let mut needles: Vec<String> = known_values
+        .iter()
+        .chain(literals.iter())
+        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    let mut result = text.to_string();
+    for needle in &needles {
+        result = replace_case_insensitive(&result, needle);
+    }
+    result
+}
+
+/// Redact literal sensitive values from attacker-controlled origins or URLs, using boundaries for
+/// short values so single characters do not rewrite unrelated text.
+pub(super) fn redact_origin_with_literals(
+    text: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    let redacted = redact_known_case_insensitive(text, known_values);
+    let mut needles: Vec<String> = literals
+        .iter()
+        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    let mut result = redacted;
+    for needle in &needles {
+        result = replace_case_insensitive_bounded(&result, needle);
+    }
+    result
+}
+
+fn replace_case_insensitive_bounded(haystack: &str, needle_lower: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some(offset) = lower[pos..].find(needle_lower) {
+        let start = pos + offset;
+        let end = start + needle_lower.len();
+        let boundary_before = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let boundary_after = end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+        if boundary_before && boundary_after {
+            out.push_str(&haystack[last..start]);
+            out.push_str("***");
+            last = end;
+            pos = end;
+        } else {
+            pos = start + needle_lower.len().min(1);
+        }
+    }
+    if last == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle_lower: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some(offset) = lower[pos..].find(needle_lower) {
+        let start = pos + offset;
+        out.push_str(&haystack[last..start]);
+        out.push_str("***");
+        last = start + needle_lower.len();
+        pos = last;
+    }
+    if last == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+pub(super) fn blocked_redirect_message(origin: &str) -> String {
+    format!(
+        "blocked redirect to `{origin}` because this request carries sensitive values or transport credentials (such as session cookies or a client certificate identity); review the request's secrets, captures, session, and client-certificate settings, or send it directly to the trusted origin"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_comparison_includes_scheme_host_and_port() {
+        let base = Url::parse("https://api.example.test:8443/path?token=hidden").unwrap();
+        assert!(same_origin(
+            &base,
+            &Url::parse("https://api.example.test:8443/next").unwrap()
+        ));
+        for other in [
+            "http://api.example.test:8443/next",
+            "https://other.example.test:8443/next",
+            "https://api.example.test:9443/next",
+        ] {
+            assert!(!same_origin(&base, &Url::parse(other).unwrap()), "{other}");
+        }
+    }
+
+    #[test]
+    fn blocked_redirect_message_explains_transport_credentials() {
+        let message = blocked_redirect_message("https://attacker.example:9443");
+        assert!(message.contains("sensitive values or transport credentials"));
+        assert!(message.contains("session cookies"));
+        assert!(message.contains("client certificate identity"));
+    }
+
+    #[test]
+    fn only_followed_redirect_statuses_are_blocked() {
+        for status in [301, 302, 303, 307, 308] {
+            assert!(followed_redirect_status(status), "{status}");
+        }
+        for status in [300, 304, 305, 306] {
+            assert!(!followed_redirect_status(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn origin_label_redacts_short_known_values_case_insensitively() {
+        let known = BTreeSet::from(["AbC".to_string()]);
+        assert_eq!(
+            redact_known_case_insensitive("http://abc.attacker.invalid:9999", &known),
+            "http://***.attacker.invalid:9999"
+        );
+    }
+
+    #[test]
+    fn origin_label_never_contains_redirect_path_or_query() {
+        let url =
+            Url::parse("https://user:pass@attacker.example:9443/collect?token=hidden#fragment")
+                .unwrap();
+        assert_eq!(origin_label(&url), "https://attacker.example:9443");
+    }
+}

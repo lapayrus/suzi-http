@@ -261,7 +261,9 @@ impl Exchange {
                 Direction::Received => {
                     collect_response_credentials(text, &BTreeMap::new(), known_values);
                 }
-                Direction::Sent => collect_request_credentials("", &[], Some(text), known_values),
+                Direction::Sent => {
+                    collect_request_credentials("", &[], Some(text), known_values);
+                }
             }
         }
         if let Some(close) = &self.result.close {

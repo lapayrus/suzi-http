@@ -39,7 +39,7 @@ Known values are replaced with `***` in every string suzi renders: URLs, request
 - OAuth sensitive inputs (`client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, generated verifier/state), acquired and refreshed access tokens, and returned or rotated refresh tokens.
 - Credentials discovered by response scanning.
 
-- Credentials written literally in a request: `Authorization`, `Proxy-Authorization`, `X-Api-Key` and similar headers, sensitive keys in the body, and recognizable tokens. Dry runs and echoed responses hide them.
+- Credentials written literally in a request: `Authorization`, `Proxy-Authorization`, `X-Api-Key` and similar headers, sensitive keys in the body, recognizable tokens, and sensitive-named URL query parameters in live requests. Literal credentials shorter than 6 characters are used for redirect protection but not added to global output redaction (resolved secrets, captures, and cookies have no minimum). Dry runs and echoed responses hide literal header and body credentials; dry runs keep named URL query parameters readable unless they match a token pattern.
 
 A known value is replaced in these forms:
 
@@ -115,7 +115,7 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
 - A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
-- Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Use `{{secret:NAME}}`.
+- Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.
 
