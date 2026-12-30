@@ -191,42 +191,12 @@ impl Rng {
             ),
             "stripe" => format!("sk_live_{}", self.string(MIXED, 24)),
             "stripe-webhook" => format!("whsec_{}", self.string(MIXED, 32)),
-            "openai" => format!(
-                "sk-proj-{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    48
-                )
-            ),
+            "openai" => format!("sk-proj-{}", self.string(BASE64_URL, 48)),
             "openai-legacy" => format!("sk-{}", self.string(MIXED, 48)),
-            "anthropic" => format!(
-                "sk-ant-api03-{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    60
-                )
-            ),
-            "google-api-key" => format!(
-                "AIza{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    35
-                )
-            ),
-            "google-oauth" => format!(
-                "GOCSPX-{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    28
-                )
-            ),
-            "google-access" => format!(
-                "ya29.{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    40
-                )
-            ),
+            "anthropic" => format!("sk-ant-api03-{}", self.string(BASE64_URL, 60)),
+            "google-api-key" => format!("AIza{}", self.string(BASE64_URL, 35)),
+            "google-oauth" => format!("GOCSPX-{}", self.string(BASE64_URL, 28)),
+            "google-access" => format!("ya29.{}", self.string(BASE64_URL, 40)),
             "gitlab" => format!(
                 "glpat-{}",
                 self.string(
@@ -235,23 +205,11 @@ impl Rng {
                 )
             ),
             "npm" => format!("npm_{}", self.token(36)),
-            "pypi" => format!(
-                "pypi-AgEI{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    60
-                )
-            ),
+            "pypi" => format!("pypi-AgEI{}", self.string(BASE64_URL, 60)),
             "sendgrid" => format!(
                 "SG.{}.{}",
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    22
-                ),
-                self.string(
-                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
-                    43
-                )
+                self.string(BASE64_URL, 22),
+                self.string(BASE64_URL, 43)
             ),
             "shopify" => format!("shpat_{}", self.hex(32)),
             "digitalocean" => format!("dop_v1_{}", self.hex(64)),
@@ -271,8 +229,7 @@ fn generate(kind: &str, spec: &ValueSpec, seed: &str) -> String {
     let mut rng = Rng::new(seed);
     let length = spec.length.unwrap_or(16);
     match kind {
-        "token" => rng.token(length),
-        "short" => rng.token(length),
+        "token" | "short" => rng.token(length),
         "numeric" => rng.numeric(length),
         "literal" => spec.value.clone().expect("literal value"),
         "uuid" => rng.uuid(),
