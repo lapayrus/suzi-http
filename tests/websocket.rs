@@ -57,6 +57,13 @@ type Socket = WebSocket<TcpStream>;
 
 /// Accept connections and run `talk` on each; returns the server's `ws://` URL.
 fn serve(talk: impl Fn(&mut Socket) + Send + Sync + 'static) -> String {
+    serve_with_headers(talk, &[])
+}
+
+fn serve_with_headers(
+    talk: impl Fn(&mut Socket) + Send + Sync + 'static,
+    extra_headers: &'static [(&'static str, &'static str)],
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -66,6 +73,12 @@ fn serve(talk: impl Fn(&mut Socket) + Send + Sync + 'static) -> String {
                 if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
                     let name = "sec-websocket-protocol";
                     response.headers_mut().insert(name, protocol.clone());
+                }
+                for (name, value) in extra_headers {
+                    response.headers_mut().insert(
+                        tokio_tungstenite::tungstenite::http::HeaderName::from_static(name),
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(value),
+                    );
                 }
                 Ok(response)
             };
@@ -169,6 +182,94 @@ WEBSOCKET {url}/again
     let (code, json) = project.run(&["--request", "echo"]);
     assert_eq!(code, 0);
     assert_eq!(json["results"][0]["unasserted"], true);
+}
+
+#[test]
+fn repeated_contextual_messages_are_hidden_each_time() {
+    let body = r#"{"token":"abc","password":4930}"#;
+    let url = serve(move |socket| {
+        let _ = read(socket);
+        send(socket, body);
+        send(socket, body);
+        finish(socket);
+    });
+    let project = Project::new(&format!(
+        "WEBSOCKET {url}/repeat\n\nhello\n=== wait-for-server\n=== wait-for-server\n"
+    ));
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 0, "{json:#}");
+    let messages = json["results"][0]["response"]["websocket"]["messages"]
+        .as_array()
+        .unwrap();
+    let received: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["data"].as_str())
+        .filter(|data| *data == r#"{"token":"***","password":"***"}"#)
+        .collect();
+    assert_eq!(received.len(), 2, "{json:#}");
+    let text = json.to_string();
+    assert!(!text.contains(r#""token":"abc""#), "{text}");
+    assert!(!text.contains("4930"), "{text}");
+}
+
+#[test]
+fn malformed_json_message_keeps_contextual_fields_hidden() {
+    let url = serve(|socket| {
+        let _ = read(socket);
+        send(socket, r#"{"token":"abc","status":"active""#);
+        send(socket, r#"{"token":"abc","status":"active"}"#);
+        finish(socket);
+    });
+    let project = Project::new(&format!(
+        "WEBSOCKET {url}/bad\n\nhello\n=== wait-for-server\n=== wait-for-server\n"
+    ));
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 0, "{json:#}");
+    let messages = json["results"][0]["response"]["websocket"]["messages"]
+        .as_array()
+        .unwrap();
+    let received: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["direction"] == "received")
+        .filter_map(|message| message["data"].as_str())
+        .collect();
+    assert_eq!(
+        received,
+        [
+            r#"{"token":"***","status":"active""#,
+            r#"{"token":"***","status":"active"}"#
+        ],
+        "{json:#}"
+    );
+    let text = json.to_string();
+    assert!(!text.contains(r#""token":"abc""#), "{text}");
+}
+
+#[test]
+fn websocket_header_assertion_actual_hides_contextual_value() {
+    let url = serve_with_headers(
+        |socket| {
+            let _ = read(socket);
+            send(socket, r#"{"type":"ack"}"#);
+            finish(socket);
+        },
+        &[("x-api-key", "active")],
+    );
+    let project = Project::new(&format!(
+        "### headers\n# @assert header x-api-key == nope\nWEBSOCKET {url}/headers\n\nhello\n=== expect ack jsonpath $.type == ack\n"
+    ));
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 1, "{json:#}");
+    let result = &json["results"][0];
+    assert_eq!(result["response"]["headers"]["x-api-key"], "***");
+    let header_assertion = result["assertions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|assertion| assertion["expr"] == "header x-api-key == nope")
+        .expect("header assertion");
+    assert_eq!(header_assertion["actual"], "***");
+    assert!(!json.to_string().contains("active"), "{json:#}");
 }
 
 #[test]
@@ -365,6 +466,77 @@ fn record_scrubs_and_replay_needs_no_server() {
     let out = project.suzi(&["mock", "fx"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("WebSocket exchange"));
+}
+
+#[test]
+fn record_preserves_websocket_contextual_values_and_replays_hidden() {
+    let message = r#"{"type":"ack","password":9876,"token":"ctx-token-abc"}"#;
+    let url = serve(move |socket| {
+        let _ = read(socket);
+        send(socket, message);
+        close(socket, 1000, "done");
+    });
+    let source = |url: &str| {
+        format!(
+            "# @name ws\n# @assert message ack jsonpath $.password == 9876\nWEBSOCKET {url}\n\nhello\n=== expect ack jsonpath $.type == ack\n=== expect-close 1000\n"
+        )
+    };
+    let project = Project::new(&source(&url));
+    let (code, json) = project.run(&["--record", "raw", "--record-raw"]);
+    assert_eq!(code, 0, "{json:#}");
+    let raw_fixture = fs::read_dir(project.0.join("raw"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let raw_text = fs::read_to_string(raw_fixture).unwrap();
+    assert!(raw_text.contains("9876"), "{raw_text}");
+    assert!(raw_text.contains("ctx-token-abc"), "{raw_text}");
+
+    fs::write(project.0.join("a.http"), source("ws://127.0.0.1:9")).unwrap();
+    let (code, json) = project.run(&["--replay", "raw"]);
+    assert_eq!(code, 0, "{json:#}");
+    let response = json["results"][0]["response"].to_string();
+    assert!(!response.contains("9876"), "{response}");
+    assert!(!response.contains("ctx-token-abc"), "{response}");
+    let messages = json["results"][0]["response"]["websocket"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        messages[1]["data"],
+        r#"{"type":"ack","password":"***","token":"***"}"#
+    );
+    let assertion = json["results"][0]["assertions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|assertion| {
+            assertion["expr"]
+                .as_str()
+                .is_some_and(|expr| expr.contains("$.password == 9876"))
+        })
+        .expect("password assertion");
+    assert_eq!(assertion["actual"], "***");
+
+    fs::write(project.0.join("a.http"), source(&url)).unwrap();
+    let (code, json) = project.run(&["--record", "fx"]);
+    assert_eq!(code, 0, "{json:#}");
+    let warnings = json["warnings"].to_string();
+    assert!(warnings.contains("will replay differently"), "{warnings}");
+    assert!(warnings.contains("$.password == 9876"), "{warnings}");
+    let fixture_path = fs::read_dir(project.0.join("fx"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture_text = fs::read_to_string(fixture_path).unwrap();
+    assert!(!fixture_text.contains("9876"), "{fixture_text}");
+    assert!(!fixture_text.contains("ctx-token-abc"), "{fixture_text}");
+    let fixture: Value = serde_json::from_str(&fixture_text).unwrap();
+    let redacted = fixture["redacted"].as_array().unwrap();
+    assert!(redacted.len() >= 2, "{fixture_text}");
 }
 
 #[test]

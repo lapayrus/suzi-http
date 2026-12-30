@@ -1,6 +1,6 @@
 //! WebSocket exchanges: the steps of a `WEBSOCKET` request against a server or a fixture.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,14 +12,15 @@ use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_acc
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 
-use super::assertions::{evaluate_assertions, evaluate_exchange, evaluate_response};
+use super::assertions::{evaluate_assertions, evaluate_exchange, evaluate_response_with_findings};
 use super::body::ResolvedRequest;
 use super::charset::decode_body;
 use super::client::{ClientIdentity, async_client};
 use super::execute::failure_result;
 use super::results::{
-    AssertionResult, Direction, MAX_IN_MEMORY_BODY_BYTES, MessageData, RequestResult,
-    RequestTiming, ResponseResult, RunFailure, WebSocketClose, WebSocketMessage, WebSocketResult,
+    AssertionResult, Direction, MAX_IN_MEMORY_BODY_BYTES, MessageData, RecordedResponse,
+    RequestResult, RequestTiming, ResponseResult, RunFailure, WebSocketClose, WebSocketMessage,
+    WebSocketResult,
 };
 use super::retry::{is_retryable_status, retry_delay_with_jitter, retry_jitter_seed};
 use super::timing::millis;
@@ -28,8 +29,9 @@ use super::transport::{
 };
 use crate::parser::{Request, RequestFile, Step};
 use crate::redact::{
-    collect_error_credentials, collect_lowercased_values, collect_request_credentials,
-    collect_response_credentials,
+    ContextualFinding, Findings, collect_error_credentials, collect_lowercased_values,
+    collect_request_credentials, collect_response_credentials, redact_contextual_header,
+    redact_contextual_text,
 };
 
 const MAX_MESSAGES: usize = 10_000;
@@ -246,28 +248,42 @@ impl Exchange {
     fn finish(
         mut self,
         status: u16,
-        headers: &BTreeMap<String, String>,
+        headers: &mut BTreeMap<String, String>,
         duration_ms: u64,
         request: &Request,
         captures: &mut BTreeMap<String, String>,
-        known_values: &mut BTreeSet<String>,
-    ) -> Self {
-        collect_response_credentials("", headers, known_values);
+        known_values: &mut Findings,
+    ) -> (Self, Vec<ContextualFinding>) {
+        let mut header_findings = Findings::new();
+        collect_response_credentials("", headers, &mut header_findings);
+        let header_contextual = header_findings.contextual().to_vec();
+        known_values.merge(&header_findings);
+        let mut message_contextual: BTreeMap<usize, Vec<ContextualFinding>> = BTreeMap::new();
         for message in &self.result.messages {
             let MessageData::Text(text) = &message.data else {
                 continue;
             };
             match message.direction {
                 Direction::Received => {
-                    collect_response_credentials(text, &BTreeMap::new(), known_values);
+                    let mut local = Findings::new();
+                    collect_response_credentials(text, &BTreeMap::new(), &mut local);
+                    let contextual = local.contextual().to_vec();
+                    known_values.merge(&local);
+                    if !contextual.is_empty() {
+                        message_contextual.insert(message.index, contextual);
+                    }
                 }
                 Direction::Sent => {
                     collect_request_credentials("", &[], Some(text), known_values);
                 }
             }
         }
+        let mut close_contextual = Vec::new();
         if let Some(close) = &self.result.close {
-            collect_response_credentials(&close.reason, &BTreeMap::new(), known_values);
+            let mut local = Findings::new();
+            collect_response_credentials(&close.reason, &BTreeMap::new(), &mut local);
+            close_contextual = local.contextual().to_vec();
+            known_values.merge(&local);
         }
         if self.succeeded() {
             let (assertions, error) = evaluate_exchange(
@@ -276,13 +292,38 @@ impl Exchange {
                 duration_ms,
                 &request.directives,
                 &self.result,
+                &header_contextual,
+                &message_contextual,
                 captures,
                 known_values,
             );
             self.assertions.extend(assertions);
             self.error = error;
         }
-        self
+        for message in &mut self.result.messages {
+            if let Some(contextual) = message_contextual.get(&message.index)
+                && let MessageData::Text(text) = &mut message.data
+            {
+                *text = redact_contextual_text(text, contextual);
+            }
+        }
+        if let Some(close) = &mut self.result.close {
+            close.reason = redact_contextual_text(&close.reason, &close_contextual);
+        }
+        for (name, value) in headers.iter_mut() {
+            let redacted = redact_contextual_header(name, value, &header_contextual);
+            if redacted != value {
+                *value = redacted.to_string();
+            }
+        }
+        let mut all_contextual = header_contextual;
+        for values in message_contextual.values() {
+            all_contextual.extend(values.iter().cloned());
+        }
+        all_contextual.extend(close_contextual);
+        all_contextual.sort();
+        all_contextual.dedup();
+        (self, all_contextual)
     }
 }
 
@@ -472,8 +513,8 @@ pub(super) fn run_live(
     resolved: ResolvedRequest,
     options: &ConnectOptions<'_>,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
-) -> Result<(RequestResult, bool), RunFailure> {
+    known_values: &mut Findings,
+) -> Result<(RequestResult, bool, RecordedResponse), RunFailure> {
     let steps = request.steps.as_deref().unwrap_or_default();
     collect_request_credentials(&resolved.url, &resolved.headers, None, known_values);
     if let Ok(url) = url::Url::parse(&resolved.url) {
@@ -505,11 +546,21 @@ pub(super) fn run_live(
             collect_error_credentials(&message, known_values);
             result.duration_ms = headers_ms;
             result.error = Some(message);
-            return Ok((result, false));
+            return Ok((
+                result,
+                false,
+                RecordedResponse {
+                    raw_body: Vec::new(),
+                    raw_headers: BTreeMap::new(),
+                    contextual: Vec::new(),
+                    raw_websocket: None,
+                },
+            ));
         }
     };
     let status = response.status().as_u16();
-    let headers = joined_headers(response.headers());
+    let mut headers = joined_headers(response.headers());
+    let raw_headers = headers.clone();
     for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
         if let Ok(value) = value.to_str() {
             add_set_cookie_value(value, known_values);
@@ -535,14 +586,19 @@ pub(super) fn run_live(
             Err(Interrupted::TimedOut) => (Vec::new(), Some("timed out".to_string())),
             Err(Interrupted::Failed(message)) => (Vec::new(), Some(message)),
         };
-        let body = decode_body(&bytes, &headers, &*known_values);
-        if read_error.is_some() || !steps.is_empty() {
-            collect_response_credentials(&body, &headers, known_values);
+        let mut body = decode_body(&bytes, &headers, &*known_values);
+        let contextual = if read_error.is_some() || !steps.is_empty() {
+            let mut local = Findings::new();
+            collect_response_credentials(&body, &headers, &mut local);
+            let contextual = local.contextual().to_vec();
+            known_values.merge(&local);
+            body = redact_contextual_text(&body, &contextual);
             result.error = Some(
                 read_error.unwrap_or_else(|| format!("WebSocket upgrade refused: status {status}")),
             );
+            contextual
         } else {
-            (result.assertions, result.error) = evaluate_response(
+            let (assertions, error, contextual) = evaluate_response_with_findings(
                 status,
                 &body,
                 &headers,
@@ -551,6 +607,16 @@ pub(super) fn run_live(
                 captures,
                 known_values,
             );
+            result.assertions = assertions;
+            result.error = error;
+            body = redact_contextual_text(&body, &contextual);
+            contextual
+        };
+        for (name, value) in headers.iter_mut() {
+            let redacted = redact_contextual_header(name, value, &contextual);
+            if redacted != value {
+                *value = redacted.to_string();
+            }
         }
         result.response = Some(ResponseResult {
             status,
@@ -561,7 +627,16 @@ pub(super) fn run_live(
             websocket: None,
             body_cut: false,
         });
-        return Ok((result, false));
+        return Ok((
+            result,
+            false,
+            RecordedResponse {
+                raw_body: Vec::new(),
+                raw_headers,
+                contextual,
+                raw_websocket: None,
+            },
+        ));
     }
 
     let accepted = headers
@@ -613,9 +688,10 @@ pub(super) fn run_live(
     };
     let duration_ms = millis(started.elapsed());
     let complete = exchange.succeeded();
-    let exchange = exchange.finish(
+    let raw_exchange = RecordedExchange::new(&exchange.result);
+    let (exchange, contextual) = exchange.finish(
         status,
-        &headers,
+        &mut headers,
         duration_ms,
         request,
         captures,
@@ -633,7 +709,16 @@ pub(super) fn run_live(
         websocket: Some(exchange.result),
         body_cut: false,
     });
-    Ok((result, complete))
+    Ok((
+        result,
+        complete,
+        RecordedResponse {
+            raw_body: Vec::new(),
+            raw_headers,
+            contextual,
+            raw_websocket: Some(raw_exchange),
+        },
+    ))
 }
 
 fn read_body(
@@ -704,6 +789,18 @@ impl RecordedExchange {
         }
     }
 
+    /// Apply `apply` to every stored message text and the close reason.
+    pub(super) fn map_text(&mut self, mut apply: impl FnMut(&str) -> String) {
+        for message in &mut self.received {
+            if let RecordedMessage::Text(text) = message {
+                *text = apply(text);
+            }
+        }
+        if let Some(close) = &mut self.close {
+            close.reason = apply(&close.reason);
+        }
+    }
+
     /// Replace the text of every message and the close reason. `is_clean` says whether a text has
     /// no known value left; if one is split over several messages, all of them are hidden.
     pub(super) fn rewrite(
@@ -765,10 +862,10 @@ impl Peer for ReplayPeer<'_> {
 pub(super) fn replay(
     recorded: &RecordedExchange,
     status: u16,
-    headers: &BTreeMap<String, String>,
+    headers: &mut BTreeMap<String, String>,
     request: &Request,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> (WebSocketResult, Vec<AssertionResult>, Option<String>) {
     let mut peer = ReplayPeer {
         messages: recorded.received.iter(),
@@ -782,6 +879,6 @@ pub(super) fn replay(
     for message in &mut exchange.result.messages {
         message.elapsed_ms = 0;
     }
-    let done = exchange.finish(status, headers, 0, request, captures, known_values);
+    let (done, _) = exchange.finish(status, headers, 0, request, captures, known_values);
     (done.result, done.assertions, done.error)
 }

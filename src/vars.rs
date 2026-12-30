@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::parser::{template_ranges, template_ranges_checked};
+use crate::redact::Findings;
 use crate::secrets;
 
 const TRANSFORMS: [&str; 3] = ["base64", "urlencode", "json"];
@@ -274,7 +275,7 @@ impl<'a> Vars<'a> {
     }
 
     /// Resolve every `{{...}}` placeholder in `input`. Records resolved secret values in `known`.
-    pub fn resolve(&self, input: &str, known: &mut BTreeSet<String>) -> Result<String, String> {
+    pub fn resolve(&self, input: &str, known: &mut Findings) -> Result<String, String> {
         self.resolve_inner(input, known).map(|(value, _)| value)
     }
 
@@ -282,7 +283,7 @@ impl<'a> Vars<'a> {
     pub(crate) fn resolve_inner(
         &self,
         input: &str,
-        known: &mut BTreeSet<String>,
+        known: &mut Findings,
     ) -> Result<(String, bool), String> {
         let ranges = template_ranges_checked(input)?;
         if ranges.is_empty() {
@@ -306,7 +307,7 @@ impl<'a> Vars<'a> {
     fn resolve_template(
         &self,
         inner: &str,
-        known: &mut BTreeSet<String>,
+        known: &mut Findings,
     ) -> Result<(String, bool), String> {
         if let Some(secret_rest) = inner.strip_prefix("secret:") {
             if inner.contains("??") {
@@ -586,7 +587,7 @@ mod tests {
         // SAFETY: unique env var names, sequential within this test.
         unsafe { env::set_var("SUZI_TEST_BASE_URL", "http://env.example") };
         unsafe { env::set_var("SUZI_TEST_PLAIN", "envplain") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let out = vars
             .resolve(
                 "{{ base_url }}/x/{{ SUZI_TEST_PLAIN }}/{{token}}",
@@ -600,7 +601,7 @@ mod tests {
             .unwrap();
         assert_eq!(out, "http://cap.example/x/envplain");
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let out = vars
             .resolve("Bearer {{ secret: api_token }}", &mut known)
             .unwrap();
@@ -617,7 +618,7 @@ mod tests {
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
         unsafe { env::set_var("SUZI_TEST_ENV_ONLY", "yes") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve("a={{SUZI_TEST_ENV_ONLY}}", &mut known)
                 .unwrap(),
@@ -638,7 +639,7 @@ mod tests {
         let vars = Vars::new(&captures, &file_vars, &store);
         unsafe { env::set_var("SUZI_TEST_FILE_Y", "env-y") };
         unsafe { env::set_var("SUZI_TEST_FILE_Z", "env-z") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve(
                 "{{x}}/{{y}}/{{SUZI_TEST_FILE_Y}}/{{SUZI_TEST_FILE_Z}}",
@@ -661,7 +662,7 @@ mod tests {
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err = vars.resolve("{{nocapture_xyz}}", &mut known).unwrap_err();
         assert!(err.contains("`nocapture_xyz`"));
         assert!(err.contains("environment variable `nocapture_xyz`"));
@@ -677,7 +678,7 @@ mod tests {
         let file_vars = BTreeMap::new();
         let store = BTreeMap::from([("testvars_secret".to_string(), "storeval".to_string())]);
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err = vars
             .resolve("{{secret:not_there_xyz}}", &mut known)
             .unwrap_err();
@@ -701,7 +702,7 @@ mod tests {
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve("{foo} {{unclosed", &mut known).unwrap(),
             "{foo} {{unclosed"
@@ -717,7 +718,7 @@ mod tests {
             "raw-unclosed-secret".to_string(),
         )]);
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err = vars
             .resolve("{{base64:{{secret:unclosed_secret}}", &mut known)
             .unwrap_err();
@@ -741,7 +742,7 @@ mod tests {
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert!(vars.resolve("{{ }}", &mut known).is_err());
     }
 
@@ -823,7 +824,7 @@ UNQUOTED=  trimmed
         let vars = Vars::new(&captures, &file_vars, &store).with_env_file(&env_file);
 
         unsafe { env::set_var("ENV_WINS", "process") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve(
                 "{{CAP_ONLY}}/{{FILE_WINS}}/{{ENV_WINS}}/{{PLAIN_NOT_SECRET}}",
@@ -835,11 +836,11 @@ UNQUOTED=  trimmed
         assert!(known.is_empty());
         unsafe { env::remove_var("ENV_WINS") };
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(vars.resolve("{{ENV_WINS}}", &mut known).unwrap(), "envfile");
         assert!(known.is_empty());
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve("{{secret:env_secret}}", &mut known).unwrap(),
             "file-secret-value"
@@ -847,7 +848,7 @@ UNQUOTED=  trimmed
         assert!(known.contains("file-secret-value"));
 
         unsafe { env::set_var("SUZI_SECRET_ENV_SECRET", "process-secret-value") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve("{{secret:env_secret}}", &mut known).unwrap(),
             "process-secret-value"
@@ -857,7 +858,7 @@ UNQUOTED=  trimmed
         unsafe { env::remove_var("SUZI_SECRET_ENV_SECRET") };
 
         let no_env_file = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             no_env_file
                 .resolve("{{secret:env_secret}}", &mut known)
@@ -914,7 +915,7 @@ UNQUOTED=  trimmed
             .with_config_vars(&config_vars)
             .with_env_file(&env_file);
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve(
                 "{{SUZI_TEST_CONFIG_OVER_ENVFILE}}/{{SUZI_TEST_CONFIG_OVER_ENVFILE_ONLY}}/{{SUZI_TEST_CONFIG_SECRET}}",
@@ -926,7 +927,7 @@ UNQUOTED=  trimmed
         assert!(known.is_empty());
 
         unsafe { env::set_var("SUZI_TEST_CONFIG_ENV_WINS", "process") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known)
                 .unwrap(),
@@ -935,7 +936,7 @@ UNQUOTED=  trimmed
         assert!(known.is_empty());
         unsafe { env::remove_var("SUZI_TEST_CONFIG_ENV_WINS") };
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve("{{SUZI_TEST_CONFIG_ENV_WINS}}", &mut known)
                 .unwrap(),
@@ -943,7 +944,7 @@ UNQUOTED=  trimmed
         );
         assert!(known.is_empty());
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err = vars
             .resolve("{{secret:SUZI_TEST_CONFIG_SECRET}}", &mut known)
             .unwrap_err();
@@ -974,7 +975,7 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let out = vars
             .resolve("{{$uuid}}|{{ $uuid }}|{{$uuid}}", &mut known)
             .unwrap();
@@ -1001,7 +1002,7 @@ UNQUOTED=  trimmed
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let out = vars
             .resolve(
                 "{{$timestamp}}|{{$timestamp}}|{{$isoTimestamp}}",
@@ -1040,7 +1041,7 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let out = vars
             .resolve(
                 "{{$randomInt 0 0}}|{{$randomInt 7 7}}|{{$randomInt 10 20}}|{{ $randomInt 10 20 }}",
@@ -1070,7 +1071,7 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::new();
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         for expr in [
             "$bogus",
             "$UUID",
@@ -1126,7 +1127,7 @@ UNQUOTED=  trimmed
         let vars = Vars::new(&captures, &file_vars, &store)
             .with_config_vars(&config_vars)
             .with_env_file(&env_file);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             vars.resolve(
                 "{{CAP ?? fallback}}/{{FILE ?? fallback}}/{{SUZI_TEST_DEFAULT_PROCESS ?? fallback}}/{{CONFIG ?? fallback}}/{{ENVFILE ?? fallback}}/{{EMPTY_CAP ?? fallback}}/{{EMPTY_FILE ?? fallback}}/{{SUZI_TEST_DEFAULT_EMPTY_ENV ?? fallback}}/{{EMPTY_CONFIG ?? fallback}}/{{EMPTY_ENVFILE ?? fallback}}",
@@ -1178,7 +1179,7 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::from([("api_token".to_string(), "tok123".to_string())]);
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         for template in [
             "{{secret:api_token ?? fallback}}",
             "{{ secret: api_token??fallback }}",
@@ -1209,7 +1210,7 @@ UNQUOTED=  trimmed
         let file_vars = BTreeMap::new();
         let store = BTreeMap::from([("TRANSFORM_TOKEN".to_string(), "s3cr\"et?ü".to_string())]);
         let vars = Vars::new(&captures, &file_vars, &store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
 
         let expected_json = {
             let quoted = serde_json::to_string(&captures["text"]).unwrap();

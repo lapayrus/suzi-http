@@ -8,6 +8,11 @@ use regex::Regex;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use super::detect::{
+    Finding, Findings, Location, PathStep, Strength, field_strength, is_json_number_token,
+    partial_json_contextual, skip_comments_and_space,
+};
+
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
 /// Longest accepted spelling of one ASCII character, such as `&amp;#x0000027;`.
@@ -1295,7 +1300,7 @@ static SET_COOKIE_VALUE: LazyLock<Regex> =
 pub fn collect_response_credentials(
     body: &str,
     headers: &BTreeMap<String, String>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> bool {
     let mut matched = scan_body_credentials(body, known);
     for (name, value) in headers {
@@ -1307,12 +1312,17 @@ pub fn collect_response_credentials(
                     .split_once(char::is_whitespace)
                     .map(|(_, rest)| rest.trim())
                     .unwrap_or(trimmed);
-                matched |= insert_generic_secret(credential, known);
+                matched |= insert_header_field(&name, trimmed, credential, known);
             }
             "set-cookie" => {
                 for captures in SET_COOKIE_VALUE.captures_iter(value) {
                     let cookie = &captures[1];
-                    if insert_generic_secret(cookie, known) {
+                    let trimmed = cookie.trim();
+                    if !trimmed.is_empty()
+                        && trimmed.len() >= MIN_GENERIC_SECRET_LEN
+                        && trimmed != "***"
+                        && trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+                    {
                         insert_cookie_value(cookie, known);
                         matched = true;
                     }
@@ -1321,13 +1331,41 @@ pub fn collect_response_credentials(
             // Challenges name schemes and parameters, not credentials.
             "www-authenticate" | "proxy-authenticate" => continue,
             _ if SENSITIVE_HEADERS.contains(&name.as_str()) => {
-                matched |= insert_generic_secret(value, known);
+                matched |= insert_header_field(&name, value, value, known);
             }
             _ => {}
         }
         matched |= scan_existing_body_patterns(value, known);
     }
     matched
+}
+
+fn insert_header_field(
+    name: &str,
+    display_value: &str,
+    credential: &str,
+    known: &mut Findings,
+) -> bool {
+    let display = display_value.trim();
+    let credential = credential.trim();
+    if credential.is_empty()
+        || credential == "***"
+        || !credential.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let rule = format!("header:{name}");
+    match field_strength(credential) {
+        Strength::Contextual => {
+            known.add_contextual(
+                display.to_string(),
+                rule,
+                Location::Header(name.to_ascii_lowercase()),
+            );
+            true
+        }
+        strength => known.add_global(credential.to_string(), strength, rule),
+    }
 }
 
 /// Learn credentials written literally in a request, so that dry runs and echoes hide them.
@@ -1337,7 +1375,7 @@ pub fn collect_request_credentials(
     url: &str,
     headers: &[(String, String)],
     body: Option<&str>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> bool {
     let mut ignored_literals = BTreeSet::new();
     collect_request_credentials_into(url, headers, body, known, &mut ignored_literals)
@@ -1347,7 +1385,7 @@ fn collect_request_credentials_into(
     url: &str,
     headers: &[(String, String)],
     body: Option<&str>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let mut matched = scan_token_patterns(url, known);
@@ -1374,7 +1412,7 @@ fn collect_request_credentials_into(
 pub fn register_sensitive_form_field(
     name: &str,
     value: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     if crate::import::is_sensitive_key(name) {
@@ -1429,7 +1467,7 @@ pub fn request_has_credentials(
     url: &str,
     headers: &[(String, String)],
     body: Option<&str>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let matched = collect_request_credentials_into(url, headers, body, known, literals);
@@ -1444,7 +1482,7 @@ pub fn request_has_credentials(
 pub fn register_file_body_bytes(
     bytes: &[u8],
     headers: &[(String, String)],
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) {
     const MAX_REGISTERED_FILE_CHARS: usize = 4096;
@@ -1491,7 +1529,7 @@ fn record_header_literals(name: &str, value: &str, literals: &mut BTreeSet<Strin
 
 fn url_has_sensitive_parts(
     url: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
@@ -1531,7 +1569,7 @@ fn url_has_sensitive_parts(
     matched
 }
 
-fn insert_url_credential(value: &str, known: &mut BTreeSet<String>) {
+fn insert_url_credential(value: &str, known: &mut Findings) {
     insert_credential(value, known);
     if let Some(decoded) = percent_decode(value) {
         insert_credential(&decoded, known);
@@ -1540,7 +1578,7 @@ fn insert_url_credential(value: &str, known: &mut BTreeSet<String>) {
 
 fn text_has_credential_shape(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     text_has_credential_shape_at(text, known, literals, text.len().max(1))
@@ -1548,7 +1586,7 @@ fn text_has_credential_shape(
 
 fn text_has_credential_shape_at(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
@@ -1641,7 +1679,7 @@ fn content_disposition_sensitivity(line: &str) -> Option<bool> {
 
 fn register_multipart_value(
     value: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let value = value.trim_end_matches(['\r', '\n']).trim();
@@ -1672,7 +1710,7 @@ fn register_multipart_value(
 fn collect_multipart_field_values(
     text: &str,
     boundary: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let delimiter = format!("--{boundary}");
@@ -1727,7 +1765,7 @@ fn is_mime_header_line(line: &str) -> bool {
 fn collect_content_disposition_fields(
     text: &str,
     boundary: Option<&str>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let delimiter = boundary.map(|boundary| format!("--{boundary}"));
@@ -1787,12 +1825,12 @@ fn collect_content_disposition_fields(
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
 fn scan_request_json(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
     initial_sensitive: bool,
 ) -> Option<bool> {
-    let mut found = BTreeSet::new();
+    let mut found = Findings::new();
     let mut found_literals = BTreeSet::new();
     let mut source = serde_json::Deserializer::from_str(text);
     let scan = RequestJsonScan {
@@ -1805,7 +1843,7 @@ fn scan_request_json(
     if source.end().is_err() {
         return None;
     }
-    known.append(&mut found);
+    known.merge_global(&found);
     literals.extend(found_literals);
     Some(matched)
 }
@@ -1813,7 +1851,7 @@ fn scan_request_json(
 struct RequestJsonScan<'a> {
     sensitive: bool,
     depth: usize,
-    known: &'a mut BTreeSet<String>,
+    known: &'a mut Findings,
     literals: &'a mut BTreeSet<String>,
 }
 
@@ -1922,7 +1960,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
 fn collect_xml_attribute_values(
     text: &str,
     tag_sensitive: bool,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
@@ -1996,7 +2034,7 @@ fn collect_xml_attribute_values(
 
 fn register_xml_value(
     value: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
@@ -2124,7 +2162,7 @@ fn extract_xml_parts(content: &str) -> (String, Vec<String>) {
 
 fn collect_sensitive_xml_elements(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
@@ -2224,7 +2262,7 @@ fn collect_sensitive_xml_elements(
 
 fn collect_sensitive_quoted_pairs(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
     braces: &BraceIndex,
@@ -2359,7 +2397,7 @@ fn collect_quoted_value(
     text: &str,
     start: usize,
     sensitive: bool,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
     braces: &BraceIndex,
@@ -2486,7 +2524,7 @@ fn collect_quoted_value(
 
 fn collect_unquoted_sensitive_pairs(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
     braces: &BraceIndex,
@@ -2611,7 +2649,7 @@ impl UnclosedScan {
         &mut self,
         text: &str,
         index: usize,
-        known: &mut BTreeSet<String>,
+        known: &mut Findings,
         literals: &mut BTreeSet<String>,
         depth: usize,
         sensitive: bool,
@@ -2632,7 +2670,7 @@ impl UnclosedScan {
 
 fn scan_sensitive_fragment(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
     sensitive: bool,
@@ -2728,84 +2766,129 @@ fn scan_sensitive_fragment(
 }
 
 /// Add a cookie value together with its unquoted and percent-decoded forms.
-pub fn insert_cookie_value(value: &str, known: &mut BTreeSet<String>) {
+pub fn insert_cookie_value(value: &str, known: &mut Findings) {
     let value = value.trim();
     if value.is_empty() {
         return;
     }
-    known.insert(value.to_string());
+    known.add_certain(value.to_string(), "cookie");
     let unquoted = value.trim_matches('"');
     if !unquoted.is_empty() {
-        known.insert(unquoted.to_string());
+        known.add_certain(unquoted.to_string(), "cookie");
         if let Some(decoded) = percent_decode(unquoted) {
-            known.insert(decoded);
+            known.add_certain(decoded, "cookie");
         }
     }
 }
 
 /// Learn what a transport error reveals: credentials in a redirect target, and known values
 /// that were part of a host name, which URL parsing lowercases.
-pub fn collect_error_credentials(message: &str, known: &mut BTreeSet<String>) {
+pub fn collect_error_credentials(message: &str, known: &mut Findings) {
     scan_existing_body_patterns(message, known);
     collect_lowercased_values(message, known);
 }
 
 /// Add the lowercase form of known values that appear lowercased in `text`.
-pub fn collect_lowercased_values(text: &str, known: &mut BTreeSet<String>) {
-    let lowercased: Vec<String> = known
-        .iter()
-        .filter(|value| value.len() >= MIN_LOWERCASED_LEN)
-        .map(|value| value.to_lowercase())
-        .filter(|value| text.contains(value.as_str()))
+pub fn collect_lowercased_values(text: &str, known: &mut Findings) {
+    let additions: Vec<Finding> = known
+        .findings()
+        .filter_map(|mut finding| {
+            if finding.value.len() < MIN_LOWERCASED_LEN {
+                return None;
+            }
+            let lower = finding.value.to_lowercase();
+            if lower == finding.value || !text.contains(&lower) {
+                return None;
+            }
+            finding.value = lower;
+            Some(finding)
+        })
         .collect();
-    known.extend(lowercased);
+    for finding in additions {
+        known.add_global(finding.value, finding.strength, finding.rule);
+    }
 }
 
 const MIN_ENTROPY_TOKEN_LEN: usize = 24;
 const MAX_ENTROPY_TOKEN_LEN: usize = 512;
 const MIN_ENTROPY_BITS_PER_CHAR: f64 = 4.0;
 
-fn scan_body_credentials(body: &str, known: &mut BTreeSet<String>) -> bool {
+fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
     if body.is_empty() {
         return false;
     }
     let mut matched = scan_existing_body_patterns(body, known);
-    let trimmed = body.trim_start();
-    let is_json = (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && scan_json_text(body, MAX_NESTED_JSON, known);
+    let bytes = body.as_bytes();
+    let mut pos = 0;
+    skip_comments_and_space(bytes, &mut pos);
+    let json_like = matches!(bytes.get(pos), Some(b'{' | b'['));
+    let is_json = json_like && scan_json_text(body, MAX_NESTED_JSON, known);
     if !is_json {
-        matched |= scan_quoted_pairs(body, known);
+        let mut covered: BTreeMap<(String, String), usize> = BTreeMap::new();
+        if json_like {
+            for finding in partial_json_contextual(body) {
+                *covered
+                    .entry((finding.value.trim().to_string(), finding.rule))
+                    .or_default() += 1;
+            }
+        }
+        matched |= scan_quoted_pairs(body, known, &mut covered);
     }
     matched
 }
 
-fn scan_quoted_pairs(text: &str, known: &mut BTreeSet<String>) -> bool {
+fn scan_quoted_pairs(
+    text: &str,
+    known: &mut Findings,
+    covered: &mut BTreeMap<(String, String), usize>,
+) -> bool {
     let mut matched = false;
     for captures in QUOTED_PAIR.captures_iter(text) {
         if !is_sensitive_key(&captures[1]) {
             continue;
         }
+        let rule = format!("key:{}", captures[1].to_ascii_lowercase());
         if let Some(quoted) = captures.get(2) {
             let quoted = quoted.as_str();
-            match serde_json::from_str::<String>(&format!("{quoted}\"")) {
-                Ok(value) => matched |= insert_credential(&value, known),
-                Err(_) => matched |= insert_credential(&quoted[1..], known),
+            let value = match serde_json::from_str::<String>(&format!("{quoted}\"")) {
+                Ok(value) => value,
+                Err(_) => quoted[1..].to_string(),
             };
+            if take_covered(covered, &value, &rule) {
+                matched = true;
+            } else {
+                matched |= insert_credential_rule(&value, known, &rule);
+            }
         } else if let Some(quoted) = captures.get(3) {
-            matched |= insert_credential(quoted.as_str(), known);
+            if take_covered(covered, quoted.as_str(), &rule) {
+                matched = true;
+            } else {
+                matched |= insert_credential_rule(quoted.as_str(), known, &rule);
+            }
         }
     }
     matched
 }
 
-fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
+fn take_covered(covered: &mut BTreeMap<(String, String), usize>, value: &str, rule: &str) -> bool {
+    let key = (value.trim().to_string(), rule.to_string());
+    match covered.get_mut(&key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {
     let matched = scan_token_patterns(text, known);
-    scan_pairs(&SENSITIVE_FORM_PAIR, text, known) || matched
+    scan_pairs(&SENSITIVE_FORM_PAIR, text, known, "form") || matched
 }
 
 fn collect_body_url_password_literals(
     text: &str,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let mut matched = false;
@@ -2826,27 +2909,27 @@ fn collect_body_url_password_literals(
     matched
 }
 
-fn scan_pairs(regex: &Regex, text: &str, known: &mut BTreeSet<String>) -> bool {
+fn scan_pairs(regex: &Regex, text: &str, known: &mut Findings, rule: &str) -> bool {
     let mut matched = false;
     for captures in regex.captures_iter(text) {
         let raw = clean_pair_value(&captures[1]);
-        matched |= insert_generic_secret(&raw, known);
+        matched |= insert_generic_rule(&raw, known, rule);
         if let Some(decoded) = percent_decode(&raw)
             && decoded != raw
         {
-            matched |= insert_generic_secret(&decoded, known);
+            matched |= insert_generic_rule(&decoded, known, rule);
         }
     }
     matched
 }
 
 /// Find credentials that are recognizable without the name of a key.
-fn scan_token_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
+fn scan_token_patterns(text: &str, known: &mut Findings) -> bool {
     let mut matched = false;
     for captures in BEARER_TOKEN.captures_iter(text) {
         let token = &captures[1];
         if token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
-            known.insert(token.to_string());
+            known.add_certain(token.to_string(), "bearer");
             matched = true;
         }
     }
@@ -2854,17 +2937,73 @@ fn scan_token_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
         matched |= insert_basic_credential(&captures[1], known);
     }
     for found in VENDOR_TOKEN.find_iter(text) {
-        known.insert(found.as_str().to_string());
+        let token = found.as_str();
+        known.add_certain(token.to_string(), issuer_rule(token));
         matched = true;
     }
-    matched |= scan_pairs(&URL_SIGNATURE, text, known);
-    matched |= scan_pairs(&URL_PASSWORD, text, known);
+    matched |= scan_pairs(&URL_SIGNATURE, text, known, "url-signature");
+    matched |= scan_pairs(&URL_PASSWORD, text, known, "url-password");
     for captures in PRIVATE_KEY.captures_iter(text) {
         // The Redactor also hides each line of a multi-line value.
         let key = captures[1].replace("\\r", "\r").replace("\\n", "\n");
-        matched |= insert_generic_secret(&key.replace('\\', ""), known);
+        matched |= insert_generic_rule(&key.replace('\\', ""), known, "private-key");
     }
     matched
+}
+
+fn issuer_rule(token: &str) -> String {
+    let issuer = if token.starts_with("eyJ") {
+        "jwt"
+    } else if token.starts_with("ghp_")
+        || token.starts_with("gho_")
+        || token.starts_with("ghu_")
+        || token.starts_with("ghs_")
+        || token.starts_with("ghr_")
+        || token.starts_with("github_pat_")
+    {
+        "github"
+    } else if token.starts_with("AKIA") || token.starts_with("ASIA") {
+        "aws"
+    } else if token.starts_with("xox") || token.starts_with("xapp-") {
+        "slack"
+    } else if token.starts_with("sk_live_")
+        || token.starts_with("rk_live_")
+        || token.starts_with("sk_test_")
+        || token.starts_with("rk_test_")
+        || token.starts_with("whsec_")
+    {
+        "stripe"
+    } else if token.starts_with("sk-ant-") {
+        "anthropic"
+    } else if token.starts_with("sk-proj-")
+        || token.starts_with("sk-svcacct-")
+        || token.starts_with("sk-admin-")
+        || token.starts_with("sk-")
+    {
+        "openai"
+    } else if token.starts_with("AIza")
+        || token.starts_with("GOCSPX-")
+        || token.starts_with("ya29.")
+    {
+        "google"
+    } else if token.starts_with("glpat-") {
+        "gitlab"
+    } else if token.starts_with("npm_") {
+        "npm"
+    } else if token.starts_with("pypi-") {
+        "pypi"
+    } else if token.starts_with("SG.") {
+        "sendgrid"
+    } else if token.starts_with("shp") {
+        "shopify"
+    } else if token.starts_with("do") {
+        "digitalocean"
+    } else if token.starts_with("hf_") {
+        "huggingface"
+    } else {
+        "issuer"
+    };
+    format!("issuer:{issuer}")
 }
 
 /// Cut a value taken from raw JSON text at the first escape that is not an escaped slash.
@@ -2877,20 +3016,20 @@ fn clean_pair_value(raw: &str) -> String {
 }
 
 /// Add a `user:password` Basic token and its password; other Base64 is left alone.
-fn insert_basic_credential(token: &str, known: &mut BTreeSet<String>) -> bool {
+fn insert_basic_credential(token: &str, known: &mut Findings) -> bool {
     let Some(decoded) = decode_text_base64(token) else {
         return false;
     };
     let Some((_, password)) = decoded.split_once(':') else {
         return false;
     };
-    known.insert(token.to_string());
-    insert_generic_secret(password, known);
+    known.add_certain(token.to_string(), "basic");
+    insert_generic_rule(password, known, "basic");
     true
 }
 
 /// Add the value of a sensitive header without hiding the scheme word of an Authorization value.
-fn insert_header_credential(name: &str, value: &str, known: &mut BTreeSet<String>) -> bool {
+fn insert_header_credential(name: &str, value: &str, known: &mut Findings) -> bool {
     if name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
     {
@@ -2918,24 +3057,20 @@ fn insert_header_credential(name: &str, value: &str, known: &mut BTreeSet<String
 }
 
 /// Add the value of a sensitive key, and the part after an authorization scheme.
-fn insert_credential(value: &str, known: &mut BTreeSet<String>) -> bool {
-    if let Some((scheme, rest)) = value.trim().split_once(' ')
-        && ["basic", "bearer", "token", "apikey"].contains(&scheme.to_ascii_lowercase().as_str())
-    {
-        insert_generic_secret(rest, known);
-    }
-    insert_generic_secret(value, known)
+fn insert_credential(value: &str, known: &mut Findings) -> bool {
+    insert_credential_rule(value, known, "known")
 }
 
 /// Add every string directly under a sensitive key, including in an array.
-fn insert_sensitive_value(value: &Value, known: &mut BTreeSet<String>) -> bool {
+fn insert_sensitive_value(value: &Value, known: &mut Findings, key: &str) -> bool {
+    let rule = format!("key:{}", key.to_ascii_lowercase());
     match value {
-        Value::String(text) => insert_credential(text, known),
+        Value::String(text) => insert_credential_rule(text, known, &rule),
         Value::Array(items) => {
             let mut matched = false;
             for item in items {
                 if let Value::String(text) = item {
-                    matched |= insert_credential(text, known);
+                    matched |= insert_credential_rule(text, known, &rule);
                 }
             }
             matched
@@ -2945,19 +3080,64 @@ fn insert_sensitive_value(value: &Value, known: &mut BTreeSet<String>) -> bool {
 }
 
 /// Scan JSON text without building it in memory. `false`, with nothing learned, if it is not JSON.
-fn scan_json_text(text: &str, depth: usize, known: &mut BTreeSet<String>) -> bool {
-    let mut found = BTreeSet::new();
+fn scan_json_text(text: &str, depth: usize, known: &mut Findings) -> bool {
+    scan_json_text_with(text, depth, known, true)
+}
+
+fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextual: bool) -> bool {
+    let mut found = Findings::new();
     let mut source = serde_json::Deserializer::from_str(text);
     let scan = JsonScan {
         place: Place::Ordinary,
+        key: None,
+        path: Vec::new(),
         depth,
+        contextual,
         known: &mut found,
     };
     let valid = scan.deserialize(&mut source).is_ok() && source.end().is_ok();
     if valid {
-        known.append(&mut found);
+        known.merge(&found);
+        if contextual {
+            for finding in partial_json_contextual(text) {
+                if !finding.is_string && is_json_number_token(&finding.value) {
+                    known.add_contextual_typed(
+                        finding.value,
+                        finding.rule,
+                        finding.location,
+                        false,
+                    );
+                }
+            }
+        }
+        return true;
     }
-    valid
+    if contextual {
+        for finding in partial_json_contextual(text) {
+            let trimmed = finding.value.trim();
+            if trimmed.is_empty()
+                || trimmed == "***"
+                || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let credential = scheme_credential(trimmed);
+            match field_strength(credential) {
+                Strength::Contextual => {
+                    known.add_contextual_typed(
+                        finding.value,
+                        finding.rule,
+                        finding.location,
+                        finding.is_string,
+                    );
+                }
+                strength => {
+                    known.add_global(credential.to_string(), strength, finding.rule);
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2969,11 +3149,79 @@ enum Place {
     SensitiveItem,
 }
 
+impl Place {
+    fn is_sensitive(self) -> bool {
+        self != Self::Ordinary
+    }
+}
+
 struct JsonScan<'a> {
     place: Place,
+    /// The sensitive key for this value, when `place` is not ordinary.
+    key: Option<String>,
+    path: Vec<PathStep>,
     /// How many levels of JSON inside strings to scan.
     depth: usize,
-    known: &'a mut BTreeSet<String>,
+    contextual: bool,
+    known: &'a mut Findings,
+}
+
+fn add_json_field(
+    value: &str,
+    known: &mut Findings,
+    key: &str,
+    path: &[PathStep],
+    contextual: bool,
+) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed == "***"
+        || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let rule = format!("key:{}", key.to_ascii_lowercase());
+    let credential = scheme_credential(trimmed);
+    if contextual {
+        match field_strength(credential) {
+            Strength::Contextual => {
+                known.add_contextual(value.to_string(), rule, Location::Json(path.to_vec()));
+                true
+            }
+            strength => known.add_global(credential.to_string(), strength, rule),
+        }
+    } else {
+        insert_credential_rule(trimmed, known, &rule)
+    }
+}
+
+fn scheme_credential(value: &str) -> &str {
+    if let Some((scheme, rest)) = value.trim().split_once(' ')
+        && ["basic", "bearer", "token", "apikey"].contains(&scheme.to_ascii_lowercase().as_str())
+        && !rest.trim().is_empty()
+    {
+        rest.trim()
+    } else {
+        value.trim()
+    }
+}
+
+fn add_json_number(
+    value: String,
+    known: &mut Findings,
+    contextual: bool,
+    place: Place,
+    key: Option<&str>,
+    path: &[PathStep],
+) {
+    if !contextual || !place.is_sensitive() {
+        return;
+    }
+    let Some(key) = key else {
+        return;
+    };
+    let rule = format!("key:{}", key.to_ascii_lowercase());
+    known.add_contextual_typed(value, rule, Location::Json(path.to_vec()), false);
 }
 
 impl<'de> DeserializeSeed<'de> for JsonScan<'_> {
@@ -2999,69 +3247,123 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
         Ok(())
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
+        add_json_number(
+            value.to_string(),
+            self.known,
+            self.contextual,
+            self.place,
+            self.key.as_deref(),
+            &self.path,
+        );
         Ok(())
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
+        add_json_number(
+            value.to_string(),
+            self.known,
+            self.contextual,
+            self.place,
+            self.key.as_deref(),
+            &self.path,
+        );
         Ok(())
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
+        add_json_number(
+            value.to_string(),
+            self.known,
+            self.contextual,
+            self.place,
+            self.key.as_deref(),
+            &self.path,
+        );
         Ok(())
     }
 
     fn visit_str<E>(self, text: &str) -> Result<(), E> {
-        if self.place != Place::Ordinary {
-            insert_credential(text, self.known);
+        if self.place.is_sensitive()
+            && let Some(key) = self.key.as_deref()
+        {
+            add_json_field(text, self.known, key, &self.path, self.contextual);
         }
         scan_json_string_candidate(text, self.known);
         if self.depth > 0 && text.starts_with(['{', '[']) {
-            scan_json_text(text, self.depth - 1, self.known);
+            scan_json_text_with(text, self.depth - 1, self.known, false);
         }
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
-        let place = match self.place {
+        let mut scan = self;
+        let place = match scan.place {
             Place::Sensitive => Place::SensitiveItem,
             _ => Place::Ordinary,
         };
-        while items
-            .next_element_seed(JsonScan {
-                place,
-                depth: self.depth,
-                known: &mut *self.known,
-            })?
-            .is_some()
-        {}
+        let mut index = 0;
+        loop {
+            scan.path.push(PathStep::Index(index));
+            let path = scan.path.clone();
+            scan.path.pop();
+            let key = scan.key.clone();
+            let depth = scan.depth;
+            let contextual = scan.contextual;
+            let known = &mut *scan.known;
+            if items
+                .next_element_seed(JsonScan {
+                    place,
+                    key,
+                    path,
+                    depth,
+                    contextual,
+                    known,
+                })?
+                .is_none()
+            {
+                break;
+            }
+            index += 1;
+        }
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+        let mut scan = self;
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
-            let place = if is_sensitive_key(&key) {
-                Place::Sensitive
-            } else {
-                Place::Ordinary
-            };
+            let sensitive = is_sensitive_key(&key);
+            let key_text = key.into_owned();
+            scan.path.push(PathStep::Key(key_text.clone()));
+            let path = scan.path.clone();
+            scan.path.pop();
+            let depth = scan.depth;
+            let contextual = scan.contextual;
+            let known = &mut *scan.known;
             entries.next_value_seed(JsonScan {
-                place,
-                depth: self.depth,
-                known: &mut *self.known,
+                place: if sensitive {
+                    Place::Sensitive
+                } else {
+                    Place::Ordinary
+                },
+                key: sensitive.then_some(key_text),
+                path,
+                depth,
+                contextual,
+                known,
             })?;
         }
         Ok(())
     }
 }
 
-fn scan_json_sensitive(value: &Value, known: &mut BTreeSet<String>) -> bool {
+fn scan_json_sensitive(value: &Value, known: &mut Findings) -> bool {
     let mut matched = false;
     match value {
         Value::Object(map) => {
             for (key, nested) in map {
                 if is_sensitive_key(key) {
-                    matched |= insert_sensitive_value(nested, known);
+                    matched |= insert_sensitive_value(nested, known, key);
                 }
                 matched |= scan_json_sensitive(nested, known);
             }
@@ -3076,12 +3378,12 @@ fn scan_json_sensitive(value: &Value, known: &mut BTreeSet<String>) -> bool {
     matched
 }
 
-fn scan_json_string_candidate(text: &str, known: &mut BTreeSet<String>) {
+fn scan_json_string_candidate(text: &str, known: &mut Findings) {
     if !is_token_candidate(text) {
         return;
     }
     if is_high_entropy_candidate(text) {
-        known.insert(text.to_string());
+        known.add_likely(text.to_string(), "entropy");
     }
     scan_base64_candidate(text, known);
 }
@@ -3150,7 +3452,7 @@ fn shannon_entropy(text: &str) -> f64 {
         .sum()
 }
 
-fn scan_base64_candidate(candidate: &str, known: &mut BTreeSet<String>) {
+fn scan_base64_candidate(candidate: &str, known: &mut Findings) {
     let Some(decoded) = decode_text_base64(candidate) else {
         return;
     };
@@ -3162,7 +3464,7 @@ fn scan_base64_candidate(candidate: &str, known: &mut BTreeSet<String>) {
         matched |= scan_json_sensitive(&value, known);
     }
     if matched {
-        known.insert(candidate.to_string());
+        known.add_likely(candidate.to_string(), "base64");
     }
 }
 
@@ -3190,7 +3492,7 @@ fn decode_text_base64(candidate: &str) -> Option<String> {
     }
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let plain: String = key
         .chars()
         .filter(|ch| !matches!(ch, '_' | '-'))
@@ -3199,17 +3501,29 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.contains(&plain.as_str())
 }
 
-fn insert_generic_secret(value: &str, known: &mut BTreeSet<String>) -> bool {
+fn insert_generic_secret(value: &str, known: &mut Findings) -> bool {
+    insert_generic_rule(value, known, "known")
+}
+
+fn insert_generic_rule(value: &str, known: &mut Findings, rule: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.len() >= MIN_GENERIC_SECRET_LEN
         && trimmed != "***"
         && trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
     {
-        known.insert(trimmed.to_string());
-        true
+        known.add_likely(trimmed.to_string(), rule)
     } else {
         false
     }
+}
+
+fn insert_credential_rule(value: &str, known: &mut Findings, rule: &str) -> bool {
+    if let Some((scheme, rest)) = value.trim().split_once(' ')
+        && ["basic", "bearer", "token", "apikey"].contains(&scheme.to_ascii_lowercase().as_str())
+    {
+        insert_generic_rule(rest, known, rule);
+    }
+    insert_generic_rule(value, known, rule)
 }
 
 pub(crate) fn percent_decode(input: &str) -> Option<String> {
@@ -3272,9 +3586,9 @@ mod tests {
     #[test]
     fn json_scan_follows_places_and_learns_nothing_from_broken_json() {
         let scan = |text: &str| {
-            let mut known = BTreeSet::new();
+            let mut known = Findings::new();
             let valid = scan_json_text(text, MAX_NESTED_JSON, &mut known);
-            (valid, known.into_iter().collect::<Vec<_>>())
+            (valid, known)
         };
         let words = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         let (valid, known) = scan(
@@ -3282,9 +3596,80 @@ mod tests {
                 "n": [1, -2, 3.5, true, null], "outer": "{\"api_key\": \"fake-key-two\"}"}"#,
         );
         assert!(valid);
-        assert_eq!(known, words(&["fake-key-two", "fake-pw-one"]));
-        assert_eq!(scan(r#"{"password": "fake-pw-one""#), (false, vec![]));
-        assert_eq!(scan(r#"{"password": "fake-pw-one"} x"#), (false, vec![]));
+        assert_eq!(
+            known.iter().cloned().collect::<Vec<_>>(),
+            words(&["fake-key-two"])
+        );
+        assert!(known.contextual().iter().any(|finding| {
+            finding.value == "fake-pw-one" && finding.location.to_string() == "$.password[0]"
+        }));
+        assert!(!scan(r#"{"password": "fake-pw-one""#).0);
+        assert!(!scan(r#"{"password": "fake-pw-one"} x"#).0);
+    }
+
+    #[test]
+    fn many_contextual_fields_do_not_stall() {
+        let mut body = String::from("{\"items\":[");
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("{{\"password\":{index}}}"));
+        }
+        body.push_str("]}");
+        let start = std::time::Instant::now();
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert_eq!(known.contextual().len(), 20_000);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "scanning 20k contextual fields took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_contextual_fields_do_not_stall() {
+        let mut body = String::from("[");
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("{{\"password\":\"a{index:05}\"}}"));
+        }
+        let start = std::time::Instant::now();
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert_eq!(known.contextual().len(), 20_000);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "scanning 20k malformed contextual fields took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn mixed_global_and_contextual_fields_do_not_stall() {
+        let mut body = String::from("{\"items\":[");
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"password\":{index},\"access_token\":\"long-token-value-1234567890\"}}"
+            ));
+        }
+        body.push_str("]}");
+        let start = std::time::Instant::now();
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert_eq!(known.contextual().len(), 20_000);
+        assert!(known.contains("long-token-value-1234567890"));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "scanning 20k mixed fields took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -3297,7 +3682,7 @@ ASIAABCDEFGHIJKLMNOP \
 xoxb-1234567890-abcdef \
 Bearer body-bearer-token-123 \
 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(body, &BTreeMap::new(), &mut known);
         for expected in [
             "ghp_abcdefgh12345678",
@@ -3320,7 +3705,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             "note": "token=form-token-abc%20def&api_key=form-api-key-123",
             "short": "x"
         }"#;
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(body, &BTreeMap::new(), &mut known);
         for expected in [
             "json-access-token-123",
@@ -3331,6 +3716,91 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             "form-api-key-123",
         ] {
             assert!(known.contains(expected), "missing {expected}: {known:?}");
+        }
+    }
+
+    #[test]
+    fn scheme_prefixed_json_credentials_hide_stripped_value() {
+        let body = r#"{"authorization":"Token abcdefghijklmnop","echo":"abcdefghijklmnop"}"#;
+        let mut findings = Findings::new();
+        collect_response_credentials(body, &BTreeMap::new(), &mut findings);
+        assert!(findings.contains("abcdefghijklmnop"));
+        let finding = findings
+            .findings()
+            .find(|finding| finding.value == "abcdefghijklmnop")
+            .expect("stripped credential");
+        assert_eq!(finding.strength, Strength::Likely);
+        assert_eq!(finding.rule, "key:authorization");
+        let redactor = Redactor::new(findings.iter().cloned());
+        assert!(!redactor.redact(body).contains("abcdefghijklmnop"));
+    }
+
+    #[test]
+    fn response_scanner_labels_rules_and_strengths() {
+        let body = r#"{"password":"required","token":"active","access_token":"long-secret-12345","api_key":4930}"#;
+        let headers = BTreeMap::from([
+            (
+                "x-api-key".to_string(),
+                "long-header-secret-12345".to_string(),
+            ),
+            ("x-auth-token".to_string(), "active".to_string()),
+        ]);
+        let mut findings = Findings::new();
+        collect_response_credentials(body, &headers, &mut findings);
+        let contextual = findings.contextual();
+        for (value, rule, location) in [
+            ("required", "key:password", "$.password"),
+            ("active", "key:token", "$.token"),
+            ("4930", "key:api_key", "$.api_key"),
+            ("active", "header:x-auth-token", "header:x-auth-token"),
+        ] {
+            assert!(
+                contextual.iter().any(|finding| {
+                    finding.value == value
+                        && finding.rule == rule
+                        && finding.location.to_string() == location
+                }),
+                "missing contextual {value} {rule} {location}: {contextual:?}"
+            );
+        }
+        let globals: Vec<Finding> = findings.findings().collect();
+        for (value, rule, strength) in [
+            ("long-secret-12345", "key:access_token", Strength::Likely),
+            (
+                "long-header-secret-12345",
+                "header:x-api-key",
+                Strength::Likely,
+            ),
+        ] {
+            assert!(
+                globals.iter().any(|finding| {
+                    finding.value == value && finding.rule == rule && finding.strength == strength
+                }),
+                "missing global {value} {rule}: {globals:?}"
+            );
+        }
+        assert!(!findings.contains("required"));
+        assert!(!findings.contains("active"));
+
+        let mut tokens = Findings::new();
+        collect_response_credentials(
+            "Bearer bearer-token-123 ghp_abcdefgh12345678",
+            &BTreeMap::new(),
+            &mut tokens,
+        );
+        let globals: Vec<Finding> = tokens.findings().collect();
+        for (value, rule) in [
+            ("bearer-token-123", "bearer"),
+            ("ghp_abcdefgh12345678", "issuer:github"),
+        ] {
+            assert!(
+                globals.iter().any(|finding| {
+                    finding.value == value
+                        && finding.rule == rule
+                        && finding.strength == Strength::Certain
+                }),
+                "missing certain {value} {rule}: {globals:?}"
+            );
         }
     }
 
@@ -3355,7 +3825,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
                 "header-auth-token-456".to_string(),
             ),
         ]);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials("", &headers, &mut known);
         for expected in [
             "hdr-bearer-token-123",
@@ -3380,11 +3850,11 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             ("x-api-key".to_string(), "abc".to_string()),
             ("set-cookie".to_string(), "a=1; Path=/".to_string()),
         ]);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(body, &headers, &mut known);
         assert!(known.is_empty(), "unexpected redactions: {known:?}");
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials("plain text normal words", &BTreeMap::new(), &mut known);
         assert!(known.is_empty(), "unexpected redactions: {known:?}");
     }
@@ -3393,7 +3863,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     fn response_scanner_redacts_encoded_forms_via_redactor() {
         let token = "tok \"with\" spaces";
         let json_body = format!("{{\"access_token\":{:?}}}", token);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(&json_body, &BTreeMap::new(), &mut known);
         assert!(known.contains(token));
         let redactor = Redactor::new(known);
@@ -3849,7 +4319,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let body = format!(
             r#"{{"opaque":"{opaque}","nested":{{"inner":["{nested}"]}},"list":[{{"v":"{opaque}"}}]}}"#
         );
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         assert!(known.contains(opaque), "missing opaque: {known:?}");
         assert!(known.contains(nested), "missing nested: {known:?}");
@@ -3898,7 +4368,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         for (label, forms, expected) in cases {
             for form in forms {
                 let body = format!(r#"{{"blob":"{form}"}}"#);
-                let mut known = BTreeSet::new();
+                let mut known = Findings::new();
                 collect_response_credentials(&body, &BTreeMap::new(), &mut known);
                 assert!(
                     known.contains(form),
@@ -3923,7 +4393,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
                 "test fixture should be low entropy: {form}"
             );
             let body = format!(r#"{{"blob":"{form}"}}"#);
-            let mut known = BTreeSet::new();
+            let mut known = Findings::new();
             collect_response_credentials(&body, &BTreeMap::new(), &mut known);
             assert!(known.contains(form), "missing original: {known:?}");
             assert!(
@@ -3941,7 +4411,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         let bearer_b64 = "QmVhcmVyIGFiY35kZWZ+Z2hpfmprbH5tbm8=";
         let body =
             format!(r#"{{"a":"{opaque}","b":"{json_b64}","c":"{form_b64}","d":"{bearer_b64}"}}"#);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         assert!(known.contains(opaque), "{known:?}");
         assert!(known.contains("secret?a>bc?x>"), "{known:?}");
@@ -4007,7 +4477,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             }}"#,
             non_sensitive_b64[0], non_sensitive_b64[1]
         );
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         assert!(known.is_empty(), "unexpected redactions: {known:?}");
     }
@@ -4016,7 +4486,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     fn response_scanner_non_sensitive_base64_can_still_be_added_by_entropy_rule() {
         let encoded = "eyJub3RlIjoib3JkaW5hcnkgcmVzcG9uc2UgdGV4dCJ9";
         let body = format!(r#"{{"blob":"{encoded}"}}"#);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         assert!(known.contains(encoded), "{known:?}");
         assert!(!known.contains("ordinary response text"), "{known:?}");
@@ -4025,12 +4495,12 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     #[test]
     fn response_scanner_only_checks_entropy_inside_valid_json_bodies() {
         let token = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(&format!("not json {token}"), &BTreeMap::new(), &mut known);
         assert!(!known.contains(token), "unexpected redactions: {known:?}");
         assert!(known.is_empty(), "unexpected redactions: {known:?}");
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         collect_response_credentials(
             "Bearer body-bearer-token-123 token=form-token-xyz",
             &BTreeMap::new(),

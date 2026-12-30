@@ -8,6 +8,7 @@ use cookie_store::{Cookie, CookieStore};
 use reqwest::cookie::CookieStore as ReqwestCookieStore;
 use serde::{Deserialize, Serialize};
 
+use crate::redact::Findings;
 use crate::secrets::{GITIGNORE_FILE, STORE_DIR};
 
 pub const SESSIONS_DIR: &str = "sessions";
@@ -526,7 +527,7 @@ impl SessionCookieJar {
         }
     }
 
-    pub fn add_known_values(&self, known: &mut BTreeSet<String>) {
+    pub fn add_known_values(&self, known: &mut Findings) {
         if let Ok(seen) = self.seen.lock() {
             for value in seen.iter() {
                 crate::redact::insert_cookie_value(value, known);

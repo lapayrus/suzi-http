@@ -1,7 +1,7 @@
 //! Assertion and capture evaluation.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 use jsonpath_rust::JsonPath;
 use serde_json::{Number, Value};
@@ -11,7 +11,9 @@ use crate::parser::{
     AssertSubject, AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp,
     JsonType, Request, Step,
 };
-use crate::redact::collect_response_credentials;
+use crate::redact::{
+    ContextualFinding, Findings, Location, PathStep, collect_response_credentials,
+};
 use crate::vars::Vars;
 
 /// Start of the error for a resolved assertion value that cannot be compared.
@@ -22,7 +24,7 @@ pub(crate) const INVALID_ASSERT_VALUE: &str = "invalid @assert value";
 pub(super) fn resolve_assertions<'a>(
     request: &'a Request,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> Result<Cow<'a, Request>, String> {
     let mut request = Cow::Borrowed(request);
     for index in 0..request.directives.assertions.len() {
@@ -54,7 +56,7 @@ pub(super) fn resolve_assertions<'a>(
 fn resolve_assertion(
     assertion: &Assertion,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> Result<Option<Assertion>, String> {
     let AssertTarget::Template { subject, value } = &assertion.target else {
         return Ok(None);
@@ -70,7 +72,9 @@ fn resolve_assertion(
                 )
             })?;
             if sensitive {
-                known.extend(number_spellings(&target));
+                for spelling in number_spellings(&target) {
+                    known.add_certain(spelling, "assertion");
+                }
             }
             Some(target)
         }
@@ -93,11 +97,11 @@ fn shown_expected(subject: &AssertSubject, value: &str) -> Option<String> {
         AssertSubject::Header { name, .. } => name,
         _ => "",
     };
-    let mut found = BTreeSet::new();
+    let mut found = Findings::new();
     let body = Value::from_iter([(place, value)]).to_string();
     let headers = BTreeMap::from([(place.to_string(), value.to_string())]);
     collect_response_credentials(&body, &headers, &mut found);
-    found.is_empty().then(|| value.to_string())
+    (found.is_empty() && found.contextual().is_empty()).then(|| value.to_string())
 }
 
 /// How `actual` could spell the number an assertion compares with, which can differ from how a
@@ -120,6 +124,94 @@ fn number_spellings(target: &AssertTarget) -> Vec<String> {
     }
 }
 
+/// Hide `actual` when an assertion reads a field whose value is contextual.
+pub(super) fn hide_contextual_actuals(
+    assertions: &mut [AssertionResult],
+    assertion_specs: &[Assertion],
+    json: Option<&Value>,
+    contextual: &[ContextualFinding],
+) {
+    let contextual_targets: Vec<*const Value> = json
+        .map(|json| {
+            contextual
+                .iter()
+                .filter_map(|finding| match &finding.location {
+                    Location::Json(path) => value_at_path(json, path).map(std::ptr::from_ref),
+                    Location::Header(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (assertion, result) in assertion_specs.iter().zip(assertions.iter_mut()) {
+        let hidden = match &assertion.target {
+            AssertTarget::Jsonpath { expr, .. }
+            | AssertTarget::JsonpathMatches { expr, .. }
+            | AssertTarget::JsonpathNumber { expr, .. }
+            | AssertTarget::JsonpathLength { expr, .. }
+            | AssertTarget::JsonpathExists { expr }
+            | AssertTarget::JsonpathType { expr, .. } => {
+                let (Some(_), Some(selected)) =
+                    (json, json.and_then(|json| query_first(json, expr)))
+                else {
+                    continue;
+                };
+                if contextual_targets.is_empty() {
+                    false
+                } else {
+                    let mut nodes = HashSet::new();
+                    collect_node_pointers(selected, &mut nodes);
+                    contextual_targets
+                        .iter()
+                        .any(|target| nodes.contains(target))
+                }
+            }
+            AssertTarget::Header { name, .. } | AssertTarget::HeaderMatches { name, .. } => {
+                contextual.iter().any(|finding| match &finding.location {
+                    Location::Header(header) => {
+                        header.eq_ignore_ascii_case(name)
+                            && (finding.value.trim() == result.actual.trim()
+                                || result.actual.contains(&finding.value))
+                    }
+                    Location::Json(_) => false,
+                })
+            }
+            _ => false,
+        };
+        if hidden {
+            result.actual = "***".to_string();
+        }
+    }
+}
+
+fn value_at_path<'a>(value: &'a Value, path: &[PathStep]) -> Option<&'a Value> {
+    let mut current = value;
+    for step in path {
+        current = match (current, step) {
+            (Value::Object(fields), PathStep::Key(key)) => fields.get(key)?,
+            (Value::Array(items), PathStep::Index(index)) => items.get(*index)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn collect_node_pointers(value: &Value, nodes: &mut HashSet<*const Value>) {
+    nodes.insert(std::ptr::from_ref(value));
+    match value {
+        Value::Object(fields) => {
+            for value in fields.values() {
+                collect_node_pointers(value, nodes);
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                collect_node_pointers(value, nodes);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Evaluate assertions in order, then captures regardless of assertion outcomes.
 /// Returns assertion results and the first capture error (stops further captures).
 pub fn evaluate_response(
@@ -129,9 +221,39 @@ pub fn evaluate_response(
     duration_ms: u64,
     directives: &Directives,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> (Vec<AssertionResult>, Option<String>) {
-    collect_response_credentials(body, headers, known_values);
+    let (assertions, error, _) = evaluate_response_with_findings(
+        status,
+        body,
+        headers,
+        duration_ms,
+        directives,
+        captures,
+        known_values,
+    );
+    (assertions, error)
+}
+
+/// Like [`evaluate_response`], also returning the contextual findings of this response.
+pub(super) fn evaluate_response_with_findings(
+    status: u16,
+    body: &str,
+    headers: &BTreeMap<String, String>,
+    duration_ms: u64,
+    directives: &Directives,
+    captures: &mut BTreeMap<String, String>,
+    known_values: &mut Findings,
+) -> (Vec<AssertionResult>, Option<String>, Vec<ContextualFinding>) {
+    let mut local = Findings::new();
+    if let Some((_, content_type)) = super::stream::stream_format(headers) {
+        collect_response_credentials("", headers, &mut local);
+        super::stream::collect_stream_credentials(body, content_type, &mut local);
+    } else {
+        collect_response_credentials(body, headers, &mut local);
+    }
+    let contextual = local.contextual().to_vec();
+    known_values.merge(&local);
     // A parsed body takes many times the memory of its text.
     let reads_json = directives.assertions.iter().any(Assertion::reads_json)
         || (directives.captures.iter()).any(|c| matches!(c.source, CaptureSource::Jsonpath(_)));
@@ -140,7 +262,7 @@ pub fn evaluate_response(
     } else {
         Ok(Value::Null)
     };
-    let assertions = evaluate_assertions(
+    let mut assertions = evaluate_assertions(
         status,
         body,
         json.as_ref().ok(),
@@ -148,25 +270,31 @@ pub fn evaluate_response(
         duration_ms,
         &directives.assertions,
     );
+    hide_contextual_actuals(
+        &mut assertions,
+        &directives.assertions,
+        json.as_ref().ok(),
+        &contextual,
+    );
 
     let capture_error = store_captures(directives, captures, known_values, |capture| {
         evaluate_capture(status, body, &json, headers, capture)
     });
-    (assertions, capture_error)
+    (assertions, capture_error, contextual)
 }
 
 /// Evaluate captures in order, stopping at the first error, which is returned.
 fn store_captures(
     directives: &Directives,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
     evaluate: impl Fn(&Capture) -> Result<String, String>,
 ) -> Option<String> {
     for capture in &directives.captures {
         match evaluate(capture) {
             Ok(value) => {
                 if !value.is_empty() {
-                    known_values.insert(value.clone());
+                    known_values.add_certain(value.clone(), format!("capture:{}", capture.name));
                 }
                 captures.insert(capture.name.clone(), value);
             }
@@ -178,14 +306,17 @@ fn store_captures(
 
 /// Like [`evaluate_response`], for a WebSocket exchange whose steps all succeeded: each assertion
 /// and capture reads the message it names.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_exchange(
     status: u16,
     headers: &BTreeMap<String, String>,
     duration_ms: u64,
     directives: &Directives,
     exchange: &WebSocketResult,
+    header_contextual: &[ContextualFinding],
+    message_contextual: &BTreeMap<usize, Vec<ContextualFinding>>,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> (Vec<AssertionResult>, Option<String>) {
     // The parser made sure that a step names every message, and all steps succeeded.
     let text = |message: &Option<String>| {
@@ -193,16 +324,35 @@ pub(super) fn evaluate_exchange(
         name.and_then(|name| exchange.text(name))
             .unwrap_or_default()
     };
-    let assertions = directives
-        .assertions
-        .iter()
-        .flat_map(|assertion| {
-            let body = text(&assertion.message);
-            let json: Option<Value> = serde_json::from_str(body).ok();
-            let one = std::slice::from_ref(assertion);
-            evaluate_assertions(status, body, json.as_ref(), headers, duration_ms, one)
-        })
-        .collect();
+    let mut assertions = Vec::new();
+    for assertion in &directives.assertions {
+        let body = text(&assertion.message);
+        let json: Option<Value> = serde_json::from_str(body).ok();
+        let one = std::slice::from_ref(assertion);
+        let mut results =
+            evaluate_assertions(status, body, json.as_ref(), headers, duration_ms, one);
+        let contextual = if matches!(
+            assertion.target,
+            AssertTarget::Header { .. } | AssertTarget::HeaderMatches { .. }
+        ) || assertion.message.is_none()
+        {
+            header_contextual
+        } else {
+            assertion
+                .message
+                .as_deref()
+                .and_then(|name| {
+                    exchange
+                        .messages
+                        .iter()
+                        .find(|message| message.name.as_deref() == Some(name))
+                })
+                .and_then(|message| message_contextual.get(&message.index))
+                .map_or(&[][..], Vec::as_slice)
+        };
+        hide_contextual_actuals(&mut results, one, json.as_ref(), contextual);
+        assertions.extend(results);
+    }
     let capture_error = store_captures(directives, captures, known_values, |capture| {
         let body = text(&capture.message);
         evaluate_capture(status, body, &serde_json::from_str(body), headers, capture)
@@ -806,7 +956,7 @@ GET https://x/x
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let body = r#"{"token":"abc","num":42,"flag":false,"arr":[1,2],"obj":{"k":"v"},"nested":{"x":"y"}}"#;
         let (assertions, err) =
             evaluate_response(200, body, &BTreeMap::new(), 0, d, &mut captures, &mut known);
@@ -823,6 +973,48 @@ GET https://x/x
     }
 
     #[test]
+    fn contextual_actual_hiding_is_linear_on_large_parent_assertion() {
+        let mut body = String::from("{\"big\":[");
+        for index in 0..15_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"a\":1}");
+        }
+        body.push_str("],\"items\":[");
+        for index in 0..15_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"password\":1}");
+        }
+        body.push_str("]}");
+        let src = "# @assert jsonpath $.big == nope\nGET https://x/x\n";
+        let file = parse_str("t.http", src).unwrap();
+        let d = &file.requests[0].directives;
+        let start = std::time::Instant::now();
+        let mut captures = BTreeMap::new();
+        let mut known = Findings::new();
+        let (assertions, error) = evaluate_response(
+            200,
+            &body,
+            &BTreeMap::new(),
+            0,
+            d,
+            &mut captures,
+            &mut known,
+        );
+        assert_eq!(error, None);
+        assert!(!assertions[0].passed);
+        assert_ne!(assertions[0].actual, "***");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "actual hiding took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn capture_after_failed_assert_still_runs() {
         let src = "\
 # @assert status == 500
@@ -832,7 +1024,7 @@ GET https://x/x
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (assertions, err) = evaluate_response(
             200,
             r#"{"token":"abc"}"#,
@@ -858,7 +1050,7 @@ GET https://x/x
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (_, err) = evaluate_response(
             200,
             r#"{"a":"one","b":"two"}"#,
@@ -877,7 +1069,7 @@ GET https://x/x
 
         // Non-JSON body fails capture too.
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (_, err) = evaluate_response(
             200,
             "not json",
@@ -945,7 +1137,7 @@ GET https://x/x
             ("x-dup".to_string(), "one, two".to_string()),
         ]);
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (assertions, err) =
             evaluate_response(200, "not json", &headers, 0, d, &mut captures, &mut known);
         assert!(assertions[0].passed);
@@ -970,7 +1162,7 @@ GET https://x/x
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (assertions, err) = evaluate_response(
             201,
             "token=abc-123; other=zzz",
@@ -1002,7 +1194,7 @@ GET https://x/x
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let body = "other=SECRET_BODY_1234";
         let (_, err) =
             evaluate_response(200, body, &BTreeMap::new(), 0, d, &mut captures, &mut known);
@@ -1023,7 +1215,7 @@ GET https://x/x
         let file = parse_str("t.http", src).unwrap();
         let d = &file.requests[0].directives;
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let body = "line=SECRET_BODY_5678";
         let (_, err) =
             evaluate_response(200, body, &BTreeMap::new(), 0, d, &mut captures, &mut known);
@@ -1129,7 +1321,7 @@ GET https://x/x
         assert!(results.iter().all(|r| r.actual == "42ms"));
 
         let mut captures = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (results, err) = evaluate_response(
             200,
             "ok",

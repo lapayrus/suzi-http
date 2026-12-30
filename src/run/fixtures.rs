@@ -9,19 +9,26 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use encoding_rs::WINDOWS_1252;
 use serde::{Deserialize, Serialize};
 
-use super::assertions::evaluate_response;
+use super::assertions::{evaluate_response, evaluate_response_with_findings};
 use super::body::{ResolvedRequest, sanitize_fixture_bytes};
-use super::charset::{decode_body, redact_encoded};
+use super::charset::{decode_body, redact_encoded, rewrite_encoded};
 use super::discovery::normalize_display_path;
 use super::execute::failure_result;
-use super::results::{AssertionResult, DownloadResult, RequestResult, ResponseResult, RunFailure};
+use super::results::{
+    AssertionResult, DownloadResult, RecordedResponse, RequestResult, ResponseResult, RunFailure,
+};
 use super::scrub::{MIN_LEARNED_CHARS, Scrubber};
+use super::stream::{sanitize_stream_body, sanitize_stream_body_with};
 use super::transport::add_set_cookie_value;
 use super::websocket::RecordedExchange;
 use crate::parser::{AssertTarget, Request, RequestFile};
-use crate::redact::Redactor;
+use crate::redact::{
+    ContextualFinding, Findings, Location, Redactor, collect_response_credentials,
+    redact_contextual_header, redact_contextual_text, replace_contextual_json_with,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Fixture {
@@ -46,6 +53,9 @@ pub(crate) struct Fixture {
     /// Every placeholder in this fixture that stands for a secret or captured value.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) redacted: BTreeSet<String>,
+    /// Contextual placeholders, hidden only in their field on replay.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    contextual_redacted: BTreeSet<String>,
 }
 
 /// A response waiting to be saved. It stays in memory until the end of the run, when every secret
@@ -54,6 +64,7 @@ pub(super) struct Recording<'a> {
     request: &'a Request,
     fixture: Fixture,
     auth_values: Vec<String>,
+    contextual: Vec<ContextualFinding>,
 }
 
 impl Fixture {
@@ -85,11 +96,12 @@ fn body_fields(
 pub(super) fn recording_from_result<'a>(
     request: &'a Request,
     result: &RequestResult,
-    raw_body: Option<&[u8]>,
+    recorded: Option<&RecordedResponse>,
     auth_values: Vec<String>,
 ) -> Option<Recording<'a>> {
     let response = result.response.as_ref()?;
-    let (body, body_base64) = body_fields(request, raw_body?, &response.headers);
+    let recorded = recorded?;
+    let (body, body_base64) = body_fields(request, &recorded.raw_body, &recorded.raw_headers);
     Some(Recording {
         request,
         fixture: Fixture {
@@ -98,14 +110,19 @@ pub(super) fn recording_from_result<'a>(
             method: result.method.clone(),
             url: result.url.clone(),
             status: response.status,
-            headers: response.headers.clone(),
+            headers: recorded.raw_headers.clone(),
             body,
             body_base64,
             body_omitted: None,
-            websocket: response.websocket.as_ref().map(RecordedExchange::new),
+            websocket: recorded
+                .raw_websocket
+                .clone()
+                .or_else(|| response.websocket.as_ref().map(RecordedExchange::new)),
             redacted: BTreeSet::new(),
+            contextual_redacted: BTreeSet::new(),
         },
         auth_values,
+        contextual: recorded.contextual.clone(),
     })
 }
 
@@ -119,6 +136,7 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
         request,
         mut fixture,
         auth_values,
+        contextual: _,
     } = recording;
     if auth_values.is_empty() {
         return Ok(fixture);
@@ -139,36 +157,163 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
     Ok(fixture)
 }
 
+fn contextual_json_placeholder(
+    scrubber: &mut Scrubber,
+    used: &mut BTreeSet<String>,
+    contextual_used: &mut BTreeSet<String>,
+    finding: &ContextualFinding,
+    is_string: bool,
+) -> String {
+    let placeholder = scrubber.contextual_placeholder(&finding.value, used);
+    contextual_used.insert(placeholder.clone());
+    if is_string
+        || serde_json::from_str::<serde_json::Value>(&placeholder)
+            .is_ok_and(|value| value.is_number())
+    {
+        placeholder
+    } else {
+        serde_json::to_string(&placeholder).unwrap_or_else(|_| "\"***\"".to_string())
+    }
+}
+
+fn apply_contextual_body(
+    scrubber: &mut Scrubber,
+    used: &mut BTreeSet<String>,
+    contextual_used: &mut BTreeSet<String>,
+    raw: &[u8],
+    headers: &BTreeMap<String, String>,
+    contextual: &[ContextualFinding],
+) -> Vec<u8> {
+    if !contextual
+        .iter()
+        .any(|finding| matches!(finding.location, Location::Json(_)))
+    {
+        return raw.to_vec();
+    }
+    let mut rewrite = |text: &str| {
+        replace_contextual_json_with(text, contextual, |finding, is_string| {
+            contextual_json_placeholder(scrubber, used, contextual_used, finding, is_string)
+        })
+        .unwrap_or_else(|| text.to_string())
+    };
+    if let Some(bytes) = rewrite_encoded(raw, headers, &[], &mut rewrite) {
+        return bytes;
+    }
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return rewrite(text).into_bytes();
+    }
+    let (text, _) = WINDOWS_1252.decode_without_bom_handling(raw);
+    let rewritten = rewrite(&text);
+    WINDOWS_1252.encode(&rewritten).0.into_owned()
+}
+
 /// Fixtures with a placeholder for every known value, and a warning for each one that will not
 /// replay like the live response. `known` and `secrets` must be complete: a value captured by the
 /// last request can be part of the first response.
 pub(super) fn scrubbed_fixtures(
     recordings: Vec<Recording<'_>>,
-    known: &BTreeSet<String>,
-    mut secrets: BTreeSet<String>,
+    known: &Findings,
+    mut secrets: Findings,
 ) -> Result<(Vec<Fixture>, Vec<String>), RunFailure> {
     for recording in &recordings {
-        secrets.extend(recording.auth_values.iter().cloned());
+        for value in &recording.auth_values {
+            secrets.add_certain(value.clone(), "auth");
+        }
     }
     let known_values = Scrubber::new(known, &secrets).into_redactor();
     let mut scrubber = Scrubber::new(known, &secrets);
+    let reserved: BTreeSet<String> = recordings
+        .iter()
+        .flat_map(|recording| recording.contextual.iter())
+        .flat_map(|finding| [finding.value.clone(), finding.value.trim().to_string()])
+        .collect();
+    scrubber.set_reserved(reserved);
     let mut fixtures = Vec::with_capacity(recordings.len());
     let mut warnings = Vec::new();
     for Recording {
-        request, fixture, ..
+        request,
+        fixture,
+        contextual,
+        ..
     } in recordings
     {
         let raw = fixture.raw_body().map_err(RunFailure::Config)?;
         let mut used = BTreeSet::new();
+        let mut contextual_used = BTreeSet::new();
         let url = scrubber.url(&fixture.url, &mut used);
-        let headers: BTreeMap<String, String> = fixture
+        let stream_type = fixture
             .headers
             .iter()
-            .map(|(name, value)| (name.clone(), scrubber.text(value, &mut used)))
-            .collect();
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone())
+            .filter(|value| {
+                let media = value
+                    .split(';')
+                    .next()
+                    .unwrap_or(value)
+                    .trim()
+                    .to_ascii_lowercase();
+                matches!(media.as_str(), "text/event-stream" | "application/x-ndjson")
+            });
+        let raw = if let Some(content_type) = &stream_type {
+            let text = decode_body(&raw, &fixture.headers, []);
+            let (sanitized, _) =
+                sanitize_stream_body_with(&text, content_type, |finding, is_string| {
+                    contextual_json_placeholder(
+                        &mut scrubber,
+                        &mut used,
+                        &mut contextual_used,
+                        finding,
+                        is_string,
+                    )
+                });
+            sanitized.into_bytes()
+        } else {
+            apply_contextual_body(
+                &mut scrubber,
+                &mut used,
+                &mut contextual_used,
+                &raw,
+                &fixture.headers,
+                &contextual,
+            )
+        };
+        let mut headers = BTreeMap::new();
+        for (name, value) in &fixture.headers {
+            let contextual_header = contextual.iter().find(|finding| match &finding.location {
+                Location::Header(header) => {
+                    header.eq_ignore_ascii_case(name) && finding.value.trim() == value.trim()
+                }
+                Location::Json(_) => false,
+            });
+            let scrubbed = match contextual_header {
+                Some(finding) => {
+                    let placeholder = scrubber.contextual_placeholder(&finding.value, &mut used);
+                    contextual_used.insert(placeholder.clone());
+                    placeholder
+                }
+                None => scrubber.text(value, &mut used),
+            };
+            headers.insert(name.clone(), scrubbed);
+        }
         let body = scrubber.body(&raw, &fixture.headers, &mut used);
         let mut websocket = fixture.websocket.clone();
         if let Some(exchange) = &mut websocket {
+            exchange.map_text(|text| {
+                let mut local = Findings::new();
+                collect_response_credentials(text, &BTreeMap::new(), &mut local);
+                let contextual = local.contextual().to_vec();
+                replace_contextual_json_with(text, &contextual, |finding, is_string| {
+                    contextual_json_placeholder(
+                        &mut scrubber,
+                        &mut used,
+                        &mut contextual_used,
+                        finding,
+                        is_string,
+                    )
+                })
+                .unwrap_or_else(|| text.to_string())
+            });
             exchange.rewrite(
                 |text| scrubber.text(text, &mut used),
                 |text| known_values.redact(text) == text,
@@ -184,6 +329,7 @@ pub(super) fn scrubbed_fixtures(
             body_omitted,
             websocket,
             redacted: used,
+            contextual_redacted: contextual_used,
             ..fixture.clone()
         };
         if let Some(size) = body_omitted {
@@ -217,13 +363,14 @@ fn replay_differences(
         let raw = fixture.raw_body().map_err(RunFailure::Config)?;
         let mut captures = BTreeMap::new();
         if let Some(exchange) = &fixture.websocket {
+            let mut headers = fixture.headers.clone();
             let (_, assertions, _) = super::websocket::replay(
                 exchange,
                 fixture.status,
-                &fixture.headers,
+                &mut headers,
                 request,
                 &mut captures,
-                &mut BTreeSet::new(),
+                &mut Findings::new(),
             );
             return Ok((assertions, captures));
         }
@@ -234,7 +381,7 @@ fn replay_differences(
             0,
             &request.directives,
             &mut captures,
-            &mut BTreeSet::new(),
+            &mut Findings::new(),
         );
         Ok((assertions, captures))
     };
@@ -429,7 +576,7 @@ fn hide_expected_values(
     request: &Request,
     results: &[AssertionResult],
     placeholders: &BTreeSet<String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) {
     for (assertion, result) in request.directives.assertions.iter().zip(results) {
         if let AssertTarget::Jsonpath { literal, .. } | AssertTarget::Header { literal, .. } =
@@ -451,7 +598,7 @@ pub(super) fn replay_response(
     resolved: ResolvedRequest,
     replay_dir: &Path,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> RequestResult {
     let fixture_path = replay_dir.join(fixture_file_name(&file.path, &request.name));
     let display = normalize_display_path(&fixture_path);
@@ -499,29 +646,35 @@ pub(super) fn replay_response(
             );
         }
     };
-    // Placeholders are hidden like the values they stand for, so output matches the live run.
-    known_values.extend(fixture.redacted.iter().cloned());
+    // Global placeholders are hidden like the values they stand for; contextual ones are
+    // rediscovered by response scanning at their fields.
+    for value in &fixture.redacted {
+        if !fixture.contextual_redacted.contains(value) {
+            known_values.add_certain(value.clone(), "fixture");
+        }
+    }
+    let mut headers = fixture.headers.clone();
     for (name, value) in &fixture.headers {
         if name.eq_ignore_ascii_case("set-cookie") {
             add_set_cookie_value(value, known_values);
         }
     }
-    let text = if fixture.body_base64.is_some() {
+    let mut text = if fixture.body_base64.is_some() {
         decode_body(&raw_body, &fixture.headers, &*known_values)
     } else {
         fixture.body
     };
-    let (websocket, assertions, capture_error) = match &fixture.websocket {
+    let (websocket, assertions, capture_error, contextual) = match &fixture.websocket {
         Some(exchange) => {
             let (websocket, assertions, error) = super::websocket::replay(
                 exchange,
                 fixture.status,
-                &fixture.headers,
+                &mut headers,
                 request,
                 captures,
                 known_values,
             );
-            (Some(websocket), assertions, error)
+            (Some(websocket), assertions, error, Vec::new())
         }
         None if request.steps.is_some() => {
             return failure_result(
@@ -532,18 +685,42 @@ pub(super) fn replay_response(
             );
         }
         None => {
-            let (assertions, error) = evaluate_response(
+            let (assertions, error, contextual) = evaluate_response_with_findings(
                 fixture.status,
                 &text,
-                &fixture.headers,
+                &headers,
                 0,
                 &request.directives,
                 captures,
                 known_values,
             );
-            (None, assertions, error)
+            (None, assertions, error, contextual)
         }
     };
+    if !contextual.is_empty() {
+        text = redact_contextual_text(&text, &contextual);
+        for (name, value) in headers.iter_mut() {
+            let redacted = redact_contextual_header(name, value, &contextual);
+            if redacted != value {
+                *value = redacted.to_string();
+            }
+        }
+    }
+    if let Some(content_type) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+    {
+        let media = content_type
+            .split(';')
+            .next()
+            .unwrap_or(&content_type)
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(media.as_str(), "text/event-stream" | "application/x-ndjson") {
+            text = sanitize_stream_body(&text, &content_type).0;
+        }
+    }
     hide_expected_values(request, &assertions, &fixture.redacted, known_values);
     let download = request
         .directives
@@ -571,7 +748,7 @@ pub(super) fn replay_response(
         error: capture_error,
         response: Some(ResponseResult {
             status: fixture.status,
-            headers: fixture.headers,
+            headers,
             body,
             download,
             stream: None,

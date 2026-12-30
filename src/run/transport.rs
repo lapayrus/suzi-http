@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use super::assertions::{evaluate_assertions, evaluate_response};
+use super::assertions::{evaluate_assertions, evaluate_response_with_findings};
 use super::body::{ResolvedRequest, set_authorization_header};
 use super::charset::decode_body_owned;
 use super::discovery::normalize_display_path;
@@ -19,21 +19,23 @@ use super::redirect::{
     blocked_redirect_message, blocked_redirect_origin, response_redirect_carries_cookies,
 };
 use super::results::{
-    DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
-    RunFailure, StreamResult, StreamSink,
+    DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RecordedResponse, RequestResult, RequestTiming,
+    ResponseResult, RunFailure, StreamResult, StreamSink,
 };
 use super::retry::{
     is_retryable_status, parse_retry_after_ms, poll_wait, retry_delay_with_jitter,
     retry_jitter_seed,
 };
 use super::stream::{
-    StreamMode, StreamRead, read_stream_body, stream_format, unsupported_stream_content_type,
+    StreamMode, StreamRead, read_stream_body, sanitize_stream_body, stream_format,
+    unsupported_stream_content_type,
 };
 use super::timing::{HttpClient, millis};
 use crate::parser::{Assertion, Request};
 use crate::redact::{
-    Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
-    collect_response_credentials, insert_cookie_value,
+    Findings, Redactor, collect_error_credentials, collect_lowercased_values,
+    collect_request_credentials, collect_response_credentials, insert_cookie_value,
+    redact_contextual_header, redact_contextual_text,
 };
 
 struct TargetResponse {
@@ -357,7 +359,7 @@ pub(super) fn run_live_resolved(
     cookie_jar: &crate::session::SessionCookieJar,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
     sensitive_literals: &BTreeSet<String>,
     root: &Path,
     record: bool,
@@ -366,7 +368,7 @@ pub(super) fn run_live_resolved(
     stream_mode: StreamMode,
     stream_sink: Option<&StreamSink>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(RequestResult, Option<Vec<u8>>), RunFailure> {
+) -> Result<(RequestResult, Option<RecordedResponse>), RunFailure> {
     let base = |url: String| RequestResult {
         file: file.path.clone(),
         name: request.name.clone(),
@@ -534,8 +536,29 @@ pub(super) fn run_live_resolved(
         let duration_ms = elapsed.as_millis() as u64;
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
-            collect_response_credentials(&body, &response.headers, known_values);
+            let mut local = Findings::new();
+            if let Some(stream) = &response.stream {
+                collect_response_credentials("", &response.headers, &mut local);
+                super::stream::collect_stream_credentials(&body, &stream.content_type, &mut local);
+            } else {
+                collect_response_credentials(&body, &response.headers, &mut local);
+            }
+            let contextual = local.contextual().to_vec();
+            known_values.merge(&local);
+            let body = redact_contextual_text(&body, &contextual);
+            let body = if let Some(stream) = &response.stream {
+                sanitize_stream_body(&body, &stream.content_type).0
+            } else {
+                body
+            };
             let body = Redactor::new(known_values.iter().cloned()).redact_cut_tail(&body);
+            let mut headers = response.headers;
+            for (name, value) in headers.iter_mut() {
+                let redacted = redact_contextual_header(name, value, &contextual);
+                if redacted != value {
+                    *value = redacted.to_string();
+                }
+            }
             let mut result = base(resolved.url);
             result.status = Some(response.status);
             result.duration_ms = duration_ms;
@@ -543,7 +566,7 @@ pub(super) fn run_live_resolved(
             result.error = Some(read_error);
             result.response = Some(ResponseResult {
                 status: response.status,
-                headers: response.headers,
+                headers,
                 body,
                 download: None,
                 stream: response.stream,
@@ -553,7 +576,8 @@ pub(super) fn run_live_resolved(
             return Ok((result, None));
         }
         let record_body = record.then(|| response.bytes.clone());
-        let body = decode_body_owned(response.bytes, &response.headers, &*known_values);
+        let record_headers = record.then(|| response.headers.clone());
+        let mut body = decode_body_owned(response.bytes, &response.headers, &*known_values);
         if polls_left > 0 {
             let assertions = &request.directives.assertions;
             let json: Option<Value> = (assertions.iter().any(Assertion::reads_json))
@@ -577,7 +601,7 @@ pub(super) fn run_live_resolved(
             }
         }
 
-        let (assertions, capture_error) = evaluate_response(
+        let (assertions, capture_error, contextual) = evaluate_response_with_findings(
             response.status,
             &body,
             &response.headers,
@@ -586,6 +610,17 @@ pub(super) fn run_live_resolved(
             captures,
             known_values,
         );
+        let mut recorded_contextual = contextual.clone();
+        let mut headers = response.headers;
+        if !contextual.is_empty() {
+            body = redact_contextual_text(&body, &contextual);
+            for (name, value) in headers.iter_mut() {
+                let redacted = redact_contextual_header(name, value, &contextual);
+                if redacted != value {
+                    *value = redacted.to_string();
+                }
+            }
+        }
 
         let mut download = None;
         let mut download_error = None;
@@ -608,13 +643,34 @@ pub(super) fn run_live_resolved(
             (Some(capture), Some(download)) => Some(format!("{capture}; {download}")),
             (capture, download) => capture.or(download),
         };
+        let stream_result = response.stream;
+        let stream_content_type = stream_result
+            .as_ref()
+            .map(|stream| stream.content_type.clone())
+            .or_else(|| {
+                super::stream::stream_format(&headers)
+                    .map(|(_, content_type)| content_type.to_string())
+            });
+        if let Some(content_type) = stream_content_type {
+            let (sanitized, stream_contextual) = sanitize_stream_body(&body, &content_type);
+            body = sanitized;
+            recorded_contextual.extend(stream_contextual);
+        }
+        let mut seen_contextual = BTreeSet::new();
+        recorded_contextual.retain(|finding| seen_contextual.insert(finding.clone()));
+        let recorded = record_body
+            .zip(record_headers)
+            .map(|(raw_body, raw_headers)| RecordedResponse {
+                raw_body,
+                raw_headers,
+                contextual: recorded_contextual,
+                raw_websocket: None,
+            });
         let response_body = if download.is_some() {
             String::new()
         } else {
             body
         };
-
-        let stream_result = response.stream;
         let mut result = base(resolved.url);
         result.status = Some(response.status);
         result.duration_ms = duration_ms;
@@ -623,18 +679,18 @@ pub(super) fn run_live_resolved(
         result.error = error;
         result.response = Some(ResponseResult {
             status: response.status,
-            headers: response.headers,
+            headers,
             body: response_body,
             download,
             stream: stream_result,
             websocket: None,
             body_cut: false,
         });
-        return Ok((result, record_body));
+        return Ok((result, recorded));
     }
 }
 
-pub(super) fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet<String>) {
+pub(super) fn add_cookie_request_values(header_value: &str, known: &mut Findings) {
     for pair in header_value.split(';') {
         if let Some((_, value)) = pair.split_once('=') {
             insert_cookie_value(value, known);
@@ -642,7 +698,7 @@ pub(super) fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet
     }
 }
 
-pub(super) fn add_set_cookie_value(header_value: &str, known: &mut BTreeSet<String>) {
+pub(super) fn add_set_cookie_value(header_value: &str, known: &mut Findings) {
     let first = header_value.split(';').next().unwrap_or(header_value);
     if let Some((_, value)) = first.split_once('=') {
         insert_cookie_value(value, known);

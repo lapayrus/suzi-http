@@ -105,8 +105,8 @@ pub fn render_human(output: &RunOutput) -> String {
 
 /// Render human-readable output, optionally with indented response details.
 pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
-    let redactor = Redactor::new(output.known_values.iter().cloned());
-    let header_redactor = header_name_redactor(&output.known_values);
+    let redactor = Redactor::new(output.findings.iter().cloned());
+    let header_redactor = header_name_redactor(&output.findings);
     let redact_header_name = |name: &str| -> String {
         let lower = name.to_ascii_lowercase();
         let redacted = header_redactor.redact(&lower);
@@ -346,7 +346,7 @@ fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (S
     }
 }
 
-fn header_name_redactor(known_values: &std::collections::BTreeSet<String>) -> Redactor {
+fn header_name_redactor(known_values: &crate::redact::Findings) -> Redactor {
     let mut values = Vec::with_capacity(known_values.len() * 2);
     for value in known_values {
         values.push(value.clone());
@@ -442,8 +442,8 @@ pub fn to_compact_json_value(output: &RunOutput) -> Value {
 }
 
 fn json_document(output: &RunOutput, compact: bool) -> Value {
-    let redactor = Redactor::new(output.known_values.iter().cloned());
-    let header_redactor = header_name_redactor(&output.known_values);
+    let redactor = Redactor::new(output.findings.iter().cloned());
+    let header_redactor = header_name_redactor(&output.findings);
     let results: Vec<Value> = output
         .results
         .iter()
@@ -772,7 +772,7 @@ pub fn render_compact_json(output: &RunOutput) -> String {
 
 /// Render a JUnit XML report. Known values are redacted before XML escaping.
 pub fn render_junit(output: &RunOutput) -> String {
-    let redactor = Redactor::new(output.known_values.iter().cloned());
+    let redactor = Redactor::new(output.findings.iter().cloned());
     let total_ms: u64 = output.results.iter().map(|r| r.duration_ms).sum();
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str(&format!(
@@ -885,8 +885,9 @@ pub fn truncate_body_with_limit(body: &str, limit: BodyLimit) -> (String, bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::Findings;
     use crate::run::{AssertionResult, DryRunRequest, ResponseResult, Summary};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     fn base_result() -> RequestResult {
         RequestResult {
@@ -1007,7 +1008,7 @@ mod tests {
                 passed: 1,
                 failed: 1,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1036,7 +1037,7 @@ mod tests {
                 passed: 0,
                 failed: 2,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1072,7 +1073,7 @@ mod tests {
                 passed: 1,
                 failed: 1,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            findings: Findings::from_values(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: true,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1118,7 +1119,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 0,
                 failed: 1,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: true,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1175,7 +1176,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 0,
                 failed: 1,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1229,7 +1230,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 0,
                 failed: 1,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            findings: Findings::from_values(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1275,7 +1276,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string()]),
+            findings: Findings::from_values(["s3cr3t".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1295,7 +1296,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1342,7 +1343,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 1,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1382,7 +1383,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 0,
                 failed: 1,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            findings: Findings::from_values(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1432,7 +1433,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 0,
                 failed: 1,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1507,7 +1508,7 @@ Summary: 1 passed, 1 failed, 2 total
                     passed: 1,
                     failed: 0,
                 },
-                known_values: BTreeSet::new(),
+                findings: Findings::default(),
                 dry_run: false,
                 body_limit,
                 warnings: Vec::new(),
@@ -1569,7 +1570,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 0,
                 failed: 1,
             },
-            known_values: BTreeSet::from(["s3cr3t".to_string(), "cap123".to_string()]),
+            findings: Findings::from_values(["s3cr3t".to_string(), "cap123".to_string()]),
             dry_run: false,
             body_limit: BodyLimit::Full,
             warnings: Vec::new(),
@@ -1603,7 +1604,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: false,
             body_limit: BodyLimit::Bytes(3),
             warnings: Vec::new(),
@@ -1628,7 +1629,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: BTreeSet::new(),
+            findings: Findings::default(),
             dry_run: true,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),
@@ -1655,7 +1656,7 @@ Summary: 1 passed, 1 failed, 2 total
             websocket: None,
             body_cut: false,
         });
-        let known = BTreeSet::from([
+        let known = Findings::from_values([
             "s3cr3t".to_string(),
             "pass word".to_string(),
             "MixedCaseTok".to_string(),
@@ -1667,7 +1668,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: known.clone(),
+            findings: known.clone(),
             dry_run: false,
             body_limit: BodyLimit::Full,
             warnings: Vec::new(),
@@ -1714,7 +1715,7 @@ Summary: 1 passed, 1 failed, 2 total
                 passed: 1,
                 failed: 0,
             },
-            known_values: known,
+            findings: known,
             dry_run: true,
             body_limit: BodyLimit::default(),
             warnings: Vec::new(),

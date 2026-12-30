@@ -30,7 +30,8 @@ use super::oauth::{
 use super::options::{INLINE_FILE_NAME, RunOptions};
 use super::queue::run_queue;
 use super::results::{
-    DryRunRequest, RequestResult, RunFailure, RunOutput, ShownStep, StreamSink, Summary,
+    DryRunRequest, RecordedResponse, RequestResult, RunFailure, RunOutput, ShownStep, StreamSink,
+    Summary,
 };
 use super::select::select_requests;
 use super::snapshot;
@@ -41,6 +42,7 @@ use super::websocket;
 use crate::coverage::Contract;
 use crate::output::BodyLimit;
 use crate::parser::{FormPart, GRPC, OAuthGrant, Request, RequestFile, Step};
+use crate::redact::Findings;
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -90,7 +92,7 @@ struct ExecutionContext<'a> {
 
 struct RequestState {
     captures: BTreeMap<String, String>,
-    known_values: BTreeSet<String>,
+    known_values: Findings,
     sensitive_literals: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
@@ -98,7 +100,7 @@ struct RequestState {
 }
 
 impl RequestState {
-    fn isolated(known_values: BTreeSet<String>) -> Self {
+    fn isolated(known_values: Findings) -> Self {
         Self {
             captures: BTreeMap::new(),
             known_values,
@@ -110,7 +112,7 @@ impl RequestState {
     }
 
     /// Forget everything the previous request learned, keeping only its open connections.
-    fn reset(&mut self, known_values: BTreeSet<String>) {
+    fn reset(&mut self, known_values: Findings) {
         self.captures.clear();
         self.token_cache.clear();
         self.cookie_jar.clear();
@@ -134,7 +136,7 @@ impl RequestState {
 struct Handoff {
     captures: BTreeMap<String, String>,
     cookies: Vec<crate::session::ReceivedCookie>,
-    known_values: BTreeSet<String>,
+    known_values: Findings,
     sensitive_literals: BTreeSet<String>,
 }
 
@@ -156,17 +158,18 @@ fn template_replay_warnings<'a>(
                 None => vars,
             };
             // Left unresolved, for example without a capture, they fail, as the request then does.
-            resolve_assertions(request, &vars, &mut BTreeSet::new())
+            resolve_assertions(request, &vars, &mut Findings::new())
                 .unwrap_or(Cow::Borrowed(request))
         };
         let replayed = if let Some(exchange) = &fixture.websocket {
+            let mut headers = fixture.headers.clone();
             let (_, replayed, _) = websocket::replay(
                 exchange,
                 fixture.status,
-                &fixture.headers,
+                &mut headers,
                 &resolved,
                 &mut captures,
-                &mut BTreeSet::new(),
+                &mut Findings::new(),
             );
             // Results of the steps come before those of the assertions.
             let steps = replayed
@@ -183,7 +186,7 @@ fn template_replay_warnings<'a>(
                 live.duration_ms,
                 &resolved.directives,
                 &mut captures,
-                &mut BTreeSet::new(),
+                &mut Findings::new(),
             );
             replayed
         };
@@ -277,7 +280,7 @@ fn cached_client(clients: &BTreeMap<(u8, bool), HttpClient>, key: (u8, bool)) ->
     clients.get(&key).expect("redirect client built")
 }
 
-type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
+type ExecutedRequest = (RequestResult, Option<RecordedResponse>, Vec<String>);
 
 /// Flag a response nobody asserted on, and fail it on 4xx/5xx when the caller opted in.
 fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunOptions) {
@@ -440,7 +443,7 @@ fn execute_request(
                     cookie_jar: &state.cookie_jar,
                     is_cancelled: ctx.is_cancelled,
                 };
-                let (result, complete) = websocket::run_live(
+                let (result, complete, recorded) = websocket::run_live(
                     file,
                     &request,
                     resolved,
@@ -448,7 +451,10 @@ fn execute_request(
                     &mut state.captures,
                     &mut state.known_values,
                 )?;
-                (result, (complete && ctx.record_fixtures).then(Vec::new))
+                (
+                    result,
+                    (complete && ctx.record_fixtures).then_some(recorded),
+                )
             }
             Ok((mut resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
@@ -956,7 +962,7 @@ pub fn run_file_groups_with_cancel(
     }
 
     let captures: BTreeMap<String, String> = BTreeMap::new();
-    let mut known_values: BTreeSet<String> = BTreeSet::new();
+    let mut known_values = Findings::new();
     let mut token_cache: BTreeMap<String, CachedOAuthToken> = BTreeMap::new();
     if let Some(state) = &loaded_session {
         cookie_jar.add_known_values(&mut known_values);
@@ -1009,7 +1015,7 @@ pub fn run_file_groups_with_cancel(
         .then_some(options.stream_sink.as_ref())
         .flatten();
     let scrub_record = record.is_some() && !options.record_raw;
-    let mut secret_values: BTreeSet<String> = BTreeSet::new();
+    let mut secret_values = Findings::new();
     if (scrub_record
         || options.stream
         || parsed_files
@@ -1060,7 +1066,7 @@ pub fn run_file_groups_with_cancel(
                 });
             }
         }
-        known_values.extend(secret_values.iter().cloned());
+        known_values.merge(&secret_values);
     }
     let mut state = RequestState {
         captures,
@@ -1122,9 +1128,7 @@ pub fn run_file_groups_with_cancel(
                 for handoff in needs[index].iter().filter_map(|need| handoffs[*need].get()) {
                     state.captures.extend(handoff.captures.clone());
                     state.cookie_jar.inherit(&handoff.cookies);
-                    state
-                        .known_values
-                        .extend(handoff.known_values.iter().cloned());
+                    state.known_values.merge(&handoff.known_values);
                     state
                         .sensitive_literals
                         .extend(handoff.sensitive_literals.iter().cloned());
@@ -1136,10 +1140,10 @@ pub fn run_file_groups_with_cancel(
                 state
                     .captures
                     .retain(|name, _| requires.contains(name) || !provides.contains(name));
-                let (result, raw_body, auth_values) =
+                let (result, record_data, auth_values) =
                     execute_request(&ctx, file, request, row, &mut state)?;
                 let recording =
-                    recording_from_result(request, &result, raw_body.as_deref(), auth_values);
+                    recording_from_result(request, &result, record_data.as_ref(), auth_values);
                 let mut captures = std::mem::take(&mut state.captures);
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
@@ -1160,7 +1164,7 @@ pub fn run_file_groups_with_cancel(
             },
         )?;
         for (result, recording, known, sensitive_literals) in outcomes {
-            state.known_values.extend(known);
+            state.known_values.merge(&known);
             state.sensitive_literals.extend(sensitive_literals);
             if let Some(recording) = recording {
                 recorded.push(results.len());
@@ -1182,11 +1186,11 @@ pub fn run_file_groups_with_cancel(
                 if is_cancelled() {
                     return Err(RunFailure::Config("run cancelled".to_string()));
                 }
-                let (result, raw_body, auth_values) =
+                let (result, record_data, auth_values) =
                     execute_request(&ctx, file, request, *row, &mut state)?;
                 row_answered &= result.response.is_some();
                 if let Some(recording) =
-                    recording_from_result(request, &result, raw_body.as_deref(), auth_values)
+                    recording_from_result(request, &result, record_data.as_ref(), auth_values)
                 {
                     recorded.push(results.len());
                     recordings.push(recording);
@@ -1287,7 +1291,7 @@ pub fn run_file_groups_with_cancel(
     Ok(RunOutput {
         results,
         summary,
-        known_values: state.known_values,
+        findings: state.known_values,
         dry_run: options.dry_run,
         body_limit,
         warnings,
@@ -1340,7 +1344,7 @@ fn run_dry(
     file: &crate::parser::RequestFile,
     request: &Request,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
         Ok((resolved, request)) => {
@@ -1415,7 +1419,7 @@ mod tests {
         .unwrap();
         let out = run_path(&root.join("env.http"), &options).unwrap();
         assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
-        assert!(out.known_values.contains("env-value-778"));
+        assert!(out.findings.contains("env-value-778"));
         unsafe { std::env::remove_var("SUZI_SECRET_KEYRING_LAZY_ENV") };
 
         // Keyring lookup resolves when env/env-file do not supply the secret.
@@ -1429,7 +1433,7 @@ mod tests {
         let out = run_path(&root.join("kr.http"), &options).unwrap();
         assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
         assert!(out.results[0].url.contains("keyring-value-991"));
-        assert!(out.known_values.contains("keyring-value-991"));
+        assert!(out.findings.contains("keyring-value-991"));
 
         // Missing keyring entry stays an ordinary per-request failure.
         fs::write(

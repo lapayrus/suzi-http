@@ -11,7 +11,7 @@
 - Requests that fail before a complete response are not saved. A response over 4 MiB fails that request, including downloads.
 - Token responses are never saved. `--dry-run --record` sends and writes nothing.
 - `@download` and non-UTF-8 text bodies are stored in base64 in `body_base64` with `body` empty; other text stays in `body`.
-- Secrets, `@auth` and OAuth values, cookies, captured values, and scanned credentials are saved as placeholders such as `REDACTED1xxxx`: the same one for the same value in all fixtures of a run, listed in `redacted`. Numbers, UUIDs, URLs, and JWTs keep their kind. Values other than secrets stay when shorter than 6 characters.
+- Secrets, `@auth` and OAuth values, and scanned credentials—including short or numeric contextual values under sensitive JSON keys or non-cookie headers—are saved as placeholders such as `REDACTED1xxxx`: the same one for the same value in all fixtures of a run, listed in `redacted`. Numbers, UUIDs, URLs, and JWTs keep their kind. Captured and cookie values and other scanned values stay when shorter than 6 characters.
 - Binary bodies are left out with a warning, because they cannot be checked; `body_omitted` has the size.
 - A warning names each assertion or capture that will differ on replay because it depends on a real value. Prefer `exists`, `type`, or `matches` there.
 - `--record-raw` saves exact responses instead. Use it only when the human asks. MCP does not have it.

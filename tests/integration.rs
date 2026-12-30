@@ -5437,7 +5437,7 @@ X-Custom: {{{{form_token}}}}
 }
 
 #[test]
-fn response_scan_does_not_over_redact_short_or_unrelated_values() {
+fn response_scan_hides_contextual_short_and_numeric_values_only_in_their_fields() {
     let dir = TestDir::new("credscansafe");
     let server = TestServer::start();
     dir.write(
@@ -5449,12 +5449,10 @@ fn response_scan_does_not_over_redact_short_or_unrelated_values() {
     );
     let out = suzi(dir.path(), &["run", "safe.http", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    let rendered = stdout(&out);
-    assert!(!rendered.contains("***"), "{rendered}");
     let doc = json(&out);
     assert_eq!(
         doc["results"][0]["response"]["body"],
-        r#"{"note":"ordinary words","token":"abc","password":"12345","cred":"raw-unknown-secret-999"}"#
+        r#"{"note":"ordinary words","token":"***","password":"***","cred":"raw-unknown-secret-999"}"#
     );
 }
 
