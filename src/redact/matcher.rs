@@ -2839,13 +2839,13 @@ fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
                 Ok(value) => value,
                 Err(_) => quoted[1..].to_string(),
             };
-            if known.has_contextual(&value, &rule) {
+            if known.take_contextual(&value, &rule) {
                 matched = true;
             } else {
                 matched |= insert_credential_rule(&value, known, &rule);
             }
         } else if let Some(quoted) = captures.get(3) {
-            if known.has_contextual(quoted.as_str(), &rule) {
+            if known.take_contextual(quoted.as_str(), &rule) {
                 matched = true;
             } else {
                 matched |= insert_credential_rule(quoted.as_str(), known, &rule);

@@ -111,7 +111,17 @@ pub struct Findings {
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
     contextual_values: BTreeSet<String>,
-    contextual_keys: BTreeSet<(String, String)>,
+    contextual_keys: BTreeMap<(String, String), usize>,
+}
+
+fn contextual_key_counts(findings: &[ContextualFinding]) -> BTreeMap<(String, String), usize> {
+    let mut counts = BTreeMap::new();
+    for finding in findings {
+        *counts
+            .entry((finding.value.trim().to_string(), finding.rule.clone()))
+            .or_default() += 1;
+    }
+    counts
 }
 
 impl Findings {
@@ -150,11 +160,7 @@ impl Findings {
                 .iter()
                 .map(|finding| finding.value.clone())
                 .collect();
-            self.contextual_keys = self
-                .contextual
-                .iter()
-                .map(|finding| (finding.value.trim().to_string(), finding.rule.clone()))
-                .collect();
+            self.contextual_keys = contextual_key_counts(&self.contextual);
         }
         match self.global.get_mut(&value) {
             Some(existing) if existing.strength.rank() < strength.rank() => {
@@ -204,8 +210,10 @@ impl Findings {
         };
         if self.contextual_set.insert(finding.clone()) {
             self.contextual_values.insert(finding.value.clone());
-            self.contextual_keys
-                .insert((finding.value.trim().to_string(), finding.rule.clone()));
+            *self
+                .contextual_keys
+                .entry((finding.value.trim().to_string(), finding.rule.clone()))
+                .or_default() += 1;
             self.contextual.push(finding);
         }
     }
@@ -223,8 +231,10 @@ impl Findings {
         for finding in &other.contextual {
             if self.contextual_set.insert(finding.clone()) {
                 self.contextual_values.insert(finding.value.clone());
-                self.contextual_keys
-                    .insert((finding.value.trim().to_string(), finding.rule.clone()));
+                *self
+                    .contextual_keys
+                    .entry((finding.value.trim().to_string(), finding.rule.clone()))
+                    .or_default() += 1;
                 self.contextual.push(finding.clone());
             }
         }
@@ -241,9 +251,15 @@ impl Findings {
         &self.contextual
     }
 
-    pub(crate) fn has_contextual(&self, value: &str, rule: &str) -> bool {
-        self.contextual_keys
-            .contains(&(value.trim().to_string(), rule.to_string()))
+    pub(crate) fn take_contextual(&mut self, value: &str, rule: &str) -> bool {
+        let key = (value.trim().to_string(), rule.to_string());
+        match self.contextual_keys.get_mut(&key) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Every global finding, with a generic rule for values inserted as a plain set.
@@ -269,11 +285,7 @@ impl Findings {
             .iter()
             .map(|finding| finding.value.clone())
             .collect();
-        self.contextual_keys = self
-            .contextual
-            .iter()
-            .map(|finding| (finding.value.trim().to_string(), finding.rule.clone()))
-            .collect();
+        self.contextual_keys = contextual_key_counts(&self.contextual);
     }
 }
 
@@ -566,6 +578,9 @@ impl JsonScanner<'_> {
                     if self.eat(b'}') {
                         return Some(());
                     }
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        continue;
+                    }
                     return None;
                 }
             }
@@ -591,6 +606,12 @@ impl JsonScanner<'_> {
                     }
                     if self.eat(b']') {
                         return Some(());
+                    }
+                    if matches!(
+                        self.bytes.get(self.pos),
+                        Some(b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
+                    ) {
+                        continue;
                     }
                     return None;
                 }
@@ -725,7 +746,13 @@ impl PartialScanner<'_> {
                     if self.eat(b',') {
                         continue;
                     }
-                    return self.eat(b'}');
+                    if self.eat(b'}') {
+                        return true;
+                    }
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        continue;
+                    }
+                    return false;
                 }
             }
             b'[' => {
@@ -751,7 +778,17 @@ impl PartialScanner<'_> {
                     if self.eat(b',') {
                         continue;
                     }
-                    return self.eat(b']');
+                    if self.eat(b']') {
+                        return true;
+                    }
+                    if self
+                        .bytes
+                        .get(self.pos)
+                        .is_some_and(|byte| !matches!(byte, b',' | b']' | b'}'))
+                    {
+                        continue;
+                    }
+                    return false;
                 }
             }
             b'"' => {

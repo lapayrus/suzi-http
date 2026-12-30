@@ -2255,6 +2255,83 @@ fn malformed_and_out_of_range_json_keeps_contextual_fields_hidden() {
 }
 
 #[test]
+fn malformed_json_missing_separators_cover_all_sensitive_fields() {
+    for (body, expected_body, secrets) in [
+        (
+            r#"{"token":"available" "token":"available"}"#,
+            r#"{"token":"***" "token":"***"}"#,
+            &["available"][..],
+        ),
+        (
+            r#"{"token":"available" "password":"available"}"#,
+            r#"{"token":"***" "password":"***"}"#,
+            &["available"][..],
+        ),
+        (
+            r#"{"token":"abc" "password":"xyz"}"#,
+            r#"{"token":"***" "password":"***"}"#,
+            &["abc", "xyz"][..],
+        ),
+        (
+            r#"{"password":4930 "token":5678}"#,
+            r#"{"password":"***" "token":"***"}"#,
+            &["4930", "5678"][..],
+        ),
+    ] {
+        let server = Server::one(reply(body));
+        let dir = TestDir::new("malformed-separators");
+        dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--record",
+                "fixtures",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{body}: {}", text(&out));
+        let rendered = text(&out);
+        for secret in secrets {
+            assert!(
+                !rendered.contains(secret),
+                "{body} leaked {secret}: {rendered}"
+            );
+        }
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            document["results"][0]["response"]["body"], expected_body,
+            "{body}"
+        );
+        let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+        let fixture_body = fixture["body"].as_str().unwrap();
+        for secret in secrets {
+            assert!(
+                !fixture_body.contains(secret),
+                "{body} fixture leaked {secret}: {fixture_body}"
+            );
+        }
+        assert!(
+            !fixture["redacted"].as_array().unwrap().is_empty(),
+            "{body}: {fixture}"
+        );
+    }
+}
+
+#[test]
 fn deeply_nested_malformed_stream_does_not_overflow_stack() {
     let mut body = String::from("data: {\"token\":\"abc\",\"x\":");
     body.push_str(&"[".repeat(50_000));
