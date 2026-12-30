@@ -17,6 +17,7 @@ use super::discovery::{confine_path_to_root, normalize_display_path};
 use super::fixtures::{preserve_restrictive_mode, random_temp_suffix};
 use super::options::RunOptions;
 use super::results::{AssertionResult, RequestResult, ResponseResult};
+use super::stream::sanitize_stream_body;
 use crate::parser::{JsonType, Request, RequestFile, SnapshotDirective};
 use crate::redact::{
     Findings, Location, PathStep, Redactor, partial_json_contextual, redact_contextual_text,
@@ -812,6 +813,8 @@ impl<'a> Hider<'a> {
 
     fn hide_text(&self, text: &str) -> String {
         let text = self.redactor.redact(text);
+        let (text, _) = sanitize_stream_body(&text, "text/event-stream");
+        let (text, _) = sanitize_stream_body(&text, "application/x-ndjson");
         let mut findings = self.known_values.contextual().to_vec();
         findings.extend(partial_json_contextual(&text));
         redact_contextual_text(&text, &findings)

@@ -2834,6 +2834,16 @@ fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
     matched
 }
 
+fn is_json_number_token(value: &str) -> bool {
+    value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte == b'-' || byte.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-'))
+}
+
 fn scan_quoted_pairs(
     text: &str,
     known: &mut Findings,
@@ -3095,6 +3105,18 @@ fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextua
     let valid = scan.deserialize(&mut source).is_ok() && source.end().is_ok();
     if valid {
         known.merge(&found);
+        if contextual {
+            for finding in partial_json_contextual(text) {
+                if !finding.is_string && is_json_number_token(&finding.value) {
+                    known.add_contextual_typed(
+                        finding.value,
+                        finding.rule,
+                        finding.location,
+                        false,
+                    );
+                }
+            }
+        }
         return true;
     }
     if contextual {

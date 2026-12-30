@@ -110,7 +110,6 @@ pub struct Findings {
     global: BTreeMap<String, Finding>,
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
-    contextual_values: BTreeSet<String>,
 }
 
 impl Findings {
@@ -141,14 +140,9 @@ impl Findings {
         }
         debug_assert_ne!(strength, Strength::Contextual);
         let added = self.values.insert(value.clone());
-        if self.contextual_values.remove(&value) {
+        if self.contextual.iter().any(|finding| finding.value == value) {
             self.contextual.retain(|finding| finding.value != value);
             self.contextual_set = self.contextual.iter().cloned().collect();
-            self.contextual_values = self
-                .contextual
-                .iter()
-                .map(|finding| finding.value.clone())
-                .collect();
         }
         match self.global.get_mut(&value) {
             Some(existing) if existing.strength.rank() < strength.rank() => {
@@ -197,7 +191,6 @@ impl Findings {
             is_string,
         };
         if self.contextual_set.insert(finding.clone()) {
-            self.contextual_values.insert(finding.value.clone());
             self.contextual.push(finding);
         }
     }
@@ -214,7 +207,6 @@ impl Findings {
         }
         for finding in &other.contextual {
             if self.contextual_set.insert(finding.clone()) {
-                self.contextual_values.insert(finding.value.clone());
                 self.contextual.push(finding.clone());
             }
         }
@@ -249,11 +241,6 @@ impl Findings {
         self.contextual
             .retain(|finding| !self.values.contains(&finding.value));
         self.contextual_set = self.contextual.iter().cloned().collect();
-        self.contextual_values = self
-            .contextual
-            .iter()
-            .map(|finding| finding.value.clone())
-            .collect();
     }
 }
 
@@ -362,12 +349,20 @@ fn map_json_paths(
         targets,
         findings,
     };
-    scanner.skip_ws();
     let mut path = Vec::new();
-    let parsed = scanner.scan_value(&mut path, 0).is_some();
-    scanner.skip_ws();
-    if !(parsed && scanner.pos == scanner.bytes.len()) && scanner.spans.is_empty() {
-        return None;
+    loop {
+        scanner.skip_ws();
+        if scanner.pos >= scanner.bytes.len() {
+            break;
+        }
+        let start = scanner.pos;
+        let _ = scanner.scan_value(&mut path, 0);
+        if scanner.pos == start {
+            let Some(ch) = text[scanner.pos..].chars().next() else {
+                break;
+            };
+            scanner.pos += ch.len_utf8();
+        }
     }
     if scanner.spans.is_empty() {
         return Some(text.to_string());
@@ -450,6 +445,15 @@ fn decimal_repr(value: &str) -> Option<(bool, String, i64)> {
         significant.to_string(),
         exponent - frac_part.len() as i64 + trailing as i64,
     ))
+}
+
+fn skip_separator(bytes: &[u8], pos: &mut usize) {
+    while let Some(&byte) = bytes.get(*pos) {
+        if matches!(byte, b',' | b'}' | b']') {
+            break;
+        }
+        *pos += 1;
+    }
 }
 
 struct JsonScanner<'a> {
@@ -555,6 +559,13 @@ impl JsonScanner<'_> {
                     if self.bytes.get(self.pos) == Some(&b'"') {
                         continue;
                     }
+                    skip_separator(self.bytes, &mut self.pos);
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b'}') {
+                        return Some(());
+                    }
                     return None;
                 }
             }
@@ -639,9 +650,21 @@ pub(crate) fn partial_json_contextual(text: &str) -> Vec<ContextualFinding> {
         pos: 0,
         findings: Vec::new(),
     };
-    scanner.skip_ws();
     let mut path = Vec::new();
-    scanner.scan_value(&mut path, None, 0);
+    loop {
+        scanner.skip_ws();
+        if scanner.pos >= scanner.bytes.len() {
+            break;
+        }
+        let start = scanner.pos;
+        let _ = scanner.scan_value(&mut path, None, 0);
+        if scanner.pos == start {
+            let Some(ch) = scanner.text[scanner.pos..].chars().next() else {
+                break;
+            };
+            scanner.pos += ch.len_utf8();
+        }
+    }
     scanner.findings
 }
 
@@ -739,6 +762,13 @@ impl PartialScanner<'_> {
                     }
                     if self.bytes.get(self.pos) == Some(&b'"') {
                         continue;
+                    }
+                    skip_separator(self.bytes, &mut self.pos);
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b'}') {
+                        return true;
                     }
                     return false;
                 }

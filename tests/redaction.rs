@@ -2292,6 +2292,23 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"a":1,,"password":"***"}"#,
             &["abc"][..],
         ),
+        (
+            r#"{"a":1}
+{"token":"abc"}"#,
+            r#"{"a":1}
+{"token":"***"}"#,
+            &["abc"][..],
+        ),
+        (
+            r#"{"a":"1":,"token":"abc"}"#,
+            r#"{"a":"1":,"token":"***"}"#,
+            &["abc"][..],
+        ),
+        (
+            r#"{"a":"1" /* c */,"token":"abc"}"#,
+            r#"{"a":"1" /* c */,"token":"***"}"#,
+            &["abc"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2439,6 +2456,104 @@ fn malformed_stream_contextual_words_stay_field_scoped() {
         "{fixture_body}"
     );
     assert!(!fixture["redacted"].to_string().contains("active"));
+}
+
+#[test]
+fn high_precision_json_numbers_hide_in_output_and_fixtures() {
+    for body in [
+        r#"{"password":1.234567890123456789,"status":"active"}"#,
+        r#"{"password":18446744073709551616,"status":"active"}"#,
+    ] {
+        let server = Server::one(reply(body));
+        let dir = TestDir::new("high-precision-number");
+        dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--record",
+                "fixtures",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        assert!(!rendered.contains("1.234567890123456789"), "{rendered}");
+        assert!(!rendered.contains("18446744073709551616"), "{rendered}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            document["results"][0]["response"]["body"],
+            r#"{"password":"***","status":"active"}"#
+        );
+        let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+        let fixture_body = fixture["body"].as_str().unwrap();
+        assert!(
+            !fixture_body.contains(r#""password":1.234567890123456789"#),
+            "{fixture_body}"
+        );
+        assert!(
+            !fixture_body.contains(r#""password":18446744073709551616"#),
+            "{fixture_body}"
+        );
+        let parsed: Value = serde_json::from_str(fixture_body).unwrap();
+        assert_eq!(parsed["status"], "active");
+        assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn wrapped_text_snapshot_diff_hides_old_contextual_values() {
+    for (saved_lines, new_body, content_type) in [
+        (
+            vec!["data: {\"password\":\"oldpw\"}"],
+            "data: {\"password\":\"newpw\"}",
+            "text/event-stream",
+        ),
+        (
+            vec!["{\"other\":\"x\"}", "{\"password\":\"oldpw\"}"],
+            "{\"other\":\"x\"}\n{\"password\":\"newpw\"}",
+            "application/x-ndjson",
+        ),
+    ] {
+        let server = Server::one(reply(new_body).header("Content-Type", content_type));
+        let dir = TestDir::new("contextual-wrapped-text-snapshot");
+        dir.write(
+            "api.http",
+            &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+        );
+        fs::create_dir_all(dir.0.join("api.http.snapshots")).unwrap();
+        fs::write(
+            dir.0.join("api.http.snapshots/saved.json"),
+            json!({
+                "suzi_snapshot": 1,
+                "status": 200,
+                "text": saved_lines
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let output = text(&out);
+        assert!(!output.contains("oldpw"), "{output}");
+        assert!(!output.contains("newpw"), "{output}");
+        assert!(output.contains("***"), "{output}");
+    }
 }
 
 #[test]
