@@ -537,7 +537,11 @@ pub(super) fn run_live_resolved(
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
             let mut local = Findings::new();
-            collect_response_credentials(&body, &response.headers, &mut local);
+            if response.stream.is_some() {
+                collect_response_credentials("", &response.headers, &mut local);
+            } else {
+                collect_response_credentials(&body, &response.headers, &mut local);
+            }
             let contextual = local.contextual().to_vec();
             known_values.merge(&local);
             let body = redact_contextual_text(&body, &contextual);
@@ -644,8 +648,8 @@ pub(super) fn run_live_resolved(
             body = sanitized;
             recorded_contextual.extend(stream_contextual);
         }
-        recorded_contextual.sort();
-        recorded_contextual.dedup();
+        let mut seen_contextual = BTreeSet::new();
+        recorded_contextual.retain(|finding| seen_contextual.insert(finding.clone()));
         let recorded = record_body
             .zip(record_headers)
             .map(|(raw_body, raw_headers)| RecordedResponse {

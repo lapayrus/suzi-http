@@ -298,10 +298,14 @@ pub(crate) fn replace_contextual_json_with(
     findings: &[ContextualFinding],
     mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
 ) -> Option<String> {
-    let mut targets: BTreeMap<Vec<PathStep>, VecDeque<usize>> = BTreeMap::new();
+    let mut targets: BTreeMap<Vec<PathStep>, (VecDeque<usize>, usize)> = BTreeMap::new();
     for (index, finding) in findings.iter().enumerate() {
         if let Location::Json(path) = &finding.location {
-            targets.entry(path.clone()).or_default().push_back(index);
+            let entry = targets
+                .entry(path.clone())
+                .or_insert_with(|| (VecDeque::new(), index));
+            entry.0.push_back(index);
+            entry.1 = index;
         }
     }
     if targets.is_empty() {
@@ -330,7 +334,7 @@ pub fn redact_contextual_header<'a>(
 /// Replace values at matching JSON paths in `text`, preserving the surrounding bytes.
 fn map_json_paths(
     text: &str,
-    targets: &mut BTreeMap<Vec<PathStep>, VecDeque<usize>>,
+    targets: &mut BTreeMap<Vec<PathStep>, (VecDeque<usize>, usize)>,
     mut replace: impl FnMut(usize, bool) -> String,
 ) -> Option<String> {
     let mut scanner = JsonScanner {
@@ -341,9 +345,9 @@ fn map_json_paths(
     };
     scanner.skip_ws();
     let mut path = Vec::new();
-    scanner.scan_value(&mut path, targets)?;
+    let parsed = scanner.scan_value(&mut path, targets).is_some();
     scanner.skip_ws();
-    if scanner.pos != scanner.bytes.len() {
+    if !(parsed && scanner.pos == scanner.bytes.len()) && scanner.spans.is_empty() {
         return None;
     }
     if scanner.spans.is_empty() {
@@ -412,7 +416,7 @@ impl JsonScanner<'_> {
     fn scan_value(
         &mut self,
         path: &mut Vec<PathStep>,
-        targets: &mut BTreeMap<Vec<PathStep>, VecDeque<usize>>,
+        targets: &mut BTreeMap<Vec<PathStep>, (VecDeque<usize>, usize)>,
     ) -> Option<()> {
         match *self.bytes.get(self.pos)? {
             b'{' => {
@@ -468,7 +472,9 @@ impl JsonScanner<'_> {
             }
             b'"' => {
                 let (start, end) = self.scan_string()?;
-                if let Some(index) = targets.get_mut(path).and_then(VecDeque::pop_front) {
+                if let Some((queue, last)) = targets.get_mut(path) {
+                    let index = queue.pop_front().unwrap_or(*last);
+                    *last = index;
                     self.spans.push((start + 1, end - 1, true, index));
                 }
                 Some(())
@@ -484,12 +490,177 @@ impl JsonScanner<'_> {
                 if self.pos == start {
                     return None;
                 }
-                if let Some(index) = targets.get_mut(path).and_then(VecDeque::pop_front) {
+                if let Some((queue, last)) = targets.get_mut(path) {
+                    let index = queue.pop_front().unwrap_or(*last);
+                    *last = index;
                     self.spans.push((start, self.pos, false, index));
                 }
                 Some(())
             }
         }
+    }
+}
+
+/// Find completed sensitive fields in truncated JSON text.
+pub(crate) fn partial_json_contextual(text: &str) -> Vec<ContextualFinding> {
+    let mut scanner = PartialScanner {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        findings: Vec::new(),
+    };
+    scanner.skip_ws();
+    let mut path = Vec::new();
+    scanner.scan_value(&mut path, None);
+    scanner.findings
+}
+
+struct PartialScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    findings: Vec<ContextualFinding>,
+}
+
+impl PartialScanner<'_> {
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        let start = self.pos;
+        if !self.eat(b'"') {
+            return None;
+        }
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match byte {
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return None;
+                    }
+                    self.pos += 1;
+                }
+                b'"' => {
+                    return serde_json::from_str::<String>(&self.text[start..self.pos]).ok();
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn scan_value(&mut self, path: &mut Vec<PathStep>, sensitive: Option<&str>) -> bool {
+        self.skip_ws();
+        let Some(&byte) = self.bytes.get(self.pos) else {
+            return false;
+        };
+        match byte {
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b'}') {
+                    return true;
+                }
+                loop {
+                    self.skip_ws();
+                    let Some(key) = self.parse_string() else {
+                        return false;
+                    };
+                    self.skip_ws();
+                    if !self.eat(b':') {
+                        return false;
+                    }
+                    self.skip_ws();
+                    path.push(PathStep::Key(key.clone()));
+                    let complete = self.scan_value(path, Some(&key));
+                    path.pop();
+                    if !complete {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b'}');
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b']') {
+                    return true;
+                }
+                let mut index = 0;
+                loop {
+                    self.skip_ws();
+                    path.push(PathStep::Index(index));
+                    let complete = self.scan_value(path, None);
+                    path.pop();
+                    if !complete {
+                        return false;
+                    }
+                    index += 1;
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b']');
+                }
+            }
+            b'"' => {
+                let Some(value) = self.parse_string() else {
+                    return false;
+                };
+                if let Some(key) = sensitive {
+                    self.record(value, key, path);
+                }
+                true
+            }
+            _ => {
+                let start = self.pos;
+                while let Some(&byte) = self.bytes.get(self.pos) {
+                    if byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return false;
+                }
+                if let Some(key) = sensitive {
+                    self.record(self.text[start..self.pos].to_string(), key, path);
+                }
+                true
+            }
+        }
+    }
+
+    fn record(&mut self, value: String, key: &str, path: &[PathStep]) {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed == "***"
+            || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+            || !super::matcher::is_sensitive_key(key)
+        {
+            return;
+        }
+        self.findings.push(ContextualFinding {
+            value: trimmed.to_string(),
+            rule: format!("key:{}", key.to_ascii_lowercase()),
+            location: Location::Json(path.to_vec()),
+        });
     }
 }
 

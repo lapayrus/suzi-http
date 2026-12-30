@@ -1578,6 +1578,40 @@ fn stream_read_error_and_whitespace_events_hide_contextual_fields() {
     assert!(response["body"].as_str().unwrap().contains(r#""***""#));
     assert!(!text(&out).contains(r#""token":"abc""#), "{}", text(&out));
 
+    let body = "data: {\"token\":\"abc\",\"x\":\"y";
+    let mut response = reply(body);
+    response
+        .headers
+        .push(("Content-Type".into(), "text/event-stream".into()));
+    response.missing = 100;
+    let server = Server::one(response);
+    let dir = TestDir::new("contextual-stream-cut");
+    dir.write(
+        "api.http",
+        &format!("# @name cut\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(r#""token":"abc""#), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains(r#""token":"abc""#), "{body}");
+    assert!(body.contains(r#""***""#), "{body}");
+
     let body = "data: {\"password\":\n   \ndata: \"abc\"}\n\n";
     let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
     let dir = TestDir::new("contextual-stream-whitespace");
@@ -1636,30 +1670,62 @@ fn short_secret_keeps_numeric_contextual_fixture_json_valid() {
 }
 
 #[test]
-fn duplicate_contextual_keys_keep_fixture_json_valid() {
-    let server = Server::one(reply(r#"{"password":4930,"password":"active"}"#));
-    let dir = TestDir::new("contextual-duplicate-keys");
-    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
-    let out = command(
-        &dir.0,
-        &["run", "api.http", "--record", "fixtures", "--json"],
-        &[],
-    )
-    .output()
-    .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
-    let fixture_body = fixture["body"].as_str().unwrap();
-    serde_json::from_str::<Value>(fixture_body).expect("duplicate-key fixture is valid JSON");
-    assert!(!fixture_body.contains("4930"), "{fixture_body}");
-    assert!(!fixture_body.contains("active"), "{fixture_body}");
-    assert!(fixture["redacted"].as_array().unwrap().len() >= 2);
+fn duplicate_contextual_keys_are_hidden_and_keep_fixture_json_valid() {
+    for (body, expected_body, min_redacted) in [
+        (
+            r#"{"password":4930,"password":"active"}"#,
+            r#"{"password":"***","password":"***"}"#,
+            2,
+        ),
+        (
+            r#"{"password":"active","password":4930}"#,
+            r#"{"password":"***","password":"***"}"#,
+            2,
+        ),
+        (
+            r#"{"password":4930,"password":4930}"#,
+            r#"{"password":"***","password":"***"}"#,
+            1,
+        ),
+    ] {
+        let server = Server::one(reply(body));
+        let dir = TestDir::new("contextual-duplicate-keys");
+        dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--record",
+                "fixtures",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(document["results"][0]["response"]["body"], expected_body);
+        let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+        let fixture_body = fixture["body"].as_str().unwrap();
+        serde_json::from_str::<Value>(fixture_body).expect("duplicate-key fixture is valid JSON");
+        assert!(!fixture_body.contains("4930"), "{fixture_body}");
+        assert!(!fixture_body.contains("active"), "{fixture_body}");
+        assert!(
+            fixture["redacted"].as_array().unwrap().len() >= min_redacted,
+            "{fixture_body}"
+        );
+    }
 }
 
 #[test]
@@ -1689,6 +1755,62 @@ fn snapshot_diff_hides_old_contextual_values() {
     assert!(!output.contains("old-contextual"), "{output}");
     assert!(!output.contains("required"), "{output}");
     assert!(output.contains("***"), "{output}");
+}
+
+#[test]
+fn stream_short_sensitive_value_keeps_ordinary_word_readable() {
+    let body = "data: {\"token\":\"active\",\"status\":\"active\"}\n\n";
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("contextual-stream-word");
+    dir.write(
+        "api.http",
+        &format!("# @name sse\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--record",
+            "fixtures",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    assert_eq!(
+        response["body"],
+        "data: {\"token\":\"***\",\"status\":\"active\"}\n\n"
+    );
+    assert_eq!(
+        response["stream"]["events"][0]["data"],
+        r#"{"token":"***","status":"active"}"#
+    );
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(
+        fixture_body.contains(r#""status":"active""#),
+        "{fixture_body}"
+    );
+    assert!(
+        !fixture_body.contains(r#""token":"active""#),
+        "{fixture_body}"
+    );
+    let redacted = fixture["redacted"].to_string();
+    assert!(!redacted.contains("active"), "{redacted}");
 }
 
 #[test]

@@ -3106,16 +3106,28 @@ fn add_json_field(
         return false;
     }
     let rule = format!("key:{}", key.to_ascii_lowercase());
+    let credential = scheme_credential(trimmed);
     if contextual {
-        match field_strength(trimmed) {
+        match field_strength(credential) {
             Strength::Contextual => {
                 known.add_contextual(trimmed.to_string(), rule, Location::Json(path.to_vec()));
                 true
             }
-            strength => known.add_global(trimmed.to_string(), strength, rule),
+            strength => known.add_global(credential.to_string(), strength, rule),
         }
     } else {
         insert_credential_rule(trimmed, known, &rule)
+    }
+}
+
+fn scheme_credential(value: &str) -> &str {
+    if let Some((scheme, rest)) = value.trim().split_once(' ')
+        && ["basic", "bearer", "token", "apikey"].contains(&scheme.to_ascii_lowercase().as_str())
+        && !rest.trim().is_empty()
+    {
+        rest.trim()
+    } else {
+        value.trim()
     }
 }
 
@@ -3405,7 +3417,7 @@ fn decode_text_base64(candidate: &str) -> Option<String> {
     }
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let plain: String = key
         .chars()
         .filter(|ch| !matches!(ch, '_' | '-'))
@@ -3586,6 +3598,22 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         ] {
             assert!(known.contains(expected), "missing {expected}: {known:?}");
         }
+    }
+
+    #[test]
+    fn scheme_prefixed_json_credentials_hide_stripped_value() {
+        let body = r#"{"authorization":"Token abcdefghijklmnop","echo":"abcdefghijklmnop"}"#;
+        let mut findings = Findings::new();
+        collect_response_credentials(body, &BTreeMap::new(), &mut findings);
+        assert!(findings.contains("abcdefghijklmnop"));
+        let finding = findings
+            .findings()
+            .find(|finding| finding.value == "abcdefghijklmnop")
+            .expect("stripped credential");
+        assert_eq!(finding.strength, Strength::Likely);
+        assert_eq!(finding.rule, "key:authorization");
+        let redactor = Redactor::new(findings.iter().cloned());
+        assert!(!redactor.redact(body).contains("abcdefghijklmnop"));
     }
 
     #[test]

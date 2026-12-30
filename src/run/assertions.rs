@@ -246,7 +246,11 @@ pub(super) fn evaluate_response_with_findings(
     known_values: &mut Findings,
 ) -> (Vec<AssertionResult>, Option<String>, Vec<ContextualFinding>) {
     let mut local = Findings::new();
-    collect_response_credentials(body, headers, &mut local);
+    if super::stream::stream_format(headers).is_some() {
+        collect_response_credentials("", headers, &mut local);
+    } else {
+        collect_response_credentials(body, headers, &mut local);
+    }
     let contextual = local.contextual().to_vec();
     known_values.merge(&local);
     // A parsed body takes many times the memory of its text.
