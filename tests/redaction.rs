@@ -1263,6 +1263,29 @@ fn contextual_fields_hide_in_recorded_fixtures_and_snapshots() {
 }
 
 #[test]
+fn contextual_assertions_handle_numeric_and_quoted_keys() {
+    let body = r#"{"123":{"password":"required"},"a\"b":{"token":"active"}}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("contextual-keys");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @assert jsonpath $['123'].password == nope\n# @assert jsonpath $['a\"b'].token == nope\nGET http://{}/x\n",
+            server.addr
+        ),
+    );
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let assertions = document["results"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 2);
+    for assertion in assertions {
+        assert_eq!(assertion["actual"], "***", "{document}");
+    }
+}
+
+#[test]
 fn repeated_contextual_responses_are_hidden_each_time() {
     let body = r#"{"token":"abc","password":4930}"#;
     let server = Server::one(reply(body).header("X-Api-Key", "abc123"));
@@ -1364,14 +1387,20 @@ fn stream_body_and_fixture_hide_contextual_fields() {
         .path();
     let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
     let fixture_body = fixture["body"].as_str().unwrap();
-    assert_eq!(fixture_body, sanitized_body);
+    assert!(!fixture_body.contains("abc"), "{fixture_body}");
     assert!(!fixture_body.contains("4930"), "{fixture_body}");
+    assert!(!fixture_body.contains("***"), "{fixture_body}");
     let redacted: Vec<&str> = fixture["redacted"]
         .as_array()
         .unwrap()
         .iter()
         .map(|value| value.as_str().unwrap())
         .collect();
+    assert!(
+        redacted
+            .iter()
+            .any(|placeholder| fixture_body.contains(placeholder))
+    );
     let header = fixture["headers"]["x-api-key"].as_str().unwrap();
     assert_ne!(header, "abc123");
     assert!(redacted.contains(&header));

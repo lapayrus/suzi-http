@@ -553,6 +553,7 @@ pub(super) fn run_live(
                     raw_body: Vec::new(),
                     raw_headers: BTreeMap::new(),
                     contextual: Vec::new(),
+                    raw_websocket: None,
                 },
             ));
         }
@@ -633,6 +634,7 @@ pub(super) fn run_live(
                 raw_body: Vec::new(),
                 raw_headers,
                 contextual,
+                raw_websocket: None,
             },
         ));
     }
@@ -686,6 +688,7 @@ pub(super) fn run_live(
     };
     let duration_ms = millis(started.elapsed());
     let complete = exchange.succeeded();
+    let raw_exchange = RecordedExchange::new(&exchange.result);
     let (exchange, contextual) = exchange.finish(
         status,
         &mut headers,
@@ -713,6 +716,7 @@ pub(super) fn run_live(
             raw_body: Vec::new(),
             raw_headers,
             contextual,
+            raw_websocket: Some(raw_exchange),
         },
     ))
 }
@@ -782,6 +786,18 @@ impl RecordedExchange {
                     code: close.code,
                     reason: close.reason.clone(),
                 }),
+        }
+    }
+
+    /// Apply `apply` to every stored message text and the close reason.
+    pub(super) fn map_text(&mut self, mut apply: impl FnMut(&str) -> String) {
+        for message in &mut self.received {
+            if let RecordedMessage::Text(text) = message {
+                *text = apply(text);
+            }
+        }
+        if let Some(close) = &mut self.close {
+            close.reason = apply(&close.reason);
         }
     }
 

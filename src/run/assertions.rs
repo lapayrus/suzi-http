@@ -11,7 +11,9 @@ use crate::parser::{
     AssertSubject, AssertTarget, Assertion, Capture, CaptureSource, CmpOp, Directives, JsonOp,
     JsonType, Request, Step,
 };
-use crate::redact::{ContextualFinding, Findings, Location, collect_response_credentials};
+use crate::redact::{
+    ContextualFinding, Findings, Location, PathStep, collect_response_credentials,
+};
 use crate::vars::Vars;
 
 /// Start of the error for a resolved assertion value that cannot be compared.
@@ -134,10 +136,7 @@ pub(super) fn hide_contextual_actuals(
             contextual
                 .iter()
                 .filter_map(|finding| match &finding.location {
-                    Location::Json(path) => {
-                        let field = Location::Json(path.clone()).to_string();
-                        query_first(json, &field).map(std::ptr::from_ref)
-                    }
+                    Location::Json(path) => value_at_path(json, path).map(std::ptr::from_ref),
                     Location::Header(_) => None,
                 })
                 .collect()
@@ -182,6 +181,18 @@ pub(super) fn hide_contextual_actuals(
             result.actual = "***".to_string();
         }
     }
+}
+
+fn value_at_path<'a>(value: &'a Value, path: &[PathStep]) -> Option<&'a Value> {
+    let mut current = value;
+    for step in path {
+        current = match (current, step) {
+            (Value::Object(fields), PathStep::Key(key)) => fields.get(key)?,
+            (Value::Array(items), PathStep::Index(index)) => items.get(*index)?,
+            _ => return None,
+        };
+    }
+    Some(current)
 }
 
 fn collect_node_pointers(value: &Value, nodes: &mut HashSet<*const Value>) {

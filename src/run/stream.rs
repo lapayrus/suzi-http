@@ -10,6 +10,7 @@ use super::results::{
 use super::transport::{TargetSendError, body_too_large_message};
 use crate::redact::{
     ContextualFinding, Findings, Redactor, collect_response_credentials, redact_contextual_text,
+    replace_contextual_json_with,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +157,21 @@ pub(super) fn sanitize_stream_body(
     text: &str,
     content_type: &str,
 ) -> (String, Vec<ContextualFinding>) {
+    sanitize_stream_body_with(text, content_type, |_, is_string| {
+        if is_string {
+            "***".to_string()
+        } else {
+            "\"***\"".to_string()
+        }
+    })
+}
+
+/// Like [`sanitize_stream_body`], using `replacement(finding, is_string)` for every hidden value.
+pub(super) fn sanitize_stream_body_with(
+    text: &str,
+    content_type: &str,
+    mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
+) -> (String, Vec<ContextualFinding>) {
     let media = content_type
         .split(';')
         .next()
@@ -163,9 +179,9 @@ pub(super) fn sanitize_stream_body(
         .trim()
         .to_ascii_lowercase();
     if media == "application/x-ndjson" {
-        sanitize_ndjson(text)
+        sanitize_ndjson(text, &mut replacement)
     } else if media == "text/event-stream" {
-        sanitize_sse(text)
+        sanitize_sse(text, &mut replacement)
     } else {
         (text.to_string(), Vec::new())
     }
@@ -200,7 +216,10 @@ fn join_lines(lines: &[(String, String)]) -> String {
     out
 }
 
-fn sanitize_ndjson(text: &str) -> (String, Vec<ContextualFinding>) {
+fn sanitize_ndjson(
+    text: &str,
+    replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
+) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
     let mut findings = std::collections::BTreeSet::new();
     for (content, _) in &mut lines {
@@ -210,13 +229,19 @@ fn sanitize_ndjson(text: &str) -> (String, Vec<ContextualFinding>) {
         let contextual = stream_contextual(content);
         if !contextual.is_empty() {
             findings.extend(contextual.iter().cloned());
-            *content = redact_contextual_text(content, &contextual);
+            *content = replace_contextual_json_with(content, &contextual, |finding, is_string| {
+                replacement(finding, is_string)
+            })
+            .unwrap_or_else(|| content.clone());
         }
     }
     (join_lines(&lines), findings.into_iter().collect())
 }
 
-fn sanitize_sse(text: &str) -> (String, Vec<ContextualFinding>) {
+fn sanitize_sse(
+    text: &str,
+    replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
+) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
     let mut findings = std::collections::BTreeSet::new();
     let flushes: Vec<usize> = lines
@@ -227,11 +252,11 @@ fn sanitize_sse(text: &str) -> (String, Vec<ContextualFinding>) {
         .collect();
     let mut start = 0;
     for index in flushes {
-        sanitize_sse_block(&mut lines[start..=index], &mut findings);
+        sanitize_sse_block(&mut lines[start..=index], &mut findings, replacement);
         start = index + 1;
     }
     if start < lines.len() {
-        sanitize_sse_block(&mut lines[start..], &mut findings);
+        sanitize_sse_block(&mut lines[start..], &mut findings, replacement);
     }
     (join_lines(&lines), findings.into_iter().collect())
 }
@@ -239,6 +264,7 @@ fn sanitize_sse(text: &str) -> (String, Vec<ContextualFinding>) {
 fn sanitize_sse_block(
     lines: &mut [(String, String)],
     findings: &mut std::collections::BTreeSet<ContextualFinding>,
+    replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
 ) {
     let mut data_lines = Vec::new();
     for (index, (content, _)) in lines.iter().enumerate() {
@@ -267,7 +293,10 @@ fn sanitize_sse_block(
         return;
     }
     findings.extend(contextual.iter().cloned());
-    let redacted = redact_contextual_text(&combined, &contextual);
+    let redacted = replace_contextual_json_with(&combined, &contextual, |finding, is_string| {
+        replacement(finding, is_string)
+    })
+    .unwrap_or(combined);
     let replacements: Vec<&str> = redacted.split('\n').collect();
     if replacements.len() != data_lines.len() {
         return;

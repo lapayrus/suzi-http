@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::websocket::RecordedExchange;
 use crate::output::BodyLimit;
 use crate::parser::ParseError;
 use crate::redact::{ContextualFinding, Findings};
@@ -304,6 +305,7 @@ pub(crate) struct RecordedResponse {
     pub raw_body: Vec<u8>,
     pub raw_headers: BTreeMap<String, String>,
     pub contextual: Vec<ContextualFinding>,
+    pub raw_websocket: Option<RecordedExchange>,
 }
 
 /// What follows a request name wherever it is shown, to tell the rows of a `--data` run apart.

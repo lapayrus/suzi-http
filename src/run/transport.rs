@@ -652,6 +652,7 @@ pub(super) fn run_live_resolved(
                 raw_body,
                 raw_headers,
                 contextual: recorded_contextual,
+                raw_websocket: None,
             });
         let response_body = if download.is_some() {
             String::new()

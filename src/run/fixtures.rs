@@ -20,13 +20,13 @@ use super::results::{
     AssertionResult, DownloadResult, RecordedResponse, RequestResult, ResponseResult, RunFailure,
 };
 use super::scrub::{MIN_LEARNED_CHARS, Scrubber};
-use super::stream::sanitize_stream_body;
+use super::stream::{sanitize_stream_body, sanitize_stream_body_with};
 use super::transport::add_set_cookie_value;
 use super::websocket::RecordedExchange;
 use crate::parser::{AssertTarget, Request, RequestFile};
 use crate::redact::{
-    ContextualFinding, Findings, Location, Redactor, redact_contextual_header,
-    redact_contextual_text, replace_contextual_json_with,
+    ContextualFinding, Findings, Location, Redactor, collect_response_credentials,
+    redact_contextual_header, redact_contextual_text, replace_contextual_json_with,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +110,10 @@ pub(super) fn recording_from_result<'a>(
             body,
             body_base64,
             body_omitted: None,
-            websocket: response.websocket.as_ref().map(RecordedExchange::new),
+            websocket: recorded
+                .raw_websocket
+                .clone()
+                .or_else(|| response.websocket.as_ref().map(RecordedExchange::new)),
             redacted: BTreeSet::new(),
         },
         auth_values,
@@ -220,17 +223,19 @@ pub(super) fn scrubbed_fixtures(
             });
         let raw = if let Some(content_type) = &stream_type {
             let text = decode_body(&raw, &fixture.headers, []);
-            sanitize_stream_body(&text, content_type).0.into_bytes()
+            let (sanitized, _) = sanitize_stream_body_with(&text, content_type, |finding, _| {
+                scrubber.contextual_placeholder(&finding.value, &mut used)
+            });
+            sanitized.into_bytes()
         } else {
-            raw
+            apply_contextual_body(
+                &mut scrubber,
+                &mut used,
+                &raw,
+                &fixture.headers,
+                &contextual,
+            )
         };
-        let raw = apply_contextual_body(
-            &mut scrubber,
-            &mut used,
-            &raw,
-            &fixture.headers,
-            &contextual,
-        );
         let mut headers = BTreeMap::new();
         for (name, value) in &fixture.headers {
             let contextual_header = contextual.iter().find(|finding| match &finding.location {
@@ -248,6 +253,15 @@ pub(super) fn scrubbed_fixtures(
         let body = scrubber.body(&raw, &fixture.headers, &mut used);
         let mut websocket = fixture.websocket.clone();
         if let Some(exchange) = &mut websocket {
+            exchange.map_text(|text| {
+                let mut local = Findings::new();
+                collect_response_credentials(text, &BTreeMap::new(), &mut local);
+                let contextual = local.contextual().to_vec();
+                replace_contextual_json_with(text, &contextual, |finding, _| {
+                    scrubber.contextual_placeholder(&finding.value, &mut used)
+                })
+                .unwrap_or_else(|| text.to_string())
+            });
             exchange.rewrite(
                 |text| scrubber.text(text, &mut used),
                 |text| known_values.redact(text) == text,
