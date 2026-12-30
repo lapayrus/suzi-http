@@ -11,6 +11,8 @@
 - The request line is `METHOD URL` and is required. The method is an uppercase RFC token such as `GET` or `M-SEARCH`.
 - `Name: value` headers follow until a blank line. Names must be RFC tokens; values are visible ASCII plus tab.
 - The body runs to the next `###` or end of file. Leading and trailing blank lines are trimmed. A method-looking line inside a body is body text.
+  - A first body line starting `< path` or `<@ path` is a parse error; use `# @body-file <path>`.
+  - Lines starting `> {%`, `> file.js`, `>> file`, or `< {%` are parse errors; use `# @assert` or `# @capture`. XML (`<tag>`) and Markdown quotes (`> text`) are valid body text.
 - Directives are `# @...` lines before the request line. Other `#` lines are comments.
 
 ## Variables

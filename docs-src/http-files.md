@@ -37,6 +37,7 @@ X-CSRF-Token: {{csrf}}
 - **Request line:** `METHOD URL`, with an uppercase RFC token method such as `GET`, `POST`, or `M-SEARCH`. It is required.
 - **Headers:** `Name: value` lines follow the request line until a blank line. Header names must be valid RFC tokens; values accept visible ASCII and tab.
 - **Body:** runs from the line after the blank line until the next `###` or EOF. Leading and trailing blank body lines are trimmed. A method-looking line inside a body is body text.
+- **Rejected JetBrains syntax:** a first body line starting with `< path` or `<@ path` is a parse error with a hint to use `# @body-file <path>`. Body lines starting `> {%`, `> file.js`, `>> file`, or `< {%` are parse errors with a hint to use `# @assert` or `# @capture`. XML (`<tag>`) and Markdown quotes (`> text`) stay valid body text.
 - **Comments:** other `#` lines are ignored, except `# @...` directives before the request line.
 - **Parse errors** report `file:line` and exit `2` before any request is sent.
 

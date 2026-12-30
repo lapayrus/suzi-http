@@ -206,6 +206,54 @@ fn human_output_exit_codes_and_error_json() {
 }
 
 #[test]
+fn jetbrains_body_syntax_is_a_parse_error_with_a_hint() {
+    let dir = TestDir::new(&[
+        (
+            "body.http",
+            "POST https://x.example/\nContent-Type: application/json\n\n< ./body.json\n",
+        ),
+        (
+            "handler.http",
+            "POST https://x.example/\nContent-Type: text/plain\n\n> {% client.test(\"x\", function () {}); %}\n",
+        ),
+    ]);
+    let (code, document) = check(&dir, &["body.http"], &[], "");
+    assert_eq!(code, 2, "{document}");
+    let error = &document["errors"][0];
+    assert_eq!(error["code"], "parse", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("JetBrains file body"),
+        "{error}"
+    );
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains("# @body-file path"),
+        "{error}"
+    );
+
+    let (code, document) = check(&dir, &["handler.http"], &[], "");
+    assert_eq!(code, 2, "{document}");
+    assert!(
+        document["errors"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("# @assert"),
+        "{document}"
+    );
+
+    let output = suzi(&dir.0, &["run", "body.http"], &[], "");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("JetBrains file body"), "{stderr}");
+    assert!(stderr.contains("hint: use `# @body-file path`"), "{stderr}");
+}
+
+#[test]
 fn undefined_variables_account_for_every_source() {
     let dir = TestDir::new(&[
         (
