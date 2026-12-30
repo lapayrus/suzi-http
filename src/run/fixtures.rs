@@ -9,6 +9,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use encoding_rs::WINDOWS_1252;
 use serde::{Deserialize, Serialize};
 
 use super::assertions::{evaluate_response, evaluate_response_with_findings};
@@ -159,10 +160,13 @@ fn contextual_json_placeholder(
     is_string: bool,
 ) -> String {
     let placeholder = scrubber.contextual_placeholder(&finding.value, used);
-    if !is_string && placeholder == "***" {
-        format!("\"{placeholder}\"")
-    } else {
+    if is_string
+        || serde_json::from_str::<serde_json::Value>(&placeholder)
+            .is_ok_and(|value| value.is_number())
+    {
         placeholder
+    } else {
+        serde_json::to_string(&placeholder).unwrap_or_else(|_| "\"***\"".to_string())
     }
 }
 
@@ -191,7 +195,9 @@ fn apply_contextual_body(
     if let Ok(text) = std::str::from_utf8(raw) {
         return rewrite(text).into_bytes();
     }
-    raw.to_vec()
+    let (text, _) = WINDOWS_1252.decode_without_bom_handling(raw);
+    let rewritten = rewrite(&text);
+    WINDOWS_1252.encode(&rewritten).0.into_owned()
 }
 
 /// Fixtures with a placeholder for every known value, and a warning for each one that will not

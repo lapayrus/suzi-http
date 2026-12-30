@@ -345,6 +345,7 @@ fn sanitize_sse_block(
     replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
 ) {
     let mut data_lines = Vec::new();
+    let mut plain_lines = Vec::new();
     for (index, (content, _)) in lines.iter().enumerate() {
         if content.is_empty() || content.starts_with(':') {
             continue;
@@ -356,7 +357,22 @@ fn sanitize_sse_block(
         if field == "data" {
             let prefix = content.len() - value.len();
             data_lines.push((index, prefix, value.to_string()));
+        } else {
+            plain_lines.push(index);
         }
+    }
+    for index in plain_lines {
+        let content = lines[index].0.clone();
+        let contextual = stream_contextual(&content);
+        if contextual.is_empty() {
+            continue;
+        }
+        findings.extend(contextual.iter().cloned());
+        let updated = replace_contextual_json_with(&content, &contextual, |finding, is_string| {
+            replacement(finding, is_string)
+        })
+        .unwrap_or(content);
+        lines[index].0 = updated;
     }
     if data_lines.is_empty() {
         return;

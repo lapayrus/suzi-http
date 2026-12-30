@@ -2309,6 +2309,16 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"a":"1" /* c */,"token":"***"}"#,
             &["abc"][..],
         ),
+        (
+            r#"[{"password":"aaa"} x {"password":"bbb"}]"#,
+            r#"[{"password":"***"} x {"password":"***"}]"#,
+            &["aaa", "bbb"][..],
+        ),
+        (
+            r#"[{"password":"aaa"} /* c */ {"password":"bbb"}]"#,
+            r#"[{"password":"***"} /* c */ {"password":"***"}]"#,
+            &["aaa", "bbb"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2456,6 +2466,162 @@ fn malformed_stream_contextual_words_stay_field_scoped() {
         "{fixture_body}"
     );
     assert!(!fixture["redacted"].to_string().contains("active"));
+}
+
+#[test]
+fn fixture_placeholders_never_repeat_original_values() {
+    let body = r#"{"password":1001,"token":"active"}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("fixture-placeholder-original");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(!fixture_body.contains("1001"), "{fixture_body}");
+    let parsed: Value = serde_json::from_str(fixture_body).unwrap();
+    assert_ne!(parsed["password"], 1001);
+    assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn out_of_range_number_fixture_stays_valid_json() {
+    let body = r#"{"password":1e400,"status":"active"}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("fixture-out-of-range");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("1e400"), "{rendered}");
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(!fixture_body.contains("1e400"), "{fixture_body}");
+    let parsed: Value = serde_json::from_str(fixture_body).expect("valid fixture JSON");
+    assert_eq!(parsed["status"], "active");
+    assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn non_utf8_contextual_value_is_not_recorded_raw() {
+    let body = b"{\"password\":\"hunter2\",\"note\":\"caf\xe9\"}".to_vec();
+    let server = Server::one(reply(body).header("Content-Type", "application/json"));
+    let dir = TestDir::new("fixture-non-utf8");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("hunter2"), "{rendered}");
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let recorded = match fixture["body_base64"].as_str() {
+        Some(encoded) => STANDARD.decode(encoded).unwrap(),
+        None => fixture["body"].as_str().unwrap().as_bytes().to_vec(),
+    };
+    assert!(
+        !String::from_utf8_lossy(&recorded).contains("hunter2"),
+        "{}",
+        String::from_utf8_lossy(&recorded)
+    );
+    assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn sse_non_data_json_line_is_scrubbed_in_fixtures() {
+    let body = "{\"password\":\"hunter2\"}\n\n";
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("sse-plain-json");
+    dir.write(
+        "api.http",
+        &format!("# @name sse\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("hunter2"), "{rendered}");
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(!fixture_body.contains("hunter2"), "{fixture_body}");
+    assert!(!fixture["redacted"].as_array().unwrap().is_empty());
 }
 
 #[test]

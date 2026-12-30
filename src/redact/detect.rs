@@ -603,10 +603,11 @@ impl JsonScanner<'_> {
                     if !complete && self.pos == start {
                         return None;
                     }
-                    if matches!(
-                        self.bytes.get(self.pos),
-                        Some(b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-                    ) {
+                    if self
+                        .bytes
+                        .get(self.pos)
+                        .is_some_and(|byte| !matches!(byte, b',' | b']' | b'}'))
+                    {
                         continue;
                     }
                     return None;
