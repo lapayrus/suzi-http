@@ -1,5 +1,5 @@
 //! Encoders for every documented spelling of a known value, and a decoder that looks for one.
-//! Written from docs-src/configuration.md, without any code from `src/redact.rs`.
+//! Written from docs-src/configuration.md, without any code from `src/redact/matcher.rs`.
 
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
