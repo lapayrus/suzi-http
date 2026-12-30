@@ -1799,6 +1799,8 @@ fn fixture_placeholders_follow_values_for_repeated_sensitive_keys() {
             2,
             None,
         ),
+        (r#"{"password":"1.0","password":1}"#, 2, None),
+        (r#"{"password":"1e3","password":1000}"#, 2, None),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("contextual-placeholder-values");
@@ -2196,6 +2198,26 @@ fn malformed_and_out_of_range_json_keeps_contextual_fields_hidden() {
     assert_eq!(
         document["results"][0]["response"]["body"],
         r#"{"token":"***","n":1e400,"status":"active"}"#
+    );
+
+    let body = r#"{"token":"available" "password":"available"}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("malformed-shared-value");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("available"), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["body"],
+        r#"{"token":"***" "password":"***"}"#
     );
 
     let body = "data: {\"token\":\"abc\",\"status\":\"active\"\n\n";

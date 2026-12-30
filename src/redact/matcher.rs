@@ -2839,13 +2839,13 @@ fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
                 Ok(value) => value,
                 Err(_) => quoted[1..].to_string(),
             };
-            if has_contextual_value(known, &value) {
+            if known.has_contextual(&value, &rule) {
                 matched = true;
             } else {
                 matched |= insert_credential_rule(&value, known, &rule);
             }
         } else if let Some(quoted) = captures.get(3) {
-            if has_contextual_value(known, quoted.as_str()) {
+            if known.has_contextual(quoted.as_str(), &rule) {
                 matched = true;
             } else {
                 matched |= insert_credential_rule(quoted.as_str(), known, &rule);
@@ -2853,14 +2853,6 @@ fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
         }
     }
     matched
-}
-
-fn has_contextual_value(known: &Findings, value: &str) -> bool {
-    let trimmed = value.trim();
-    known
-        .contextual()
-        .iter()
-        .any(|finding| finding.value.trim() == trimmed)
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {
@@ -3094,7 +3086,12 @@ fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextua
             let credential = scheme_credential(trimmed);
             match field_strength(credential) {
                 Strength::Contextual => {
-                    known.add_contextual(finding.value, finding.rule, finding.location);
+                    known.add_contextual_typed(
+                        finding.value,
+                        finding.rule,
+                        finding.location,
+                        finding.is_string,
+                    );
                 }
                 strength => {
                     known.add_global(credential.to_string(), strength, finding.rule);
@@ -3186,7 +3183,7 @@ fn add_json_number(
         return;
     };
     let rule = format!("key:{}", key.to_ascii_lowercase());
-    known.add_contextual(value, rule, Location::Json(path.to_vec()));
+    known.add_contextual_typed(value, rule, Location::Json(path.to_vec()), false);
 }
 
 impl<'de> DeserializeSeed<'de> for JsonScan<'_> {
@@ -3589,6 +3586,26 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "scanning 20k contextual fields took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_contextual_fields_do_not_stall() {
+        let mut body = String::from("[");
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("{{\"password\":\"a{index:05}\"}}"));
+        }
+        let start = std::time::Instant::now();
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert_eq!(known.contextual().len(), 20_000);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "scanning 20k malformed contextual fields took {:?}",
             start.elapsed()
         );
     }

@@ -98,6 +98,7 @@ pub struct ContextualFinding {
     pub value: String,
     pub rule: String,
     pub location: Location,
+    pub is_string: bool,
 }
 
 /// Response findings collected during a run.
@@ -110,6 +111,7 @@ pub struct Findings {
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
     contextual_values: BTreeSet<String>,
+    contextual_keys: BTreeSet<(String, String)>,
 }
 
 impl Findings {
@@ -143,6 +145,16 @@ impl Findings {
         if self.contextual_values.remove(&value) {
             self.contextual.retain(|finding| finding.value != value);
             self.contextual_set = self.contextual.iter().cloned().collect();
+            self.contextual_values = self
+                .contextual
+                .iter()
+                .map(|finding| finding.value.clone())
+                .collect();
+            self.contextual_keys = self
+                .contextual
+                .iter()
+                .map(|finding| (finding.value.trim().to_string(), finding.rule.clone()))
+                .collect();
         }
         match self.global.get_mut(&value) {
             Some(existing) if existing.strength.rank() < strength.rank() => {
@@ -170,6 +182,16 @@ impl Findings {
         rule: impl Into<String>,
         location: Location,
     ) {
+        self.add_contextual_typed(value, rule, location, true);
+    }
+
+    pub(crate) fn add_contextual_typed(
+        &mut self,
+        value: impl Into<String>,
+        rule: impl Into<String>,
+        location: Location,
+        is_string: bool,
+    ) {
         let value = value.into();
         if value.trim().is_empty() || self.values.contains(&value) {
             return;
@@ -178,9 +200,12 @@ impl Findings {
             value,
             rule: rule.into(),
             location,
+            is_string,
         };
         if self.contextual_set.insert(finding.clone()) {
             self.contextual_values.insert(finding.value.clone());
+            self.contextual_keys
+                .insert((finding.value.trim().to_string(), finding.rule.clone()));
             self.contextual.push(finding);
         }
     }
@@ -198,6 +223,8 @@ impl Findings {
         for finding in &other.contextual {
             if self.contextual_set.insert(finding.clone()) {
                 self.contextual_values.insert(finding.value.clone());
+                self.contextual_keys
+                    .insert((finding.value.trim().to_string(), finding.rule.clone()));
                 self.contextual.push(finding.clone());
             }
         }
@@ -212,6 +239,11 @@ impl Findings {
 
     pub fn contextual(&self) -> &[ContextualFinding] {
         &self.contextual
+    }
+
+    pub(crate) fn has_contextual(&self, value: &str, rule: &str) -> bool {
+        self.contextual_keys
+            .contains(&(value.trim().to_string(), rule.to_string()))
     }
 
     /// Every global finding, with a generic rule for values inserted as a plain set.
@@ -236,6 +268,11 @@ impl Findings {
             .contextual
             .iter()
             .map(|finding| finding.value.clone())
+            .collect();
+        self.contextual_keys = self
+            .contextual
+            .iter()
+            .map(|finding| (finding.value.trim().to_string(), finding.rule.clone()))
             .collect();
     }
 }
@@ -482,9 +519,20 @@ impl JsonScanner<'_> {
     }
 
     fn matching_finding(&self, path: &[PathStep], value: &str, is_string: bool) -> Option<usize> {
-        self.targets.get(path)?.iter().copied().find(|&index| {
-            let expected = &self.findings[index].value;
-            expected == value || (!is_string && same_json_number(expected, value))
+        let targets = self.targets.get(path)?;
+        let exact = targets.iter().copied().find(|&index| {
+            let finding = &self.findings[index];
+            finding.is_string == is_string && finding.value == value
+        });
+        exact.or_else(|| {
+            (!is_string)
+                .then(|| {
+                    targets.iter().copied().find(|&index| {
+                        let finding = &self.findings[index];
+                        !finding.is_string && same_json_number(&finding.value, value)
+                    })
+                })
+                .flatten()
         })
     }
 
@@ -711,7 +759,7 @@ impl PartialScanner<'_> {
                     return false;
                 };
                 if let Some(key) = sensitive {
-                    self.record(value, key, path);
+                    self.record(value, key, path, true);
                 }
                 true
             }
@@ -727,14 +775,14 @@ impl PartialScanner<'_> {
                     return false;
                 }
                 if let Some(key) = sensitive {
-                    self.record(self.text[start..self.pos].to_string(), key, path);
+                    self.record(self.text[start..self.pos].to_string(), key, path, false);
                 }
                 true
             }
         }
     }
 
-    fn record(&mut self, value: String, key: &str, path: &[PathStep]) {
+    fn record(&mut self, value: String, key: &str, path: &[PathStep], is_string: bool) {
         let trimmed = value.trim();
         if trimmed.is_empty()
             || trimmed == "***"
@@ -747,6 +795,7 @@ impl PartialScanner<'_> {
             value,
             rule: format!("key:{}", key.to_ascii_lowercase()),
             location: Location::Json(path.to_vec()),
+            is_string,
         });
     }
 }
@@ -765,6 +814,7 @@ mod tests {
                     value: "active".to_string(),
                     rule: "key:token".to_string(),
                     location: Location::Json(vec![PathStep::Key("token".to_string())]),
+                    is_string: true,
                 },
             ),
             (
@@ -781,6 +831,7 @@ mod tests {
                         PathStep::Index(0),
                         PathStep::Key("password".to_string()),
                     ]),
+                    is_string: false,
                 },
             ),
         ]);
@@ -797,6 +848,7 @@ mod tests {
             value: "active".to_string(),
             rule: "header:x-api-key".to_string(),
             location: Location::Header("x-api-key".to_string()),
+            is_string: true,
         };
         assert_eq!(
             redact_contextual_header("X-Api-Key", "active", std::slice::from_ref(&finding)),
