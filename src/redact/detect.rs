@@ -449,10 +449,42 @@ fn decimal_repr(value: &str) -> Option<(bool, String, i64)> {
 
 fn skip_separator(bytes: &[u8], pos: &mut usize) {
     while let Some(&byte) = bytes.get(*pos) {
-        if matches!(byte, b',' | b'}' | b']') {
+        if matches!(byte, b',' | b'}' | b']' | b'"') {
             break;
         }
         *pos += 1;
+    }
+}
+
+fn skip_comments_and_space(bytes: &[u8], pos: &mut usize) {
+    loop {
+        while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            *pos += 1;
+        }
+        if bytes.get(*pos) == Some(&b'/') && bytes.get(*pos + 1) == Some(&b'*') {
+            *pos += 2;
+            let mut closed = false;
+            while *pos + 1 < bytes.len() {
+                if bytes[*pos] == b'*' && bytes[*pos + 1] == b'/' {
+                    *pos += 2;
+                    closed = true;
+                    break;
+                }
+                *pos += 1;
+            }
+            if !closed {
+                *pos = bytes.len();
+            }
+            continue;
+        }
+        if bytes.get(*pos) == Some(&b'/') && bytes.get(*pos + 1) == Some(&b'/') {
+            *pos += 2;
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+            continue;
+        }
+        break;
     }
 }
 
@@ -536,10 +568,18 @@ impl JsonScanner<'_> {
                     while self.eat(b',') {
                         self.skip_ws();
                     }
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b'}') {
                         return Some(());
                     }
-                    let (key_start, key_end) = self.scan_string()?;
+                    let Some((key_start, key_end)) = self.scan_string() else {
+                        if self.pos >= self.bytes.len() {
+                            return None;
+                        }
+                        let ch = self.text[self.pos..].chars().next()?;
+                        self.pos += ch.len_utf8();
+                        continue;
+                    };
                     let key: String = serde_json::from_str(&self.text[key_start..key_end]).ok()?;
                     self.skip_ws();
                     if !self.eat(b':') {
@@ -565,6 +605,9 @@ impl JsonScanner<'_> {
                     }
                     if self.eat(b'}') {
                         return Some(());
+                    }
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        continue;
                     }
                     return None;
                 }
@@ -740,11 +783,19 @@ impl PartialScanner<'_> {
                     while self.eat(b',') {
                         self.skip_ws();
                     }
+                    skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b'}') {
                         return true;
                     }
                     let Some(key) = self.parse_string() else {
-                        return false;
+                        if self.pos >= self.bytes.len() {
+                            return false;
+                        }
+                        let Some(ch) = self.text[self.pos..].chars().next() else {
+                            return false;
+                        };
+                        self.pos += ch.len_utf8();
+                        continue;
                     };
                     self.skip_ws();
                     if !self.eat(b':') {
@@ -770,6 +821,9 @@ impl PartialScanner<'_> {
                     }
                     if self.eat(b'}') {
                         return true;
+                    }
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        continue;
                     }
                     return false;
                 }

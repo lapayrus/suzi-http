@@ -95,6 +95,7 @@ impl Scrubber {
         &mut self,
         value: &str,
         used: &mut BTreeSet<String>,
+        reserved: &BTreeSet<String>,
     ) -> String {
         let trimmed = value.trim();
         let key = percent_decode(trimmed).unwrap_or_else(|| trimmed.to_string());
@@ -108,6 +109,7 @@ impl Scrubber {
             .find(|(_, candidate)| {
                 self.redactor.redact(candidate) == *candidate
                     && !used.contains(candidate)
+                    && !reserved.contains(candidate.as_str())
                     && candidate != &key
                     && candidate != trimmed
             });
@@ -355,9 +357,14 @@ mod tests {
     fn placeholders_never_repeat_the_original_value() {
         let mut state = scrubber(&[], &[]);
         let used = &mut BTreeSet::new();
-        let placeholder = state.contextual_placeholder("1001", used);
+        let placeholder = state.contextual_placeholder("1001", used, &BTreeSet::new());
         assert_eq!(placeholder, "1002");
         assert_ne!(placeholder, "1001");
+        let reserved = BTreeSet::from(["1002".to_string()]);
+        let mut state = scrubber(&[], &[]);
+        let placeholder = state.contextual_placeholder("1001", used, &reserved);
+        assert_ne!(placeholder, "1002");
+        assert_eq!(placeholder, "1003");
 
         let mut state = scrubber(&[], &["%31%30%30%31"]);
         let redactor = Redactor::new(state.values.iter().cloned());

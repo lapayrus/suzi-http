@@ -2319,6 +2319,26 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"[{"password":"***"} /* c */ {"password":"***"}]"#,
             &["aaa", "bbb"][..],
         ),
+        (
+            r#"{"a":1, /* c */ "password":4930}"#,
+            r#"{"a":1, /* c */ "password":"***"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{/* c */ "password":4930}"#,
+            r#"{/* c */ "password":"***"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{"a":1 /* c */ "password":4930}"#,
+            r#"{"a":1 /* c */ "password":"***"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{"a":1, /* c */ "password":"abc"}"#,
+            r#"{"a":1, /* c */ "password":"***"}"#,
+            &["abc"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2501,6 +2521,44 @@ fn fixture_placeholders_never_repeat_original_values() {
     assert!(!fixture_body.contains("1001"), "{fixture_body}");
     let parsed: Value = serde_json::from_str(fixture_body).unwrap();
     assert_ne!(parsed["password"], 1001);
+    assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn fixture_placeholders_do_not_repeat_other_contextual_values() {
+    let body = r#"{"token":1001,"password":1002}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("fixture-reserved-values");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(!fixture_body.contains("1001"), "{fixture_body}");
+    assert!(!fixture_body.contains("1002"), "{fixture_body}");
+    let parsed: Value = serde_json::from_str(fixture_body).unwrap();
+    assert!(parsed["token"].is_number());
+    assert!(parsed["password"].is_number());
     assert!(!fixture["redacted"].as_array().unwrap().is_empty());
 }
 

@@ -156,10 +156,11 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
 fn contextual_json_placeholder(
     scrubber: &mut Scrubber,
     used: &mut BTreeSet<String>,
+    reserved: &BTreeSet<String>,
     finding: &ContextualFinding,
     is_string: bool,
 ) -> String {
-    let placeholder = scrubber.contextual_placeholder(&finding.value, used);
+    let placeholder = scrubber.contextual_placeholder(&finding.value, used, reserved);
     if is_string
         || serde_json::from_str::<serde_json::Value>(&placeholder)
             .is_ok_and(|value| value.is_number())
@@ -173,6 +174,7 @@ fn contextual_json_placeholder(
 fn apply_contextual_body(
     scrubber: &mut Scrubber,
     used: &mut BTreeSet<String>,
+    reserved: &BTreeSet<String>,
     raw: &[u8],
     headers: &BTreeMap<String, String>,
     contextual: &[ContextualFinding],
@@ -185,7 +187,7 @@ fn apply_contextual_body(
     }
     let mut rewrite = |text: &str| {
         replace_contextual_json_with(text, contextual, |finding, is_string| {
-            contextual_json_placeholder(scrubber, used, finding, is_string)
+            contextual_json_placeholder(scrubber, used, reserved, finding, is_string)
         })
         .unwrap_or_else(|| text.to_string())
     };
@@ -226,6 +228,10 @@ pub(super) fn scrubbed_fixtures(
     {
         let raw = fixture.raw_body().map_err(RunFailure::Config)?;
         let mut used = BTreeSet::new();
+        let reserved: BTreeSet<String> = contextual
+            .iter()
+            .flat_map(|finding| [finding.value.clone(), finding.value.trim().to_string()])
+            .collect();
         let url = scrubber.url(&fixture.url, &mut used);
         let stream_type = fixture
             .headers
@@ -245,13 +251,20 @@ pub(super) fn scrubbed_fixtures(
             let text = decode_body(&raw, &fixture.headers, []);
             let (sanitized, _) =
                 sanitize_stream_body_with(&text, content_type, |finding, is_string| {
-                    contextual_json_placeholder(&mut scrubber, &mut used, finding, is_string)
+                    contextual_json_placeholder(
+                        &mut scrubber,
+                        &mut used,
+                        &reserved,
+                        finding,
+                        is_string,
+                    )
                 });
             sanitized.into_bytes()
         } else {
             apply_contextual_body(
                 &mut scrubber,
                 &mut used,
+                &reserved,
                 &raw,
                 &fixture.headers,
                 &contextual,
@@ -266,7 +279,9 @@ pub(super) fn scrubbed_fixtures(
                 Location::Json(_) => false,
             });
             let scrubbed = match contextual_header {
-                Some(finding) => scrubber.contextual_placeholder(&finding.value, &mut used),
+                Some(finding) => {
+                    scrubber.contextual_placeholder(&finding.value, &mut used, &reserved)
+                }
                 None => scrubber.text(value, &mut used),
             };
             headers.insert(name.clone(), scrubbed);
@@ -279,7 +294,13 @@ pub(super) fn scrubbed_fixtures(
                 collect_response_credentials(text, &BTreeMap::new(), &mut local);
                 let contextual = local.contextual().to_vec();
                 replace_contextual_json_with(text, &contextual, |finding, is_string| {
-                    contextual_json_placeholder(&mut scrubber, &mut used, finding, is_string)
+                    contextual_json_placeholder(
+                        &mut scrubber,
+                        &mut used,
+                        &reserved,
+                        finding,
+                        is_string,
+                    )
                 })
                 .unwrap_or_else(|| text.to_string())
             });
