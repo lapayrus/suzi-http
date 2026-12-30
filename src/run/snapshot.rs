@@ -449,8 +449,12 @@ impl Saved {
         match (&self.body, &actual.body) {
             (SavedBody::Json(saved), Body::Json(actual)) => {
                 let ignored = ignored_nodes(directive, [saved, actual]);
-                let show = |value: &Value, steps: &[Step<'_>]| {
-                    clip(&hider.hide_with_path(value, &ignored, steps).to_string())
+                let show = |value: &Value, steps: &[Step<'_>], removed: bool| {
+                    clip(
+                        &hider
+                            .hide_with_path(value, &ignored, steps, removed)
+                            .to_string(),
+                    )
                 };
                 compare(
                     saved,
@@ -462,7 +466,8 @@ impl Saved {
                             let path = hider.show_path(steps);
                             match change {
                                 Change::Changed(saved, actual) => {
-                                    let (saved, actual) = (show(saved, steps), show(actual, steps));
+                                    let (saved, actual) =
+                                        (show(saved, steps, false), show(actual, steps, false));
                                     let note = if saved == actual {
                                         " (the difference is hidden)"
                                     } else {
@@ -471,10 +476,10 @@ impl Saved {
                                     format!("~ {path}: {saved} -> {actual}{note}")
                                 }
                                 Change::Removed(saved) => {
-                                    format!("- {path}: {}", show(saved, steps))
+                                    format!("- {path}: {}", show(saved, steps, true))
                                 }
                                 Change::Added(actual) => {
-                                    format!("+ {path}: {}", show(actual, steps))
+                                    format!("+ {path}: {}", show(actual, steps, false))
                                 }
                             }
                         });
@@ -591,12 +596,18 @@ fn compare<'a>(
                 } else {
                     None
                 };
-                path.push(Step::Key(key));
-                match found.and_then(|found| rest.remove(found)) {
-                    Some(actual) => compare(value, actual, ignored, path, report),
-                    None => report(path, Change::Removed(value)),
+                match found.and_then(|found| rest.remove(found).map(|actual| (found, actual))) {
+                    Some((actual_key, actual)) => {
+                        path.push(Step::Key(actual_key));
+                        compare(value, actual, ignored, path, report);
+                        path.pop();
+                    }
+                    None => {
+                        path.push(Step::Key(key));
+                        report(path, Change::Removed(value));
+                        path.pop();
+                    }
                 }
-                path.pop();
             }
             for (key, value) in rest {
                 path.push(Step::Key(key));
@@ -724,7 +735,7 @@ impl<'a> Hider<'a> {
 
     fn hide(&self, value: &Value, ignored: &HashSet<*const Value>) -> Value {
         let mut path = Vec::new();
-        self.hide_at(value, ignored, &mut path)
+        self.hide_at(value, ignored, &mut path, false)
     }
 
     fn hide_with_path(
@@ -732,6 +743,7 @@ impl<'a> Hider<'a> {
         value: &Value,
         ignored: &HashSet<*const Value>,
         steps: &[Step<'_>],
+        removed: bool,
     ) -> Value {
         let mut path: Vec<PathStep> = steps
             .iter()
@@ -740,7 +752,7 @@ impl<'a> Hider<'a> {
                 Step::Index(index) => PathStep::Index(*index),
             })
             .collect();
-        self.hide_at(value, ignored, &mut path)
+        self.hide_at(value, ignored, &mut path, removed)
     }
 
     fn hide_at(
@@ -748,27 +760,22 @@ impl<'a> Hider<'a> {
         value: &Value,
         ignored: &HashSet<*const Value>,
         path: &mut Vec<PathStep>,
+        marks_sensitive: bool,
     ) -> Value {
         if ignored.contains(&std::ptr::from_ref(value)) {
             return json!(IGNORED);
         }
-        let contextual = self.contextual_paths.contains(path)
-            || path
-                .iter()
-                .rev()
-                .find_map(|step| match step {
-                    PathStep::Key(key) => Some(crate::redact::is_sensitive_key(key)),
-                    PathStep::Index(_) => None,
-                })
-                .unwrap_or(false);
+        let exact = self.contextual_paths.contains(path);
+        let fallback = sensitive_fallback(path, marks_sensitive);
         match value {
             Value::String(text) => {
-                if contextual {
+                if exact || fallback {
                     json!("***")
                 } else {
                     json!(self.redactor.redact(text))
                 }
             }
+            Value::Number(_) if exact || fallback => json!(hidden_marker(value)),
             Value::Object(_) | Value::Array(_) if self.composites.contains(value) => {
                 json!(hidden_marker(value))
             }
@@ -777,7 +784,7 @@ impl<'a> Hider<'a> {
                 .enumerate()
                 .map(|(index, item)| {
                     path.push(PathStep::Index(index));
-                    let hidden = self.hide_at(item, ignored, path);
+                    let hidden = self.hide_at(item, ignored, path, marks_sensitive);
                     path.pop();
                     hidden
                 })
@@ -794,22 +801,18 @@ impl<'a> Hider<'a> {
                         key = format!("{base}#{count}");
                     }
                     path.push(PathStep::Key(key.to_string()));
-                    let hidden_value = self.hide_at(value, ignored, path);
+                    let hidden_value = self.hide_at(value, ignored, path, marks_sensitive);
                     path.pop();
                     hidden.insert(key, hidden_value);
                 }
                 Value::Object(hidden)
             }
             scalar => {
-                if contextual {
-                    json!(hidden_marker(scalar))
+                let text = scalar.to_string();
+                if self.redactor.redact(&text) == text {
+                    scalar.clone()
                 } else {
-                    let text = scalar.to_string();
-                    if self.redactor.redact(&text) == text {
-                        scalar.clone()
-                    } else {
-                        json!(hidden_marker(scalar))
-                    }
+                    json!(hidden_marker(scalar))
                 }
             }
         }
@@ -867,6 +870,24 @@ impl<'a> Hider<'a> {
         }
         clip_to(&shown, 2 * MAX_VALUE_CHARS)
     }
+}
+
+fn sensitive_fallback(path: &[PathStep], marks_sensitive: bool) -> bool {
+    let Some(index) = path
+        .iter()
+        .rposition(|step| matches!(step, PathStep::Key(_)))
+    else {
+        return false;
+    };
+    let PathStep::Key(key) = &path[index] else {
+        return false;
+    };
+    let marked = marks_sensitive && key.contains(MARK) && without_counter(key) != MARK;
+    if !crate::redact::is_sensitive_key(key) && !marked {
+        return false;
+    }
+    let trailing = &path[index + 1..];
+    trailing.is_empty() || (trailing.len() == 1 && matches!(trailing[0], PathStep::Index(_)))
 }
 
 fn parse_composite(text: &str) -> Option<Value> {

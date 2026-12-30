@@ -581,7 +581,8 @@ impl JsonScanner<'_> {
                         self.pos += ch.len_utf8();
                         continue;
                     };
-                    let key: String = serde_json::from_str(&self.text[key_start..key_end]).ok()?;
+                    let key: String = serde_json::from_str(&self.text[key_start..key_end])
+                        .unwrap_or_else(|_| self.text[key_start + 1..key_end - 1].to_string());
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     if !self.eat(b':') {
                         continue;
@@ -752,7 +753,10 @@ impl PartialScanner<'_> {
                     self.pos += 1;
                 }
                 b'"' => {
-                    return serde_json::from_str::<String>(&self.text[start..self.pos]).ok();
+                    return Some(
+                        serde_json::from_str::<String>(&self.text[start..self.pos])
+                            .unwrap_or_else(|_| self.text[start + 1..self.pos - 1].to_string()),
+                    );
                 }
                 _ => {}
             }

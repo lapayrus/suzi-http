@@ -2384,6 +2384,26 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"token":["***" /* c */, "***"]}"#,
             &["4930"][..],
         ),
+        (
+            r#"{"a\q":1,"password":"abc"}"#,
+            r#"{"a\q":1,"password":"***"}"#,
+            &["abc"][..],
+        ),
+        (
+            r#"{"a\ud800":1,"password":4930}"#,
+            r#"{"a\ud800":1,"password":"***"}"#,
+            &["4930"][..],
+        ),
+        (
+            r#"{"password":"abc\q"}"#,
+            r#"{"password":"***"}"#,
+            &[r#"abc\q"#][..],
+        ),
+        (
+            "{\"password\":\"a\nbc\"}",
+            r#"{"password":"***"}"#,
+            &["a\nbc"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2671,6 +2691,80 @@ fn sse_comments_and_fields_hide_contextual_values() {
         let fixture_body = fixture["body"].as_str().unwrap();
         assert!(!fixture_body.contains(secret), "{fixture_body}");
         assert!(!fixture["redacted"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn snapshot_diff_hides_values_under_already_redacted_keys() {
+    let server = Server::one(reply(r#"{"password":"newpw"}"#));
+    let dir = TestDir::new("snapshot-redacted-key");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name saved\n# @snapshot\nGET http://{}/x\nX-Pass: {{{{secret:PASS}}}}\n",
+            server.addr
+        ),
+    );
+    fs::create_dir_all(dir.0.join("api.http.snapshots")).unwrap();
+    fs::write(
+        dir.0.join("api.http.snapshots/saved.json"),
+        json!({
+            "suzi_snapshot": 1,
+            "status": 200,
+            "json": {"***word": "oldpw", "***extra": "gone"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[("PASS", "pass")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let output = text(&out);
+    assert!(!output.contains("oldpw"), "{output}");
+    assert!(!output.contains("gone"), "{output}");
+}
+
+#[test]
+fn snapshots_detect_changes_in_booleans_and_nested_arrays() {
+    for (first, second, value_path) in [
+        (r#"{"token":true}"#, r#"{"token":false}"#, "$.token"),
+        (
+            r#"{"password":[["abc"]]}"#,
+            r#"{"password":[["xyz"]]}"#,
+            "$.password[0][0]",
+        ),
+    ] {
+        let server = Server::one(reply(first));
+        let dir = TestDir::new("snapshot-non-contextual");
+        dir.write(
+            "api.http",
+            &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+        );
+        let out = command(&dir.0, &["run", "api.http", "--update-snapshots"], &[])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let snapshot: Value = serde_json::from_str(
+            &fs::read_to_string(dir.0.join("api.http.snapshots/saved.json")).unwrap(),
+        )
+        .unwrap();
+        if first.contains("token") {
+            assert_eq!(snapshot["json"]["token"], true);
+        } else {
+            assert_eq!(snapshot["json"]["password"][0][0], "abc");
+        }
+        let server = Server::one(reply(second));
+        dir.write(
+            "api.http",
+            &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+        );
+        let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let output = text(&out);
+        assert!(output.contains(value_path), "{output}");
     }
 }
 
