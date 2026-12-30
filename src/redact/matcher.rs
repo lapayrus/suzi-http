@@ -9,8 +9,8 @@ use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use super::detect::{
-    Finding, Findings, Location, PathStep, Strength, field_strength, partial_json_contextual,
-    skip_comments_and_space,
+    Finding, Findings, Location, PathStep, Strength, field_strength, is_json_number_token,
+    partial_json_contextual, skip_comments_and_space,
 };
 
 const SPARSE_POPCOUNT: usize = 64;
@@ -2837,16 +2837,6 @@ fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
     matched
 }
 
-fn is_json_number_token(value: &str) -> bool {
-    value
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte == b'-' || byte.is_ascii_digit())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-'))
-}
-
 fn scan_quoted_pairs(
     text: &str,
     known: &mut Findings,
@@ -3654,6 +3644,30 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "scanning 20k malformed contextual fields took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn mixed_global_and_contextual_fields_do_not_stall() {
+        let mut body = String::from("{\"items\":[");
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"password\":{index},\"access_token\":\"long-token-value-1234567890\"}}"
+            ));
+        }
+        body.push_str("]}");
+        let start = std::time::Instant::now();
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert_eq!(known.contextual().len(), 20_000);
+        assert!(known.contains("long-token-value-1234567890"));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "scanning 20k mixed fields took {:?}",
             start.elapsed()
         );
     }

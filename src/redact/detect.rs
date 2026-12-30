@@ -110,6 +110,7 @@ pub struct Findings {
     global: BTreeMap<String, Finding>,
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
+    contextual_values: BTreeSet<String>,
 }
 
 impl Findings {
@@ -140,9 +141,14 @@ impl Findings {
         }
         debug_assert_ne!(strength, Strength::Contextual);
         let added = self.values.insert(value.clone());
-        if self.contextual.iter().any(|finding| finding.value == value) {
+        if self.contextual_values.remove(&value) {
             self.contextual.retain(|finding| finding.value != value);
             self.contextual_set = self.contextual.iter().cloned().collect();
+            self.contextual_values = self
+                .contextual
+                .iter()
+                .map(|finding| finding.value.clone())
+                .collect();
         }
         match self.global.get_mut(&value) {
             Some(existing) if existing.strength.rank() < strength.rank() => {
@@ -191,6 +197,7 @@ impl Findings {
             is_string,
         };
         if self.contextual_set.insert(finding.clone()) {
+            self.contextual_values.insert(finding.value.clone());
             self.contextual.push(finding);
         }
     }
@@ -207,6 +214,7 @@ impl Findings {
         }
         for finding in &other.contextual {
             if self.contextual_set.insert(finding.clone()) {
+                self.contextual_values.insert(finding.value.clone());
                 self.contextual.push(finding.clone());
             }
         }
@@ -241,6 +249,11 @@ impl Findings {
         self.contextual
             .retain(|finding| !self.values.contains(&finding.value));
         self.contextual_set = self.contextual.iter().cloned().collect();
+        self.contextual_values = self
+            .contextual
+            .iter()
+            .map(|finding| finding.value.clone())
+            .collect();
     }
 }
 
@@ -270,17 +283,50 @@ impl<'a> IntoIterator for &'a Findings {
     }
 }
 
+pub(crate) fn is_json_number_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    if bytes.first() == Some(&b'-') {
+        index += 1;
+    }
+    let int_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if int_start == index {
+        return false;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let frac_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if frac_start == index {
+            return false;
+        }
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let exp_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if exp_start == index {
+            return false;
+        }
+    }
+    index == bytes.len()
+}
+
 /// A short/common or numeric field value is hidden only in its field; a long one everywhere.
 pub fn field_strength(value: &str) -> Strength {
     const LIKELY_MIN_CHARS: usize = 12;
     let trimmed = value.trim();
-    let numeric = !trimmed.is_empty()
-        && trimmed
-            .strip_prefix('-')
-            .unwrap_or(trimmed)
-            .bytes()
-            .all(|byte| byte.is_ascii_digit());
-    if numeric || trimmed.chars().count() < LIKELY_MIN_CHARS {
+    if is_json_number_token(trimmed) || trimmed.chars().count() < LIKELY_MIN_CHARS {
         Strength::Contextual
     } else {
         Strength::Likely
@@ -1099,6 +1145,8 @@ mod tests {
     fn long_values_are_likely_and_short_or_numeric_are_contextual() {
         assert_eq!(field_strength("required"), Strength::Contextual);
         assert_eq!(field_strength("4930"), Strength::Contextual);
+        assert_eq!(field_strength("123456789012.5"), Strength::Contextual);
+        assert_eq!(field_strength("1e4000000000"), Strength::Contextual);
         assert_eq!(field_strength("open-Sesame-42"), Strength::Likely);
         let mut findings = Findings::new();
         findings.add_likely("open-Sesame-42", "key:password");

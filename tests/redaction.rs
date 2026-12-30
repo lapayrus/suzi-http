@@ -3324,6 +3324,134 @@ fn utf8_bom_stream_lines_are_sanitized() {
 }
 
 #[test]
+fn replay_keeps_contextual_placeholders_field_scoped() {
+    let body = r#"{"password":4930,"ordinary":1001,"note":"value 1001 ok"}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("replay-contextual-placeholder");
+    dir.write(
+        "api.http",
+        &format!("# @name raw\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let live: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let expected = r#"{"password":"***","ordinary":1001,"note":"value 1001 ok"}"#;
+    assert_eq!(live["results"][0]["response"]["body"], expected);
+
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    assert_eq!(fixture["contextual_redacted"][0], "1001");
+
+    let replay = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--replay",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(replay.status.code(), Some(0), "{}", text(&replay));
+    let replayed: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replayed["results"][0]["response"]["body"], expected);
+}
+
+#[test]
+fn decimal_and_exponent_numbers_stay_contextual() {
+    let value = "123456789012.5";
+    let body = format!(r#"{{"password":{value},"note":"value {value}"}}"#);
+    let server = Server::one(reply(body).header("X-Api-Key", value));
+    let dir = TestDir::new("decimal-contextual");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    assert_eq!(
+        response["body"],
+        format!(r#"{{"password":"***","note":"value {value}"}}"#)
+    );
+    assert_eq!(response["headers"]["x-api-key"], "***");
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body: Value = serde_json::from_str(fixture["body"].as_str().unwrap()).unwrap();
+    assert_eq!(fixture_body["note"], format!("value {value}"));
+    let redacted: Vec<&str> = fixture["redacted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(!redacted.is_empty());
+    let placeholder = redacted[0];
+    assert_ne!(placeholder, value);
+    assert_eq!(fixture["headers"]["x-api-key"], placeholder);
+    assert_eq!(fixture_body["password"].to_string(), placeholder);
+
+    let body = r#"{"password":1.234567890123456789,"status":1.234567890123456789} trailing"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("decimal-contextual-malformed");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["body"],
+        r#"{"password":"***","status":1.234567890123456789} trailing"#
+    );
+}
+
+#[test]
 fn malformed_scanner_matches_valid_non_contextual_values() {
     for (valid, malformed) in [
         (
