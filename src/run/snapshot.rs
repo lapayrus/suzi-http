@@ -18,7 +18,9 @@ use super::fixtures::{preserve_restrictive_mode, random_temp_suffix};
 use super::options::RunOptions;
 use super::results::{AssertionResult, RequestResult, ResponseResult};
 use crate::parser::{JsonType, Request, RequestFile, SnapshotDirective};
-use crate::redact::{Findings, Location, PathStep, Redactor};
+use crate::redact::{
+    Findings, Location, PathStep, Redactor, partial_json_contextual, redact_contextual_text,
+};
 
 const FORMAT_VERSION: u64 = 1;
 /// Largest response body and largest snapshot file.
@@ -352,7 +354,7 @@ fn render(
         // Redacted before splitting, so a value that spans lines is still found.
         Body::Text(text) => (
             "text",
-            json!(hider.redactor.redact(text).split('\n').collect::<Vec<_>>()),
+            json!(hider.hide_text(text).split('\n').collect::<Vec<_>>()),
         ),
     };
     let mut text = String::from("{\n");
@@ -479,8 +481,8 @@ impl Saved {
                 );
             }
             (SavedBody::Text(saved), Body::Text(actual)) if !matches_saved(saved, actual) => {
-                let saved = hider.redactor.redact(saved);
-                let actual = hider.redactor.redact(actual);
+                let saved = hider.hide_text(saved);
+                let actual = hider.hide_text(actual);
                 diff_lines(&saved, &actual, &mut add);
             }
             (SavedBody::Text(_), Body::Text(_)) => {}
@@ -806,6 +808,13 @@ impl<'a> Hider<'a> {
                 }
             }
         }
+    }
+
+    fn hide_text(&self, text: &str) -> String {
+        let text = self.redactor.redact(text);
+        let mut findings = self.known_values.contextual().to_vec();
+        findings.extend(partial_json_contextual(&text));
+        redact_contextual_text(&text, &findings)
     }
 
     /// Refuse to write or show a body where a known value covers several JSON fields, such as a

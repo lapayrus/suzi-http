@@ -2277,6 +2277,21 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             r#"{"password":"***" "token":"***"}"#,
             &["4930", "5678"][..],
         ),
+        (
+            r#"{"items":[1,2,],"password":"abc"}"#,
+            r#"{"items":[1,2,],"password":"***"}"#,
+            &["abc"][..],
+        ),
+        (
+            r#"{"a": ,"password":"abc"}"#,
+            r#"{"a": ,"password":"***"}"#,
+            &["abc"][..],
+        ),
+        (
+            r#"{"a":1,,"password":"abc"}"#,
+            r#"{"a":1,,"password":"***"}"#,
+            &["abc"][..],
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("malformed-separators");
@@ -2301,7 +2316,7 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
         for secret in secrets {
             assert!(
                 !rendered.contains(secret),
-                "{body} leaked {secret}: {rendered}"
+                "rendered output leaked a malformed-field secret"
             );
         }
         let document: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -2321,7 +2336,7 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
         for secret in secrets {
             assert!(
                 !fixture_body.contains(secret),
-                "{body} fixture leaked {secret}: {fixture_body}"
+                "fixture body leaked a malformed-field secret"
             );
         }
         assert!(
@@ -2329,6 +2344,129 @@ fn malformed_json_missing_separators_cover_all_sensitive_fields() {
             "{body}: {fixture}"
         );
     }
+}
+
+#[test]
+fn malformed_stream_contextual_words_stay_field_scoped() {
+    let body = "data: {\"token\":\"active\" \"status\":\"active\"}\n\ndata: {\"token\":\"active\" \"status\":\"active\"}\n\n";
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("malformed-stream-word");
+    dir.write(
+        "api.http",
+        &format!("# @name sse\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    let response_body = response["body"].as_str().unwrap();
+    assert_eq!(response_body.matches(r#""status":"active""#).count(), 2);
+    assert_eq!(response_body.matches(r#""token":"***""#).count(), 2);
+    let events = response["stream"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event["data"], r#"{"token":"***" "status":"active"}"#);
+    }
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert_eq!(fixture_body.matches(r#""status":"active""#).count(), 2);
+    assert!(
+        !fixture_body.contains(r#""token":"active""#),
+        "{fixture_body}"
+    );
+    assert!(!fixture["redacted"].to_string().contains("active"));
+
+    let body = r#"{"token":"active" "token":"active","status":"active"}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("malformed-duplicate-word");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["body"],
+        r#"{"token":"***" "token":"***","status":"active"}"#
+    );
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    assert!(
+        fixture_body.contains(r#""status":"active""#),
+        "{fixture_body}"
+    );
+    assert!(
+        !fixture_body.contains(r#""token":"active""#),
+        "{fixture_body}"
+    );
+    assert!(!fixture["redacted"].to_string().contains("active"));
+}
+
+#[test]
+fn text_snapshot_diff_hides_old_contextual_values() {
+    let server = Server::one(reply(r#"{"password":"oldpw" x}"#));
+    let dir = TestDir::new("contextual-text-snapshot");
+    dir.write(
+        "api.http",
+        &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+    );
+    fs::create_dir_all(dir.0.join("api.http.snapshots")).unwrap();
+    fs::write(
+        dir.0.join("api.http.snapshots/saved.json"),
+        json!({
+            "suzi_snapshot": 1,
+            "status": 200,
+            "text": ["{\"password\":\"oldpw\" y}"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let output = text(&out);
+    assert!(!output.contains("oldpw"), "{output}");
+    assert!(output.contains("***"), "{output}");
 }
 
 #[test]

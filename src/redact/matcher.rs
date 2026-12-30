@@ -2818,15 +2818,27 @@ fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
     }
     let mut matched = scan_existing_body_patterns(body, known);
     let trimmed = body.trim_start();
-    let is_json = (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && scan_json_text(body, MAX_NESTED_JSON, known);
+    let json_like = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let is_json = json_like && scan_json_text(body, MAX_NESTED_JSON, known);
     if !is_json {
-        matched |= scan_quoted_pairs(body, known);
+        let mut covered: BTreeMap<(String, String), usize> = BTreeMap::new();
+        if json_like {
+            for finding in partial_json_contextual(body) {
+                *covered
+                    .entry((finding.value.trim().to_string(), finding.rule))
+                    .or_default() += 1;
+            }
+        }
+        matched |= scan_quoted_pairs(body, known, &mut covered);
     }
     matched
 }
 
-fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
+fn scan_quoted_pairs(
+    text: &str,
+    known: &mut Findings,
+    covered: &mut BTreeMap<(String, String), usize>,
+) -> bool {
     let mut matched = false;
     for captures in QUOTED_PAIR.captures_iter(text) {
         if !is_sensitive_key(&captures[1]) {
@@ -2839,13 +2851,13 @@ fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
                 Ok(value) => value,
                 Err(_) => quoted[1..].to_string(),
             };
-            if known.take_contextual(&value, &rule) {
+            if take_covered(covered, &value, &rule) {
                 matched = true;
             } else {
                 matched |= insert_credential_rule(&value, known, &rule);
             }
         } else if let Some(quoted) = captures.get(3) {
-            if known.take_contextual(quoted.as_str(), &rule) {
+            if take_covered(covered, quoted.as_str(), &rule) {
                 matched = true;
             } else {
                 matched |= insert_credential_rule(quoted.as_str(), known, &rule);
@@ -2853,6 +2865,17 @@ fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
         }
     }
     matched
+}
+
+fn take_covered(covered: &mut BTreeMap<(String, String), usize>, value: &str, rule: &str) -> bool {
+    let key = (value.trim().to_string(), rule.to_string());
+    match covered.get_mut(&key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {

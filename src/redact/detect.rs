@@ -111,17 +111,6 @@ pub struct Findings {
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
     contextual_values: BTreeSet<String>,
-    contextual_keys: BTreeMap<(String, String), usize>,
-}
-
-fn contextual_key_counts(findings: &[ContextualFinding]) -> BTreeMap<(String, String), usize> {
-    let mut counts = BTreeMap::new();
-    for finding in findings {
-        *counts
-            .entry((finding.value.trim().to_string(), finding.rule.clone()))
-            .or_default() += 1;
-    }
-    counts
 }
 
 impl Findings {
@@ -160,7 +149,6 @@ impl Findings {
                 .iter()
                 .map(|finding| finding.value.clone())
                 .collect();
-            self.contextual_keys = contextual_key_counts(&self.contextual);
         }
         match self.global.get_mut(&value) {
             Some(existing) if existing.strength.rank() < strength.rank() => {
@@ -210,10 +198,6 @@ impl Findings {
         };
         if self.contextual_set.insert(finding.clone()) {
             self.contextual_values.insert(finding.value.clone());
-            *self
-                .contextual_keys
-                .entry((finding.value.trim().to_string(), finding.rule.clone()))
-                .or_default() += 1;
             self.contextual.push(finding);
         }
     }
@@ -231,10 +215,6 @@ impl Findings {
         for finding in &other.contextual {
             if self.contextual_set.insert(finding.clone()) {
                 self.contextual_values.insert(finding.value.clone());
-                *self
-                    .contextual_keys
-                    .entry((finding.value.trim().to_string(), finding.rule.clone()))
-                    .or_default() += 1;
                 self.contextual.push(finding.clone());
             }
         }
@@ -249,17 +229,6 @@ impl Findings {
 
     pub fn contextual(&self) -> &[ContextualFinding] {
         &self.contextual
-    }
-
-    pub(crate) fn take_contextual(&mut self, value: &str, rule: &str) -> bool {
-        let key = (value.trim().to_string(), rule.to_string());
-        match self.contextual_keys.get_mut(&key) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Every global finding, with a generic rule for values inserted as a plain set.
@@ -285,7 +254,6 @@ impl Findings {
             .iter()
             .map(|finding| finding.value.clone())
             .collect();
-        self.contextual_keys = contextual_key_counts(&self.contextual);
     }
 }
 
@@ -561,15 +529,21 @@ impl JsonScanner<'_> {
                 }
                 loop {
                     self.skip_ws();
+                    while self.eat(b',') {
+                        self.skip_ws();
+                    }
+                    if self.eat(b'}') {
+                        return Some(());
+                    }
                     let (key_start, key_end) = self.scan_string()?;
                     let key: String = serde_json::from_str(&self.text[key_start..key_end]).ok()?;
                     self.skip_ws();
                     if !self.eat(b':') {
-                        return None;
+                        continue;
                     }
                     self.skip_ws();
                     path.push(PathStep::Key(key));
-                    self.scan_value(path, depth + 1)?;
+                    let _ = self.scan_value(path, depth + 1);
                     path.pop();
                     self.skip_ws();
                     if self.eat(b',') {
@@ -595,8 +569,16 @@ impl JsonScanner<'_> {
                 }
                 let mut index = 0;
                 loop {
+                    self.skip_ws();
+                    while self.eat(b',') {
+                        self.skip_ws();
+                    }
+                    if self.eat(b']') {
+                        return Some(());
+                    }
+                    let start = self.pos;
                     path.push(PathStep::Index(index));
-                    self.scan_value(path, depth + 1)?;
+                    let complete = self.scan_value(path, depth + 1).is_some();
                     path.pop();
                     index += 1;
                     self.skip_ws();
@@ -606,6 +588,9 @@ impl JsonScanner<'_> {
                     }
                     if self.eat(b']') {
                         return Some(());
+                    }
+                    if !complete && self.pos == start {
+                        return None;
                     }
                     if matches!(
                         self.bytes.get(self.pos),
@@ -728,20 +713,23 @@ impl PartialScanner<'_> {
                 }
                 loop {
                     self.skip_ws();
+                    while self.eat(b',') {
+                        self.skip_ws();
+                    }
+                    if self.eat(b'}') {
+                        return true;
+                    }
                     let Some(key) = self.parse_string() else {
                         return false;
                     };
                     self.skip_ws();
                     if !self.eat(b':') {
-                        return false;
+                        continue;
                     }
                     self.skip_ws();
                     path.push(PathStep::Key(key.clone()));
-                    let complete = self.scan_value(path, Some(&key), depth + 1);
+                    let _ = self.scan_value(path, Some(&key), depth + 1);
                     path.pop();
-                    if !complete {
-                        return false;
-                    }
                     self.skip_ws();
                     if self.eat(b',') {
                         continue;
@@ -767,12 +755,16 @@ impl PartialScanner<'_> {
                 let mut index = 0;
                 loop {
                     self.skip_ws();
+                    while self.eat(b',') {
+                        self.skip_ws();
+                    }
+                    if self.eat(b']') {
+                        return true;
+                    }
+                    let start = self.pos;
                     path.push(PathStep::Index(index));
                     let complete = self.scan_value(path, sensitive, depth + 1);
                     path.pop();
-                    if !complete {
-                        return false;
-                    }
                     index += 1;
                     self.skip_ws();
                     if self.eat(b',') {
@@ -780,6 +772,9 @@ impl PartialScanner<'_> {
                     }
                     if self.eat(b']') {
                         return true;
+                    }
+                    if !complete && self.pos == start {
+                        return false;
                     }
                     if self
                         .bytes
