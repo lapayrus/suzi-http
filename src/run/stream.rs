@@ -9,8 +9,8 @@ use super::results::{
 };
 use super::transport::{TargetSendError, body_too_large_message};
 use crate::redact::{
-    ContextualFinding, Findings, Redactor, collect_response_credentials, partial_json_contextual,
-    redact_contextual_text, replace_contextual_json_with,
+    ContextualFinding, Findings, Redactor, collect_response_credentials, redact_contextual_text,
+    replace_contextual_json_with,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,11 +268,7 @@ fn collect_sse_block_credentials(
 fn stream_contextual(text: &str) -> Vec<ContextualFinding> {
     let mut local = Findings::new();
     collect_response_credentials(text, &BTreeMap::new(), &mut local);
-    let mut contextual = local.contextual().to_vec();
-    if serde_json::from_str::<serde_json::Value>(text).is_err() {
-        contextual.extend(partial_json_contextual(text));
-    }
-    contextual
+    local.contextual().to_vec()
 }
 
 fn split_lines(text: &str) -> Vec<(String, String)> {

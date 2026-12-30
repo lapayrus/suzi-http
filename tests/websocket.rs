@@ -213,6 +213,39 @@ fn repeated_contextual_messages_are_hidden_each_time() {
 }
 
 #[test]
+fn malformed_json_message_keeps_contextual_fields_hidden() {
+    let url = serve(|socket| {
+        let _ = read(socket);
+        send(socket, r#"{"token":"abc","status":"active""#);
+        send(socket, r#"{"token":"abc","status":"active"}"#);
+        finish(socket);
+    });
+    let project = Project::new(&format!(
+        "WEBSOCKET {url}/bad\n\nhello\n=== wait-for-server\n=== wait-for-server\n"
+    ));
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 0, "{json:#}");
+    let messages = json["results"][0]["response"]["websocket"]["messages"]
+        .as_array()
+        .unwrap();
+    let received: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["direction"] == "received")
+        .filter_map(|message| message["data"].as_str())
+        .collect();
+    assert_eq!(
+        received,
+        [
+            r#"{"token":"***","status":"active""#,
+            r#"{"token":"***","status":"active"}"#
+        ],
+        "{json:#}"
+    );
+    let text = json.to_string();
+    assert!(!text.contains(r#""token":"abc""#), "{text}");
+}
+
+#[test]
 fn websocket_header_assertion_actual_hides_contextual_value() {
     let url = serve_with_headers(
         |socket| {

@@ -1793,6 +1793,12 @@ fn fixture_placeholders_follow_values_for_repeated_sensitive_keys() {
             3,
             Some((0, 2)),
         ),
+        (r#"{"password":"001","password":1}"#, 2, None),
+        (
+            r#"{"password":9007199254740992,"password":9007199254740993}"#,
+            2,
+            None,
+        ),
     ] {
         let server = Server::one(reply(body));
         let dir = TestDir::new("contextual-placeholder-values");
@@ -2081,6 +2087,181 @@ fn raw_stream_fixture_replay_hides_tokens_and_contextual_fields() {
     assert!(!body.contains(r#""token":"active""#), "{body}");
     assert!(body.contains(r#""token":"***""#), "{body}");
     assert!(body.contains(r#""status":"active""#), "{body}");
+}
+
+#[test]
+fn padded_contextual_values_hide_in_json_and_truncated_streams() {
+    let body = r#"{"token":" active ","status":"active","password":" 4930 "}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("contextual-padded");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(r#""token":" active ""#), "{rendered}");
+    assert!(!rendered.contains(r#""password":" 4930 ""#), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["body"],
+        r#"{"token":"***","status":"active","password":"***"}"#
+    );
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body: Value = serde_json::from_str(fixture["body"].as_str().unwrap()).unwrap();
+    assert_ne!(fixture_body["token"], " active ");
+    assert_ne!(fixture_body["token"], "***");
+    assert_eq!(fixture_body["status"], "active");
+    assert_ne!(fixture_body["password"], " 4930 ");
+    assert_ne!(fixture_body["password"], "***");
+    let redacted: Vec<&str> = fixture["redacted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(redacted.contains(&fixture_body["token"].as_str().unwrap()));
+    assert!(redacted.contains(&fixture_body["password"].as_str().unwrap()));
+
+    let body = r#"data: {"token":" active ""#;
+    let mut response = reply(body);
+    response
+        .headers
+        .push(("Content-Type".into(), "text/event-stream".into()));
+    response.missing = 100;
+    let server = Server::one(response);
+    let dir = TestDir::new("contextual-padded-cut");
+    dir.write(
+        "api.http",
+        &format!("# @name cut\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("active"), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains("active"), "{body}");
+    assert!(body.contains(r#""***""#), "{body}");
+}
+
+#[test]
+fn malformed_and_out_of_range_json_keeps_contextual_fields_hidden() {
+    let body = r#"{"token":"abc","n":1e400,"status":"active"}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("malformed-json");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(r#""token":"abc""#), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["body"],
+        r#"{"token":"***","n":1e400,"status":"active"}"#
+    );
+
+    let body = "data: {\"token\":\"abc\",\"status\":\"active\"\n\n";
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("malformed-event");
+    dir.write(
+        "api.http",
+        &format!("# @name bad\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(r#""token":"abc""#), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    let event = response["stream"]["events"][0]["data"].as_str().unwrap();
+    assert_eq!(event, r#"{"token":"***","status":"active""#);
+    assert_eq!(
+        response["body"],
+        "data: {\"token\":\"***\",\"status\":\"active\"\n\n"
+    );
+}
+
+#[test]
+fn deeply_nested_malformed_stream_does_not_overflow_stack() {
+    let mut body = String::from("data: {\"token\":\"abc\",\"x\":");
+    body.push_str(&"[".repeat(50_000));
+    body.push_str("\n\n");
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("deep-stream");
+    dir.write(
+        "api.http",
+        &format!("# @name deep\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains(r#""token":"abc""#), "{body}");
+    assert!(body.contains(r#""token":"***""#), "{body}");
 }
 
 #[test]

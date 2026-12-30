@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
 
+/// Nesting limit for recursive JSON scanners, matching serde_json's recursion limit.
+const MAX_SCAN_DEPTH: usize = 128;
+
 /// How far a finding is hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Strength {
@@ -344,7 +347,7 @@ fn map_json_paths(
     };
     scanner.skip_ws();
     let mut path = Vec::new();
-    let parsed = scanner.scan_value(&mut path).is_some();
+    let parsed = scanner.scan_value(&mut path, 0).is_some();
     scanner.skip_ws();
     if !(parsed && scanner.pos == scanner.bytes.len()) && scanner.spans.is_empty() {
         return None;
@@ -366,6 +369,70 @@ fn map_json_paths(
     }
     out.push_str(&text[cursor..]);
     Some(out)
+}
+
+fn same_json_number(expected: &str, actual: &str) -> bool {
+    if serde_json::from_str::<serde_json::Number>(expected).is_err()
+        || serde_json::from_str::<serde_json::Number>(actual).is_err()
+    {
+        return false;
+    }
+    decimal_repr(expected) == decimal_repr(actual)
+}
+
+/// Exact decimal form: sign, significant digits, and power of ten.
+fn decimal_repr(value: &str) -> Option<(bool, String, i64)> {
+    let bytes = value.trim().as_bytes();
+    let mut index = 0;
+    let negative = bytes.first() == Some(&b'-');
+    if negative {
+        index += 1;
+    }
+    let int_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    let int_part = &value.trim()[int_start..index];
+    let mut frac_part = "";
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let frac_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        frac_part = &value.trim()[frac_start..index];
+    }
+    let mut exponent: i64 = 0;
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        let exp_start = index;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let digits_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if digits_start == index {
+            return None;
+        }
+        exponent = value.trim()[exp_start..index].parse().ok()?;
+    }
+    if index != bytes.len() {
+        return None;
+    }
+    let digits = format!("{int_part}{frac_part}");
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let trailing = trimmed.len() - trimmed.trim_end_matches('0').len();
+    let significant = &trimmed[..trimmed.len() - trailing];
+    Some((
+        negative,
+        significant.to_string(),
+        exponent - frac_part.len() as i64 + trailing as i64,
+    ))
 }
 
 struct JsonScanner<'a> {
@@ -417,21 +484,16 @@ impl JsonScanner<'_> {
     fn matching_finding(&self, path: &[PathStep], value: &str, is_string: bool) -> Option<usize> {
         self.targets.get(path)?.iter().copied().find(|&index| {
             let expected = &self.findings[index].value;
-            if expected == value {
-                return true;
-            }
-            !is_string
-                && expected
-                    .parse::<f64>()
-                    .ok()
-                    .zip(value.parse::<f64>().ok())
-                    .is_some_and(|(expected, value)| expected == value)
+            expected == value || (!is_string && same_json_number(expected, value))
         })
     }
 
-    fn scan_value(&mut self, path: &mut Vec<PathStep>) -> Option<()> {
+    fn scan_value(&mut self, path: &mut Vec<PathStep>, depth: usize) -> Option<()> {
         match *self.bytes.get(self.pos)? {
             b'{' => {
+                if depth >= MAX_SCAN_DEPTH {
+                    return None;
+                }
                 self.pos += 1;
                 self.skip_ws();
                 if self.eat(b'}') {
@@ -447,7 +509,7 @@ impl JsonScanner<'_> {
                     }
                     self.skip_ws();
                     path.push(PathStep::Key(key));
-                    self.scan_value(path)?;
+                    self.scan_value(path, depth + 1)?;
                     path.pop();
                     self.skip_ws();
                     if self.eat(b',') {
@@ -460,6 +522,9 @@ impl JsonScanner<'_> {
                 }
             }
             b'[' => {
+                if depth >= MAX_SCAN_DEPTH {
+                    return None;
+                }
                 self.pos += 1;
                 self.skip_ws();
                 if self.eat(b']') {
@@ -468,7 +533,7 @@ impl JsonScanner<'_> {
                 let mut index = 0;
                 loop {
                     path.push(PathStep::Index(index));
-                    self.scan_value(path)?;
+                    self.scan_value(path, depth + 1)?;
                     path.pop();
                     index += 1;
                     self.skip_ws();
@@ -522,7 +587,7 @@ pub(crate) fn partial_json_contextual(text: &str) -> Vec<ContextualFinding> {
     };
     scanner.skip_ws();
     let mut path = Vec::new();
-    scanner.scan_value(&mut path, None);
+    scanner.scan_value(&mut path, None, 0);
     scanner.findings
 }
 
@@ -572,13 +637,21 @@ impl PartialScanner<'_> {
         None
     }
 
-    fn scan_value(&mut self, path: &mut Vec<PathStep>, sensitive: Option<&str>) -> bool {
+    fn scan_value(
+        &mut self,
+        path: &mut Vec<PathStep>,
+        sensitive: Option<&str>,
+        depth: usize,
+    ) -> bool {
         self.skip_ws();
         let Some(&byte) = self.bytes.get(self.pos) else {
             return false;
         };
         match byte {
             b'{' => {
+                if depth >= MAX_SCAN_DEPTH {
+                    return false;
+                }
                 self.pos += 1;
                 self.skip_ws();
                 if self.eat(b'}') {
@@ -595,7 +668,7 @@ impl PartialScanner<'_> {
                     }
                     self.skip_ws();
                     path.push(PathStep::Key(key.clone()));
-                    let complete = self.scan_value(path, Some(&key));
+                    let complete = self.scan_value(path, Some(&key), depth + 1);
                     path.pop();
                     if !complete {
                         return false;
@@ -608,6 +681,9 @@ impl PartialScanner<'_> {
                 }
             }
             b'[' => {
+                if depth >= MAX_SCAN_DEPTH {
+                    return false;
+                }
                 self.pos += 1;
                 self.skip_ws();
                 if self.eat(b']') {
@@ -617,7 +693,7 @@ impl PartialScanner<'_> {
                 loop {
                     self.skip_ws();
                     path.push(PathStep::Index(index));
-                    let complete = self.scan_value(path, sensitive);
+                    let complete = self.scan_value(path, sensitive, depth + 1);
                     path.pop();
                     if !complete {
                         return false;
@@ -668,7 +744,7 @@ impl PartialScanner<'_> {
             return;
         }
         self.findings.push(ContextualFinding {
-            value: trimmed.to_string(),
+            value,
             rule: format!("key:{}", key.to_ascii_lowercase()),
             location: Location::Json(path.to_vec()),
         });
@@ -759,6 +835,16 @@ mod tests {
             Location::Header("x-vault-token".to_string()).to_string(),
             "header:x-vault-token"
         );
+    }
+
+    #[test]
+    fn json_numbers_match_exact_value_not_rounded_float() {
+        assert!(same_json_number("1", "1.0"));
+        assert!(same_json_number("1000", "1e3"));
+        assert!(same_json_number("-0", "0"));
+        assert!(!same_json_number("001", "1"));
+        assert!(!same_json_number("9007199254740992", "9007199254740993"));
+        assert!(!same_json_number("1", "2"));
     }
 
     #[test]

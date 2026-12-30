@@ -8,7 +8,9 @@ use regex::Regex;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::detect::{Finding, Findings, Location, PathStep, Strength, field_strength};
+use super::detect::{
+    Finding, Findings, Location, PathStep, Strength, field_strength, partial_json_contextual,
+};
 
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
@@ -2833,15 +2835,32 @@ fn scan_quoted_pairs(text: &str, known: &mut Findings) -> bool {
         let rule = format!("key:{}", captures[1].to_ascii_lowercase());
         if let Some(quoted) = captures.get(2) {
             let quoted = quoted.as_str();
-            match serde_json::from_str::<String>(&format!("{quoted}\"")) {
-                Ok(value) => matched |= insert_credential_rule(&value, known, &rule),
-                Err(_) => matched |= insert_credential_rule(&quoted[1..], known, &rule),
+            let value = match serde_json::from_str::<String>(&format!("{quoted}\"")) {
+                Ok(value) => value,
+                Err(_) => quoted[1..].to_string(),
             };
+            if has_contextual_value(known, &value) {
+                matched = true;
+            } else {
+                matched |= insert_credential_rule(&value, known, &rule);
+            }
         } else if let Some(quoted) = captures.get(3) {
-            matched |= insert_credential_rule(quoted.as_str(), known, &rule);
+            if has_contextual_value(known, quoted.as_str()) {
+                matched = true;
+            } else {
+                matched |= insert_credential_rule(quoted.as_str(), known, &rule);
+            }
         }
     }
     matched
+}
+
+fn has_contextual_value(known: &Findings, value: &str) -> bool {
+    let trimmed = value.trim();
+    known
+        .contextual()
+        .iter()
+        .any(|finding| finding.value.trim() == trimmed)
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {
@@ -3061,8 +3080,29 @@ fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextua
     let valid = scan.deserialize(&mut source).is_ok() && source.end().is_ok();
     if valid {
         known.merge(&found);
+        return true;
     }
-    valid
+    if contextual {
+        for finding in partial_json_contextual(text) {
+            let trimmed = finding.value.trim();
+            if trimmed.is_empty()
+                || trimmed == "***"
+                || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let credential = scheme_credential(trimmed);
+            match field_strength(credential) {
+                Strength::Contextual => {
+                    known.add_contextual(finding.value, finding.rule, finding.location);
+                }
+                strength => {
+                    known.add_global(credential.to_string(), strength, finding.rule);
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3110,7 +3150,7 @@ fn add_json_field(
     if contextual {
         match field_strength(credential) {
             Strength::Contextual => {
-                known.add_contextual(trimmed.to_string(), rule, Location::Json(path.to_vec()));
+                known.add_contextual(value.to_string(), rule, Location::Json(path.to_vec()));
                 true
             }
             strength => known.add_global(credential.to_string(), strength, rule),
