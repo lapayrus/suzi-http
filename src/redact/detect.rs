@@ -921,8 +921,13 @@ impl PartialScanner<'_> {
                     };
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     let _ = self.eat(b':');
+                    let parent_sensitive = path
+                        .iter()
+                        .any(|step| matches!(step, PathStep::Key(key) if super::keys::is_sensitive_key(key)));
+                    let sensitive = super::keys::is_sensitive_key_under(&key, parent_sensitive);
                     path.push(PathStep::Key(key.clone()));
-                    let _ = self.scan_value(path, Some(&key), false, depth + 1);
+                    let _ =
+                        self.scan_value(path, sensitive.then_some(key.as_str()), false, depth + 1);
                     path.pop();
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     if self.eat(b',') {
@@ -1029,7 +1034,6 @@ impl PartialScanner<'_> {
         if trimmed.is_empty()
             || trimmed == "***"
             || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
-            || !super::matcher::is_sensitive_key(key)
         {
             return;
         }

@@ -580,61 +580,8 @@ fn compact_key(key: &str) -> String {
 }
 
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
-    let key = compact_key(key);
-    if key.is_empty() {
-        return false;
-    }
-    if sensitive_compact_key(&key) {
-        return true;
-    }
-    if let Some(rest) = key.strip_prefix('x') {
-        return !rest.is_empty() && rest != "key" && sensitive_compact_key(rest);
-    }
-    false
-}
-
-fn sensitive_compact_key(key: &str) -> bool {
-    matches!(
-        key,
-        "token"
-            | "authorization"
-            | "proxyauthorization"
-            | "auth"
-            | "key"
-            | "bearer"
-            | "jwt"
-            | "signature"
-            | "cookie"
-            | "setcookie"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "secret"
-            | "apikey"
-            | "credential"
-            | "credentials"
-            | "session"
-            | "sessionid"
-            | "csrf"
-            | "csrftoken"
-            | "xsrf"
-            | "clientsecret"
-    ) || key.ends_with("token")
-        || key.ends_with("secret")
-        || key.ends_with("password")
-        || key.ends_with("signature")
-        || key.ends_with("sessionid")
-        || key.ends_with("apikey")
-        || key.ends_with("secretaccesskey")
-        || key.ends_with("accesskeyid")
-        || key.ends_with("secretkey")
-        || key.ends_with("credential")
-        || key.ends_with("credentials")
-        || (key.ends_with("key")
-            && (key.starts_with("api")
-                || key.starts_with("secret")
-                || key.starts_with("access")
-                || key.starts_with("private")))
+    let compact = compact_key(key);
+    matches!(compact.as_str(), "cookie" | "setcookie") || crate::redact::is_sensitive_key(key)
 }
 
 fn is_secret_ref_value(value: &Value) -> bool {
@@ -4422,7 +4369,7 @@ paths:
         assert!(is_sensitive_key("X-Amz-SessionId"));
         assert!(is_sensitive_key("clientSecret"));
         assert!(is_sensitive_key("auth"));
-        assert!(is_sensitive_key("key"));
+        assert!(!is_sensitive_key("key"));
         assert!(is_sensitive_key("jwt"));
         assert!(is_sensitive_key("signature"));
         assert!(!is_sensitive_key("monkey"));
@@ -4530,15 +4477,15 @@ paths:
         let text = r##"{
             "variable": [
                 {"key": "baseUrl", "value": "https://alice:s3cr3t@localhost:9999?api_key=abc123"},
-                {"key": "secretValue", "value": "hardcoded-secret-123"}
+                {"key": "otherVar", "value": "hardcoded-secret-123"}
             ],
             "item": [{
                 "name": "ping",
                 "request": {
                     "method": "POST",
-                    "url": "{{baseUrl}}/ping?token={{secretValue}}",
-                    "header": [{"key": "Authorization", "value": "Bearer {{secretValue}}"}],
-                    "body": {"mode": "raw", "raw": "{\"auth\":\"{{secretValue}}\",\"name\":\"Rex\"}", "options": {"raw": {"language": "json"}}}
+                    "url": "{{baseUrl}}/ping?token={{otherVar}}",
+                    "header": [{"key": "Authorization", "value": "Bearer {{otherVar}}"}],
+                    "body": {"mode": "raw", "raw": "{\"auth\":\"{{otherVar}}\",\"name\":\"Rex\"}", "options": {"raw": {"language": "json"}}}
                 }
             }]
         }"##;
@@ -4552,11 +4499,11 @@ paths:
         for secret in ["s3cr3t", "abc123", "hardcoded-secret-123"] {
             assert!(!content.contains(secret), "leaked {secret}");
         }
-        assert!(!content.contains("@secretValue"));
+        assert!(!content.contains("@otherVar"));
         assert!(content.contains("@baseUrl = https://localhost:9999"));
-        assert!(content.contains("Authorization: Bearer {{secret:SECRETVALUE}}"));
-        assert!(content.contains("token={{secret:SECRETVALUE}}"));
-        assert!(content.contains("\"auth\": \"{{secret:SECRETVALUE}}\""));
+        assert!(content.contains("Authorization: Bearer {{secret:OTHERVAR}}"));
+        assert!(content.contains("token={{secret:OTHERVAR}}"));
+        assert!(content.contains("\"auth\": \"{{secret:OTHERVAR}}\""));
         assert!(warnings.iter().any(|w| w.contains("userinfo")));
         assert!(
             warnings

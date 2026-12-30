@@ -1167,6 +1167,65 @@ fn ordinary_json_is_left_alone() {
 }
 
 #[test]
+fn key_name_scoring_hides_sensitive_fields_only() {
+    let body = r#"{"db_password":"secret-12345","credentials":{"key":"nested-key"},"key":"nested-key","next_page_token":"next-page-cursor","token_type":"bearer","public_key":"public-key-value","password_policy":"policy-value","items":[{"name":"DB_PASSWORD","value":"active"}],"status":"active"}"#;
+    let server = Server::one(
+        reply(body)
+            .header("X-Vault-Token", "active")
+            .header("X-Request-Id", "req-12345"),
+    );
+    let dir = TestDir::new("key-name-scoring");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    assert_eq!(
+        response["body"],
+        r#"{"db_password":"***","credentials":{"key":"***"},"key":"nested-key","next_page_token":"next-page-cursor","token_type":"bearer","public_key":"public-key-value","password_policy":"policy-value","items":[{"name":"DB_PASSWORD","value":"***"}],"status":"active"}"#
+    );
+    assert_eq!(response["headers"]["x-vault-token"], "***");
+    assert_eq!(response["headers"]["x-request-id"], "req-12345");
+}
+
+#[test]
+fn key_name_scoring_applies_to_form_url_and_xml() {
+    let mut findings = suzi_http::redact::Findings::new();
+    let headers = BTreeMap::from([("X-Acme-Secret".to_string(), "header-secret-123".to_string())]);
+    suzi_http::redact::collect_response_credentials(
+        "db_password=form-secret-123&token_type=bearer https://x.invalid/?api_key=url-secret-123",
+        &headers,
+        &mut findings,
+    );
+    let redactor = suzi_http::redact::Redactor::new(findings.iter().cloned());
+    let body =
+        "db_password=form-secret-123&token_type=bearer https://x.invalid/?api_key=url-secret-123";
+    let rendered = redactor.redact(body);
+    assert!(!rendered.contains("form-secret-123"), "{rendered}");
+    assert!(!rendered.contains("url-secret-123"), "{rendered}");
+    assert_eq!(redactor.redact("header-secret-123"), "***");
+
+    let mut findings = suzi_http::redact::Findings::new();
+    let mut literals = std::collections::BTreeSet::new();
+    let xml = "<credentials><key>xml-secret-123</key></credentials>";
+    assert!(suzi_http::redact::request_has_credentials(
+        "",
+        &[],
+        Some(xml),
+        &mut findings,
+        &mut literals,
+    ));
+    let rendered = suzi_http::redact::Redactor::new(findings.iter().cloned()).redact(xml);
+    assert!(!rendered.contains("xml-secret-123"), "{rendered}");
+}
+
+#[test]
 fn contextual_fields_hide_only_in_their_field_and_assertion_actuals() {
     let body = r#"{"token":"active","status":"active","errors":{"password":"required"},"message":"password is required","password":4930}"#;
     let server = Server::one(reply(body));
