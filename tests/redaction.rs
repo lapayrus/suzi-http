@@ -354,7 +354,7 @@ fn all_surfaces(dir: &TestDir, secrets: &[(&str, &str)]) -> Vec<(&'static str, S
     })
 }
 
-// ---- encodings, written independently of src/redact.rs ----
+// ---- encodings, written independently of src/redact/matcher.rs ----
 
 fn percent(value: &str, all: bool, digits: fn(u8) -> String) -> String {
     let mut out = String::new();

@@ -31,7 +31,7 @@ Do not edit `docs/*.html`, `docs/llms.txt`, `docs/assets/search.json`, or `docs/
 ## Redaction
 
 - No resolved secret or captured value may appear in rendered output, including errors.
-- Send every new output path through the existing redactor (`src/redact.rs`), with a test proving that a secret and a captured value stay hidden.
+- Send every new output path through the existing redactor (`src/redact/matcher.rs`), with a test proving that a secret and a captured value stay hidden.
 - Keep MCP root confinement and the `allow_mutating` guard.
 
 ## No real secrets

@@ -198,9 +198,9 @@ flowchart LR
 | `src/parser.rs` | `.http` grammar, directives, request model |
 | `src/vars.rs` | Template resolution, built-ins, defaults |
 | `src/secrets.rs` | File and keyring stores, env precedence |
-| `src/redact.rs` | Known-value collection, redaction variants, response scanning |
+| `src/redact/` | Known-value collection, redaction variants, response scanning |
 | `src/run/` | Request execution, split by area (see [CONTRIBUTING.md](CONTRIBUTING.md#project-layout)) |
-| `src/output.rs`, `src/redact.rs` | Human, JSON, and JUnit renderers |
+| `src/output.rs`, `src/redact/` | Human, JSON, and JUnit renderers |
 | `src/config.rs`, `src/session.rs` | `suzi.toml` loading and persisted session state |
 | `src/cli.rs`, `src/schema.rs` | Command parsing, reports, exit codes, `.http`/`suzi.toml` schema |
 | `src/skill.rs`, `src/skill/`, `src/install.rs`, `src/mcp.rs`, `src/ui.rs` | Agent skill, harness installer, MCP server, loopback UI |
