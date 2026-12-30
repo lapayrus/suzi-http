@@ -418,9 +418,16 @@ impl Saved {
                 (SavedBody::Json(saved), Body::Json(actual)) => {
                     let mut same = true;
                     let ignored = ignored_nodes(directive, [saved, actual]);
-                    compare(saved, actual, &ignored, &mut Vec::new(), &mut |_, _| {
-                        same = false;
-                    });
+                    compare(
+                        saved,
+                        actual,
+                        &ignored,
+                        &mut Vec::new(),
+                        false,
+                        &mut |_, _, _| {
+                            same = false;
+                        },
+                    );
                     same
                 }
                 (SavedBody::Text(saved), Body::Text(actual)) => matches_saved(saved, actual),
@@ -449,10 +456,10 @@ impl Saved {
         match (&self.body, &actual.body) {
             (SavedBody::Json(saved), Body::Json(actual)) => {
                 let ignored = ignored_nodes(directive, [saved, actual]);
-                let show = |value: &Value, steps: &[Step<'_>], removed: bool| {
+                let show = |value: &Value, steps: &[Step<'_>], saved_marked: bool| {
                     clip(
                         &hider
-                            .hide_with_path(value, &ignored, steps, removed)
+                            .hide_with_path(value, &ignored, steps, saved_marked)
                             .to_string(),
                     )
                 };
@@ -461,13 +468,16 @@ impl Saved {
                     actual,
                     &ignored,
                     &mut Vec::new(),
-                    &mut |steps, change| {
+                    false,
+                    &mut |steps, change, saved_marked| {
                         add(&|| {
                             let path = hider.show_path(steps);
                             match change {
                                 Change::Changed(saved, actual) => {
-                                    let (saved, actual) =
-                                        (show(saved, steps, false), show(actual, steps, false));
+                                    let (saved, actual) = (
+                                        show(saved, steps, saved_marked),
+                                        show(actual, steps, false),
+                                    );
                                     let note = if saved == actual {
                                         " (the difference is hidden)"
                                     } else {
@@ -476,7 +486,7 @@ impl Saved {
                                     format!("~ {path}: {saved} -> {actual}{note}")
                                 }
                                 Change::Removed(saved) => {
-                                    format!("- {path}: {}", show(saved, steps, true))
+                                    format!("- {path}: {}", show(saved, steps, saved_marked))
                                 }
                                 Change::Added(actual) => {
                                     format!("+ {path}: {}", show(actual, steps, false))
@@ -564,7 +574,8 @@ fn compare<'a>(
     actual: &'a Value,
     ignored: &HashSet<*const Value>,
     path: &mut Vec<Step<'a>>,
-    report: &mut dyn FnMut(&[Step<'a>], Change<'a>),
+    saved_marked: bool,
+    report: &mut dyn FnMut(&[Step<'a>], Change<'a>, bool),
 ) {
     if ignored.contains(&std::ptr::from_ref(saved)) || ignored.contains(&std::ptr::from_ref(actual))
     {
@@ -581,7 +592,8 @@ fn compare<'a>(
                 match rest.remove(key) {
                     Some(actual) => {
                         path.push(Step::Key(key));
-                        compare(value, actual, ignored, path, report);
+                        let marked = saved_marked || key.contains(MARK);
+                        compare(value, actual, ignored, path, marked, report);
                         path.pop();
                     }
                     None => unpaired.push((key, value)),
@@ -592,26 +604,35 @@ fn compare<'a>(
                 let found = if pattern.contains(MARK) {
                     rest.keys()
                         .copied()
-                        .find(|actual| matches_saved(pattern, actual))
+                        .find(|actual| {
+                            crate::redact::is_sensitive_key(actual)
+                                && matches_saved(pattern, actual)
+                        })
+                        .or_else(|| {
+                            rest.keys()
+                                .copied()
+                                .find(|actual| matches_saved(pattern, actual))
+                        })
                 } else {
                     None
                 };
+                let marked = saved_marked || key.contains(MARK);
                 match found.and_then(|found| rest.remove(found).map(|actual| (found, actual))) {
                     Some((actual_key, actual)) => {
                         path.push(Step::Key(actual_key));
-                        compare(value, actual, ignored, path, report);
+                        compare(value, actual, ignored, path, marked, report);
                         path.pop();
                     }
                     None => {
                         path.push(Step::Key(key));
-                        report(path, Change::Removed(value));
+                        report(path, Change::Removed(value), marked);
                         path.pop();
                     }
                 }
             }
             for (key, value) in rest {
                 path.push(Step::Key(key));
-                report(path, Change::Added(value));
+                report(path, Change::Added(value), saved_marked);
                 path.pop();
             }
         }
@@ -619,9 +640,11 @@ fn compare<'a>(
             for index in 0..saved.len().max(actual.len()) {
                 path.push(Step::Index(index));
                 match (saved.get(index), actual.get(index)) {
-                    (Some(saved), Some(actual)) => compare(saved, actual, ignored, path, report),
-                    (Some(saved), None) => report(path, Change::Removed(saved)),
-                    (None, Some(actual)) => report(path, Change::Added(actual)),
+                    (Some(saved), Some(actual)) => {
+                        compare(saved, actual, ignored, path, saved_marked, report)
+                    }
+                    (Some(saved), None) => report(path, Change::Removed(saved), saved_marked),
+                    (None, Some(actual)) => report(path, Change::Added(actual), saved_marked),
                     (None, None) => {}
                 }
                 path.pop();
@@ -640,7 +663,7 @@ fn compare<'a>(
                 _ => saved == actual,
             };
             if !same {
-                report(path, Change::Changed(saved, actual));
+                report(path, Change::Changed(saved, actual), saved_marked);
             }
         }
     }
@@ -743,7 +766,7 @@ impl<'a> Hider<'a> {
         value: &Value,
         ignored: &HashSet<*const Value>,
         steps: &[Step<'_>],
-        removed: bool,
+        saved_marked: bool,
     ) -> Value {
         let mut path: Vec<PathStep> = steps
             .iter()
@@ -752,7 +775,7 @@ impl<'a> Hider<'a> {
                 Step::Index(index) => PathStep::Index(*index),
             })
             .collect();
-        self.hide_at(value, ignored, &mut path, removed)
+        self.hide_at(value, ignored, &mut path, saved_marked)
     }
 
     fn hide_at(
@@ -819,12 +842,14 @@ impl<'a> Hider<'a> {
     }
 
     fn hide_text(&self, text: &str) -> String {
-        let text = self.redactor.redact(text);
-        let (text, _) = sanitize_stream_body(&text, "text/event-stream");
-        let (text, _) = sanitize_stream_body(&text, "application/x-ndjson");
         let mut findings = self.known_values.contextual().to_vec();
-        findings.extend(partial_json_contextual(&text));
-        redact_contextual_text(&text, &findings)
+        findings.extend(partial_json_contextual(text));
+        let (text, stream_findings) = sanitize_stream_body(text, "text/event-stream");
+        findings.extend(stream_findings);
+        let (text, stream_findings) = sanitize_stream_body(&text, "application/x-ndjson");
+        findings.extend(stream_findings);
+        let text = redact_contextual_text(&text, &findings);
+        self.redactor.redact(&text)
     }
 
     /// Refuse to write or show a body where a known value covers several JSON fields, such as a
@@ -882,8 +907,7 @@ fn sensitive_fallback(path: &[PathStep], marks_sensitive: bool) -> bool {
     let PathStep::Key(key) = &path[index] else {
         return false;
     };
-    let marked = marks_sensitive && key.contains(MARK) && without_counter(key) != MARK;
-    if !crate::redact::is_sensitive_key(key) && !marked {
+    if !crate::redact::is_sensitive_key(key) && !(marks_sensitive && key.contains(MARK)) {
         return false;
     }
     let trailing = &path[index + 1..];
@@ -1103,7 +1127,7 @@ mod tests {
         assert!(diff(&saved, r#"{"tok-cccc":1,"tok-dddd":1,"x":2}"#, &[], &values).is_empty());
         assert_eq!(
             diff(&saved, r#"{"tok-cccc":1,"x":2}"#, &[], &values),
-            ["- $['***#2']: 1"]
+            [r#"- $['***#2']: "<redacted number>""#]
         );
     }
 

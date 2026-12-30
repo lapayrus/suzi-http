@@ -2726,6 +2726,76 @@ fn snapshot_diff_hides_values_under_already_redacted_keys() {
 }
 
 #[test]
+fn snapshot_diff_pairs_redacted_keys_with_sensitive_fields() {
+    let server = Server::one(reply(r#"{"keyword":"foo","password":"newpw"}"#));
+    let dir = TestDir::new("snapshot-redacted-key-pair");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name saved\n# @snapshot\nGET http://{}/x\nX-Pass: {{{{secret:PASS}}}}\n",
+            server.addr
+        ),
+    );
+    fs::create_dir_all(dir.0.join("api.http.snapshots")).unwrap();
+    fs::write(
+        dir.0.join("api.http.snapshots/saved.json"),
+        json!({
+            "suzi_snapshot": 1,
+            "status": 200,
+            "json": {"***word": "oldpw"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[("PASS", "pass")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let output = text(&out);
+    assert!(!output.contains("oldpw"), "{output}");
+    assert!(!output.contains("~ $.keyword"), "{output}");
+    assert!(output.contains("+ $.keyword:"), "{output}");
+}
+
+#[test]
+fn text_snapshot_hides_contextual_value_when_secret_in_key() {
+    let server = Server::one(reply(r#"log {"password":"oldpw"}"#));
+    let dir = TestDir::new("snapshot-secret-key-text");
+    let source = |addr: std::net::SocketAddr| {
+        format!("# @name saved\n# @snapshot\nGET http://{addr}/x\nX-Pass: {{{{secret:PASS}}}}\n")
+    };
+    dir.write("api.http", &source(server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--update-snapshots", "--json"],
+        &[("PASS", "pass")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let snapshot_path = dir.0.join("api.http.snapshots/saved.json");
+    let snapshot_text = fs::read_to_string(&snapshot_path).unwrap();
+    assert!(!snapshot_text.contains("oldpw"), "{snapshot_text}");
+    assert!(snapshot_text.contains("***"), "{snapshot_text}");
+    let snapshot: Value = serde_json::from_str(&snapshot_text).unwrap();
+    assert!(snapshot["text"][0].as_str().unwrap().contains("***word"));
+
+    let server = Server::one(reply(r#"log2 {"password":"newpw"}"#));
+    dir.write("api.http", &source(server.addr));
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[("PASS", "pass")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actual = document["results"][0]["assertions"][0]["actual"]
+        .as_str()
+        .unwrap();
+    assert!(!actual.contains("oldpw"), "{actual}");
+    assert!(!actual.contains("newpw"), "{actual}");
+    assert!(actual.contains("***"), "{actual}");
+}
+
+#[test]
 fn snapshots_detect_changes_in_booleans_and_nested_arrays() {
     for (first, second, value_path) in [
         (r#"{"token":true}"#, r#"{"token":false}"#, "$.token"),
