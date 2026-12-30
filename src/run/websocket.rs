@@ -1,6 +1,6 @@
 //! WebSocket exchanges: the steps of a `WEBSOCKET` request against a server or a fixture.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,9 @@ use super::transport::{
 };
 use crate::parser::{Request, RequestFile, Step};
 use crate::redact::{
-    collect_error_credentials, collect_lowercased_values, collect_request_credentials,
-    collect_response_credentials,
+    ContextualFinding, Findings, collect_error_credentials, collect_lowercased_values,
+    collect_request_credentials, collect_response_credentials, redact_contextual_header,
+    redact_contextual_text,
 };
 
 const MAX_MESSAGES: usize = 10_000;
@@ -250,8 +251,9 @@ impl Exchange {
         duration_ms: u64,
         request: &Request,
         captures: &mut BTreeMap<String, String>,
-        known_values: &mut BTreeSet<String>,
+        known_values: &mut Findings,
     ) -> Self {
+        let mut message_contextual: BTreeMap<usize, Vec<ContextualFinding>> = BTreeMap::new();
         collect_response_credentials("", headers, known_values);
         for message in &self.result.messages {
             let MessageData::Text(text) = &message.data else {
@@ -259,7 +261,12 @@ impl Exchange {
             };
             match message.direction {
                 Direction::Received => {
+                    let start = known_values.contextual().len();
                     collect_response_credentials(text, &BTreeMap::new(), known_values);
+                    let contextual = known_values.contextual_since(start).to_vec();
+                    if !contextual.is_empty() {
+                        message_contextual.insert(message.index, contextual);
+                    }
                 }
                 Direction::Sent => {
                     collect_request_credentials("", &[], Some(text), known_values);
@@ -276,11 +283,19 @@ impl Exchange {
                 duration_ms,
                 &request.directives,
                 &self.result,
+                &message_contextual,
                 captures,
                 known_values,
             );
             self.assertions.extend(assertions);
             self.error = error;
+        }
+        for message in &mut self.result.messages {
+            if let Some(contextual) = message_contextual.get(&message.index)
+                && let MessageData::Text(text) = &mut message.data
+            {
+                *text = redact_contextual_text(text, contextual);
+            }
         }
         self
     }
@@ -472,7 +487,7 @@ pub(super) fn run_live(
     resolved: ResolvedRequest,
     options: &ConnectOptions<'_>,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<(RequestResult, bool), RunFailure> {
     let steps = request.steps.as_deref().unwrap_or_default();
     collect_request_credentials(&resolved.url, &resolved.headers, None, known_values);
@@ -509,7 +524,7 @@ pub(super) fn run_live(
         }
     };
     let status = response.status().as_u16();
-    let headers = joined_headers(response.headers());
+    let mut headers = joined_headers(response.headers());
     for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
         if let Ok(value) = value.to_str() {
             add_set_cookie_value(value, known_values);
@@ -535,13 +550,23 @@ pub(super) fn run_live(
             Err(Interrupted::TimedOut) => (Vec::new(), Some("timed out".to_string())),
             Err(Interrupted::Failed(message)) => (Vec::new(), Some(message)),
         };
-        let body = decode_body(&bytes, &headers, &*known_values);
+        let mut body = decode_body(&bytes, &headers, &*known_values);
         if read_error.is_some() || !steps.is_empty() {
+            let contextual_start = known_values.contextual().len();
             collect_response_credentials(&body, &headers, known_values);
+            let contextual = known_values.contextual_since(contextual_start).to_vec();
+            body = redact_contextual_text(&body, &contextual);
+            for (name, value) in headers.iter_mut() {
+                let redacted = redact_contextual_header(name, value, &contextual);
+                if redacted != value {
+                    *value = redacted.to_string();
+                }
+            }
             result.error = Some(
                 read_error.unwrap_or_else(|| format!("WebSocket upgrade refused: status {status}")),
             );
         } else {
+            let contextual_start = known_values.contextual().len();
             (result.assertions, result.error) = evaluate_response(
                 status,
                 &body,
@@ -551,6 +576,14 @@ pub(super) fn run_live(
                 captures,
                 known_values,
             );
+            let contextual = known_values.contextual_since(contextual_start).to_vec();
+            body = redact_contextual_text(&body, &contextual);
+            for (name, value) in headers.iter_mut() {
+                let redacted = redact_contextual_header(name, value, &contextual);
+                if redacted != value {
+                    *value = redacted.to_string();
+                }
+            }
         }
         result.response = Some(ResponseResult {
             status,
@@ -613,6 +646,7 @@ pub(super) fn run_live(
     };
     let duration_ms = millis(started.elapsed());
     let complete = exchange.succeeded();
+    let contextual_start = known_values.contextual().len();
     let exchange = exchange.finish(
         status,
         &headers,
@@ -621,6 +655,13 @@ pub(super) fn run_live(
         captures,
         known_values,
     );
+    let contextual = known_values.contextual_since(contextual_start).to_vec();
+    for (name, value) in headers.iter_mut() {
+        let redacted = redact_contextual_header(name, value, &contextual);
+        if redacted != value {
+            *value = redacted.to_string();
+        }
+    }
     result.duration_ms = duration_ms;
     result.assertions = exchange.assertions;
     result.error = exchange.error;
@@ -768,7 +809,7 @@ pub(super) fn replay(
     headers: &BTreeMap<String, String>,
     request: &Request,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> (WebSocketResult, Vec<AssertionResult>, Option<String>) {
     let mut peer = ReplayPeer {
         messages: recorded.received.iter(),

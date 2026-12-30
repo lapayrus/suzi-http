@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::SecretBackend;
+use crate::redact::Findings;
 
 pub const STORE_DIR: &str = ".suzi";
 pub const STORE_FILE: &str = "secrets.local.toml";
@@ -760,7 +761,7 @@ fn invalid_name_error(name: &str) -> String {
 pub fn resolve_secret(
     name: &str,
     store: &BTreeMap<String, String>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> Result<String, String> {
     resolve_secret_with_env(name, store, None, known)
 }
@@ -771,7 +772,7 @@ pub fn resolve_secret_with_env(
     name: &str,
     store: &BTreeMap<String, String>,
     env_file: Option<&BTreeMap<String, String>>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> Result<String, String> {
     resolve_secret_with_backend(name, store, env_file, None, known)
         .map_err(SecretResolveError::into_message)
@@ -785,7 +786,7 @@ pub fn resolve_secret_with_backend(
     store: &BTreeMap<String, String>,
     env_file: Option<&BTreeMap<String, String>>,
     keyring_root: Option<&Path>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> Result<String, SecretResolveError> {
     if !is_valid_name(name) {
         return Err(SecretResolveError::Request(invalid_name_error(name)));
@@ -1552,13 +1553,13 @@ mod tests {
         let env_key = env_var_name("env_prec_token");
         // SAFETY: unique test env var name, no concurrent access from other tests.
         unsafe { env::set_var(&env_key, "env-value") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value = resolve_secret("env_prec_token", &store, &mut known).unwrap();
         assert_eq!(value, "env-value");
         assert!(known.contains("env-value"));
         assert!(!known.contains("store-value"));
         unsafe { env::remove_var(&env_key) };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             resolve_secret("env_prec_token", &store, &mut known).unwrap(),
             "store-value"
@@ -1595,7 +1596,7 @@ mod tests {
     fn missing_secret_error_names_env_and_set() {
         let root = temp_root("missingsec");
         let store = load_store(&root).unwrap();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err = resolve_secret("nosuch_secret_xyz", &store, &mut known).unwrap_err();
         assert!(err.contains("nosuch_secret_xyz"));
         assert!(err.contains("SUZI_SECRET_NOSUCH_SECRET_XYZ"));
@@ -1613,7 +1614,7 @@ mod tests {
             "file-value".to_string(),
         )]);
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value =
             resolve_secret_with_env("file_secret", &store, Some(&env_file), &mut known).unwrap();
         assert_eq!(value, "file-value");
@@ -1621,7 +1622,7 @@ mod tests {
         assert!(!known.contains("store-value"));
 
         unsafe { env::set_var("SUZI_SECRET_FILE_SECRET", "process-value") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value =
             resolve_secret_with_env("file_secret", &store, Some(&env_file), &mut known).unwrap();
         assert_eq!(value, "process-value");
@@ -1630,7 +1631,7 @@ mod tests {
         unsafe { env::remove_var("SUZI_SECRET_FILE_SECRET") };
 
         let empty = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value =
             resolve_secret_with_env("file_secret", &store, Some(&empty), &mut known).unwrap();
         assert_eq!(value, "store-value");
@@ -1650,7 +1651,7 @@ mod tests {
             vec!["alpha".to_string(), "zeta".to_string()]
         );
         let store = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value =
             resolve_secret_with_backend("alpha", &store, None, Some(&root), &mut known).unwrap();
         assert_eq!(value, "a-secret");
@@ -1693,7 +1694,7 @@ mod tests {
             vec!["shared".to_string()]
         );
         let store = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         assert_eq!(
             resolve_secret_with_backend("shared", &store, None, Some(&root_a), &mut known).unwrap(),
             "value-a"
@@ -1732,7 +1733,7 @@ mod tests {
             assert!(err.contains("invalid secret name"), "{err}");
             let err = keyring_remove_secret(&root, bad).unwrap_err();
             assert!(err.contains("invalid secret name"), "{err}");
-            let mut known = BTreeSet::new();
+            let mut known = Findings::new();
             let err = resolve_secret_with_backend(bad, &store, None, Some(&root), &mut known)
                 .unwrap_err();
             assert!(!err.is_config(), "{err}");
@@ -1791,7 +1792,7 @@ mod tests {
 
         set_failure(TestFailure::GetNoStorageAccess);
         let store = BTreeMap::new();
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err =
             resolve_secret_with_backend("api", &store, None, Some(&root), &mut known).unwrap_err();
         assert!(err.is_config(), "{err}");
@@ -1820,7 +1821,7 @@ mod tests {
             "SUZI_SECRET_KEYRING_PREC".to_string(),
             "env-file-value".to_string(),
         )]);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value = resolve_secret_with_backend(
             "keyring_prec",
             &store,
@@ -1834,7 +1835,7 @@ mod tests {
         assert!(!known.contains("keyring-value"));
 
         unsafe { env::set_var("SUZI_SECRET_KEYRING_PREC", "process-value") };
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let value = resolve_secret_with_backend(
             "keyring_prec",
             &store,
@@ -1848,7 +1849,7 @@ mod tests {
         assert!(!known.contains("env-file-value"));
         unsafe { env::remove_var("SUZI_SECRET_KEYRING_PREC") };
 
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let err =
             resolve_secret_with_backend("keyring_prec", &store, None, Some(&root), &mut known)
                 .unwrap_err();

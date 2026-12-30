@@ -7,7 +7,7 @@
 //! with `tests/redaction_corpus/baseline.json`. Update the baseline when accuracy
 //! changes on purpose; do not lower a number.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -331,13 +331,22 @@ fn redaction_accuracy() {
                 .map(|(name, value)| (name.clone(), resolve(value, &generated)))
                 .collect();
 
-            let mut known = BTreeSet::new();
-            let _ = suzi_http::redact::collect_response_credentials(&body, &headers, &mut known);
-            let redactor = suzi_http::redact::Redactor::new(known);
-            let redacted_body = redactor.redact(&body);
+            let mut findings = suzi_http::redact::Findings::new();
+            let _ = suzi_http::redact::collect_response_credentials(&body, &headers, &mut findings);
+            let redactor = suzi_http::redact::Redactor::new(findings.iter().cloned());
+            let contextual_body =
+                suzi_http::redact::redact_contextual_text(&body, findings.contextual());
+            let redacted_body = redactor.redact(&contextual_body);
             let redacted_headers: BTreeMap<String, String> = headers
                 .iter()
-                .map(|(name, value)| (name.clone(), redactor.redact(value)))
+                .map(|(name, value)| {
+                    let contextual = suzi_http::redact::redact_contextual_header(
+                        name,
+                        value,
+                        findings.contextual(),
+                    );
+                    (name.clone(), redactor.redact(contextual))
+                })
                 .collect();
 
             for (name, spec) in &case.values {
@@ -370,11 +379,15 @@ fn redaction_accuracy() {
                 };
                 let (before, after) = occurrence_context(template, &marker);
                 let value = &generated[name];
-                let expected = match spec.label {
-                    Label::Hide => format!("{before}***{after}"),
-                    Label::Show => format!("{before}{value}{after}"),
+                let satisfied = match spec.label {
+                    Label::Hide => [
+                        format!("{before}***{after}"),
+                        format!("{before}\"***\"{after}"),
+                    ]
+                    .iter()
+                    .any(|expected| rendered_template.contains(expected)),
+                    Label::Show => rendered_template.contains(&format!("{before}{value}{after}")),
                 };
-                let satisfied = rendered_template.contains(&expected);
                 match spec.label {
                     Label::Hide => {
                         score.hide_total += 1;

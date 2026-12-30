@@ -1,10 +1,11 @@
 //! Result, summary, and failure types returned by a run.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::output::BodyLimit;
 use crate::parser::ParseError;
+use crate::redact::Findings;
 
 /// Maximum response bytes buffered in memory per request. Larger bodies fail
 /// unless `@download` streams them to disk.
@@ -306,8 +307,8 @@ pub(crate) fn row_suffix(row: Option<usize>) -> String {
 pub struct RunOutput {
     pub results: Vec<RequestResult>,
     pub summary: Summary,
-    /// Resolved secret values and captured values known to this run, for redaction.
-    pub known_values: BTreeSet<String>,
+    /// Findings for redaction and reporting.
+    pub findings: Findings,
     pub dry_run: bool,
     /// Resolved response body limit (CLI override > config > default).
     pub body_limit: BodyLimit,

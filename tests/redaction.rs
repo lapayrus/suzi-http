@@ -1148,6 +1148,100 @@ fn ordinary_json_is_left_alone() {
 }
 
 #[test]
+fn contextual_fields_hide_only_in_their_field_and_assertion_actuals() {
+    let body = r#"{"token":"active","status":"active","errors":{"password":"required"},"message":"password is required","password":4930}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("contextual");
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name contextual\n# @assert status == 200\n# @assert jsonpath $.token == nope\n# @assert jsonpath $.status == nope\n# @assert jsonpath $.password == 0\nGET http://{}/x\n",
+            server.addr
+        ),
+    );
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &document["results"][0];
+    assert_eq!(
+        result["response"]["body"],
+        r#"{"token":"***","status":"active","errors":{"password":"***"},"message":"password is required","password":"***"}"#
+    );
+    let assertions = result["assertions"].as_array().unwrap();
+    assert_eq!(assertions[0]["passed"], true);
+    assert_eq!(assertions[1]["actual"], "***");
+    assert_eq!(assertions[2]["actual"], "active");
+    assert_eq!(assertions[3]["actual"], "***");
+
+    for (surface, output) in all_surfaces(&dir, &[]) {
+        for leaked in [
+            r#""token":"active""#,
+            r#""password":"required""#,
+            "\"password\":4930",
+        ] {
+            assert!(
+                !output.contains(leaked),
+                "{surface} leaked {leaked}: {output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn contextual_fields_hide_in_recorded_fixtures_and_snapshots() {
+    let body = r#"{"token":"active","status":"active","errors":{"password":"required"},"message":"password is required","password":4930}"#;
+    let server = Server::one(reply(body));
+    let dir = TestDir::new("contextual-saved");
+    dir.write(
+        "api.http",
+        &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--update-snapshots",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body: Value = serde_json::from_str(fixture["body"].as_str().unwrap()).unwrap();
+    assert_eq!(fixture_body["token"], "***");
+    assert_eq!(fixture_body["status"], "active");
+    assert_eq!(fixture_body["errors"]["password"], "***");
+    assert_eq!(fixture_body["message"], "password is required");
+    assert_eq!(fixture_body["password"], "***");
+
+    let snapshot_path = dir.0.join("api.http.snapshots/saved.json");
+    let snapshot: Value =
+        serde_json::from_str(&fs::read_to_string(snapshot_path).unwrap()).unwrap();
+    assert_eq!(snapshot["json"]["token"], "***");
+    assert_eq!(snapshot["json"]["status"], "active");
+    assert_eq!(snapshot["json"]["errors"]["password"], "***");
+    assert_eq!(snapshot["json"]["message"], "password is required");
+    assert_eq!(snapshot["json"]["password"], "***");
+}
+
+#[test]
 fn parse_errors_do_not_quote_credentials() {
     let literal = "typed-Literal-9";
     let mut leaks = Vec::new();

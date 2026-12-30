@@ -1032,7 +1032,7 @@ fn run_once(
                 return code;
             }
             if output.summary.failed > 0 && error_json {
-                let redactor = crate::redact::Redactor::new(output.known_values.iter().cloned());
+                let redactor = crate::redact::Redactor::new(output.findings.iter().cloned());
                 for result in &output.results {
                     if let Some(error) = SuziError::from_request_result(result, &redactor) {
                         emit_error(true, &error.with_command("run"));

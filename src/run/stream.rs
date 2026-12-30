@@ -1,6 +1,6 @@
 //! SSE and NDJSON stream decoding.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Instant;
 
@@ -8,7 +8,7 @@ use super::results::{
     EmittedStreamEvent, MAX_IN_MEMORY_BODY_BYTES, StreamEvent, StreamResult, StreamSink,
 };
 use super::transport::{TargetSendError, body_too_large_message};
-use crate::redact::{Redactor, collect_response_credentials};
+use crate::redact::{Findings, Redactor, collect_response_credentials, redact_contextual_text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StreamMode {
@@ -20,7 +20,7 @@ pub(super) enum StreamMode {
 pub(super) struct StreamRead<'a> {
     pub(super) mode: StreamMode,
     pub(super) sink: Option<&'a StreamSink>,
-    pub(super) known_values: &'a mut BTreeSet<String>,
+    pub(super) known_values: &'a mut Findings,
     pub(super) cookie_jar: &'a crate::session::SessionCookieJar,
     pub(super) is_cancelled: &'a (dyn Fn() -> bool + Sync),
 }
@@ -115,7 +115,10 @@ fn push_stream_event(
         return Err(TargetSendError::Cancelled);
     }
     let empty_headers = BTreeMap::new();
+    let contextual_start = stream.known_values.contextual().len();
     collect_response_credentials(&data, &empty_headers, stream.known_values);
+    let contextual = stream.known_values.contextual_since(contextual_start);
+    let data = redact_contextual_text(&data, contextual);
     let redactor = Redactor::new(stream.known_values.iter().cloned());
     let index = events.len() + 1;
     let elapsed_ms = start.elapsed().as_millis() as u64;

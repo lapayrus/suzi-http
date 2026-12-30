@@ -1,5 +1,10 @@
+mod detect;
 mod matcher;
 
+pub use detect::{
+    ContextualFinding, Finding, Findings, Location, PathStep, Strength, field_strength,
+    redact_contextual_header, redact_contextual_text,
+};
 pub use matcher::{
     Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
     collect_response_credentials, insert_cookie_value, register_file_body_bytes,

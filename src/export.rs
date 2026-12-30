@@ -16,7 +16,7 @@ use crate::parser::{
     FormPart, GRPC, Request, RequestFile, confined_file_metadata, is_valid_ident,
     template_ranges_checked,
 };
-use crate::redact::{Redactor, collect_request_credentials};
+use crate::redact::{Findings, Redactor, collect_request_credentials};
 use crate::run::{self, RunFailure, RunOptions, normalize_display_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -189,7 +189,7 @@ fn export_selected(
         env_file,
         captured,
         redactor,
-        literals: BTreeSet::new(),
+        literals: Findings::new(),
         reserved: BTreeSet::new(),
         references: Vec::new(),
         functions: Vec::new(),
@@ -256,7 +256,7 @@ struct Exporter<'a> {
     captured: BTreeSet<String>,
     redactor: &'a Redactor,
     /// Credentials written in the request, which a dry run hides wherever they appear.
-    literals: BTreeSet<String>,
+    literals: Findings,
     /// Names of plain variables, which keep their name whatever else wants it.
     reserved: BTreeSet<String>,
     references: Vec<Reference>,

@@ -13,7 +13,7 @@ use super::transport::add_cookie_request_values;
 use crate::parser::{
     AuthDirective, FormPart, GRPC, Request, confined_file_metadata, read_confined_file,
 };
-use crate::redact::Redactor;
+use crate::redact::{Findings, Redactor};
 use crate::vars::Vars;
 
 pub(super) struct ResolvedRequest {
@@ -62,7 +62,7 @@ fn apply_basic_auth(
     auth: &AuthDirective,
     headers: &mut Vec<(String, String)>,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> Result<(Vec<String>, bool), String> {
     if has_header(headers, "authorization") {
         return Ok((Vec::new(), false));
@@ -246,7 +246,7 @@ pub(super) fn resolve_request<'a>(
     request: &'a Request,
     base_dir: &Path,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     mode: BodyMode,
 ) -> Result<(ResolvedRequest, Cow<'a, Request>), (String, String)> {
     let resolved = resolve_message(request, base_dir, vars, known, mode)?;
@@ -260,7 +260,7 @@ fn resolve_message(
     request: &Request,
     base_dir: &Path,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
     mode: BodyMode,
 ) -> Result<ResolvedRequest, (String, String)> {
     // On error, carry the best URL available for the result (raw template if URL failed).
@@ -578,7 +578,7 @@ mod sensitivity_tests {
     ) -> bool {
         let file = parse_str("sensitive.http", source).unwrap();
         let vars = Vars::new(captures, &file.file_vars, store);
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let (resolved, _) = resolve_request(
             &file.requests[0],
             Path::new("."),
@@ -846,7 +846,7 @@ mod sensitivity_tests {
 
     #[test]
     fn large_file_body_does_not_register_whole_text_or_lines() {
-        let mut known = BTreeSet::new();
+        let mut known = Findings::new();
         let mut literals = BTreeSet::new();
         let text = "ordinary line\n".repeat(1000);
         crate::redact::register_file_body_bytes(text.as_bytes(), &[], &mut known, &mut literals);

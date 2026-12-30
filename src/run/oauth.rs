@@ -17,7 +17,7 @@ use super::redirect::{
     redact_origin_with_literals,
 };
 use crate::parser::{OAuthDirective, OAuthGrant};
-use crate::redact::{Redactor, collect_lowercased_values};
+use crate::redact::{Findings, Redactor, collect_lowercased_values};
 use crate::vars::Vars;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +143,7 @@ pub(super) fn apply_oauth(
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
     no_browser: bool,
     login_timeout_secs: u64,
 ) -> Result<Option<OAuthSession>, String> {
@@ -207,7 +207,7 @@ fn acquire_browser_oauth_token(
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
     no_browser: bool,
     login_timeout_secs: u64,
 ) -> Result<(String, String), String> {
@@ -573,7 +573,7 @@ fn cached_oauth_grant(grant: &OAuthGrant) -> Result<CachedOAuthGrant, String> {
     }
 }
 
-fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut BTreeSet<String>) {
+fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut Findings) {
     if !response.access_token.is_empty() {
         known_values.insert(response.access_token.clone());
     }
@@ -592,7 +592,7 @@ fn request_refreshed_oauth_token(
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<OAuthTokenResponse, String> {
     let form_grant = match grant {
         CachedOAuthGrant::ClientCredentials {
@@ -641,7 +641,7 @@ pub(super) fn refresh_cached_oauth_token(
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<String, String> {
     let (token_url, grant, refresh_token) = {
         let entry = token_cache
@@ -676,7 +676,7 @@ fn acquire_cached_oauth_token(
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<(String, String), String> {
     let form = oauth_form_body(grant);
     let key = oauth_cache_key(token_url, &form);
@@ -723,7 +723,7 @@ fn acquire_cached_oauth_token(
 fn resolve_oauth_optional(
     raw: &Option<String>,
     vars: &Vars<'_>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<Option<String>, String> {
     match raw {
         Some(raw) => Ok(Some(vars.resolve(raw, known_values)?)),
@@ -734,7 +734,7 @@ fn resolve_oauth_optional(
 fn resolve_oauth_sensitive(
     raw: &str,
     vars: &Vars<'_>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<String, String> {
     let value = vars.resolve(raw, known_values)?;
     if !value.is_empty() {
@@ -746,7 +746,7 @@ fn resolve_oauth_sensitive(
 fn resolve_oauth_optional_sensitive(
     raw: &Option<String>,
     vars: &Vars<'_>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<Option<String>, String> {
     match raw {
         Some(raw) => Ok(Some(resolve_oauth_sensitive(raw, vars, known_values)?)),
@@ -757,7 +757,7 @@ fn resolve_oauth_optional_sensitive(
 fn resolve_oauth_grant(
     grant: &OAuthGrant,
     vars: &Vars<'_>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<OAuthGrant, String> {
     match grant {
         OAuthGrant::ClientCredentials {
@@ -919,7 +919,7 @@ fn acquire_oauth_token(
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Option<Duration>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> Result<OAuthTokenResponse, String> {
     let mut literals = BTreeSet::new();
     let _ = crate::redact::request_has_credentials(

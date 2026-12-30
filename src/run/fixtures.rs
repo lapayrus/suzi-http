@@ -21,7 +21,7 @@ use super::scrub::{MIN_LEARNED_CHARS, Scrubber};
 use super::transport::add_set_cookie_value;
 use super::websocket::RecordedExchange;
 use crate::parser::{AssertTarget, Request, RequestFile};
-use crate::redact::Redactor;
+use crate::redact::{Findings, Redactor};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Fixture {
@@ -144,8 +144,8 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
 /// last request can be part of the first response.
 pub(super) fn scrubbed_fixtures(
     recordings: Vec<Recording<'_>>,
-    known: &BTreeSet<String>,
-    mut secrets: BTreeSet<String>,
+    known: &Findings,
+    mut secrets: Findings,
 ) -> Result<(Vec<Fixture>, Vec<String>), RunFailure> {
     for recording in &recordings {
         secrets.extend(recording.auth_values.iter().cloned());
@@ -223,7 +223,7 @@ fn replay_differences(
                 &fixture.headers,
                 request,
                 &mut captures,
-                &mut BTreeSet::new(),
+                &mut Findings::new(),
             );
             return Ok((assertions, captures));
         }
@@ -234,7 +234,7 @@ fn replay_differences(
             0,
             &request.directives,
             &mut captures,
-            &mut BTreeSet::new(),
+            &mut Findings::new(),
         );
         Ok((assertions, captures))
     };
@@ -247,7 +247,7 @@ fn replay_differences(
         .map(|(live, _)| format!("`@assert {}`", live.expr))
         .collect();
     for (name, value) in &live_captures {
-        let expected = scrubber.text(value, &mut BTreeSet::new());
+        let expected = scrubber.text(value, &mut Findings::new());
         if captures.get(name) != Some(&expected) {
             changed.push(format!("`@capture {name}`"));
         }
@@ -429,7 +429,7 @@ fn hide_expected_values(
     request: &Request,
     results: &[AssertionResult],
     placeholders: &BTreeSet<String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) {
     for (assertion, result) in request.directives.assertions.iter().zip(results) {
         if let AssertTarget::Jsonpath { literal, .. } | AssertTarget::Header { literal, .. } =
@@ -451,7 +451,7 @@ pub(super) fn replay_response(
     resolved: ResolvedRequest,
     replay_dir: &Path,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
 ) -> RequestResult {
     let fixture_path = replay_dir.join(fixture_file_name(&file.path, &request.name));
     let display = normalize_display_path(&fixture_path);

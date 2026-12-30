@@ -41,6 +41,7 @@ use super::websocket;
 use crate::coverage::Contract;
 use crate::output::BodyLimit;
 use crate::parser::{FormPart, GRPC, OAuthGrant, Request, RequestFile, Step};
+use crate::redact::Findings;
 use crate::secrets;
 use crate::vars::Vars;
 
@@ -90,7 +91,7 @@ struct ExecutionContext<'a> {
 
 struct RequestState {
     captures: BTreeMap<String, String>,
-    known_values: BTreeSet<String>,
+    known_values: Findings,
     sensitive_literals: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
@@ -98,7 +99,7 @@ struct RequestState {
 }
 
 impl RequestState {
-    fn isolated(known_values: BTreeSet<String>) -> Self {
+    fn isolated(known_values: Findings) -> Self {
         Self {
             captures: BTreeMap::new(),
             known_values,
@@ -110,7 +111,7 @@ impl RequestState {
     }
 
     /// Forget everything the previous request learned, keeping only its open connections.
-    fn reset(&mut self, known_values: BTreeSet<String>) {
+    fn reset(&mut self, known_values: Findings) {
         self.captures.clear();
         self.token_cache.clear();
         self.cookie_jar.clear();
@@ -134,7 +135,7 @@ impl RequestState {
 struct Handoff {
     captures: BTreeMap<String, String>,
     cookies: Vec<crate::session::ReceivedCookie>,
-    known_values: BTreeSet<String>,
+    known_values: Findings,
     sensitive_literals: BTreeSet<String>,
 }
 
@@ -156,7 +157,7 @@ fn template_replay_warnings<'a>(
                 None => vars,
             };
             // Left unresolved, for example without a capture, they fail, as the request then does.
-            resolve_assertions(request, &vars, &mut BTreeSet::new())
+            resolve_assertions(request, &vars, &mut Findings::new())
                 .unwrap_or(Cow::Borrowed(request))
         };
         let replayed = if let Some(exchange) = &fixture.websocket {
@@ -166,7 +167,7 @@ fn template_replay_warnings<'a>(
                 &fixture.headers,
                 &resolved,
                 &mut captures,
-                &mut BTreeSet::new(),
+                &mut Findings::new(),
             );
             // Results of the steps come before those of the assertions.
             let steps = replayed
@@ -183,7 +184,7 @@ fn template_replay_warnings<'a>(
                 live.duration_ms,
                 &resolved.directives,
                 &mut captures,
-                &mut BTreeSet::new(),
+                &mut Findings::new(),
             );
             replayed
         };
@@ -956,7 +957,7 @@ pub fn run_file_groups_with_cancel(
     }
 
     let captures: BTreeMap<String, String> = BTreeMap::new();
-    let mut known_values: BTreeSet<String> = BTreeSet::new();
+    let mut known_values = Findings::new();
     let mut token_cache: BTreeMap<String, CachedOAuthToken> = BTreeMap::new();
     if let Some(state) = &loaded_session {
         cookie_jar.add_known_values(&mut known_values);
@@ -1009,7 +1010,7 @@ pub fn run_file_groups_with_cancel(
         .then_some(options.stream_sink.as_ref())
         .flatten();
     let scrub_record = record.is_some() && !options.record_raw;
-    let mut secret_values: BTreeSet<String> = BTreeSet::new();
+    let mut secret_values = Findings::new();
     if (scrub_record
         || options.stream
         || parsed_files
@@ -1287,7 +1288,7 @@ pub fn run_file_groups_with_cancel(
     Ok(RunOutput {
         results,
         summary,
-        known_values: state.known_values,
+        findings: state.known_values,
         dry_run: options.dry_run,
         body_limit,
         warnings,
@@ -1340,7 +1341,7 @@ fn run_dry(
     file: &crate::parser::RequestFile,
     request: &Request,
     vars: &Vars<'_>,
-    known: &mut BTreeSet<String>,
+    known: &mut Findings,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
         Ok((resolved, request)) => {
@@ -1415,7 +1416,7 @@ mod tests {
         .unwrap();
         let out = run_path(&root.join("env.http"), &options).unwrap();
         assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
-        assert!(out.known_values.contains("env-value-778"));
+        assert!(out.findings.contains("env-value-778"));
         unsafe { std::env::remove_var("SUZI_SECRET_KEYRING_LAZY_ENV") };
 
         // Keyring lookup resolves when env/env-file do not supply the secret.
@@ -1429,7 +1430,7 @@ mod tests {
         let out = run_path(&root.join("kr.http"), &options).unwrap();
         assert!(out.results[0].error.is_none(), "{:?}", out.results[0].error);
         assert!(out.results[0].url.contains("keyring-value-991"));
-        assert!(out.known_values.contains("keyring-value-991"));
+        assert!(out.findings.contains("keyring-value-991"));
 
         // Missing keyring entry stays an ordinary per-request failure.
         fs::write(

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::assertions::{evaluate_assertions, evaluate_response};
 use super::body::{ResolvedRequest, set_authorization_header};
-use super::charset::decode_body_owned;
+use super::charset::{decode_body_owned, rewrite_encoded};
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
@@ -32,8 +32,9 @@ use super::stream::{
 use super::timing::{HttpClient, millis};
 use crate::parser::{Assertion, Request};
 use crate::redact::{
-    Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
-    collect_response_credentials, insert_cookie_value,
+    Findings, Redactor, collect_error_credentials, collect_lowercased_values,
+    collect_request_credentials, collect_response_credentials, insert_cookie_value,
+    redact_contextual_header, redact_contextual_text,
 };
 
 struct TargetResponse {
@@ -357,7 +358,7 @@ pub(super) fn run_live_resolved(
     cookie_jar: &crate::session::SessionCookieJar,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     captures: &mut BTreeMap<String, String>,
-    known_values: &mut BTreeSet<String>,
+    known_values: &mut Findings,
     sensitive_literals: &BTreeSet<String>,
     root: &Path,
     record: bool,
@@ -534,8 +535,18 @@ pub(super) fn run_live_resolved(
         let duration_ms = elapsed.as_millis() as u64;
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
+            let contextual_start = known_values.contextual().len();
             collect_response_credentials(&body, &response.headers, known_values);
+            let contextual = known_values.contextual_since(contextual_start).to_vec();
+            let body = redact_contextual_text(&body, &contextual);
             let body = Redactor::new(known_values.iter().cloned()).redact_cut_tail(&body);
+            let mut headers = response.headers;
+            for (name, value) in headers.iter_mut() {
+                let redacted = redact_contextual_header(name, value, &contextual);
+                if redacted != value {
+                    *value = redacted.to_string();
+                }
+            }
             let mut result = base(resolved.url);
             result.status = Some(response.status);
             result.duration_ms = duration_ms;
@@ -543,7 +554,7 @@ pub(super) fn run_live_resolved(
             result.error = Some(read_error);
             result.response = Some(ResponseResult {
                 status: response.status,
-                headers: response.headers,
+                headers,
                 body,
                 download: None,
                 stream: response.stream,
@@ -552,8 +563,8 @@ pub(super) fn run_live_resolved(
             });
             return Ok((result, None));
         }
-        let record_body = record.then(|| response.bytes.clone());
-        let body = decode_body_owned(response.bytes, &response.headers, &*known_values);
+        let mut record_body = record.then(|| response.bytes.clone());
+        let mut body = decode_body_owned(response.bytes, &response.headers, &*known_values);
         if polls_left > 0 {
             let assertions = &request.directives.assertions;
             let json: Option<Value> = (assertions.iter().any(Assertion::reads_json))
@@ -577,6 +588,7 @@ pub(super) fn run_live_resolved(
             }
         }
 
+        let contextual_start = known_values.contextual().len();
         let (assertions, capture_error) = evaluate_response(
             response.status,
             &body,
@@ -586,6 +598,30 @@ pub(super) fn run_live_resolved(
             captures,
             known_values,
         );
+        let contextual = known_values.contextual_since(contextual_start).to_vec();
+        let mut headers = response.headers;
+        if !contextual.is_empty() {
+            let contextual_body = redact_contextual_text(&body, &contextual);
+            if contextual_body != body {
+                if let Some(raw) = record_body.as_mut() {
+                    let known_list: Vec<String> = known_values.iter().cloned().collect();
+                    if let Some(rewritten) = rewrite_encoded(raw, &headers, &known_list, |text| {
+                        redact_contextual_text(text, &contextual)
+                    }) {
+                        *raw = rewritten;
+                    } else if let Ok(text) = std::str::from_utf8(raw) {
+                        *raw = redact_contextual_text(text, &contextual).into_bytes();
+                    }
+                }
+                body = contextual_body;
+            }
+            for (name, value) in headers.iter_mut() {
+                let redacted = redact_contextual_header(name, value, &contextual);
+                if redacted != value {
+                    *value = redacted.to_string();
+                }
+            }
+        }
 
         let mut download = None;
         let mut download_error = None;
@@ -623,7 +659,7 @@ pub(super) fn run_live_resolved(
         result.error = error;
         result.response = Some(ResponseResult {
             status: response.status,
-            headers: response.headers,
+            headers,
             body: response_body,
             download,
             stream: stream_result,
@@ -634,7 +670,7 @@ pub(super) fn run_live_resolved(
     }
 }
 
-pub(super) fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet<String>) {
+pub(super) fn add_cookie_request_values(header_value: &str, known: &mut Findings) {
     for pair in header_value.split(';') {
         if let Some((_, value)) = pair.split_once('=') {
             insert_cookie_value(value, known);
@@ -642,7 +678,7 @@ pub(super) fn add_cookie_request_values(header_value: &str, known: &mut BTreeSet
     }
 }
 
-pub(super) fn add_set_cookie_value(header_value: &str, known: &mut BTreeSet<String>) {
+pub(super) fn add_set_cookie_value(header_value: &str, known: &mut Findings) {
     let first = header_value.split(';').next().unwrap_or(header_value);
     if let Some((_, value)) = first.split_once('=') {
         insert_cookie_value(value, known);

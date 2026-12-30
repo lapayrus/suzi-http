@@ -66,7 +66,13 @@ Summary: 1 passed, 0 failed, 1 total
 
 ## Response credential scanning
 
-After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values and adds them to the run's known values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
+After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Each finding records its value, rule, and strength:
+
+- **Certain** findings (issuer tokens, recognizable token formats, resolved secrets, captures, cookies, and user rules) are hidden everywhere, in every supported spelling.
+- **Likely** findings (long random values, and values of 12 or more characters under a sensitive name) are hidden everywhere too.
+- **Contextual** findings (short, common, or numeric values under a sensitive name, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. The same word under an ordinary key or in prose remains readable. When an assertion reads a contextual field, its `actual` value is hidden as well.
+
+Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and are redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
 
 Sensitive headers (case-insensitive):
 
@@ -88,7 +94,7 @@ JSON high-entropy values under any key (including nested objects and arrays): st
 
 Base64/Base64url-decoded credentials: JSON string values of 24–512 bytes in that token charset (including low-entropy ones) are tried as standard or URL-safe Base64, padded or unpadded. If the decoded bytes are text-only UTF-8 (no control characters other than newline, tab, or CR), the decoded text is checked with the existing heuristics above only (token patterns, sensitive form pairs + percent-decoded values, JSON string values under sensitive keys; **no** recursive entropy or Base64 scanning). If anything matches, the original Base64 string and every decoded matched value are added as known values. Invalid/non-UTF-8 Base64 and Base64 of non-sensitive payloads add nothing through this path.
 
-Small or ordinary values are not added: empty values, values shorter than 6 characters for generic JSON/form/header findings, values with no ASCII alphanumeric, and `***` are ignored so short words are not redacted.
+Empty values, values with no ASCII alphanumeric, and `***` are ignored. Outside a sensitive field name, generic JSON/form/header values shorter than 6 characters are ignored. Short or numeric values under sensitive names are kept as contextual findings and hidden only in their field.
 
 ## Limits and raw artifacts
 
@@ -114,7 +120,7 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - Other transformations of a known value: hashes, encryption, compression, Base64 of Base64, hex with separators, three or more levels of escaping.
 - Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
 - A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
-- Unknown credentials that match no rule above: short or low-entropy tokens, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
+- Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
 - Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.

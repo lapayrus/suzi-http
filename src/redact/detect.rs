@@ -1,0 +1,554 @@
+//! Findings from response scanning: what was found, by which rule, and how far to hide it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+
+/// How far a finding is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strength {
+    /// Resolved secret, capture, cookie, issuer token, or user rule: everywhere, in every spelling.
+    Certain,
+    /// A long random value or a long value under a sensitive name: everywhere, in every spelling.
+    Likely,
+    /// A short, common, or numeric value under a sensitive name: only in that field.
+    Contextual,
+}
+
+impl Strength {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Certain => 2,
+            Self::Likely => 1,
+            Self::Contextual => 0,
+        }
+    }
+}
+
+/// One value hidden everywhere with its rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub value: String,
+    pub rule: String,
+    pub strength: Strength,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
+/// Where a contextual finding lives.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Location {
+    Json(Vec<PathStep>),
+    Header(String),
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(path) => {
+                f.write_str("$")?;
+                for step in path {
+                    match step {
+                        PathStep::Key(key)
+                            if !key.is_empty()
+                                && key
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+                        {
+                            write!(f, ".{key}")?;
+                        }
+                        PathStep::Key(key) => write!(f, "['{}']", key.escape_debug())?,
+                        PathStep::Index(index) => write!(f, "[{index}]")?,
+                    }
+                }
+                Ok(())
+            }
+            Self::Header(name) => write!(f, "header:{name}"),
+        }
+    }
+}
+
+/// One value hidden only at `location`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextualFinding {
+    pub value: String,
+    pub rule: String,
+    pub location: Location,
+}
+
+/// Response findings collected during a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Findings {
+    /// Global values hidden everywhere.
+    values: BTreeSet<String>,
+    /// Rule and strength for global values.
+    global: BTreeMap<String, Finding>,
+    contextual: Vec<ContextualFinding>,
+}
+
+impl Findings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_values(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut findings = Self::new();
+        findings.extend(values.into_iter().map(Into::into));
+        findings
+    }
+
+    pub fn add_certain(&mut self, value: impl Into<String>, rule: impl Into<String>) -> bool {
+        self.add_global(value.into(), Strength::Certain, rule.into())
+    }
+
+    pub fn add_likely(&mut self, value: impl Into<String>, rule: impl Into<String>) -> bool {
+        self.add_global(value.into(), Strength::Likely, rule.into())
+    }
+
+    /// Add a hidden global value. `Strength::Contextual` needs a location; use `add_contextual`.
+    pub fn add_global(&mut self, value: String, strength: Strength, rule: String) -> bool {
+        if value.trim().is_empty() {
+            return false;
+        }
+        debug_assert_ne!(strength, Strength::Contextual);
+        let added = self.values.insert(value.clone());
+        match self.global.get_mut(&value) {
+            Some(existing) if existing.strength.rank() < strength.rank() => {
+                existing.strength = strength;
+                existing.rule = rule;
+            }
+            Some(_) => {}
+            None => {
+                self.global.insert(
+                    value.clone(),
+                    Finding {
+                        value,
+                        rule,
+                        strength,
+                    },
+                );
+            }
+        }
+        added
+    }
+
+    pub fn add_contextual(
+        &mut self,
+        value: impl Into<String>,
+        rule: impl Into<String>,
+        location: Location,
+    ) {
+        let value = value.into();
+        if value.trim().is_empty() || self.values.contains(&value) {
+            return;
+        }
+        let finding = ContextualFinding {
+            value,
+            rule: rule.into(),
+            location,
+        };
+        if !self.contextual.contains(&finding) {
+            self.contextual.push(finding);
+        }
+    }
+
+    /// Compatibility insert: a value known as a secret or capture.
+    pub fn insert(&mut self, value: String) -> bool {
+        self.add_certain(value, "known")
+    }
+
+    pub fn extend(&mut self, values: impl IntoIterator<Item = String>) {
+        for value in values {
+            self.insert(value);
+        }
+    }
+
+    /// Merge another set of findings into this one.
+    pub fn merge(&mut self, other: &Findings) {
+        for (value, finding) in &other.global {
+            self.add_global(value.clone(), finding.strength, finding.rule.clone());
+        }
+        for value in &other.values {
+            if !self.values.contains(value) {
+                self.insert(value.clone());
+            }
+        }
+        for finding in &other.contextual {
+            if !self.contextual.contains(finding) {
+                self.contextual.push(finding.clone());
+            }
+        }
+    }
+
+    /// Merge only the global values (used for request-side scanning, which has no response fields).
+    pub fn merge_global(&mut self, other: &Findings) {
+        for (value, finding) in &other.global {
+            self.add_global(value.clone(), finding.strength, finding.rule.clone());
+        }
+        for value in &other.values {
+            if !self.values.contains(value) {
+                self.insert(value.clone());
+            }
+        }
+    }
+
+    pub fn contextual(&self) -> &[ContextualFinding] {
+        &self.contextual
+    }
+
+    /// Every global finding, with a generic rule for values inserted as a plain set.
+    pub fn findings(&self) -> impl Iterator<Item = Finding> + '_ {
+        self.values.iter().map(|value| {
+            self.global.get(value).cloned().unwrap_or_else(|| Finding {
+                value: value.clone(),
+                rule: "known".to_string(),
+                strength: Strength::Certain,
+            })
+        })
+    }
+
+    pub fn contextual_since(&self, start: usize) -> &[ContextualFinding] {
+        &self.contextual[start..]
+    }
+
+    pub fn contextual_text(&self, text: &str) -> String {
+        redact_contextual_text(text, &self.contextual)
+    }
+
+    pub fn contextual_header<'a>(&self, name: &str, value: &'a str) -> &'a str {
+        redact_contextual_header(name, value, &self.contextual)
+    }
+}
+
+impl Deref for Findings {
+    type Target = BTreeSet<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl DerefMut for Findings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.values
+    }
+}
+
+impl IntoIterator for Findings {
+    type Item = String;
+    type IntoIter = std::collections::btree_set::IntoIter<String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Findings {
+    type Item = &'a String;
+    type IntoIter = std::collections::btree_set::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.iter()
+    }
+}
+
+/// A short/common or numeric field value is hidden only in its field; a long one everywhere.
+pub fn field_strength(value: &str) -> Strength {
+    const LIKELY_MIN_CHARS: usize = 12;
+    let trimmed = value.trim();
+    let numeric = !trimmed.is_empty()
+        && trimmed
+            .strip_prefix('-')
+            .unwrap_or(trimmed)
+            .bytes()
+            .all(|byte| byte.is_ascii_digit());
+    if numeric || trimmed.chars().count() < LIKELY_MIN_CHARS {
+        Strength::Contextual
+    } else {
+        Strength::Likely
+    }
+}
+
+pub fn redact_contextual_text(text: &str, findings: &[ContextualFinding]) -> String {
+    let targets: BTreeMap<Vec<PathStep>, ()> = findings
+        .iter()
+        .filter_map(|finding| match &finding.location {
+            Location::Json(path) => Some((path.clone(), ())),
+            Location::Header(_) => None,
+        })
+        .collect();
+    if targets.is_empty() {
+        return text.to_string();
+    }
+    redact_json_paths(text, &targets).unwrap_or_else(|| text.to_string())
+}
+
+pub fn redact_contextual_header<'a>(
+    name: &str,
+    value: &'a str,
+    findings: &[ContextualFinding],
+) -> &'a str {
+    if findings.iter().any(|finding| {
+        matches!(&finding.location, Location::Header(header)
+            if header.eq_ignore_ascii_case(name) && finding.value == value)
+    }) {
+        "***"
+    } else {
+        value
+    }
+}
+
+/// Replace values at matching JSON paths in `text`, preserving the surrounding bytes.
+fn redact_json_paths(text: &str, targets: &BTreeMap<Vec<PathStep>, ()>) -> Option<String> {
+    let mut scanner = JsonScanner {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        spans: Vec::new(),
+    };
+    scanner.skip_ws();
+    let mut path = Vec::new();
+    scanner.scan_value(&mut path, targets)?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return None;
+    }
+    if scanner.spans.is_empty() {
+        return Some(text.to_string());
+    }
+    let mut spans = scanner.spans;
+    spans.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, replacement) in spans {
+        if start < cursor || end > text.len() {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+struct JsonScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    spans: Vec<(usize, usize, &'static str)>,
+}
+
+impl JsonScanner<'_> {
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scan_string(&mut self) -> Option<(usize, usize)> {
+        let start = self.pos;
+        if !self.eat(b'"') {
+            return None;
+        }
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match byte {
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos > self.bytes.len() {
+                        return None;
+                    }
+                }
+                b'"' => return Some((start, self.pos)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn scan_value(
+        &mut self,
+        path: &mut Vec<PathStep>,
+        targets: &BTreeMap<Vec<PathStep>, ()>,
+    ) -> Option<()> {
+        match *self.bytes.get(self.pos)? {
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b'}') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    let (key_start, key_end) = self.scan_string()?;
+                    let key: String = serde_json::from_str(&self.text[key_start..key_end]).ok()?;
+                    self.skip_ws();
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    self.skip_ws();
+                    path.push(PathStep::Key(key));
+                    self.scan_value(path, targets)?;
+                    path.pop();
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b'}') {
+                        return Some(());
+                    }
+                    return None;
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b']') {
+                    return Some(());
+                }
+                let mut index = 0;
+                loop {
+                    path.push(PathStep::Index(index));
+                    self.scan_value(path, targets)?;
+                    path.pop();
+                    index += 1;
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        self.skip_ws();
+                        continue;
+                    }
+                    if self.eat(b']') {
+                        return Some(());
+                    }
+                    return None;
+                }
+            }
+            b'"' => {
+                let (start, end) = self.scan_string()?;
+                if targets.contains_key(path) {
+                    self.spans.push((start + 1, end - 1, "***"));
+                }
+                Some(())
+            }
+            _ => {
+                let start = self.pos;
+                while let Some(&byte) = self.bytes.get(self.pos) {
+                    if byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return None;
+                }
+                if targets.contains_key(path) {
+                    self.spans.push((start, self.pos, "\"***\""));
+                }
+                Some(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contextual_values_hide_only_at_their_json_path() {
+        let body = r#"{"token":"active","status":"active","items":[{"password":4930}]}"#;
+        let findings = BTreeMap::from([
+            (
+                vec![PathStep::Key("token".to_string())],
+                ContextualFinding {
+                    value: "active".to_string(),
+                    rule: "key:token".to_string(),
+                    location: Location::Json(vec![PathStep::Key("token".to_string())]),
+                },
+            ),
+            (
+                vec![
+                    PathStep::Key("items".to_string()),
+                    PathStep::Index(0),
+                    PathStep::Key("password".to_string()),
+                ],
+                ContextualFinding {
+                    value: "4930".to_string(),
+                    rule: "key:password".to_string(),
+                    location: Location::Json(vec![
+                        PathStep::Key("items".to_string()),
+                        PathStep::Index(0),
+                        PathStep::Key("password".to_string()),
+                    ]),
+                },
+            ),
+        ]);
+        let contextual: Vec<_> = findings.values().cloned().collect();
+        assert_eq!(
+            redact_contextual_text(body, &contextual),
+            r#"{"token":"***","status":"active","items":[{"password":"***"}]}"#
+        );
+    }
+
+    #[test]
+    fn contextual_header_hides_only_the_matching_header() {
+        let finding = ContextualFinding {
+            value: "active".to_string(),
+            rule: "header:x-api-key".to_string(),
+            location: Location::Header("x-api-key".to_string()),
+        };
+        assert_eq!(
+            redact_contextual_header("X-Api-Key", "active", std::slice::from_ref(&finding)),
+            "***"
+        );
+        assert_eq!(
+            redact_contextual_header("X-Other", "active", std::slice::from_ref(&finding)),
+            "active"
+        );
+    }
+
+    #[test]
+    fn location_display_uses_json_paths() {
+        let location = Location::Json(vec![
+            PathStep::Key("data".to_string()),
+            PathStep::Key("pin".to_string()),
+        ]);
+        assert_eq!(location.to_string(), "$.data.pin");
+        assert_eq!(
+            Location::Json(vec![PathStep::Key("k-1".to_string())]).to_string(),
+            "$['k-1']"
+        );
+        assert_eq!(
+            Location::Header("x-vault-token".to_string()).to_string(),
+            "header:x-vault-token"
+        );
+    }
+
+    #[test]
+    fn long_values_are_likely_and_short_or_numeric_are_contextual() {
+        assert_eq!(field_strength("required"), Strength::Contextual);
+        assert_eq!(field_strength("4930"), Strength::Contextual);
+        assert_eq!(field_strength("open-Sesame-42"), Strength::Likely);
+        let mut findings = Findings::new();
+        findings.add_likely("open-Sesame-42", "key:password");
+        findings.add_certain("open-Sesame-42", "secret:TOKEN");
+        assert_eq!(
+            findings.findings().next().unwrap().strength,
+            Strength::Certain
+        );
+    }
+}
