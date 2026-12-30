@@ -1,6 +1,6 @@
 //! Findings from response scanning: what was found, by which rule, and how far to hide it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Deref;
 
@@ -55,13 +55,30 @@ impl fmt::Display for Location {
                     match step {
                         PathStep::Key(key)
                             if !key.is_empty()
+                                && !key.as_bytes()[0].is_ascii_digit()
                                 && key
                                     .bytes()
                                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
                         {
                             write!(f, ".{key}")?;
                         }
-                        PathStep::Key(key) => write!(f, "['{}']", key.escape_debug())?,
+                        PathStep::Key(key) => {
+                            let mut escaped = String::new();
+                            for ch in key.chars() {
+                                match ch {
+                                    '\\' => escaped.push_str("\\\\"),
+                                    '\'' => escaped.push_str("\\'"),
+                                    '\n' => escaped.push_str("\\n"),
+                                    '\r' => escaped.push_str("\\r"),
+                                    '\t' => escaped.push_str("\\t"),
+                                    ch if ch.is_control() => {
+                                        escaped.push_str(&format!("\\u{{{:x}}}", ch as u32));
+                                    }
+                                    ch => escaped.push(ch),
+                                }
+                            }
+                            write!(f, "['{escaped}']")?;
+                        }
                         PathStep::Index(index) => write!(f, "[{index}]")?,
                     }
                 }
@@ -281,18 +298,16 @@ pub(crate) fn replace_contextual_json_with(
     findings: &[ContextualFinding],
     mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
 ) -> Option<String> {
-    let targets: BTreeMap<Vec<PathStep>, usize> = findings
-        .iter()
-        .enumerate()
-        .filter_map(|(index, finding)| match &finding.location {
-            Location::Json(path) => Some((path.clone(), index)),
-            Location::Header(_) => None,
-        })
-        .collect();
+    let mut targets: BTreeMap<Vec<PathStep>, VecDeque<usize>> = BTreeMap::new();
+    for (index, finding) in findings.iter().enumerate() {
+        if let Location::Json(path) = &finding.location {
+            targets.entry(path.clone()).or_default().push_back(index);
+        }
+    }
     if targets.is_empty() {
         return Some(text.to_string());
     }
-    map_json_paths(text, &targets, |index, is_string| {
+    map_json_paths(text, &mut targets, |index, is_string| {
         replacement(&findings[index], is_string)
     })
 }
@@ -315,7 +330,7 @@ pub fn redact_contextual_header<'a>(
 /// Replace values at matching JSON paths in `text`, preserving the surrounding bytes.
 fn map_json_paths(
     text: &str,
-    targets: &BTreeMap<Vec<PathStep>, usize>,
+    targets: &mut BTreeMap<Vec<PathStep>, VecDeque<usize>>,
     mut replace: impl FnMut(usize, bool) -> String,
 ) -> Option<String> {
     let mut scanner = JsonScanner {
@@ -397,7 +412,7 @@ impl JsonScanner<'_> {
     fn scan_value(
         &mut self,
         path: &mut Vec<PathStep>,
-        targets: &BTreeMap<Vec<PathStep>, usize>,
+        targets: &mut BTreeMap<Vec<PathStep>, VecDeque<usize>>,
     ) -> Option<()> {
         match *self.bytes.get(self.pos)? {
             b'{' => {
@@ -453,7 +468,7 @@ impl JsonScanner<'_> {
             }
             b'"' => {
                 let (start, end) = self.scan_string()?;
-                if let Some(&index) = targets.get(path) {
+                if let Some(index) = targets.get_mut(path).and_then(VecDeque::pop_front) {
                     self.spans.push((start + 1, end - 1, true, index));
                 }
                 Some(())
@@ -469,7 +484,7 @@ impl JsonScanner<'_> {
                 if self.pos == start {
                     return None;
                 }
-                if let Some(&index) = targets.get(path) {
+                if let Some(index) = targets.get_mut(path).and_then(VecDeque::pop_front) {
                     self.spans.push((start, self.pos, false, index));
                 }
                 Some(())
@@ -545,6 +560,18 @@ mod tests {
         assert_eq!(
             Location::Json(vec![PathStep::Key("k-1".to_string())]).to_string(),
             "$['k-1']"
+        );
+        assert_eq!(
+            Location::Json(vec![
+                PathStep::Key("123".to_string()),
+                PathStep::Key("password".to_string())
+            ])
+            .to_string(),
+            "$['123'].password"
+        );
+        assert_eq!(
+            Location::Json(vec![PathStep::Key("a'b\\c".to_string())]).to_string(),
+            "$['a\\'b\\\\c']"
         );
         assert_eq!(
             Location::Header("x-vault-token".to_string()).to_string(),

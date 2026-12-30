@@ -152,6 +152,20 @@ fn raw_fixture(recording: Recording<'_>) -> Result<Fixture, RunFailure> {
     Ok(fixture)
 }
 
+fn contextual_json_placeholder(
+    scrubber: &mut Scrubber,
+    used: &mut BTreeSet<String>,
+    finding: &ContextualFinding,
+    is_string: bool,
+) -> String {
+    let placeholder = scrubber.contextual_placeholder(&finding.value, used);
+    if !is_string && placeholder == "***" {
+        format!("\"{placeholder}\"")
+    } else {
+        placeholder
+    }
+}
+
 fn apply_contextual_body(
     scrubber: &mut Scrubber,
     used: &mut BTreeSet<String>,
@@ -166,8 +180,8 @@ fn apply_contextual_body(
         return raw.to_vec();
     }
     let mut rewrite = |text: &str| {
-        replace_contextual_json_with(text, contextual, |finding, _| {
-            scrubber.contextual_placeholder(&finding.value, used)
+        replace_contextual_json_with(text, contextual, |finding, is_string| {
+            contextual_json_placeholder(scrubber, used, finding, is_string)
         })
         .unwrap_or_else(|| text.to_string())
     };
@@ -223,9 +237,10 @@ pub(super) fn scrubbed_fixtures(
             });
         let raw = if let Some(content_type) = &stream_type {
             let text = decode_body(&raw, &fixture.headers, []);
-            let (sanitized, _) = sanitize_stream_body_with(&text, content_type, |finding, _| {
-                scrubber.contextual_placeholder(&finding.value, &mut used)
-            });
+            let (sanitized, _) =
+                sanitize_stream_body_with(&text, content_type, |finding, is_string| {
+                    contextual_json_placeholder(&mut scrubber, &mut used, finding, is_string)
+                });
             sanitized.into_bytes()
         } else {
             apply_contextual_body(
@@ -257,8 +272,8 @@ pub(super) fn scrubbed_fixtures(
                 let mut local = Findings::new();
                 collect_response_credentials(text, &BTreeMap::new(), &mut local);
                 let contextual = local.contextual().to_vec();
-                replace_contextual_json_with(text, &contextual, |finding, _| {
-                    scrubber.contextual_placeholder(&finding.value, &mut used)
+                replace_contextual_json_with(text, &contextual, |finding, is_string| {
+                    contextual_json_placeholder(&mut scrubber, &mut used, finding, is_string)
                 })
                 .unwrap_or_else(|| text.to_string())
             });

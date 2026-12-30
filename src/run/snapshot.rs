@@ -18,7 +18,7 @@ use super::fixtures::{preserve_restrictive_mode, random_temp_suffix};
 use super::options::RunOptions;
 use super::results::{AssertionResult, RequestResult, ResponseResult};
 use crate::parser::{JsonType, Request, RequestFile, SnapshotDirective};
-use crate::redact::Redactor;
+use crate::redact::{Findings, Location, PathStep, Redactor};
 
 const FORMAT_VERSION: u64 = 1;
 /// Largest response body and largest snapshot file.
@@ -56,7 +56,7 @@ pub(super) fn fails(
 pub(super) fn finish(
     options: &RunOptions,
     files: &[RequestFile],
-    known_values: &BTreeSet<String>,
+    known_values: &Findings,
     results: &mut [RequestResult],
 ) -> Vec<String> {
     let mut notices = Vec::new();
@@ -446,18 +446,20 @@ impl Saved {
         match (&self.body, &actual.body) {
             (SavedBody::Json(saved), Body::Json(actual)) => {
                 let ignored = ignored_nodes(directive, [saved, actual]);
-                let show = |value: &Value| clip(&hider.hide(value, &ignored).to_string());
+                let show = |value: &Value, steps: &[Step<'_>]| {
+                    clip(&hider.hide_with_path(value, &ignored, steps).to_string())
+                };
                 compare(
                     saved,
                     actual,
                     &ignored,
                     &mut Vec::new(),
-                    &mut |path, change| {
+                    &mut |steps, change| {
                         add(&|| {
-                            let path = hider.show_path(path);
+                            let path = hider.show_path(steps);
                             match change {
                                 Change::Changed(saved, actual) => {
-                                    let (saved, actual) = (show(saved), show(actual));
+                                    let (saved, actual) = (show(saved, steps), show(actual, steps));
                                     let note = if saved == actual {
                                         " (the difference is hidden)"
                                     } else {
@@ -465,8 +467,12 @@ impl Saved {
                                     };
                                     format!("~ {path}: {saved} -> {actual}{note}")
                                 }
-                                Change::Removed(saved) => format!("- {path}: {}", show(saved)),
-                                Change::Added(actual) => format!("+ {path}: {}", show(actual)),
+                                Change::Removed(saved) => {
+                                    format!("- {path}: {}", show(saved, steps))
+                                }
+                                Change::Added(actual) => {
+                                    format!("+ {path}: {}", show(actual, steps))
+                                }
                             }
                         });
                     },
@@ -680,21 +686,31 @@ fn without_counter(key: &str) -> &str {
 
 /// Hides known values in JSON without breaking its structure.
 struct Hider<'a> {
-    known_values: &'a BTreeSet<String>,
+    known_values: &'a Findings,
+    contextual_paths: BTreeSet<Vec<PathStep>>,
     redactor: Redactor,
     /// Known values that are whole JSON objects or arrays, such as a captured object.
     composites: Vec<Value>,
 }
 
 impl<'a> Hider<'a> {
-    fn new(known_values: &'a BTreeSet<String>) -> Self {
+    fn new(known_values: &'a Findings) -> Self {
         // A regex can capture `1.50`, which is written back as `1.5`.
         let respelled_numbers = known_values.iter().filter_map(|value| {
             let number: serde_json::Number = serde_json::from_str(value).ok()?;
             Some(number.to_string())
         });
+        let contextual_paths = known_values
+            .contextual()
+            .iter()
+            .filter_map(|finding| match &finding.location {
+                Location::Json(path) => Some(path.clone()),
+                Location::Header(_) => None,
+            })
+            .collect();
         Self {
             known_values,
+            contextual_paths,
             redactor: Redactor::new(known_values.iter().cloned().chain(respelled_numbers)),
             composites: known_values
                 .iter()
@@ -704,15 +720,57 @@ impl<'a> Hider<'a> {
     }
 
     fn hide(&self, value: &Value, ignored: &HashSet<*const Value>) -> Value {
+        let mut path = Vec::new();
+        self.hide_at(value, ignored, &mut path)
+    }
+
+    fn hide_with_path(
+        &self,
+        value: &Value,
+        ignored: &HashSet<*const Value>,
+        steps: &[Step<'_>],
+    ) -> Value {
+        let mut path: Vec<PathStep> = steps
+            .iter()
+            .map(|step| match step {
+                Step::Key(key) => PathStep::Key((*key).to_string()),
+                Step::Index(index) => PathStep::Index(*index),
+            })
+            .collect();
+        self.hide_at(value, ignored, &mut path)
+    }
+
+    fn hide_at(
+        &self,
+        value: &Value,
+        ignored: &HashSet<*const Value>,
+        path: &mut Vec<PathStep>,
+    ) -> Value {
         if ignored.contains(&std::ptr::from_ref(value)) {
             return json!(IGNORED);
         }
+        let contextual = self.contextual_paths.contains(path);
         match value {
-            Value::String(text) => json!(self.redactor.redact(text)),
+            Value::String(text) => {
+                if contextual {
+                    json!("***")
+                } else {
+                    json!(self.redactor.redact(text))
+                }
+            }
             Value::Object(_) | Value::Array(_) if self.composites.contains(value) => {
                 json!(hidden_marker(value))
             }
-            Value::Array(items) => items.iter().map(|item| self.hide(item, ignored)).collect(),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    path.push(PathStep::Index(index));
+                    let hidden = self.hide_at(item, ignored, path);
+                    path.pop();
+                    hidden
+                })
+                .collect(),
             Value::Object(fields) => {
                 let mut hidden = Map::new();
                 let mut repeats: HashMap<String, usize> = HashMap::new();
@@ -724,16 +782,23 @@ impl<'a> Hider<'a> {
                         *count += 1;
                         key = format!("{base}#{count}");
                     }
-                    hidden.insert(key, self.hide(value, ignored));
+                    path.push(PathStep::Key(key.to_string()));
+                    let hidden_value = self.hide_at(value, ignored, path);
+                    path.pop();
+                    hidden.insert(key, hidden_value);
                 }
                 Value::Object(hidden)
             }
             scalar => {
-                let text = scalar.to_string();
-                if self.redactor.redact(&text) == text {
-                    scalar.clone()
-                } else {
+                if contextual {
                     json!(hidden_marker(scalar))
+                } else {
+                    let text = scalar.to_string();
+                    if self.redactor.redact(&text) == text {
+                        scalar.clone()
+                    } else {
+                        json!(hidden_marker(scalar))
+                    }
                 }
             }
         }
@@ -836,8 +901,8 @@ mod tests {
         }
     }
 
-    fn known(values: &[&str]) -> BTreeSet<String> {
-        values.iter().map(|value| value.to_string()).collect()
+    fn known(values: &[&str]) -> Findings {
+        Findings::from_values(values.iter().map(|value| value.to_string()))
     }
 
     fn save(body: &str, ignore: &[&str], values: &[&str]) -> String {

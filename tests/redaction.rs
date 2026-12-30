@@ -1608,6 +1608,90 @@ fn stream_read_error_and_whitespace_events_hide_contextual_fields() {
 }
 
 #[test]
+fn short_secret_keeps_numeric_contextual_fixture_json_valid() {
+    let server = Server::one(reply(r#"{"password":4930}"#));
+    let dir = TestDir::new("contextual-short-secret-fixture");
+    dir.write(
+        "api.http",
+        &format!("GET http://{}/x?k={{{{secret:ONE}}}}\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--record", "fixtures", "--json"],
+        &[("ONE", "1")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body: Value = serde_json::from_str(fixture["body"].as_str().unwrap()).unwrap();
+    assert_eq!(fixture_body["password"], "***");
+    assert!(fixture["redacted"].to_string().contains("***"));
+}
+
+#[test]
+fn duplicate_contextual_keys_keep_fixture_json_valid() {
+    let server = Server::one(reply(r#"{"password":4930,"password":"active"}"#));
+    let dir = TestDir::new("contextual-duplicate-keys");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--record", "fixtures", "--json"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+    let fixture_body = fixture["body"].as_str().unwrap();
+    serde_json::from_str::<Value>(fixture_body).expect("duplicate-key fixture is valid JSON");
+    assert!(!fixture_body.contains("4930"), "{fixture_body}");
+    assert!(!fixture_body.contains("active"), "{fixture_body}");
+    assert!(fixture["redacted"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn snapshot_diff_hides_old_contextual_values() {
+    let server = Server::one(reply(r#"{"password":"required","status":"active"}"#));
+    let dir = TestDir::new("contextual-old-snapshot");
+    dir.write(
+        "api.http",
+        &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+    );
+    fs::create_dir_all(dir.0.join("api.http.snapshots")).unwrap();
+    fs::write(
+        dir.0.join("api.http.snapshots/saved.json"),
+        json!({
+            "suzi_snapshot": 1,
+            "status": 200,
+            "json": {"password": "old-contextual", "status": "active"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let output = text(&out);
+    assert!(!output.contains("old-contextual"), "{output}");
+    assert!(!output.contains("required"), "{output}");
+    assert!(output.contains("***"), "{output}");
+}
+
+#[test]
 fn parse_errors_do_not_quote_credentials() {
     let literal = "typed-Literal-9";
     let mut leaks = Vec::new();
