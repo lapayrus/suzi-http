@@ -537,8 +537,9 @@ pub(super) fn run_live_resolved(
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
             let mut local = Findings::new();
-            if response.stream.is_some() {
+            if let Some(stream) = &response.stream {
                 collect_response_credentials("", &response.headers, &mut local);
+                super::stream::collect_stream_credentials(&body, &stream.content_type, &mut local);
             } else {
                 collect_response_credentials(&body, &response.headers, &mut local);
             }
@@ -643,8 +644,15 @@ pub(super) fn run_live_resolved(
             (capture, download) => capture.or(download),
         };
         let stream_result = response.stream;
-        if let Some(stream) = &stream_result {
-            let (sanitized, stream_contextual) = sanitize_stream_body(&body, &stream.content_type);
+        let stream_content_type = stream_result
+            .as_ref()
+            .map(|stream| stream.content_type.clone())
+            .or_else(|| {
+                super::stream::stream_format(&headers)
+                    .map(|(_, content_type)| content_type.to_string())
+            });
+        if let Some(content_type) = stream_content_type {
+            let (sanitized, stream_contextual) = sanitize_stream_body(&body, &content_type);
             body = sanitized;
             recorded_contextual.extend(stream_contextual);
         }

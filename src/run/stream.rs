@@ -187,6 +187,84 @@ pub(super) fn sanitize_stream_body_with(
     }
 }
 
+/// Scan an SSE or NDJSON body for credentials event by event, so that JSON fields stay
+/// contextual while tokens in comments and other SSE lines are still learned.
+pub(super) fn collect_stream_credentials(
+    text: &str,
+    content_type: &str,
+    known: &mut Findings,
+) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    let empty = BTreeMap::new();
+    match media.as_str() {
+        "application/x-ndjson" => {
+            let mut matched = false;
+            for line in text.lines() {
+                if !line.trim().is_empty() {
+                    matched |= collect_response_credentials(line, &empty, known);
+                }
+            }
+            matched
+        }
+        "text/event-stream" => {
+            let lines = split_lines(text);
+            let flushes: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, (content, _))| content.is_empty())
+                .map(|(index, _)| index)
+                .collect();
+            let mut matched = false;
+            let mut start = 0;
+            for index in flushes {
+                matched |= collect_sse_block_credentials(&lines[start..=index], &empty, known);
+                start = index + 1;
+            }
+            if start < lines.len() {
+                matched |= collect_sse_block_credentials(&lines[start..], &empty, known);
+            }
+            matched
+        }
+        _ => collect_response_credentials(text, &empty, known),
+    }
+}
+
+fn collect_sse_block_credentials(
+    lines: &[(String, String)],
+    empty: &BTreeMap<String, String>,
+    known: &mut Findings,
+) -> bool {
+    let mut data_lines = Vec::new();
+    let mut matched = false;
+    for (content, _) in lines {
+        if content.is_empty() {
+            continue;
+        }
+        if content.starts_with(':') {
+            matched |= collect_response_credentials(content, empty, known);
+            continue;
+        }
+        let (field, value) = match content.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (content.as_str(), ""),
+        };
+        if field == "data" {
+            data_lines.push(value);
+        } else {
+            matched |= collect_response_credentials(content, empty, known);
+        }
+    }
+    if !data_lines.is_empty() {
+        matched |= collect_response_credentials(&data_lines.join("\n"), empty, known);
+    }
+    matched
+}
+
 fn stream_contextual(text: &str) -> Vec<ContextualFinding> {
     let mut local = Findings::new();
     collect_response_credentials(text, &BTreeMap::new(), &mut local);

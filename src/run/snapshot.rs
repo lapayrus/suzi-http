@@ -749,7 +749,11 @@ impl<'a> Hider<'a> {
         if ignored.contains(&std::ptr::from_ref(value)) {
             return json!(IGNORED);
         }
-        let contextual = self.contextual_paths.contains(path);
+        let contextual = self.contextual_paths.contains(path)
+            || path.iter().any(|step| match step {
+                PathStep::Key(key) => crate::redact::is_sensitive_key(key),
+                PathStep::Index(_) => false,
+            });
         match value {
             Value::String(text) => {
                 if contextual {

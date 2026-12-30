@@ -190,6 +190,25 @@ fn text(out: &Output) -> String {
     )
 }
 
+fn key_values(body: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\":");
+    let mut values = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find(&needle) {
+        let after = rest[pos + needle.len()..].trim_start();
+        if let Some(quoted) = after.strip_prefix('"') {
+            let end = quoted.find('"').unwrap();
+            values.push(quoted[..end].to_string());
+            rest = &after[end + 2..];
+        } else {
+            let end = after.find([',', '}']).unwrap_or(after.len());
+            values.push(after[..end].trim().to_string());
+            rest = &after[end..];
+        }
+    }
+    values
+}
+
 fn unescape_xml(xml: &str) -> String {
     xml.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1729,6 +1748,106 @@ fn duplicate_contextual_keys_are_hidden_and_keep_fixture_json_valid() {
 }
 
 #[test]
+fn snapshot_diff_hides_removed_sensitive_fields() {
+    let server = Server::one(reply(r#"{"status":"active"}"#));
+    let dir = TestDir::new("contextual-removed-old-snapshot");
+    dir.write(
+        "api.http",
+        &format!("# @name saved\n# @snapshot\nGET http://{}/x\n", server.addr),
+    );
+    fs::create_dir_all(dir.0.join("api.http.snapshots")).unwrap();
+    fs::write(
+        dir.0.join("api.http.snapshots/saved.json"),
+        json!({
+            "suzi_snapshot": 1,
+            "status": 200,
+            "json": {"password": "old-contextual", "status": "active"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = command(&dir.0, &["run", "api.http", "--json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let output = text(&out);
+    assert!(!output.contains("old-contextual"), "{output}");
+    assert!(output.contains("***"), "{output}");
+}
+
+#[test]
+fn fixture_placeholders_follow_values_for_repeated_sensitive_keys() {
+    for (body, expected_len, same) in [
+        (
+            r#"{"password":"long-secret-12345","password":"short"}"#,
+            2,
+            None,
+        ),
+        (
+            r#"{"password":"short","password":"long-secret-12345"}"#,
+            2,
+            None,
+        ),
+        (
+            r#"{"password":"foo","password":"bar","password":"foo"}"#,
+            3,
+            Some((0, 2)),
+        ),
+    ] {
+        let server = Server::one(reply(body));
+        let dir = TestDir::new("contextual-placeholder-values");
+        dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--record",
+                "fixtures",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let fixture_path = fs::read_dir(dir.0.join("fixtures"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
+        let fixture_body = fixture["body"].as_str().unwrap();
+        serde_json::from_str::<Value>(fixture_body).expect("fixture body is valid JSON");
+        for original in ["long-secret-12345", "short", "foo", "bar"] {
+            assert!(
+                !fixture_body.contains(&format!("\"{original}\"")),
+                "{fixture_body}"
+            );
+        }
+        let values = key_values(fixture_body, "password");
+        assert_eq!(values.len(), expected_len, "{fixture_body}");
+        assert_ne!(values[0], values[1], "{fixture_body}");
+        if let Some((first, third)) = same {
+            assert_eq!(values[first], values[third], "{fixture_body}");
+        }
+        let redacted: Vec<&str> = fixture["redacted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        for value in &values {
+            assert!(redacted.contains(&value.as_str()), "{fixture_body}");
+        }
+    }
+}
+
+#[test]
 fn snapshot_diff_hides_old_contextual_values() {
     let server = Server::one(reply(r#"{"password":"required","status":"active"}"#));
     let dir = TestDir::new("contextual-old-snapshot");
@@ -1811,6 +1930,157 @@ fn stream_short_sensitive_value_keeps_ordinary_word_readable() {
     );
     let redacted = fixture["redacted"].to_string();
     assert!(!redacted.contains("active"), "{redacted}");
+}
+
+#[test]
+fn truncated_stream_sensitive_array_is_hidden() {
+    let body = r#"data: {"password":["required"]"#;
+    let mut response = reply(body);
+    response
+        .headers
+        .push(("Content-Type".into(), "text/event-stream".into()));
+    response.missing = 100;
+    let server = Server::one(response);
+    let dir = TestDir::new("contextual-array-cut");
+    dir.write(
+        "api.http",
+        &format!("# @name cut\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains("required"), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains("required"), "{body}");
+    assert!(body.contains("***"), "{body}");
+}
+
+#[test]
+fn buffered_streaming_bodies_scan_events_and_sse_lines() {
+    let token = "ghp_abcdefgh12345678";
+    let sse = format!(
+        ": {token}\n\ndata: {{\"token\":\"active\",\"apikey\":\"{token}\",\"status\":\"active\"}}\n\n"
+    );
+    let server = Server::one(reply(sse.clone()).header("Content-Type", "text/event-stream"));
+    for stream in [false, true] {
+        let dir = TestDir::new("buffered-sse");
+        dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+        let mut args = vec!["run", "api.http", "--json", "--body-limit", "full"];
+        if stream {
+            args.push("--stream");
+        }
+        let out = command(&dir.0, &args, &[]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        assert!(!rendered.contains(token), "stream={stream} {rendered}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+        assert!(!response_body.contains(token), "{response_body}");
+        assert!(
+            !response_body.contains(r#""token":"active""#),
+            "{response_body}"
+        );
+        assert!(
+            response_body.contains(r#""token":"***""#),
+            "{response_body}"
+        );
+        assert!(
+            response_body.contains(r#""status":"active""#),
+            "{response_body}"
+        );
+    }
+
+    let ndjson = format!(
+        "{{\"token\":\"active\",\"apikey\":\"{token}\",\"status\":\"active\"}}\n{{\"token\":\"other\",\"status\":\"active\"}}\n"
+    );
+    let server = Server::one(reply(ndjson).header("Content-Type", "application/x-ndjson"));
+    let dir = TestDir::new("buffered-ndjson");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(token), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains(token), "{body}");
+    assert!(!body.contains(r#""token":"active""#), "{body}");
+    assert!(!body.contains(r#""token":"other""#), "{body}");
+    assert_eq!(body.matches(r#""status":"active""#).count(), 2, "{body}");
+}
+
+#[test]
+fn raw_stream_fixture_replay_hides_tokens_and_contextual_fields() {
+    let token = "ghp_abcdefgh12345678";
+    let body = format!(
+        ": {token}\n\nevent: ping\ndata: {{\"token\":\"active\",\"apikey\":\"{token}\",\"status\":\"active\"}}\n\n"
+    );
+    let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+    let dir = TestDir::new("raw-sse-replay");
+    dir.write(
+        "api.http",
+        &format!("# @name raw\nGET http://{}/x\n", server.addr),
+    );
+    let record = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--record",
+            "fixtures",
+            "--record-raw",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(record.status.code(), Some(0), "{}", text(&record));
+    let replay = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--replay",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(replay.status.code(), Some(0), "{}", text(&replay));
+    let rendered = text(&replay);
+    assert!(!rendered.contains(token), "{rendered}");
+    let document: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains(token), "{body}");
+    assert!(!body.contains(r#""token":"active""#), "{body}");
+    assert!(body.contains(r#""token":"***""#), "{body}");
+    assert!(body.contains(r#""status":"active""#), "{body}");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Findings from response scanning: what was found, by which rule, and how far to hide it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
 
@@ -298,20 +298,16 @@ pub(crate) fn replace_contextual_json_with(
     findings: &[ContextualFinding],
     mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
 ) -> Option<String> {
-    let mut targets: BTreeMap<Vec<PathStep>, (VecDeque<usize>, usize)> = BTreeMap::new();
+    let mut targets: BTreeMap<Vec<PathStep>, Vec<usize>> = BTreeMap::new();
     for (index, finding) in findings.iter().enumerate() {
         if let Location::Json(path) = &finding.location {
-            let entry = targets
-                .entry(path.clone())
-                .or_insert_with(|| (VecDeque::new(), index));
-            entry.0.push_back(index);
-            entry.1 = index;
+            targets.entry(path.clone()).or_default().push(index);
         }
     }
     if targets.is_empty() {
         return Some(text.to_string());
     }
-    map_json_paths(text, &mut targets, |index, is_string| {
+    map_json_paths(text, &targets, findings, |index, is_string| {
         replacement(&findings[index], is_string)
     })
 }
@@ -334,7 +330,8 @@ pub fn redact_contextual_header<'a>(
 /// Replace values at matching JSON paths in `text`, preserving the surrounding bytes.
 fn map_json_paths(
     text: &str,
-    targets: &mut BTreeMap<Vec<PathStep>, (VecDeque<usize>, usize)>,
+    targets: &BTreeMap<Vec<PathStep>, Vec<usize>>,
+    findings: &[ContextualFinding],
     mut replace: impl FnMut(usize, bool) -> String,
 ) -> Option<String> {
     let mut scanner = JsonScanner {
@@ -342,10 +339,12 @@ fn map_json_paths(
         bytes: text.as_bytes(),
         pos: 0,
         spans: Vec::new(),
+        targets,
+        findings,
     };
     scanner.skip_ws();
     let mut path = Vec::new();
-    let parsed = scanner.scan_value(&mut path, targets).is_some();
+    let parsed = scanner.scan_value(&mut path).is_some();
     scanner.skip_ws();
     if !(parsed && scanner.pos == scanner.bytes.len()) && scanner.spans.is_empty() {
         return None;
@@ -374,6 +373,8 @@ struct JsonScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
     spans: Vec<(usize, usize, bool, usize)>,
+    targets: &'a BTreeMap<Vec<PathStep>, Vec<usize>>,
+    findings: &'a [ContextualFinding],
 }
 
 impl JsonScanner<'_> {
@@ -413,11 +414,22 @@ impl JsonScanner<'_> {
         None
     }
 
-    fn scan_value(
-        &mut self,
-        path: &mut Vec<PathStep>,
-        targets: &mut BTreeMap<Vec<PathStep>, (VecDeque<usize>, usize)>,
-    ) -> Option<()> {
+    fn matching_finding(&self, path: &[PathStep], value: &str, is_string: bool) -> Option<usize> {
+        self.targets.get(path)?.iter().copied().find(|&index| {
+            let expected = &self.findings[index].value;
+            if expected == value {
+                return true;
+            }
+            !is_string
+                && expected
+                    .parse::<f64>()
+                    .ok()
+                    .zip(value.parse::<f64>().ok())
+                    .is_some_and(|(expected, value)| expected == value)
+        })
+    }
+
+    fn scan_value(&mut self, path: &mut Vec<PathStep>) -> Option<()> {
         match *self.bytes.get(self.pos)? {
             b'{' => {
                 self.pos += 1;
@@ -435,7 +447,7 @@ impl JsonScanner<'_> {
                     }
                     self.skip_ws();
                     path.push(PathStep::Key(key));
-                    self.scan_value(path, targets)?;
+                    self.scan_value(path)?;
                     path.pop();
                     self.skip_ws();
                     if self.eat(b',') {
@@ -456,7 +468,7 @@ impl JsonScanner<'_> {
                 let mut index = 0;
                 loop {
                     path.push(PathStep::Index(index));
-                    self.scan_value(path, targets)?;
+                    self.scan_value(path)?;
                     path.pop();
                     index += 1;
                     self.skip_ws();
@@ -472,9 +484,9 @@ impl JsonScanner<'_> {
             }
             b'"' => {
                 let (start, end) = self.scan_string()?;
-                if let Some((queue, last)) = targets.get_mut(path) {
-                    let index = queue.pop_front().unwrap_or(*last);
-                    *last = index;
+                let value = serde_json::from_str::<String>(&self.text[start..end])
+                    .unwrap_or_else(|_| self.text[start + 1..end - 1].to_string());
+                if let Some(index) = self.matching_finding(path, &value, true) {
                     self.spans.push((start + 1, end - 1, true, index));
                 }
                 Some(())
@@ -490,9 +502,8 @@ impl JsonScanner<'_> {
                 if self.pos == start {
                     return None;
                 }
-                if let Some((queue, last)) = targets.get_mut(path) {
-                    let index = queue.pop_front().unwrap_or(*last);
-                    *last = index;
+                let value = self.text[start..self.pos].trim();
+                if let Some(index) = self.matching_finding(path, value, false) {
                     self.spans.push((start, self.pos, false, index));
                 }
                 Some(())
@@ -606,7 +617,7 @@ impl PartialScanner<'_> {
                 loop {
                     self.skip_ws();
                     path.push(PathStep::Index(index));
-                    let complete = self.scan_value(path, None);
+                    let complete = self.scan_value(path, sensitive);
                     path.pop();
                     if !complete {
                         return false;

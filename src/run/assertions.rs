@@ -246,8 +246,9 @@ pub(super) fn evaluate_response_with_findings(
     known_values: &mut Findings,
 ) -> (Vec<AssertionResult>, Option<String>, Vec<ContextualFinding>) {
     let mut local = Findings::new();
-    if super::stream::stream_format(headers).is_some() {
+    if let Some((_, content_type)) = super::stream::stream_format(headers) {
         collect_response_credentials("", headers, &mut local);
+        super::stream::collect_stream_credentials(body, content_type, &mut local);
     } else {
         collect_response_credentials(body, headers, &mut local);
     }
