@@ -22,7 +22,7 @@ suzi follows [Semantic Versioning](https://semver.org/):
 - **Minor** versions add backward-compatible commands, flags, directives, configuration, integrations, and UI improvements.
 - **Patch** versions ship backward-compatible bug and security fixes.
 
-Compatibility surfaces include the CLI (`run`, `list`, `check`, `init`, `doctor`, `update`, `coverage`, `import`, `export`, `mock`, `schema`, `env`, `config`, `secret`, `session`, `skill`, `install`, `mcp`, `ui`, `completions`), `.http` files and directives, `suzi.toml`, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including `describe_requests`), and the `/api/*` JSON endpoints. Release tags use the `vMAJOR.MINOR.PATCH` format; pushing a `v*` tag runs the release workflow, which builds the platform archives, generates `SHA256SUMS`, attests the release files, and publishes the GitHub Release.
+Compatibility surfaces include the CLI (`run`, `list`, `check`, `redact`, `init`, `doctor`, `update`, `coverage`, `import`, `export`, `mock`, `schema`, `env`, `config`, `secret`, `session`, `skill`, `install`, `mcp`, `ui`, `completions`), `.http` files and directives, `suzi.toml`, env files, JSON and JUnit output, fixture files, MCP tool arguments/results (including `describe_requests`), and the `/api/*` JSON endpoints. Release tags use the `vMAJOR.MINOR.PATCH` format; pushing a `v*` tag runs the release workflow, which builds the platform archives, generates `SHA256SUMS`, attests the release files, and publishes the GitHub Release.
 
 ## Supported platforms and release assets
 

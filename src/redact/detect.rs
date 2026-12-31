@@ -114,6 +114,9 @@ pub struct Findings {
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
     contextual_values: BTreeSet<String>,
+    /// Rule matches recorded while redacting output that no longer contains the raw value
+    /// (stream events are redacted before they are stored).
+    recorded_redactions: BTreeMap<(String, String), usize>,
     /// Redaction rules active for the current request.
     rules: Arc<RedactionRules>,
 }
@@ -125,6 +128,7 @@ impl PartialEq for Findings {
             && self.contextual == other.contextual
             && self.contextual_set == other.contextual_set
             && self.contextual_values == other.contextual_values
+            && self.recorded_redactions == other.recorded_redactions
     }
 }
 
@@ -255,6 +259,22 @@ impl Findings {
                 self.contextual.push(finding.clone());
             }
         }
+        for ((location, rule), count) in &other.recorded_redactions {
+            self.add_redaction_record(location.clone(), rule.clone(), *count);
+        }
+    }
+
+    pub(crate) fn add_redaction_record(&mut self, location: String, rule: String, count: usize) {
+        if count > 0 {
+            *self
+                .recorded_redactions
+                .entry((location, rule))
+                .or_default() += count;
+        }
+    }
+
+    pub(crate) fn recorded_redactions(&self) -> &BTreeMap<(String, String), usize> {
+        &self.recorded_redactions
     }
 
     /// Merge only the global values (used for request-side scanning, which has no response fields).

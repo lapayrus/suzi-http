@@ -19,6 +19,14 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 - Read the warnings on stderr and pass them on: they name variables to set and what curl does differently (`@oauth`, `@retry`, `@poll`, `@assert`, `@snapshot`, `@capture`, `@download`).
 - To send a request yourself, use `suzi run`, not the exported command: its output is not redacted.
 
+## redact
+
+`suzi redact [PATH|-] [--explain] [--config <path>] [--discover-config] [--env <name>]` applies the redaction engine to arbitrary text or JSON (stdin default, no HTTP). It uses `[redact]` rules, `SUZI_SECRET_*` env values, and configured `[redact] variables` from the selected environment/process env; it never reads `.suzi/` or the keyring.
+
+- Plain output prints the input with matches and contextual fields replaced by `***`; sensitive header-like `Name: value` lines are scrubbed per line with configured `headers`/built-in header rules.
+- `--explain` prints JSON `[{where, rule, count}]` grouped by location/rule, never values: JSON paths such as `$.data.pin`, `$` for other text, `header:<name>` for header lines. Use it to test a new rule.
+- Config/read errors exit `2` with `context.command = "redact"`.
+
 ## list
 
 `suzi list [PATH] [--tag <tag>]... [--request <name>]... [--json] [--detailed]` prints matching requests. It resolves nothing and sends nothing.

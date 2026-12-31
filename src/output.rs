@@ -127,6 +127,11 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             ));
             if let Some(request) = &result.dry_run_request {
                 for (name, value) in &request.headers {
+                    let value = crate::redact::redact_contextual_header(
+                        name,
+                        value,
+                        output.findings.contextual(),
+                    );
                     lines.push(format!(
                         "  {}: {}",
                         redact_header_name(name),
@@ -151,7 +156,9 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
                 }
                 if let Some(body) = &request.body {
                     lines.push(String::new());
-                    let redacted_body = redactor.redact(body);
+                    let body =
+                        crate::redact::redact_contextual_text(body, output.findings.contextual());
+                    let redacted_body = redactor.redact(&body);
                     for body_line in redacted_body.split('\n') {
                         lines.push(format!("  {body_line}"));
                     }
@@ -347,15 +354,7 @@ fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (S
 }
 
 fn header_name_redactor(known_values: &crate::redact::Findings) -> Redactor {
-    let mut values = Vec::with_capacity(known_values.len() * 2);
-    for value in known_values {
-        values.push(value.clone());
-        let lower = value.to_ascii_lowercase();
-        if lower != *value {
-            values.push(lower);
-        }
-    }
-    Redactor::new(values)
+    Redactor::for_header_names(known_values)
 }
 
 fn push_verbose_response_lines(
@@ -397,10 +396,12 @@ fn dry_run_request_json(
     request: &DryRunRequest,
     redactor: &Redactor,
     header_redactor: &Redactor,
+    contextual: &[crate::redact::ContextualFinding],
     limit: BodyLimit,
 ) -> Value {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in &request.headers {
+        let value = crate::redact::redact_contextual_header(name, value, contextual);
         let value = redactor.redact(value);
         headers
             .entry(header_redactor.redact(&name.to_ascii_lowercase()))
@@ -412,7 +413,8 @@ fn dry_run_request_json(
     }
     let (body, truncated) = match &request.body {
         Some(body) => {
-            let (body, truncated) = render_redacted_body(redactor, body, limit);
+            let body = crate::redact::redact_contextual_text(body, contextual);
+            let (body, truncated) = render_redacted_body(redactor, &body, limit);
             (Some(body), truncated)
         }
         None => (None, false),
@@ -442,8 +444,9 @@ pub fn to_compact_json_value(output: &RunOutput) -> Value {
 }
 
 fn json_document(output: &RunOutput, compact: bool) -> Value {
-    let redactor = Redactor::new(output.findings.iter().cloned());
+    let redactor = Redactor::from_findings(&output.findings);
     let header_redactor = header_name_redactor(&output.findings);
+    let redactions = collect_redactions(output, &redactor);
     let results: Vec<Value> = output
         .results
         .iter()
@@ -510,7 +513,13 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                 // Kept when compact: a dry run is asked for precisely to see the request.
                 obj.insert(
                     "request".into(),
-                    dry_run_request_json(request, &redactor, &header_redactor, output.body_limit),
+                    dry_run_request_json(
+                        request,
+                        &redactor,
+                        &header_redactor,
+                        output.findings.contextual(),
+                        output.body_limit,
+                    ),
                 );
             }
             if brief {
@@ -594,7 +603,8 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
             "total": output.summary.total,
             "passed": output.summary.passed,
             "failed": output.summary.failed,
-        }
+        },
+        "redactions": redactions.to_json(&redactor, &output.findings),
     });
     if compact {
         document["compact"] = json!(true);
@@ -614,6 +624,104 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
         );
     }
     document
+}
+
+fn collect_redactions(output: &RunOutput, redactor: &Redactor) -> crate::redact::RedactionLog {
+    let mut log = crate::redact::RedactionLog::default();
+    let header_redactor = Redactor::for_header_names(&output.findings);
+    log.add_contextual(&output.findings);
+    log.add_recorded(&output.findings);
+    for result in &output.results {
+        log.add_matches(&result.file, "file", redactor);
+        log.add_matches(&result.name, "name", redactor);
+        log.add_matches(&result.method, "method", redactor);
+        log.add_matches(&result.url, "url", redactor);
+        if let Some(error) = &result.error {
+            log.add_matches(error, "error", redactor);
+        }
+        for assertion in &result.assertions {
+            log.add_matches(&assertion.expr, "assertion", redactor);
+            log.add_matches(&assertion.actual, "assertion", redactor);
+            if let Some(expected) = &assertion.expected {
+                log.add_matches(expected, "assertion", redactor);
+            }
+        }
+        if let Some(request) = &result.dry_run_request {
+            for (name, value) in &request.headers {
+                let lower = name.to_ascii_lowercase();
+                let location = format!("header:{lower}");
+                log.add_matches(&lower, &location, &header_redactor);
+                log.add_matches(value, &location, redactor);
+            }
+            if let Some(body) = &request.body {
+                log.add_text(body, redactor);
+            }
+            for step in request.steps.iter().flatten() {
+                for text in [
+                    step.name.as_deref(),
+                    step.condition.as_deref(),
+                    step.data.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    log.add_matches(text, "request", redactor);
+                }
+            }
+        }
+        if let Some(response) = &result.response {
+            for (name, value) in &response.headers {
+                let lower = name.to_ascii_lowercase();
+                let location = format!("header:{lower}");
+                log.add_matches(&lower, &location, &header_redactor);
+                log.add_matches(value, &location, redactor);
+            }
+            log.add_text(&response.body, redactor);
+            if let Some(download) = &response.download {
+                log.add_matches(&download.path, "download", redactor);
+            }
+            if let Some(stream) = &response.stream {
+                log.add_matches(&stream.content_type, "stream", redactor);
+                for event in &stream.events {
+                    log.add_text(&event.data, redactor);
+                }
+            }
+            if let Some(websocket) = &response.websocket {
+                for message in &websocket.messages {
+                    if let Some(name) = &message.name {
+                        log.add_matches(name, "websocket", redactor);
+                    }
+                }
+                for direction in [Direction::Sent, Direction::Received] {
+                    let texts: Vec<&str> = websocket
+                        .messages
+                        .iter()
+                        .filter(|message| message.direction == direction)
+                        .filter_map(|message| match &message.data {
+                            MessageData::Text(text) => Some(text.as_str()),
+                            MessageData::Binary(_) => None,
+                        })
+                        .collect();
+                    let separate: String = texts.iter().map(|text| redactor.redact(text)).collect();
+                    let joined = texts.concat();
+                    if redactor.redact(&joined) != separate {
+                        log.add_matches(&joined, "websocket", redactor);
+                    } else {
+                        for text in texts {
+                            log.add_text(text, redactor);
+                        }
+                    }
+                }
+                if let Some(close) = &websocket.close {
+                    log.add_matches(&close.reason, "websocket", redactor);
+                }
+            }
+        }
+    }
+    for warning in &output.warnings {
+        log.add_matches(warning, "warning", redactor);
+    }
+    log
 }
 
 /// Download and stream facts worth keeping when a passing response is omitted.
@@ -1138,7 +1246,8 @@ Summary: 1 passed, 1 failed, 2 total
                     "assertions": [],
                     "error": "missing variable `x`"
                 }],
-                "summary": {"total": 1, "passed": 0, "failed": 1}
+                "summary": {"total": 1, "passed": 0, "failed": 1},
+                "redactions": [],
             })
         );
         let result_obj = value["results"][0].as_object().unwrap();

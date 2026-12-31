@@ -104,11 +104,12 @@ For `suzi run`:
       }
     }
   ],
-  "summary": {"total": 1, "passed": 1, "failed": 0}
+  "summary": {"total": 1, "passed": 1, "failed": 0},
+  "redactions": []
 }
 ```
 
-Read `summary` first, then `error` and `assertions` of each failed result. `response` is absent when no response arrived. Bodies are cut at 4096 bytes unless `--body-limit` says otherwise. A dry run has `request` instead of `response`.
+Read `summary` first, then `error` and `assertions` of each failed result. `response` is absent when no response arrived. Bodies are cut at 4096 bytes unless `--body-limit` says otherwise. A dry run has `request` instead of `response`. Top-level `redactions` always lists `{where, rule, count}` (detections in stored fields before truncation/compact) without any values; use `suzi redact --explain <file>` on plain text or JSON to test a `[redact]` rule.
 
 With `--error-json`, each error is one line on stderr. MCP tool errors have the same shape:
 
