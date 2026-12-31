@@ -67,6 +67,7 @@ Authorization: Bearer {{token}}
 - `@name = value` lines go at the top. `###` separates requests. Directives (`# @...`) go before the request line, and a blank line separates headers from the body.
 - `{{name}}` is a variable, `{{name ?? fallback}}` has a default, and `{{secret:NAME}}` is a secret.
 - A captured value shows as `***` everywhere in the output, including the response it came from. To report a value, read it from the response instead of capturing it.
+- Teams can add redaction rules in `suzi.toml` `[redact]` and per request with `# @redact jsonpath|header|regex`; exceptions live only in the user's own config, never in the repo.
 
 ## Exit codes
 

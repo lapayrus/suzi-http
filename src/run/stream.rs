@@ -182,7 +182,7 @@ fn emit_stream_event(
 
 fn scan_stream_event_data(stream: &mut StreamRead<'_>, data: &str) -> Vec<ContextualFinding> {
     let empty_headers = BTreeMap::new();
-    let mut local = Findings::new();
+    let mut local = stream.known_values.same_rules();
     collect_response_credentials(data, &empty_headers, &mut local);
     let contextual = local.contextual().to_vec();
     stream.known_values.merge(&local);
@@ -719,7 +719,7 @@ pub(super) fn read_stream_body(
     headers: &BTreeMap<String, String>,
     stream: &mut StreamRead<'_>,
 ) -> Result<(Vec<u8>, StreamResult, Option<String>), TargetSendError> {
-    let mut header_findings = Findings::new();
+    let mut header_findings = stream.known_values.same_rules();
     collect_response_credentials("", headers, &mut header_findings);
     stream.known_values.merge(&header_findings);
     let start = Instant::now();

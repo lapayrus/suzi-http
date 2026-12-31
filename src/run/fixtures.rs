@@ -300,7 +300,7 @@ pub(super) fn scrubbed_fixtures(
         let mut websocket = fixture.websocket.clone();
         if let Some(exchange) = &mut websocket {
             exchange.map_text(|text| {
-                let mut local = Findings::new();
+                let mut local = known.same_rules();
                 collect_response_credentials(text, &BTreeMap::new(), &mut local);
                 let contextual = local.contextual().to_vec();
                 replace_contextual_json_with(text, &contextual, |finding, is_string| {

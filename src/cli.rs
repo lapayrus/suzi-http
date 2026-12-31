@@ -1332,6 +1332,9 @@ fn render_config_show_human(value: &serde_json::Value) -> String {
     ] {
         lines.push(format!("{key}: {}", show_scalar(&settings[key])));
     }
+    if let Some(redaction) = settings.get("redaction") {
+        lines.push(format!("redaction: {redaction}"));
+    }
     lines.push("env_vars:".to_string());
     if let Some(vars) = settings["env_vars"].as_object() {
         for (key, value) in vars {

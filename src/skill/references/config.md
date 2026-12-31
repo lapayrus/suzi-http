@@ -15,6 +15,20 @@ client_key = "client.key"
 [secrets]
 backend = "file"           # or "keyring"
 
+[redact]
+keys = ["pin", "*_passcode"]
+headers = ["X-Acme-*"]
+variables = ["customer_email"]
+packs = ["pii"]            # optional: emails, Luhn cards, mod-97 IBANs
+
+[[redact.rules]]
+name = "acme-key"
+pattern = "acme_[a-z0-9]{32}"
+
+[[redact.rules]]
+name = "national-id"
+jsonpath = "$.customer.national_id"
+
 [environments.dev]
 env_file = ".env.dev"
 base_url = "http://localhost:3000"
@@ -26,7 +40,9 @@ base_url = "http://localhost:3000"
 - No config file is fine. An explicit missing file, malformed TOML, unknown key, invalid value, or unknown `--env` exits `2` before any request.
 - Settings precedence: CLI flags > selected environment > `[defaults]` > built-in defaults.
 - Paths in the config resolve from its directory. CLI paths and the secret store resolve from the working directory.
-- Environment variables here are plain and never redacted. **Never put secret values in `suzi.toml`.**
+- Environment variables here are plain and never redacted unless listed in `[redact] variables`. **Never put secret values in `suzi.toml`.**
+- `[redact]` adds key/header globs, secret variables, `pii` pack, and named `pattern`/`jsonpath` rules. Limits: 128 glob/variable entries, globs <=128 bytes, 64 rules total, regex <=512 bytes (linear, bounded size, no empty match), JSONPath <=256 bytes.
+- Exceptions removing protection work only in the user config `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`: `[[redact.allow]] jsonpath = "$.page.cursor"`. Project config `[[redact.allow]]` is an error; an allow path never reveals a resolved secret, capture, or cookie.
 - `suzi env list` prints environment names. `suzi config show` prints effective settings with values masked.
 
 ## Env files

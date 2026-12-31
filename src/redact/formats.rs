@@ -4,8 +4,8 @@
 //! scorer applies to all of them. Matchers always run line-pattern fallbacks as well, so a
 //! malformed document still gets scanned.
 
-use super::keys::is_sensitive_key_under;
 use super::matcher::percent_decode;
+use super::rules::RedactionRules;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Field {
@@ -16,12 +16,17 @@ pub(crate) struct Field {
 }
 
 impl Field {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_sensitive(&self) -> bool {
+        self.is_sensitive_with(&RedactionRules::default())
+    }
+
+    pub(crate) fn is_sensitive_with(&self, rules: &RedactionRules) -> bool {
         let mut parent_sensitive = false;
         for ancestor in &self.path {
-            parent_sensitive |= is_sensitive_key_under(ancestor, parent_sensitive);
+            parent_sensitive |= rules.is_sensitive_key(ancestor, parent_sensitive);
         }
-        is_sensitive_key_under(&self.name, parent_sensitive)
+        rules.is_sensitive_key(&self.name, parent_sensitive)
     }
 }
 

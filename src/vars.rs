@@ -383,13 +383,39 @@ impl<'a> Vars<'a> {
                     template_expr(inner)
                 ));
             }
-            return match self.lookup_plain(name) {
-                Some(value) => Ok((value.into_owned(), self.captures.contains_key(name))),
-                None => Ok((fallback.to_string(), false)),
-            };
+            let redacted = known.rules().redacts_variable(name);
+            if let Some(value) = self.lookup_plain(name) {
+                let value = value.into_owned();
+                if redacted {
+                    if !value.is_empty() {
+                        known.add_certain(value.clone(), format!("variable:{name}"));
+                    }
+                    return Ok((value, true));
+                }
+                return Ok((value, self.captures.contains_key(name)));
+            }
+            if redacted {
+                let fallback = fallback.to_string();
+                if !fallback.is_empty() {
+                    known.add_certain(fallback.clone(), format!("variable:{name}"));
+                }
+                return Ok((fallback, true));
+            }
+            return Ok((fallback.to_string(), false));
         }
+        let redacted = known.rules().redacts_variable(inner);
         match self.lookup_plain(inner) {
-            Some(value) => Ok((value.into_owned(), self.captures.contains_key(inner))),
+            Some(value) => {
+                let value = value.into_owned();
+                if redacted {
+                    if !value.is_empty() {
+                        known.add_certain(value.clone(), format!("variable:{inner}"));
+                    }
+                    Ok((value, true))
+                } else {
+                    Ok((value, self.captures.contains_key(inner)))
+                }
+            }
             None => Err(missing_var_message(inner, &self.capture_names())),
         }
     }

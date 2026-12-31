@@ -539,7 +539,7 @@ pub(super) fn run_live_resolved(
         let duration_ms = elapsed.as_millis() as u64;
         if let Some(read_error) = response.read_error {
             let body = String::from_utf8_lossy(&response.bytes).into_owned();
-            let mut local = Findings::new();
+            let mut local = known_values.same_rules();
             if let Some(stream) = &response.stream {
                 collect_response_credentials("", &response.headers, &mut local);
                 super::stream::collect_stream_credentials(&body, &stream.content_type, &mut local);

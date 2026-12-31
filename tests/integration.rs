@@ -847,6 +847,37 @@ fn route(req: &Recorded) -> Response {
             headers: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
             body: "aéé".as_bytes().to_vec(),
         },
+        "/redact-config" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Acme-Session".into(), "header-session-abc123".into()),
+            ],
+            body: br#"{"pin":"7777","user_passcode":"p-42","iban":"GB82WEST12345698765432","customer":{"national_id":"NID-88"},"acme":"acme_abcdefghijklmnopqrstuvwxyz012345","email":"ops@example.test","card":"4111 1111 1111 1111","order":"1234567890123456","raw_iban_bad":"GB83WEST12345698765432","card_bad":"4111111111111112","echo":"customer.secret-991"}"#
+                .to_vec(),
+        },
+        "/redact-allow" => json_response(
+            200,
+            r#"{"page":{"cursor":"resolved-secret-55","next":"cursor-shown-123","pin":"4321"}}"#,
+        ),
+        "/redact-directive-one" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Acme-Session".into(), "header-one-hidden-111".into()),
+            ],
+            body: br#"{"data":{"recovery_code":"RECOV-ONE-111"},"ticket":"ticket-12345678","other":"keep-visible"}"#
+                .to_vec(),
+        },
+        "/redact-directive-two" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Acme-Session".into(), "header-two-visible-222".into()),
+            ],
+            body: br#"{"data":{"recovery_code":"RECOV-TWO-222"},"ticket":"ticket-87654321","other":"keep-visible"}"#
+                .to_vec(),
+        },
         "/redact-alt" => Response {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
@@ -11241,6 +11272,233 @@ GET {{base}}/plain?access={{ secret:api_token }}
 }
 
 #[test]
+fn user_redaction_config_rules_packs_and_variables_hide_custom_values() {
+    let dir = TestDir::new("redact-config");
+    let server = TestServer::start();
+    dir.write(
+        "suzi.toml",
+        r#"
+[redact]
+keys = ["pin", "iban", "*_passcode"]
+headers = ["X-Acme-*"]
+variables = ["customer_email"]
+packs = ["pii"]
+
+[[redact.rules]]
+name = "acme-key"
+pattern = "acme_[a-z0-9]{32}"
+
+[[redact.rules]]
+name = "national-id"
+jsonpath = "$.customer.national_id"
+
+[environments.dev]
+customer_email = "customer.secret-991"
+"#,
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            "GET {}/redact-config?email={{{{customer_email}}}}\n",
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "api.http",
+            "--env",
+            "dev",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rendered = stdout(&out) + &stderr(&out);
+    for secret in [
+        "7777",
+        "p-42",
+        "GB82WEST12345698765432",
+        "NID-88",
+        "acme_abcdefghijklmnopqrstuvwxyz012345",
+        "ops@example.test",
+        "4111 1111 1111 1111",
+        "header-session-abc123",
+        "customer.secret-991",
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "configured redaction leaked: {secret}"
+        );
+    }
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let body: Value =
+        serde_json::from_str(document["results"][0]["response"]["body"].as_str().unwrap()).unwrap();
+    for hidden in [
+        "pin",
+        "user_passcode",
+        "iban",
+        "acme",
+        "email",
+        "card",
+        "echo",
+    ] {
+        assert_eq!(body[hidden], "***", "{hidden}: {body}");
+    }
+    assert_eq!(
+        body["customer"]["national_id"], "***",
+        "{}",
+        body["customer"]
+    );
+    assert_eq!(body["order"], "1234567890123456", "{body}");
+    assert_eq!(body["raw_iban_bad"], "GB83WEST12345698765432", "{body}");
+    assert_eq!(body["card_bad"], "4111111111111112", "{body}");
+    assert_eq!(
+        document["results"][0]["response"]["headers"]["x-acme-session"],
+        "***"
+    );
+
+    // A project config cannot remove protection.
+    dir.write(
+        "suzi.toml",
+        "[redact]\nkeys = [\"*\"]\n[[redact.allow]]\njsonpath = \"$.page.cursor\"\n",
+    );
+    let out = suzi(dir.path(), &["run", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("user config outside the project"),
+        "{}",
+        stderr(&out)
+    );
+
+    dir.write(
+        "suzi.toml",
+        "[redact]\n[[redact.rules]]\nname = \"empty\"\npattern = \"a*\"\n",
+    );
+    let out = suzi(dir.path(), &["run", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("matches empty text"),
+        "{}",
+        stderr(&out)
+    );
+
+    dir.write("suzi.toml", "[redact]\nkeys = [\"pin\"]\n");
+    let out = suzi(dir.path(), &["config", "show", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let shown: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        shown["settings"]["redaction"]["keys"],
+        serde_json::json!(["pin"])
+    );
+}
+
+#[test]
+fn user_config_allow_path_skips_automatic_findings_but_not_secrets() {
+    let dir = TestDir::new("redact-allow");
+    let server = TestServer::start();
+    dir.write("suzi.toml", "[redact]\nkeys = [\"*\"]\n");
+    dir.write(
+        "xdg/suzi/config.toml",
+        "[[redact.allow]]\njsonpath = \"$.page.cursor\"\n[[redact.allow]]\njsonpath = \"$.page.next\"\n",
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            "GET {}/redact-allow?s={{{{secret:allow_secret}}}}\n",
+            server.base()
+        ),
+    );
+    let xdg = dir.path().join("xdg");
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            ("SUZI_SECRET_ALLOW_SECRET", "resolved-secret-55"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rendered = stdout(&out) + &stderr(&out);
+    assert!(
+        !rendered.contains("resolved-secret-55"),
+        "resolved secret was revealed"
+    );
+    assert!(!rendered.contains("4321"), "non-allowed key was revealed");
+    assert!(
+        rendered.contains("cursor-shown-123"),
+        "allowed value was hidden"
+    );
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let body: Value =
+        serde_json::from_str(document["results"][0]["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["page"]["cursor"], "***");
+    assert_eq!(body["page"]["next"], "cursor-shown-123");
+    assert_eq!(body["page"]["pin"], "***");
+}
+
+#[test]
+fn redact_directives_are_validated_and_scoped_to_one_request() {
+    let dir = TestDir::new("redact-directives");
+    let server = TestServer::start();
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name one\n# @redact jsonpath $.data.recovery_code\n# @redact header X-Acme-Session\n# @redact regex ticket-[0-9]{{8}}\nGET {}/redact-directive-one\n\n###\n# @name two\nGET {}/redact-directive-two\n",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let one_body: Value =
+        serde_json::from_str(document["results"][0]["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(one_body["data"]["recovery_code"], "***", "{one_body}");
+    assert_eq!(one_body["ticket"], "***", "{one_body}");
+    assert_eq!(one_body["other"], "keep-visible", "{one_body}");
+    assert_eq!(
+        document["results"][0]["response"]["headers"]["x-acme-session"],
+        "***"
+    );
+    let two_body: Value =
+        serde_json::from_str(document["results"][1]["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        two_body["data"]["recovery_code"], "RECOV-TWO-222",
+        "{two_body}"
+    );
+    assert_eq!(two_body["ticket"], "ticket-87654321", "{two_body}");
+    assert_eq!(
+        document["results"][1]["response"]["headers"]["x-acme-session"], "header-two-visible-222",
+        "{two_body}"
+    );
+
+    for (directive, expected) in [
+        ("# @redact regex a*", "matches empty text"),
+        ("# @redact jsonpath not-a-path", "invalid @redact jsonpath"),
+        ("# @redact header bad name", "invalid @redact header"),
+        ("# @redact other x", "malformed @redact directive"),
+    ] {
+        dir.write(
+            "bad.http",
+            &format!("{directive}\nGET {}/redact-directive-one\n", server.base()),
+        );
+        let out = suzi(dir.path(), &["run", "bad.http"]);
+        assert_eq!(out.status.code(), Some(2), "{directive}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(expected),
+            "{directive}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn schema_json_matches_snapshot_and_is_deterministic() {
     let dir = TestDir::new("schema-snapshot");
     let first = suzi(dir.path(), &["schema", "--json"]);
@@ -21479,7 +21737,15 @@ plain_note = "plain-env-marker-91"
                 "client_cert": "client.pem",
                 "client_key": "client.key",
                 "secret_backend": "file",
-                "env_vars": {"base_url": "***", "plain_note": "***"}
+                "env_vars": {"base_url": "***", "plain_note": "***"},
+                "redaction": {
+                    "keys": [],
+                    "headers": [],
+                    "variables": [],
+                    "packs": [],
+                    "rules": [],
+                    "allow": []
+                }
             }
         })
     );

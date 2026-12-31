@@ -56,6 +56,22 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
 | `# @snapshot [ignore <jsonpath>...]` | Compares status and body with a saved, redacted copy. See [Snapshots](assertions.html#snapshots). |
 | `# @stream` | Require a live streaming response (`text/event-stream` or `application/x-ndjson`) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with `@download`. |
+| `# @redact jsonpath <expr>` / `# @redact header <name>` / `# @redact regex <pattern>` | Repeatable per-request redaction rule; see [Redaction directives](#redaction-directives). Validated at parse time (JSONPath 1..=256 bytes, header globs 1..=128 bytes, regex 1..=512 bytes and never matching empty text, at most 64 directives). |
+
+### Redaction directives
+
+Add protection for one request without changing `suzi.toml`:
+
+```http
+# @redact jsonpath $.data.recovery_code
+# @redact header X-Acme-Session
+# @redact regex ticket-[0-9]{8}
+GET {{base}}/account
+```
+
+- `jsonpath` hides the JSON value at that path in the response; `header` hides a response or request header matching the name or glob (case-insensitive); `regex` hides every linear-time regex match (the `regex` crate, bounded compiled size, rejected if it matches empty text).
+- Directives are repeatable and apply only to that request; values found there are redacted in later output as well. Invalid patterns, paths, headers, or unknown forms are parse errors (`file:line`, exit `2`).
+- Team-wide rules (`[redact]` in `suzi.toml`), user-only exceptions (`[[redact.allow]]`), and MCP per-call rules are described in [Configuration](configuration.html#redaction-rules) and [Secrets and redaction](secrets.html#custom-redaction-rules).
 
 ### Retries
 

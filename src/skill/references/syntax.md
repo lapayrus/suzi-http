@@ -51,6 +51,7 @@
   - A valid `Retry-After` (seconds or HTTP-date) sets the delay. Otherwise it is `delay * backoff^(N-2)` before attempt N, plus up to 20% jitter. Both are capped at 60 seconds.
   - Attempts reuse the resolved request and OAuth token. Only the last attempt is asserted, captured, scanned, rendered, or recorded.
   - If every attempt is a transport error, the error gives the attempt count and last redacted error. `duration_ms` includes attempts and delays.
+- `# @redact jsonpath <expr>`, `# @redact header <name|glob>`, `# @redact regex <pattern>`: repeatable per-request redaction rule. JSONPath <=256 bytes; header glob <=128 bytes; regex <=512 bytes, linear time, bounded size, rejected if it matches empty text; 64 rules max with config. Rules apply to that request only; values found stay redacted in later output. Invalid values are parse errors.
 - `# @poll <attempts> [interval=<duration>]`: re-sends until every `# @assert` passes. Use it for async jobs, eventual consistency, and server start-up.
   - `<attempts>` is the total, `2` to `100`. `<duration>` uses `ms` or `s` (default `1s`, at most `60s`).
   - It needs at least one `# @assert` and cannot combine with `# @stream` or `# @download`.

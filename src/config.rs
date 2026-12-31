@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::output::BodyLimit;
 use crate::parser::is_valid_ident;
+use crate::redact::{RawRedaction, RedactionRules};
 
 pub const CONFIG_FILE: &str = "suzi.toml";
 
@@ -41,6 +42,7 @@ pub struct ConfigSettings {
     pub client_key: Option<PathBuf>,
     pub env_vars: BTreeMap<String, String>,
     pub secret_backend: SecretBackend,
+    pub redaction: RedactionRules,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +54,15 @@ struct RawConfig {
     environments: BTreeMap<String, RawEnvironment>,
     #[serde(default)]
     secrets: RawSecrets,
+    #[serde(default)]
+    redact: RawRedaction,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUserConfig {
+    #[serde(default)]
+    redact: RawRedaction,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -336,6 +347,9 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
     {
         problems.push(problem);
     }
+    for problem in crate::redact::validate_raw(&raw.redact, false) {
+        problems.push(format!("config `{display}`: {problem}"));
+    }
     if let Some(session) = raw.defaults.session.as_deref()
         && !crate::session::is_valid_name(session)
     {
@@ -365,6 +379,41 @@ pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
         Ok((raw, location)) => invalid_values(&raw, &location.display),
         Err(problem) => vec![problem],
     }
+}
+
+fn user_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("suzi").join("config.toml"));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/suzi/config.toml"))
+}
+
+/// Load the user-level redaction rules from `~/.config/suzi/config.toml` (or
+/// `$XDG_CONFIG_HOME/suzi/config.toml`). A missing file is empty.
+fn load_user_redaction() -> Result<RawRedaction, String> {
+    let Some(path) = user_config_path() else {
+        return Ok(RawRedaction::default());
+    };
+    let display = path.to_string_lossy().into_owned();
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RawRedaction::default());
+        }
+        Err(err) => return Err(format!("failed to read config `{display}`: {err}")),
+    };
+    let raw: RawUserConfig =
+        toml::from_str(&content).map_err(|err| config_parse_error(&display, &content, &err))?;
+    if let Some(problem) = crate::redact::validate_raw(&raw.redact, true)
+        .into_iter()
+        .next()
+    {
+        return Err(format!("config `{display}`: {problem}"));
+    }
+    Ok(raw.redact)
 }
 
 fn read_raw_with_options(
@@ -411,6 +460,12 @@ fn load_with_options(
         Some(value) => SecretBackend::parse(value, display)?,
         None => SecretBackend::default(),
     };
+    let user_redaction = load_user_redaction()?;
+    let mut redact_raw = raw.redact;
+    redact_raw.merge(user_redaction);
+    let redaction = RedactionRules::default()
+        .with_raw(&redact_raw, true)
+        .map_err(|problem| format!("config `{display}`: {problem}"))?;
     let mut settings = ConfigSettings {
         timeout_secs: raw.defaults.timeout_secs,
         body_limit,
@@ -437,6 +492,7 @@ fn load_with_options(
             .map(|value| resolve_relative(base_dir, value)),
         env_vars: BTreeMap::new(),
         secret_backend,
+        redaction,
     };
     if let Some(name) = env_name {
         let Some((env_file, vars)) = environments.remove(name) else {
@@ -607,6 +663,7 @@ pub fn show_value(
             "client_key": display_option(settings.client_key.as_deref(), root),
             "secret_backend": secret_backend,
             "env_vars": env_vars,
+            "redaction": settings.redaction.describe(),
         },
     }))
 }
