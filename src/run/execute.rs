@@ -460,6 +460,7 @@ fn execute_request_inner(
                                 options.no_browser,
                                 options.oauth_login_timeout_secs,
                                 ctx.secret_hosts,
+                                ctx.client_identity.is_some(),
                             ),
                             None => Ok(None),
                         };

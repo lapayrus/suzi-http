@@ -74,16 +74,72 @@ fn detects_credentials(
     crate::redact::request_has_credentials(url, headers, body, &mut scratch, &mut literals)
 }
 
+fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+    while index + 5 <= bytes.len() {
+        if !bytes[index..index + 5].eq_ignore_ascii_case(b"name=") {
+            index += 1;
+            continue;
+        }
+        let boundary_before =
+            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+        if !boundary_before {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 5;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'"' {
+            let value_start = cursor + 1;
+            if let Some(close) = bytes[value_start..].iter().position(|&byte| byte == b'"') {
+                let value_end = value_start + close;
+                ranges.push((value_start, value_end));
+                index = value_end + 1;
+                continue;
+            }
+        }
+        index += 5;
+    }
+    ranges
+}
+
 fn secret_in_key_position(input: &str) -> bool {
     let ranges = crate::parser::template_ranges(input);
-    let mut chain_end: Vec<usize> = ranges.iter().map(|(_, end)| *end).collect();
-    let mut chain_next: Vec<usize> = (1..=ranges.len()).collect();
-    for index in (0..ranges.len().saturating_sub(1)).rev() {
-        if ranges[index].1 == ranges[index + 1].0 {
-            chain_end[index] = chain_end[index + 1];
-            chain_next[index] = chain_next[index + 1];
+    let mut key_after_range = vec![false; ranges.len()];
+    for index in (0..ranges.len()).rev() {
+        let mut pos = ranges[index].1;
+        let next_range = index + 1;
+        let mut result = false;
+        while pos < input.len() {
+            let ch = input[pos..].chars().next().expect("non-empty slice");
+            if next_range < ranges.len() && ranges[next_range].0 == pos {
+                result = key_after_range[next_range];
+                break;
+            }
+            match ch {
+                ':' | '=' | '>' => {
+                    result = true;
+                    break;
+                }
+                '"' | '\'' => {
+                    let next = input[pos + ch.len_utf8()..]
+                        .chars()
+                        .find(|ch| !ch.is_whitespace());
+                    result = matches!(next, Some(':') | Some('='));
+                    break;
+                }
+                '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => break,
+                _ => pos += ch.len_utf8(),
+            }
         }
+        key_after_range[index] = result;
     }
+    let names = multipart_name_ranges(input);
+    let mut name_index = 0usize;
     for (range_index, (start, end)) in ranges.iter().enumerate() {
         let secret = crate::vars::template_refs(&input[*start..*end])
             .into_iter()
@@ -91,42 +147,38 @@ fn secret_in_key_position(input: &str) -> bool {
         if !secret {
             continue;
         }
-        let mut pos = *end;
-        let mut next_range = range_index + 1;
-        loop {
-            if pos >= input.len() {
-                break;
-            }
-            let ch = input[pos..].chars().next().expect("non-empty slice");
-            if ch.is_whitespace() {
-                let rest = input[pos..].trim_start();
-                if matches!(rest.chars().next(), Some(':') | Some('=') | Some('>')) {
-                    return true;
-                }
-                break;
-            }
-            if next_range < ranges.len() && ranges[next_range].0 == pos {
-                pos = chain_end[next_range];
-                next_range = chain_next[next_range];
-                continue;
-            }
-            match ch {
-                ':' | '=' | '>' => return true,
-                '"' | '\'' => {
-                    let next = input[pos + ch.len_utf8()..]
-                        .chars()
-                        .find(|ch| !ch.is_whitespace());
-                    return matches!(next, Some(':') | Some('='));
-                }
-                '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => break,
-                _ => pos += ch.len_utf8(),
-            }
+        while name_index < names.len() && names[name_index].1 <= *start {
+            name_index += 1;
+        }
+        if name_index < names.len() && names[name_index].0 <= *start && *end <= names[name_index].1
+        {
+            return true;
+        }
+        if key_after_range[range_index] {
+            return true;
         }
     }
     false
 }
 
-fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
+fn url_secret_in_key_position(input: &str) -> bool {
+    let Some((_, rest)) = input.split_once('?') else {
+        return false;
+    };
+    let query = rest.split('#').next().unwrap_or(rest);
+    query.split(['&', ';']).any(|pair| {
+        let (key, _) = pair.split_once('=').unwrap_or((pair, ""));
+        crate::parser::template_ranges(key)
+            .into_iter()
+            .any(|(start, end)| {
+                crate::vars::template_refs(&key[start..end])
+                    .into_iter()
+                    .any(|(_, secret)| secret)
+            })
+    })
+}
+
+pub(super) fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
     let Ok(mut parsed) = url::Url::parse(url_str) else {
         return url_str.to_string();
     };
@@ -384,7 +436,7 @@ fn resolve_message(
     };
     let mut secrets = url_secrets;
     let mut other_sensitive = url_other
-        || secret_in_key_position(&request.url_template)
+        || url_secret_in_key_position(&request.url_template)
         || crate::vars::has_mixed_secret_transform(&request.url_template)
         || request.body.as_deref().is_some_and(secret_in_key_position)
         || request
@@ -1165,6 +1217,21 @@ mod sensitivity_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "adjacent secret scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn separated_secret_placeholders_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::from([("api".to_string(), "secret-value".to_string())]);
+        let body = "{{secret:api}}.".repeat(6400);
+        let source = format!("POST https://example.test/\nContent-Type: text/plain\n\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "separated secret scan took {:?}",
             started.elapsed()
         );
     }

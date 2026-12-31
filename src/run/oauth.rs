@@ -193,6 +193,7 @@ pub(super) fn apply_oauth(
     no_browser: bool,
     login_timeout_secs: u64,
     secret_hosts: &BTreeMap<String, Vec<String>>,
+    has_client_identity: bool,
 ) -> Result<Option<OAuthSession>, String> {
     if resolved
         .headers
@@ -206,11 +207,20 @@ pub(super) fn apply_oauth(
         secrets: mut secret_names,
         mut other_sensitive,
     } = vars.resolve_inner(&oauth.token_url, known_values)?;
-    if secret_names.is_empty() && !other_sensitive {
+    if has_client_identity {
+        other_sensitive = true;
+    }
+    if !other_sensitive {
+        let detection_url = if secret_names.is_empty() {
+            token_url.clone()
+        } else {
+            let masked = vars.resolve_without_secrets(&oauth.token_url, known_values)?;
+            super::body::strip_empty_sensitive_query(&masked, known_values)
+        };
         let mut scratch = known_values.same_rules();
         let mut literals = BTreeSet::new();
         if crate::redact::request_has_credentials(
-            &token_url,
+            &detection_url,
             &[],
             None,
             &mut scratch,
