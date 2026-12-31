@@ -14,6 +14,7 @@ const SECRET_WORDS: &[&str] = &[
     "credentials",
     "apikey",
     "accesskey",
+    "accountkey",
     "privatekey",
     "secretkey",
     "sessionid",
@@ -62,6 +63,7 @@ const SECRET_PAIRS: &[(&str, &str)] = &[
     ("encryption", "key"),
     ("master", "key"),
     ("session", "id"),
+    ("account", "key"),
 ];
 
 fn split_words(key: &str) -> Vec<String> {
@@ -135,6 +137,7 @@ pub(crate) fn is_sensitive_key_under(key: &str, parent_sensitive: bool) -> bool 
                 "apikey",
                 "secretaccesskey",
                 "accesskeyid",
+                "accountkey",
                 "secretkey",
                 "credential",
                 "credentials",
@@ -188,6 +191,10 @@ mod tests {
             "X-Amz-SessionId",
             "Authorization",
             "private_key",
+            "AccountKey",
+            "ACCOUNTKEY",
+            "accountkey",
+            "ACCOUNT_KEY",
             "credentials",
             "session_id",
             "newpassword",
