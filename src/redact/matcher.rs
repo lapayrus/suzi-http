@@ -2804,9 +2804,11 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
         return matched;
     }
     let format = detect_format(body, content_type);
-    if format == Format::Ndjson {
+    if format == Format::Ndjson || looks_like_mixed_ndjson(body) {
         matched |= scan_ndjson_response(body, known);
-        return matched;
+        if format == Format::Ndjson {
+            return matched;
+        }
     }
     let mut covered: BTreeMap<(String, String), usize> = BTreeMap::new();
     if json_like {
@@ -2830,6 +2832,18 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
     };
     matched |= insert_field_values(&fields, known, &mut literals, prefix);
     matched
+}
+
+fn looks_like_mixed_ndjson(text: &str) -> bool {
+    let mut nonempty = 0usize;
+    let mut json_lines = 0usize;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        nonempty += 1;
+        if line.starts_with('{') || line.starts_with('[') {
+            json_lines += 1;
+        }
+    }
+    nonempty >= 2 && json_lines >= 1
 }
 
 fn scan_ndjson_response(body: &str, known: &mut Findings) -> bool {
@@ -4209,6 +4223,54 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             assert!(known.contains(secret), "{body}: {known:?}");
             assert!(literals.contains(secret), "{body}: {literals:?}");
         }
+    }
+
+    #[test]
+    fn mixed_ndjson_ini_comments_and_late_html_are_scanned() {
+        for (body, secret, contextual) in [
+            (
+                "not json\n{\"password\": [\"ndjson-array-secret-123\"]}\n",
+                "ndjson-array-secret-123",
+                false,
+            ),
+            ("not json\n{\"password\": 987654}\n", "987654", true),
+            ("not json\n{\"password\": \"abc\"}\n", "abc", true),
+        ] {
+            let mut known = Findings::new();
+            collect_response_credentials(body, &BTreeMap::new(), &mut known);
+            if contextual {
+                assert!(
+                    known
+                        .contextual()
+                        .iter()
+                        .any(|finding| finding.value == secret),
+                    "{body}: {known:?}"
+                );
+                let contextual_body =
+                    crate::redact::redact_contextual_text(body, known.contextual());
+                let redacted = Redactor::new(known.iter().cloned()).redact(&contextual_body);
+                assert!(!redacted.contains(secret), "{body}: {redacted}");
+            } else {
+                let redactor = Redactor::new(known.iter().cloned());
+                let redacted = redactor.redact(body);
+                assert!(!redacted.contains(secret), "{body}: {known:?} {redacted}");
+            }
+        }
+
+        let ini = "# config\n[credentials] ; note\nkey = ini-comment-secret-123\n";
+        let mut known = Findings::new();
+        collect_response_credentials(ini, &BTreeMap::new(), &mut known);
+        let redacted = Redactor::new(known.iter().cloned()).redact(ini);
+        assert!(!redacted.contains("ini-comment-secret-123"), "{redacted}");
+
+        let html = format!(
+            "<style>{}</style><form><input name=\"password\" value=\"html-late-secret-123\"></form>",
+            "x".repeat(5000)
+        );
+        let mut known = Findings::new();
+        collect_response_credentials(&html, &BTreeMap::new(), &mut known);
+        let redacted = Redactor::new(known.iter().cloned()).redact(&html);
+        assert!(!redacted.contains("html-late-secret-123"), "{redacted}");
     }
 
     #[test]

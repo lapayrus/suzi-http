@@ -102,9 +102,12 @@ fn sniff_format(text: &str) -> Format {
         return Format::Text;
     }
     let first = trimmed.chars().next().unwrap_or('\0');
-    if let Some(first_line) = trimmed.lines().next()
-        && is_ini_section(first_line.trim())
-    {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let first_content = lines
+        .iter()
+        .map(|line| strip_ini_comment(line.trim()).trim())
+        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'));
+    if first_content.is_some_and(is_ini_section) {
         return Format::Ini;
     }
     if matches!(first, '{' | '[') {
@@ -124,25 +127,19 @@ fn sniff_format(text: &str) -> Format {
         return Format::Json;
     }
     if first == '<' {
-        let head: String = trimmed
-            .chars()
-            .take(4096)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if head.starts_with("<!doctype html")
-            || head.starts_with("<html")
-            || head.contains("<input")
-            || head.contains("<meta")
-            || head.contains("<form")
-            || head.contains("<textarea")
-            || head.contains("<select")
-            || head.contains("<body")
+        if starts_ascii_case_insensitive(trimmed, "<!doctype html")
+            || starts_ascii_case_insensitive(trimmed, "<html")
+            || contains_ascii_case_insensitive(trimmed, "<input")
+            || contains_ascii_case_insensitive(trimmed, "<meta")
+            || contains_ascii_case_insensitive(trimmed, "<form")
+            || contains_ascii_case_insensitive(trimmed, "<textarea")
+            || contains_ascii_case_insensitive(trimmed, "<select")
+            || contains_ascii_case_insensitive(trimmed, "<body")
         {
             return Format::Html;
         }
         return Format::Xml;
     }
-    let lines: Vec<&str> = trimmed.lines().collect();
     if looks_like_connection_string(trimmed) {
         return Format::ConnectionString;
     }
@@ -159,6 +156,51 @@ fn sniff_format(text: &str) -> Format {
         return Format::Yaml;
     }
     Format::Text
+}
+
+fn starts_ascii_case_insensitive(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Strip an INI comment (`;` or `#`) when it starts a line or follows whitespace.
+fn strip_ini_comment(raw: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut previous_whitespace = true;
+    for (index, ch) in raw.char_indices() {
+        if let Some(current) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && current == '"' {
+                escaped = true;
+            } else if ch == current {
+                quote = None;
+            }
+            previous_whitespace = false;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                previous_whitespace = false;
+            }
+            ';' | '#' if previous_whitespace => return &raw[..index],
+            ch => previous_whitespace = ch.is_whitespace(),
+        }
+    }
+    raw
 }
 
 fn is_ini_section(line: &str) -> bool {
@@ -291,7 +333,11 @@ pub(crate) fn parse_line_fields(text: &str) -> Vec<Field> {
     let mut fields = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with("//")
+        {
             continue;
         }
         let line = strip_list_marker(line);
@@ -310,9 +356,11 @@ pub(crate) fn parse_line_fields(text: &str) -> Vec<Field> {
         let raw_value = if raw_value.starts_with(['"', '\'']) {
             raw_value
         } else {
+            let last_equals = raw_value.rfind('=');
             let mut end = raw_value.len();
             for (index, ch) in raw_value.char_indices() {
-                if ch == '&' || (ch == ';' && raw_value[index + 1..].contains('=')) {
+                if ch == '&' || (ch == ';' && last_equals.is_some_and(|position| position > index))
+                {
                     end = index;
                     break;
                 }
@@ -545,6 +593,10 @@ fn parse_ini(text: &str) -> Vec<Field> {
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
+        let line = strip_ini_comment(line).trim();
+        if line.is_empty() {
+            continue;
+        }
         if is_ini_section(line) {
             section = vec![line[1..line.len() - 1].trim().to_string()];
             continue;
@@ -553,7 +605,7 @@ fn parse_ini(text: &str) -> Vec<Field> {
             continue;
         };
         let key = unquote_value(key.trim());
-        let raw_value = strip_inline_comment(raw_value.trim()).trim();
+        let raw_value = strip_ini_comment(raw_value.trim()).trim();
         if key.is_empty() || raw_value.is_empty() {
             continue;
         }
@@ -906,7 +958,11 @@ pub(crate) fn decode_entities(text: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
-        let end = after.find(';').filter(|&end| end <= MAX_ENTITY_LEN);
+        let end = after
+            .as_bytes()
+            .iter()
+            .take(MAX_ENTITY_LEN + 1)
+            .position(|&byte| byte == b';');
         let Some(end) = end else {
             out.push('&');
             rest = after;
@@ -975,6 +1031,24 @@ mod tests {
         );
         assert_eq!(detect_format("<a/>", None), Format::Xml);
         assert_eq!(detect_format("[db]\npassword = x", None), Format::Ini);
+        assert_eq!(
+            detect_format("# config\n[credentials]\nkey = x\n", None),
+            Format::Ini
+        );
+        assert_eq!(
+            detect_format("; config\n[credentials] ; note\nkey = x\n", None),
+            Format::Ini
+        );
+        let long_html = format!(
+            "<style>{}</style><form><input name=\"password\" value=\"late-secret\"></form>",
+            "x".repeat(5000)
+        );
+        assert_eq!(detect_format(&long_html, None), Format::Html);
+        assert!(
+            parse_fields(Format::Html, &long_html)
+                .iter()
+                .any(|field| field.value == "late-secret")
+        );
         assert_eq!(
             detect_format("Server=db;Password=x;", None),
             Format::ConnectionString
@@ -1062,6 +1136,12 @@ mod tests {
         let ini_fields = fields(Format::Ini, ini);
         assert!(ini_fields.contains(&("password".to_string(), "ini-secret-1".to_string())));
         assert!(ini_fields.contains(&("key".to_string(), "ini-key-secret".to_string())));
+        let commented_ini = "; config\n[credentials] ; note\nkey = commented-ini-secret\n";
+        let commented_fields = fields(Format::Ini, commented_ini);
+        assert!(
+            commented_fields.contains(&("key".to_string(), "commented-ini-secret".to_string())),
+            "{commented_fields:?}"
+        );
 
         let connection =
             "Server=db.example.invalid;User Id=app;AccountKey=azure-fake-key;Password=conn-secret;";
@@ -1078,5 +1158,37 @@ mod tests {
             .map(|field| field.value)
             .collect();
         assert_eq!(sensitive, vec!["plain-secret-1".to_string()]);
+
+        let semicolon_comment = parse_line_fields("; password = example\nname = bob\n");
+        assert!(
+            !semicolon_comment
+                .iter()
+                .any(|field| field.is_sensitive() && field.value == "example"),
+            "{semicolon_comment:?}"
+        );
+    }
+
+    #[test]
+    fn large_plain_lines_and_entities_stay_linear() {
+        let mut text = String::from("note: ");
+        text.push_str(&";".repeat(200_000));
+        let start = std::time::Instant::now();
+        let fields = parse_line_fields(&text);
+        assert!(fields.is_empty() || fields.iter().all(|field| !field.is_sensitive()));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "semicolon lookahead took {:?}",
+            start.elapsed()
+        );
+
+        let amps = "&".repeat(200_000);
+        let start = std::time::Instant::now();
+        let decoded = decode_entities(&amps);
+        assert_eq!(decoded.len(), amps.len());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "entity decoding took {:?}",
+            start.elapsed()
+        );
     }
 }
