@@ -226,10 +226,10 @@ const ISSUERS: &[Issuer] = &[
     Issuer {
         id: "discord_webhook",
         rule: "discord-webhook",
-        pattern: r"(?:https?://)?(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{15,20}/(?P<discord_webhook_secret>[A-Za-z0-9_-]{30,})",
+        pattern: r"(?:https?://)?(?:ptb\.|canary\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]{15,20}/(?P<discord_webhook_secret>[A-Za-z0-9_-]{30,})",
         example: concat!(
-            "https:", "//disc", "ord.co", "m/api/", "webhoo", "ks/123", "456789", "012345",
-            "678/FA", "KEFAKE", "FAKEFA", "KEFAKE", "FAKEFA", "KEFAKE", "FAKEFA", "KE"
+            "https:", "//disc", "ord.co", "m/api/", "v10/we", "bhooks", "/12345", "678901",
+            "234567", "8/FAKE", "FAKEFA", "KEFAKE", "FAKEFA", "KEFAKE", "FAKEFA", "KEFAKE"
         ),
         verify: None,
         secret_group: Some("discord_webhook_secret"),
@@ -237,13 +237,24 @@ const ISSUERS: &[Issuer] = &[
     Issuer {
         id: "slack_webhook",
         rule: "slack-webhook",
-        pattern: r"(?:https?://)?hooks\.slack\.com/(?:services|workflows|triggers)/(?:[A-Za-z0-9_-]+/){2}(?P<slack_webhook_secret>[A-Za-z0-9_-]{20,})",
+        pattern: r"(?:https?://)?hooks\.(?:slack|slack-gov)\.com/(?:services|triggers)/(?:[A-Za-z0-9_-]+/){2}(?P<slack_webhook_secret>[A-Za-z0-9_-]{20,})",
         example: concat!(
             "https:", "//hook", "s.slac", "k.com/", "servic", "es/FAK", "E00000", "/FAKE0",
             "0000/F", "AKEFAK", "EFAKEF", "AKEFAK", "EFAKE"
         ),
         verify: None,
         secret_group: Some("slack_webhook_secret"),
+    },
+    Issuer {
+        id: "slack_workflow_webhook",
+        rule: "slack-webhook",
+        pattern: r"(?:https?://)?hooks\.(?:slack|slack-gov)\.com/workflows/(?:[A-Za-z0-9_-]+/){3}(?P<slack_workflow_webhook_secret>[A-Za-z0-9_-]{20,})",
+        example: concat!(
+            "https:", "//hook", "s.slac", "k.com/", "workfl", "ows/FA", "KE0000", "0/FAKE",
+            "00000/", "123456", "7890/F", "AKEFAK", "EFAKEF", "AKEFAK", "EFAKE"
+        ),
+        verify: None,
+        secret_group: Some("slack_workflow_webhook_secret"),
     },
     Issuer {
         id: "perplexity",
@@ -458,5 +469,51 @@ mod tests {
                 .any(|(value, rule)| value == valid && rule == "issuer:github")
         );
         assert!(token_matches(&tampered).is_empty());
+
+        let payload = &valid[4..];
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"] {
+            let token = format!("{prefix}{payload}");
+            assert!(verify_github_npm_checksum(&token), "{prefix}");
+            assert!(!token_matches(&token).is_empty(), "{prefix}");
+            let mut tampered = token.clone();
+            tampered.pop();
+            tampered.push('X');
+            assert!(!verify_github_npm_checksum(&tampered), "{prefix}");
+            assert!(token_matches(&tampered).is_empty(), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn slack_workflow_gov_and_versioned_discord_webhooks_capture_secret() {
+        let slack_gov = [
+            "https://hooks.",
+            "slack-gov.com/services/",
+            "FAKE00000/FAKE00000/",
+            "FAKEFA",
+            "KEFAKE",
+            "FAKEFA",
+            "KEFAKE",
+        ]
+        .concat();
+        assert!(
+            token_matches(&slack_gov)
+                .iter()
+                .any(|(value, rule)| value == "FAKEFAKEFAKEFAKEFAKEFAKE"
+                    && rule == "issuer:slack-webhook"),
+            "{slack_gov}"
+        );
+        let workflow = example_for("slack_workflow_webhook").expect("workflow example");
+        assert!(
+            token_matches(workflow)
+                .iter()
+                .any(|(_, rule)| rule == "issuer:slack-webhook")
+        );
+        let versioned = example_for("discord_webhook").expect("discord example");
+        assert!(versioned.contains("/api/v10/webhooks/"));
+        assert!(
+            token_matches(versioned)
+                .iter()
+                .any(|(_, rule)| rule == "issuer:discord-webhook")
+        );
     }
 }

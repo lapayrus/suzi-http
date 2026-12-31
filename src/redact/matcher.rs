@@ -3586,14 +3586,14 @@ fn is_high_entropy_candidate(text: &str) -> bool {
 fn is_ordinary_value(text: &str) -> bool {
     is_canonical_uuid(text)
         || is_ulid(text)
-        || is_commit_hash(text)
+        || is_pure_hex(text)
         || is_integrity_value(text)
         || is_date_like(text)
         || is_word_like_id(text)
 }
 
-fn is_commit_hash(text: &str) -> bool {
-    (7..=64).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn is_pure_hex(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
@@ -3657,7 +3657,7 @@ fn is_word_like_id(text: &str) -> bool {
             previous = None;
         }
     }
-    pairs >= 6 && common * 100 >= pairs * 65
+    pairs >= 8 && common * 100 >= pairs * 75
 }
 
 pub(crate) fn is_canonical_uuid(text: &str) -> bool {
@@ -5078,11 +5078,23 @@ mod tests {
             assert!(is_ordinary_value(ordinary), "{ordinary}");
             assert!(!is_high_entropy_candidate(ordinary), "{ordinary}");
         }
+        let hex64 = "0123456789abcdef".repeat(4);
+        let hex128 = "0123456789abcdef".repeat(8);
+        for hex in [&hex64, &hex128] {
+            assert!(is_ordinary_value(hex), "{hex}");
+            assert!(!is_high_entropy_candidate(hex), "{hex}");
+        }
         let encoded = "eyJub3RlIjoib3JkaW5hcnkgcmVzcG9uc2UgdGV4dCJ9";
         assert!(is_high_entropy_candidate(encoded), "{encoded}");
         let random = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
         assert!(is_high_entropy_candidate(random), "{random}");
         assert!(!is_word_like_id(random), "{random}");
+        let near_threshold = "M1vY66a8DtsEE7U10aBadIfO";
+        assert!(!is_word_like_id(near_threshold), "{near_threshold}");
+        assert!(
+            is_high_entropy_candidate(near_threshold),
+            "{near_threshold}"
+        );
         assert!(is_word_like_id("order-2026-12-29-shipping-label-7"));
     }
 
@@ -5094,6 +5106,7 @@ mod tests {
             "vault",
             "pulumi",
             "slack_webhook",
+            "slack_workflow_webhook",
             "discord_webhook",
         ];
         let examples: Vec<&str> = ids
@@ -5112,7 +5125,11 @@ mod tests {
             assert!(known.contains(&secret), "missing {secret}: {known:?}");
         }
         assert!(!known.contains(examples[4]), "slack URL prefix hidden");
-        assert!(!known.contains(examples[5]), "discord URL prefix hidden");
+        assert!(
+            !known.contains(examples[5]),
+            "slack workflow URL prefix hidden"
+        );
+        assert!(!known.contains(examples[6]), "discord URL prefix hidden");
 
         let invalid = ["ghp_", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "000000"].concat();
         let mut known = Findings::new();
