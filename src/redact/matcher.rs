@@ -4274,6 +4274,84 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
     }
 
     #[test]
+    fn boolean_html_nextline_yaml_and_brocketed_fallbacks_are_scanned() {
+        for (content_type, body, secrets) in [
+            (
+                Some("text/html"),
+                r#"<input type="password" disabled name="password" value="html-bool-secret-123"><input name="password" required value="html-bool2-secret-123">"#,
+                &["html-bool-secret-123", "html-bool2-secret-123"][..],
+            ),
+            (
+                Some("application/yaml"),
+                "password:\n  yaml-nextline-secret-123\n",
+                &["yaml-nextline-secret-123"][..],
+            ),
+            (
+                Some("application/yaml"),
+                "items:\n  - value: yaml-rev-secret-123\n    name: DB_PASSWORD\n",
+                &["yaml-rev-secret-123"][..],
+            ),
+            (
+                Some("application/yaml"),
+                "items:\n  - name: DB_PASSWORD\n    value:\n      - yaml-nested-pair-secret-123\n",
+                &["yaml-nested-pair-secret-123"][..],
+            ),
+            (
+                Some("text/html"),
+                "Password: <html-plain-angle-secret-123>",
+                &["html-plain-angle-secret-123"][..],
+            ),
+            (
+                Some("application/json"),
+                "{broken json\nPassword: {json-brace-secret-123}",
+                &["json-brace-secret-123"][..],
+            ),
+            (
+                Some("application/json"),
+                "{broken json\nPassword: [json-bracket-secret-123]",
+                &["json-bracket-secret-123"][..],
+            ),
+        ] {
+            let headers = content_type
+                .map(|value| BTreeMap::from([("content-type".to_string(), value.to_string())]))
+                .unwrap_or_default();
+            let mut known = Findings::new();
+            collect_response_credentials(body, &headers, &mut known);
+            let redactor = Redactor::new(known.iter().cloned());
+            let redacted = redactor.redact(body);
+            for secret in secrets {
+                assert!(!redacted.contains(*secret), "{body}: {known:?} {redacted}");
+            }
+        }
+
+        for (content_type, body, secret) in [
+            (
+                "text/html",
+                r#"<input type="password" disabled name="password" value="request-html-bool-secret-123">"#,
+                "request-html-bool-secret-123",
+            ),
+            (
+                "application/yaml",
+                "password:\n  request-yaml-nextline-secret-123\n",
+                "request-yaml-nextline-secret-123",
+            ),
+        ] {
+            let headers = vec![("Content-Type".to_string(), content_type.to_string())];
+            let mut known = Findings::new();
+            let mut literals = BTreeSet::new();
+            assert!(request_has_credentials(
+                "",
+                &headers,
+                Some(body),
+                &mut known,
+                &mut literals,
+            ));
+            assert!(known.contains(secret), "{body}: {known:?}");
+            assert!(literals.contains(secret), "{body}: {literals:?}");
+        }
+    }
+
+    #[test]
     fn malformed_format_falls_back_to_line_patterns_and_never_skips_scanning() {
         for (content_type, body, expected) in [
             (

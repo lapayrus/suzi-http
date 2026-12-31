@@ -350,7 +350,7 @@ pub(crate) fn parse_line_fields(text: &str) -> Vec<Field> {
             continue;
         }
         let raw_value = strip_inline_comment(raw_value.trim()).trim();
-        if raw_value.is_empty() || raw_value.starts_with(['{', '[', '<']) {
+        if raw_value.is_empty() {
             continue;
         }
         let raw_value = if raw_value.starts_with(['"', '\'']) {
@@ -666,10 +666,33 @@ fn is_block_scalar_header(text: &str) -> bool {
     true
 }
 
+struct DeferredValue {
+    content_indent: usize,
+    path: Vec<String>,
+    value: String,
+}
+
+fn flush_deferred(
+    deferred: &mut Option<DeferredValue>,
+    fields: &mut Vec<Field>,
+    name_override: Option<&str>,
+) {
+    if let Some(item) = deferred.take() {
+        fields.push(Field {
+            path: item.path,
+            name: name_override
+                .map(str::to_string)
+                .unwrap_or_else(|| "value".to_string()),
+            value: item.value,
+        });
+    }
+}
+
 fn parse_yaml(text: &str) -> Vec<Field> {
     let mut fields = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut pending_name: Option<String> = None;
+    let mut deferred: Option<DeferredValue> = None;
     let lines: Vec<&str> = text.lines().collect();
     let mut index = 0usize;
     while index < lines.len() {
@@ -680,6 +703,7 @@ fn parse_yaml(text: &str) -> Vec<Field> {
             continue;
         }
         if trimmed == "---" || trimmed == "..." {
+            flush_deferred(&mut deferred, &mut fields, None);
             stack.clear();
             pending_name = None;
             continue;
@@ -691,9 +715,10 @@ fn parse_yaml(text: &str) -> Vec<Field> {
         let trimmed_start = raw.trim_start_matches(' ');
         let mut content = trimmed_start;
         let mut content_indent = indent;
-        if trimmed_start.starts_with('-')
-            && (trimmed_start.len() == 1 || trimmed_start[1..].starts_with(char::is_whitespace))
-        {
+        let is_list_marker = trimmed_start.starts_with('-')
+            && (trimmed_start.len() == 1 || trimmed_start[1..].starts_with(char::is_whitespace));
+        if is_list_marker {
+            flush_deferred(&mut deferred, &mut fields, None);
             pending_name = None;
         }
         if let Some(rest) = trimmed_start.strip_prefix("- ")
@@ -730,10 +755,32 @@ fn parse_yaml(text: &str) -> Vec<Field> {
             stack.pop();
         }
         let Some((key, raw_value)) = split_colon_pair(content) else {
+            let value_text = strip_inline_comment(content.trim()).trim();
+            if !value_text.is_empty() {
+                flush_deferred(&mut deferred, &mut fields, None);
+                if let Some((_, parent)) = stack.last() {
+                    let path: Vec<String> = stack[..stack.len() - 1]
+                        .iter()
+                        .map(|(_, key)| key.clone())
+                        .collect();
+                    fields.push(Field {
+                        path,
+                        name: parent.clone(),
+                        value: unquote_value(value_text),
+                    });
+                }
+            }
             continue;
         };
         let value_text = strip_inline_comment(raw_value.trim()).trim();
         if value_text.is_empty() {
+            flush_deferred(&mut deferred, &mut fields, None);
+            if key.eq_ignore_ascii_case("value")
+                && let Some(field_name) = pending_name.take()
+            {
+                stack.push((content_indent, field_name));
+                continue;
+            }
             pending_name = None;
             stack.push((content_indent, key));
             continue;
@@ -762,21 +809,47 @@ fn parse_yaml(text: &str) -> Vec<Field> {
             continue;
         }
         let path: Vec<String> = stack.iter().map(|(_, key)| key.clone()).collect();
-        let field_name = if key.eq_ignore_ascii_case("name") {
+        if key.eq_ignore_ascii_case("name") {
+            let matches_deferred = deferred
+                .as_ref()
+                .is_some_and(|item| item.content_indent == content_indent && item.path == path);
+            if matches_deferred {
+                flush_deferred(&mut deferred, &mut fields, Some(&value));
+            } else {
+                flush_deferred(&mut deferred, &mut fields, None);
+            }
             pending_name = Some(value.clone());
-            key.clone()
+            fields.push(Field {
+                path,
+                name: key,
+                value,
+            });
         } else if key.eq_ignore_ascii_case("value") {
-            pending_name.take().unwrap_or_else(|| key.clone())
+            flush_deferred(&mut deferred, &mut fields, None);
+            if let Some(field_name) = pending_name.take() {
+                fields.push(Field {
+                    path,
+                    name: field_name,
+                    value,
+                });
+            } else {
+                deferred = Some(DeferredValue {
+                    content_indent,
+                    path,
+                    value,
+                });
+            }
         } else {
+            flush_deferred(&mut deferred, &mut fields, None);
             pending_name = None;
-            key.clone()
-        };
-        fields.push(Field {
-            path,
-            name: field_name,
-            value,
-        });
+            fields.push(Field {
+                path,
+                name: key,
+                value,
+            });
+        }
     }
+    flush_deferred(&mut deferred, &mut fields, None);
     fields
 }
 
@@ -914,10 +987,6 @@ fn parse_attributes(raw: &str) -> Vec<(String, String)> {
             continue;
         }
         if index >= bytes.len() || bytes[index] != b'=' {
-            if index < bytes.len() {
-                let ch = raw[index..].chars().next().unwrap();
-                index += ch.len_utf8();
-            }
             continue;
         }
         index += 1;
@@ -1115,6 +1184,31 @@ mod tests {
                 .any(|(_, value)| value == "ShouldNotBeSecret123"),
             "{nested_fields:?}"
         );
+        let next_line = "password:\n  yaml-nextline-secret-123\n";
+        let next_line_fields = fields(Format::Yaml, next_line);
+        assert!(
+            next_line_fields
+                .iter()
+                .any(|(_, value)| value == "yaml-nextline-secret-123"),
+            "{next_line_fields:?}"
+        );
+        let reversed = "items:\n  - value: yaml-rev-secret-123\n    name: DB_PASSWORD\n";
+        let reversed_fields = fields(Format::Yaml, reversed);
+        assert!(
+            reversed_fields
+                .iter()
+                .any(|(name, value)| name == "db_password" && value == "yaml-rev-secret-123"),
+            "{reversed_fields:?}"
+        );
+        let nested_pair =
+            "items:\n  - name: DB_PASSWORD\n    value:\n      - yaml-nested-pair-secret-123\n";
+        let nested_pair_fields = fields(Format::Yaml, nested_pair);
+        assert!(
+            nested_pair_fields
+                .iter()
+                .any(|(_, value)| value == "yaml-nested-pair-secret-123"),
+            "{nested_pair_fields:?}"
+        );
     }
 
     #[test]
@@ -1124,6 +1218,10 @@ mod tests {
         assert!(html_fields.contains(&("password".to_string(), "html-secret-1".to_string())));
         assert!(html_fields.contains(&("csrf-token".to_string(), "meta-secret-2".to_string())));
         assert!(!html_fields.iter().any(|(_, value)| value == "fake-user"));
+        let boolean_html = r#"<input type="password" disabled name="password" value="html-bool-1"><input name="password" required value="html-bool-2">"#;
+        let boolean_fields = fields(Format::Html, boolean_html);
+        assert!(boolean_fields.contains(&("password".to_string(), "html-bool-1".to_string())));
+        assert!(boolean_fields.contains(&("password".to_string(), "html-bool-2".to_string())));
 
         let env =
             "export DB_PASSWORD='env secret 1'\nAPP_NAME=fake-app\n# DB_PASSWORD=comment-secret\n";
