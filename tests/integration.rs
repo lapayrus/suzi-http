@@ -27,6 +27,9 @@ use sha2::{Digest, Sha256};
 use suzi_http::run::MAX_IN_MEMORY_BODY_BYTES;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+const FAKE_GITHUB: &str = concat!(
+    "ghp_FA", "KEFake", "Fake01", "234567", "89abcd", "efgh3z", "mABh"
+);
 
 struct TestDir {
     path: PathBuf,
@@ -927,9 +930,9 @@ fn route(req: &Recorded) -> Response {
                 ("X-Api-Key".into(), "header-api-key-9a1b".into()),
                 ("X-Auth-Token".into(), "header-auth-token-9a1b".into()),
             ],
-            body: r#"{"access_token":"json-access-token-9a1b","github":"ghp_abcdefghijklmnopqrstuvwxyz1234567890","jwt":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U","bearer":"Bearer body-bearer-token-9a1b","form":"token=form-token-9a1b&api_key=form-api-key-9a1b","note":"ordinary words"}"#
-                .as_bytes()
-                .to_vec(),
+            body: r#"{"access_token":"json-access-token-9a1b","github":"GITHUB_TEST_TOKEN","jwt":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U","bearer":"Bearer body-bearer-token-9a1b","form":"token=form-token-9a1b&api_key=form-api-key-9a1b","note":"ordinary words"}"#
+                .replace("GITHUB_TEST_TOKEN", FAKE_GITHUB)
+                .into_bytes(),
         },
         "/credscan-form" => Response {
             status: 200,
@@ -5328,7 +5331,7 @@ X-Custom: {{{{form_token}}}}
     );
     let secrets = [
         "json-access-token-9a1b",
-        "ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+        FAKE_GITHUB,
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
         "body-bearer-token-9a1b",
         "form-token-9a1b",

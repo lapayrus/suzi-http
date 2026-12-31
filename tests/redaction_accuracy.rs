@@ -77,7 +77,6 @@ struct GroupScore {
 }
 
 const MIXED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-const UPPER_DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const LOWER_DIGITS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 const DIGITS: &[u8] = b"0123456789";
 const HEX_LOWER: &[u8] = b"0123456789abcdef";
@@ -164,17 +163,25 @@ impl Rng {
         )
     }
 
+    fn checksum_body(&mut self, prefix: &str) -> String {
+        let body = self.token(30);
+        format!("{prefix}{body}{}", base62_crc32(&body))
+    }
+
     fn issuer(&mut self, issuer: &str) -> String {
         match issuer {
-            "github" => format!("ghp_{}", self.token(36)),
+            "github" => self.checksum_body("ghp_"),
             "github-fine-grained" => format!(
                 "github_pat_{}",
                 self.string(
                     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_",
-                    36
+                    82
                 )
             ),
-            "aws" => format!("AKIA{}", self.string(UPPER_DIGITS, 16)),
+            "aws" => format!(
+                "AKIA{}",
+                self.string(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)
+            ),
             "slack" => format!(
                 "xoxb-{}",
                 self.string(
@@ -204,7 +211,7 @@ impl Rng {
                     28
                 )
             ),
-            "npm" => format!("npm_{}", self.token(36)),
+            "npm" => self.checksum_body("npm_"),
             "pypi" => format!("pypi-AgEI{}", self.string(BASE64_URL, 60)),
             "sendgrid" => format!(
                 "SG.{}.{}",
@@ -223,6 +230,25 @@ impl Rng {
             other => panic!("unknown issuer {other:?}"),
         }
     }
+}
+
+fn base62_crc32(body: &str) -> String {
+    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in body.as_bytes() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    let mut value = !crc;
+    let mut encoded = [b'0'; 6];
+    for index in (0..6).rev() {
+        encoded[index] = BASE62[(value % 62) as usize];
+        value /= 62;
+    }
+    String::from_utf8(encoded.to_vec()).unwrap()
 }
 
 fn generate(kind: &str, spec: &ValueSpec, seed: &str) -> String {

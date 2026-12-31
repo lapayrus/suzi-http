@@ -1,5 +1,6 @@
 mod detect;
 mod formats;
+mod issuers;
 mod keys;
 mod matcher;
 

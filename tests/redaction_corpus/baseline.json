@@ -3,9 +3,9 @@
   "value types": {"found": 3, "hide_total": 3, "left": 0, "show_total": 0},
   "structure": {"found": 2, "hide_total": 2, "left": 0, "show_total": 0},
   "formats": {"found": 10, "hide_total": 11, "left": 0, "show_total": 0},
-  "known shapes": {"found": 2, "hide_total": 4, "left": 0, "show_total": 0},
+  "known shapes": {"found": 4, "hide_total": 4, "left": 0, "show_total": 0},
   "headers": {"found": 2, "hide_total": 2, "left": 0, "show_total": 0},
-  "hidden by mistake": {"found": 2, "hide_total": 2, "left": 2, "show_total": 5},
+  "hidden by mistake": {"found": 2, "hide_total": 2, "left": 4, "show_total": 5},
   "issuer tokens": {"found": 21, "hide_total": 21, "left": 0, "show_total": 0},
   "ordinary responses": {"found": 0, "hide_total": 0, "left": 24, "show_total": 24}
 }

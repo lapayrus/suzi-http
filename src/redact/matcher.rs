@@ -17,6 +17,7 @@ use super::formats::{
     Field, Format, decode_entities as decode_xml_entities, detect_format,
     find_tag_end as find_xml_tag_end, parse_fields, parse_line_fields,
 };
+use super::issuers::token_matches;
 use super::keys::{is_sensitive_key, is_sensitive_key_under};
 
 const SPARSE_POPCOUNT: usize = 64;
@@ -1216,25 +1217,6 @@ static BEARER_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})").unwrap());
 static BASIC_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBasic\s+([A-Za-z0-9+/_-]{6,}={0,2})").unwrap());
-/// Issuer-specific prefixes. Each needs a body long enough to rule out ordinary words.
-static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        &[
-            r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}",
-            r"|(?:AKIA|ASIA)[A-Z0-9]{16}",
-            r"|xox[abeprs]-[A-Za-z0-9-]{8,}|xapp-[0-9]-[A-Za-z0-9-]{16,}",
-            r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{24,}",
-            r"|sk-(?:proj|svcacct|admin|ant-[a-z0-9]+)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{40,}",
-            r"|AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}",
-            r"|glpat-[A-Za-z0-9_.-]{20,}|npm_[A-Za-z0-9]{36}|pypi-AgEI[A-Za-z0-9_-]{40,}",
-            r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}",
-            r"|do[opr]_v1_[a-f0-9]{64}|hf_[A-Za-z0-9]{30,}",
-            r"|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}=*)",
-        ]
-        .concat(),
-    )
-    .unwrap()
-});
 static FORM_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(?:^|[?&#;\s"']|\\u0026)((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&\s;"'<>]+)"#,
@@ -3050,9 +3032,8 @@ fn scan_token_patterns(text: &str, known: &mut Findings) -> bool {
     for captures in BASIC_TOKEN.captures_iter(text) {
         matched |= insert_basic_credential(&captures[1], known);
     }
-    for found in VENDOR_TOKEN.find_iter(text) {
-        let token = found.as_str();
-        known.add_certain(token.to_string(), issuer_rule(token));
+    for (token, rule) in token_matches(text) {
+        known.add_certain(token, rule);
         matched = true;
     }
     matched |= scan_pairs(&URL_SIGNATURE, text, known, "url-signature");
@@ -3063,61 +3044,6 @@ fn scan_token_patterns(text: &str, known: &mut Findings) -> bool {
         matched |= insert_generic_rule(&key.replace('\\', ""), known, "private-key");
     }
     matched
-}
-
-fn issuer_rule(token: &str) -> String {
-    let issuer = if token.starts_with("eyJ") {
-        "jwt"
-    } else if token.starts_with("ghp_")
-        || token.starts_with("gho_")
-        || token.starts_with("ghu_")
-        || token.starts_with("ghs_")
-        || token.starts_with("ghr_")
-        || token.starts_with("github_pat_")
-    {
-        "github"
-    } else if token.starts_with("AKIA") || token.starts_with("ASIA") {
-        "aws"
-    } else if token.starts_with("xox") || token.starts_with("xapp-") {
-        "slack"
-    } else if token.starts_with("sk_live_")
-        || token.starts_with("rk_live_")
-        || token.starts_with("sk_test_")
-        || token.starts_with("rk_test_")
-        || token.starts_with("whsec_")
-    {
-        "stripe"
-    } else if token.starts_with("sk-ant-") {
-        "anthropic"
-    } else if token.starts_with("sk-proj-")
-        || token.starts_with("sk-svcacct-")
-        || token.starts_with("sk-admin-")
-        || token.starts_with("sk-")
-    {
-        "openai"
-    } else if token.starts_with("AIza")
-        || token.starts_with("GOCSPX-")
-        || token.starts_with("ya29.")
-    {
-        "google"
-    } else if token.starts_with("glpat-") {
-        "gitlab"
-    } else if token.starts_with("npm_") {
-        "npm"
-    } else if token.starts_with("pypi-") {
-        "pypi"
-    } else if token.starts_with("SG.") {
-        "sendgrid"
-    } else if token.starts_with("shp") {
-        "shopify"
-    } else if token.starts_with("do") {
-        "digitalocean"
-    } else if token.starts_with("hf_") {
-        "huggingface"
-    } else {
-        "issuer"
-    };
-    format!("issuer:{issuer}")
 }
 
 /// Cut a value taken from raw JSON text at the first escape that is not an escaped slash.
@@ -3624,7 +3550,7 @@ fn scan_json_sensitive_under(value: &Value, known: &mut Findings, parent_sensiti
 }
 
 fn scan_json_string_candidate(text: &str, known: &mut Findings) {
-    if !is_token_candidate(text) {
+    if !is_token_candidate(text) || is_ordinary_value(text) {
         return;
     }
     if is_high_entropy_candidate(text) {
@@ -3653,10 +3579,85 @@ fn is_high_entropy_candidate(text: &str) -> bool {
     }
     has_letter
         && has_digit
-        && !text.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && !is_canonical_uuid(text)
-        && !is_ulid(text)
+        && !is_ordinary_value(text)
         && shannon_entropy(text) >= MIN_ENTROPY_BITS_PER_CHAR
+}
+
+fn is_ordinary_value(text: &str) -> bool {
+    is_canonical_uuid(text)
+        || is_ulid(text)
+        || is_commit_hash(text)
+        || is_integrity_value(text)
+        || is_date_like(text)
+        || is_word_like_id(text)
+}
+
+fn is_commit_hash(text: &str) -> bool {
+    (7..=64).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn is_integrity_value(text: &str) -> bool {
+    let rest = ["sha256-", "sha384-", "sha512-"].iter().find_map(|prefix| {
+        starts_with_ignore_ascii_case(text, prefix).then(|| &text[prefix.len()..])
+    });
+    rest.is_some_and(|rest| {
+        rest.len() >= 16
+            && rest.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+            })
+    })
+}
+
+fn is_date_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    bytes[10..].iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'+' | b'-' | b' ')
+    })
+}
+
+static COMMON_LETTER_PAIRS: LazyLock<BTreeSet<[u8; 2]>> = LazyLock::new(|| {
+    "th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se ha as ou io le ve co me de hi ri ro ic ne ea ra ce li ch ll be ma si om ur ca el ta la ns di fo ho pe ec pr no ct us ac ot il tr ly nc et ut ss so rs un lo wa ge ie wh ee wi em ad ol rt po we na ul ni ts mo ow pa im mi ai sh ir su id os iv ia am fi ci vi pl ig tu ev ld ry mp fe bl ab gh ty op wo sa ay ex ke fr oo av ag if ap gr od bo sp rd do uc bu ei ov by rm ep tt oc fa ef cu rn sc gi da yo cr cl du ga qu ue ff pp bb cc dd gg mm nn rr tt"
+        .split_ascii_whitespace()
+        .filter_map(|pair| {
+            let bytes = pair.as_bytes();
+            (bytes.len() == 2).then_some([bytes[0], bytes[1]])
+        })
+        .collect()
+});
+
+fn is_word_like_id(text: &str) -> bool {
+    let mut pairs = 0usize;
+    let mut common = 0usize;
+    let mut previous: Option<u8> = None;
+    for byte in text.bytes() {
+        if byte.is_ascii_alphabetic() {
+            let lower = byte.to_ascii_lowercase();
+            if let Some(previous) = previous {
+                pairs += 1;
+                if COMMON_LETTER_PAIRS.contains(&[previous, lower]) {
+                    common += 1;
+                }
+            }
+            previous = Some(lower);
+        } else {
+            previous = None;
+        }
+    }
+    pairs >= 6 && common * 100 >= pairs * 65
 }
 
 pub(crate) fn is_canonical_uuid(text: &str) -> bool {
@@ -3797,6 +3798,20 @@ mod tests {
 
     use super::*;
 
+    const FAKE_GITHUB: &str = concat!(
+        "ghp_FA", "KEFake", "Fake01", "234567", "89abcd", "efgh3z", "mABh"
+    );
+    const FAKE_GITHUB_FINE: &str = concat!(
+        "github", "_pat_F", "AKE_fi", "ne_gra", "ined_p", "at_exa", "mple_0", "123456", "789FAK",
+        "E_fine", "_grain", "ed_pat", "_examp", "le_012", "345678", "9FA"
+    );
+    const FAKE_AWS1: &str = concat!("AKIAAB", "CDEFGH", "IJKLMN", "OP");
+    const FAKE_AWS2: &str = concat!("ASIAAB", "CDEFGH", "IJKLMN", "OP");
+    const FAKE_SLACK_BOT: &str = concat!("xoxb-1", "234567", "890-ab", "cdef");
+    const FAKE_JWT: &str = concat!(
+        "eyJhbG", "ciOiJI", "UzI1Ni", "J9.eyJ", "zdWIiO", "iIxMjM", "ifQ.si", "gnatur", "e12345"
+    );
+
     /// Limit for redactions that take under a second even in a debug build, but minutes if their
     /// work grows with the square of the input. Generous, because CI machines can be slow and busy.
     const NOT_QUADRATIC: Duration = Duration::from_secs(60);
@@ -3910,24 +3925,19 @@ mod tests {
 
     #[test]
     fn response_scanner_detects_body_patterns() {
-        let body = "\
-ghp_abcdefgh12345678 \
-github_pat_abcdefgh_12345678 \
-AKIAABCDEFGHIJKLMNOP \
-ASIAABCDEFGHIJKLMNOP \
-xoxb-1234567890-abcdef \
-Bearer body-bearer-token-123 \
-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
+        let body = format!(
+            "{FAKE_GITHUB} {FAKE_GITHUB_FINE} {FAKE_AWS1} {FAKE_AWS2} {FAKE_SLACK_BOT} Bearer body-bearer-token-123 {FAKE_JWT}"
+        );
         let mut known = Findings::new();
-        collect_response_credentials(body, &BTreeMap::new(), &mut known);
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         for expected in [
-            "ghp_abcdefgh12345678",
-            "github_pat_abcdefgh_12345678",
-            "AKIAABCDEFGHIJKLMNOP",
-            "ASIAABCDEFGHIJKLMNOP",
-            "xoxb-1234567890-abcdef",
+            FAKE_GITHUB,
+            FAKE_GITHUB_FINE,
+            FAKE_AWS1,
+            FAKE_AWS2,
+            FAKE_SLACK_BOT,
             "body-bearer-token-123",
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345",
+            FAKE_JWT,
         ] {
             assert!(known.contains(expected), "missing {expected}: {known:?}");
         }
@@ -4483,14 +4493,14 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
         let mut tokens = Findings::new();
         collect_response_credentials(
-            "Bearer bearer-token-123 ghp_abcdefgh12345678",
+            &format!("Bearer bearer-token-123 {FAKE_GITHUB}"),
             &BTreeMap::new(),
             &mut tokens,
         );
         let globals: Vec<Finding> = tokens.findings().collect();
         for (value, rule) in [
             ("bearer-token-123", "bearer"),
-            ("ghp_abcdefgh12345678", "issuer:github"),
+            (FAKE_GITHUB, "issuer:github"),
         ] {
             assert!(
                 globals.iter().any(|finding| {
@@ -5009,6 +5019,110 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert_eq!(known_base64.redact("c2VjcmV0"), "***");
         assert_eq!(known_base64.redact("YzJWamNtVjA="), "***");
         assert_eq!(known_base64.redact("WXpKV2FtTnRWakE9"), "WXpKV2FtTnRWakE9");
+    }
+
+    #[test]
+    fn ordinary_values_are_shown_under_ordinary_keys_and_hidden_under_sensitive_keys() {
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let commit = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let integrity = "sha512-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+        let date = "2026-01-02T03:04:05.678Z";
+        let order_id = "order-2026-12-29-shipping-label-7";
+        let random = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        let ordinary = [
+            ("uuid", uuid),
+            ("commit", commit),
+            ("integrity", integrity),
+            ("created", date),
+            ("order_id", order_id),
+        ];
+        let body = format!(
+            r#"{{"uuid":"{uuid}","commit":"{commit}","integrity":"{integrity}","created":"{date}","order_id":"{order_id}","random":"{random}"}}"#
+        );
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        for (_, value) in ordinary {
+            assert!(
+                !known.contains(value),
+                "ordinary value hidden: {value}: {known:?}"
+            );
+        }
+        assert!(known.contains(random), "random token not hidden: {known:?}");
+
+        let sensitive = format!(
+            r#"{{"password":"{uuid}","token":"{commit}","secret":"{integrity}","api_key":"{date}","session_id":"{order_id}"}}"#
+        );
+        let mut known = Findings::new();
+        collect_response_credentials(&sensitive, &BTreeMap::new(), &mut known);
+        let redactor = Redactor::new(known.iter().cloned());
+        let redacted = redactor.redact(&sensitive);
+        for secret in [uuid, commit, integrity, date, order_id] {
+            assert!(
+                !redacted.contains(secret),
+                "sensitive field leaked {secret}: {known:?} / {redacted}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_value_shape_checks_and_letter_pair_score() {
+        for ordinary in [
+            "123e4567-e89b-12d3-a456-426614174000",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "sha512-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+            "2026-01-02T03:04:05.678Z",
+            "order-2026-12-29-shipping-label-7",
+            "customer-20260102-shipping-label-abcdef",
+        ] {
+            assert!(is_ordinary_value(ordinary), "{ordinary}");
+            assert!(!is_high_entropy_candidate(ordinary), "{ordinary}");
+        }
+        let encoded = "eyJub3RlIjoib3JkaW5hcnkgcmVzcG9uc2UgdGV4dCJ9";
+        assert!(is_high_entropy_candidate(encoded), "{encoded}");
+        let random = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        assert!(is_high_entropy_candidate(random), "{random}");
+        assert!(!is_word_like_id(random), "{random}");
+        assert!(is_word_like_id("order-2026-12-29-shipping-label-7"));
+    }
+
+    #[test]
+    fn response_scanner_detects_extended_issuers_and_checksums() {
+        let ids = [
+            "perplexity",
+            "openrouter",
+            "vault",
+            "pulumi",
+            "slack_webhook",
+            "discord_webhook",
+        ];
+        let examples: Vec<&str> = ids
+            .iter()
+            .map(|id| crate::redact::issuers::example_for(id).expect("table example"))
+            .collect();
+        let body = examples.join(" ");
+        let mut known = Findings::new();
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        for example in &examples {
+            let secret = token_matches(example)
+                .into_iter()
+                .next()
+                .expect("example token")
+                .0;
+            assert!(known.contains(&secret), "missing {secret}: {known:?}");
+        }
+        assert!(!known.contains(examples[4]), "slack URL prefix hidden");
+        assert!(!known.contains(examples[5]), "discord URL prefix hidden");
+
+        let invalid = ["ghp_", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "000000"].concat();
+        let mut known = Findings::new();
+        collect_response_credentials(&invalid, &BTreeMap::new(), &mut known);
+        assert!(!known.contains(&invalid), "bad checksum hidden: {known:?}");
+
+        let valid = crate::redact::issuers::example_for("github_classic").expect("github example");
+        let mut known = Findings::new();
+        collect_response_credentials(valid, &BTreeMap::new(), &mut known);
+        assert!(known.contains(valid), "{known:?}");
     }
 
     #[test]

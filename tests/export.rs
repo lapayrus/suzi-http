@@ -188,7 +188,9 @@ fn literal_credentials_are_replaced_as_import_does() {
 #[test]
 fn what_a_dry_run_hides_is_not_exported() {
     let bearer = "dummyBearer0123456789";
-    let github = "ghp_dummyGithub0123456789";
+    let github = concat!(
+        "ghp_FA", "KEFake", "Fake01", "234567", "89abcd", "efgh3z", "mABh"
+    );
     let basic = "bWU6ZHVtbXktYmFzaWM="; // me:dummy-basic
     let key = "-----BEGIN PRIVATE KEY-----\\ndummyKeyLine0123\\n-----END PRIVATE KEY-----";
     let part = |text: &str| format!("# @name r\n{text}\n");
