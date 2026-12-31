@@ -39,7 +39,7 @@ impl TestDir {
     }
 
     fn suzi(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_suzi"))
+        suzi_bin()
             .args(args)
             .current_dir(&self.0)
             .env("SUZI_SECRET_IT_TIMING", SECRET)
@@ -391,4 +391,11 @@ fn verbose_shows_measured_phases_and_output_stays_redacted() {
     assert!(timing[1].contains("headers ") && timing[1].contains("ms, download "));
     assert!(run("--json").contains("\"timing\""));
     assert!(!run("--no-ignore").contains("timing"));
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

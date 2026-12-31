@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -16,7 +17,7 @@ use crate::parser::{
     FormPart, GRPC, Request, RequestFile, confined_file_metadata, is_valid_ident,
     template_ranges_checked,
 };
-use crate::redact::{Findings, Redactor, collect_request_credentials};
+use crate::redact::{Findings, RedactionRules, Redactor, collect_request_credentials};
 use crate::run::{self, RunFailure, RunOptions, normalize_display_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -183,13 +184,22 @@ fn export_selected(
         .with_request(request.name.clone()));
     }
 
+    let rules = config
+        .redaction
+        .with_directives(&request.directives.redactions)
+        .map_err(|problem| {
+            SuziError::config(format!("request `{}`: {problem}", request.name))
+                .with_file(file.path.clone())
+                .with_request(request.name.clone())
+        })?;
     let mut exporter = Exporter {
         file_vars: &file.file_vars,
         config_vars: &config.env_vars,
         env_file,
         captured,
         redactor,
-        literals: Findings::new(),
+        rules: &rules,
+        literals: Findings::with_rules(Arc::new(rules.clone())),
         reserved: BTreeSet::new(),
         references: Vec::new(),
         functions: Vec::new(),
@@ -255,6 +265,7 @@ struct Exporter<'a> {
     /// Names captured anywhere in the exported path.
     captured: BTreeSet<String>,
     redactor: &'a Redactor,
+    rules: &'a RedactionRules,
     /// Credentials written in the request, which a dry run hides wherever they appear.
     literals: Findings,
     /// Names of plain variables, which keep their name whatever else wants it.
@@ -462,7 +473,7 @@ impl Exporter<'_> {
                 ));
             }
             let value = self.literal(value)?;
-            if !is_sensitive_key(name) || value.is_empty() {
+            if (!is_sensitive_key(name) && !self.rules.redacts_variable(name)) || value.is_empty() {
                 return Ok(value);
             }
             self.warn(format!(
@@ -683,7 +694,7 @@ impl Exporter<'_> {
     }
 
     fn redact_header(&mut self, name: &str, value: String) -> String {
-        if !is_sensitive_key(name) {
+        if !is_sensitive_key(name) && !self.rules.header_matches(name) {
             return self.redact_url_text(value);
         }
         if value.is_empty() {
@@ -728,7 +739,7 @@ impl Exporter<'_> {
                     && !has_reference(pair)
                 {
                     let name = percent_decode(key);
-                    if is_sensitive_key(&name) {
+                    if is_sensitive_key(&name) || self.rules.key_matches(&name) {
                         let place = format!("{place} `{name}`");
                         return format!("{key}={}", self.credential(&name, value, &place));
                     }
@@ -812,7 +823,7 @@ impl Exporter<'_> {
                 continue;
             };
             let value = &text[value_start..value_end];
-            if !is_sensitive_key(&key)
+            if (!is_sensitive_key(&key) && !self.rules.key_matches(&key))
                 || has_reference(value)
                 || matches!(value, "" | "null" | "\"\"")
             {
@@ -1033,7 +1044,11 @@ impl Exporter<'_> {
         let directives = &request.directives;
         run::for_each_request_template(request, |input| {
             for (name, secret) in crate::vars::template_refs(input) {
-                if !secret && (!self.file_vars.contains_key(&name) || is_sensitive_key(&name)) {
+                if !secret
+                    && (!self.file_vars.contains_key(&name)
+                        || is_sensitive_key(&name)
+                        || self.rules.redacts_variable(&name))
+                {
                     self.reserved.insert(name);
                 }
             }
@@ -1217,7 +1232,10 @@ impl Exporter<'_> {
             FormPart::Field { name, value } => {
                 let mut value = self.resolve(value)?;
                 self.learn("", &[], Some(&format!("{name}={value}")));
-                if is_sensitive_key(name) && !value.is_empty() && !has_reference(&value) {
+                if (is_sensitive_key(name) || self.rules.key_matches(name))
+                    && !value.is_empty()
+                    && !has_reference(&value)
+                {
                     value = self.credential(name, &value, &format!("form field `{name}`"));
                 }
                 value = self.redact_literals(value, name, &format!("form field `{name}`"));

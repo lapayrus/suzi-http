@@ -36,6 +36,7 @@ impl TestDir {
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
+            .env("XDG_CONFIG_HOME", &self.0)
             .env_remove("COPILOT_HOME")
             .output()
             .unwrap()

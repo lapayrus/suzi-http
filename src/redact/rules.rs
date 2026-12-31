@@ -8,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::detect::{Findings, PathStep};
+use super::detect::{Findings, Location, PathStep, field_strength};
 use super::keys::{is_sensitive_key, is_sensitive_key_under};
 
 pub const MAX_REDACTION_RULES: usize = 64;
@@ -438,6 +438,7 @@ impl RedactionRules {
         &self,
         value: &Value,
         allowed: &BTreeSet<Vec<PathStep>>,
+        contextual: bool,
         known: &mut Findings,
     ) -> bool {
         let mut matched = false;
@@ -449,7 +450,9 @@ impl RedactionRules {
                 let Some(mut steps) = parse_query_path(&item.path) else {
                     continue;
                 };
-                matched |= add_jsonpath_value(item.val, &mut steps, allowed, &rule.name, known);
+                matched |= add_jsonpath_value(
+                    item.val, &mut steps, allowed, contextual, &rule.name, known,
+                );
             }
         }
         matched
@@ -472,22 +475,32 @@ impl RedactionRules {
                 }
             }
             for candidate in IBAN.find_iter(text) {
-                let mut value = candidate.as_str();
-                while !value.is_empty() {
-                    if iban_valid(value) {
-                        let compact: String = value
-                            .chars()
-                            .filter(|ch| !ch.is_whitespace())
-                            .collect::<String>()
-                            .to_ascii_uppercase();
-                        matched |= known.add_certain(value.to_string(), "pii:iban");
-                        matched |= known.add_certain(compact, "pii:iban");
-                        break;
+                let tokens: Vec<&str> = candidate.as_str().split(' ').collect();
+                let mut start = 0usize;
+                while start < tokens.len() {
+                    let token = tokens[start];
+                    let starts_iban = token.len() >= 4
+                        && token.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
+                        && token.as_bytes()[2..4].iter().all(u8::is_ascii_digit);
+                    if !starts_iban {
+                        start += 1;
+                        continue;
                     }
-                    let Some(space) = value.rfind(' ') else {
-                        break;
-                    };
-                    value = &value[..space];
+                    let mut accepted_end = None;
+                    for end in start..tokens.len() {
+                        let compact = tokens[start..=end].concat().to_ascii_uppercase();
+                        if compact.len() > 34 {
+                            break;
+                        }
+                        if compact.len() >= 15 && iban_valid(&compact) {
+                            let raw = tokens[start..=end].join(" ");
+                            matched |= known.add_certain(raw, "pii:iban");
+                            matched |= known.add_certain(compact, "pii:iban");
+                            accepted_end = Some(end + 1);
+                            break;
+                        }
+                    }
+                    start = accepted_end.unwrap_or(start + 1);
                 }
             }
         }
@@ -593,10 +606,35 @@ pub(crate) fn json_path_allowed(allowed: &BTreeSet<Vec<PathStep>>, path: &[PathS
     !allowed.is_empty() && path_is_allowed(allowed, path)
 }
 
+fn add_jsonpath_scalar(
+    text: &str,
+    path: &[PathStep],
+    is_string: bool,
+    contextual: bool,
+    rule: &str,
+    known: &mut Findings,
+) -> bool {
+    if text.trim().is_empty() || text == "***" {
+        return false;
+    }
+    if contextual && field_strength(text) == crate::redact::Strength::Contextual {
+        known.add_contextual_typed(
+            text.to_string(),
+            rule,
+            Location::Json(path.to_vec()),
+            is_string,
+        );
+        true
+    } else {
+        known.add_certain(text.to_string(), rule)
+    }
+}
+
 fn add_jsonpath_value(
     value: &Value,
     path: &mut Vec<PathStep>,
     allowed: &BTreeSet<Vec<PathStep>>,
+    contextual: bool,
     rule: &str,
     known: &mut Findings,
 ) -> bool {
@@ -606,27 +644,27 @@ fn add_jsonpath_value(
     let mut matched = false;
     match value {
         Value::String(text) => {
-            if !text.trim().is_empty() && text != "***" {
-                matched |= known.add_certain(text.clone(), rule);
-            }
+            matched |= add_jsonpath_scalar(text, path, true, contextual, rule, known);
         }
         Value::Number(number) => {
-            matched |= known.add_certain(number.to_string(), rule);
+            matched |=
+                add_jsonpath_scalar(&number.to_string(), path, false, contextual, rule, known);
         }
         Value::Bool(value) => {
-            matched |= known.add_certain(value.to_string(), rule);
+            matched |=
+                add_jsonpath_scalar(&value.to_string(), path, false, contextual, rule, known);
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 path.push(PathStep::Index(index));
-                matched |= add_jsonpath_value(item, path, allowed, rule, known);
+                matched |= add_jsonpath_value(item, path, allowed, contextual, rule, known);
                 path.pop();
             }
         }
         Value::Object(map) => {
             for (key, item) in map {
                 path.push(PathStep::Key(key.clone()));
-                matched |= add_jsonpath_value(item, path, allowed, rule, known);
+                matched |= add_jsonpath_value(item, path, allowed, contextual, rule, known);
                 path.pop();
             }
         }
@@ -642,7 +680,7 @@ static CARD: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\b[0-9](?:[0-9 -]{10,22})[0-9]\b").unwrap());
 static IBAN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}|[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{2,4}){1,8})\b",
+        r"(?i)\b(?:[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}|[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{2,4}){1,16})\b",
     )
     .unwrap()
 });
@@ -725,7 +763,7 @@ mod tests {
         };
         let mut known = Findings::with_rules(rules(raw));
         let body = "mail ops@example.test card 4111 1111 1111 1111 \n\
-            iban GB82WEST12345698765432 spaced GB82 WEST 1234 5698 7654 32 \n\
+            iban GB82WEST12345698765432 spaced GB82 WEST 1234 5698 7654 32 adjacent GB82 WEST 1234 5698 7654 32 DE89 3704 0044 0532 0130 00 \n\
             order 1234567890123456 badcard 4111111111111112 badiban GB83WEST12345698765432 badspaced GB83 WEST 1234 5698 7654 32";
         collect_response_credentials(body, &BTreeMap::new(), &mut known);
         let redactor = Redactor::new(known.iter().cloned());
@@ -745,6 +783,10 @@ mod tests {
         assert!(
             !rendered.contains("GB82 WEST 1234 5698 7654 32"),
             "spaced iban was not hidden"
+        );
+        assert!(
+            !rendered.contains("DE89 3704 0044 0532 0130 00"),
+            "adjacent spaced iban was not hidden"
         );
         assert!(rendered.contains("1234567890123456"), "order was hidden");
         assert!(rendered.contains("4111111111111112"), "bad card was hidden");
@@ -818,7 +860,8 @@ mod tests {
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         assert!(
             known
-                .findings()
+                .contextual()
+                .iter()
                 .any(|finding| finding.value == "NID-88" && finding.rule == "national-id")
         );
         assert!(
@@ -870,6 +913,58 @@ mod tests {
         );
         assert!(!rendered.contains("1234"));
         assert!(!rendered.contains("9999"));
+    }
+
+    #[test]
+    fn jsonpath_rule_short_and_numeric_values_are_field_scoped() {
+        let raw = RawRedaction {
+            rules: vec![RawRule {
+                name: "count".to_string(),
+                pattern: None,
+                jsonpath: Some("$.count".to_string()),
+            }],
+            ..RawRedaction::default()
+        };
+        let mut known = Findings::with_rules(rules(raw));
+        let body = r#"{"count":0,"status":200}"#;
+        collect_response_credentials(body, &BTreeMap::new(), &mut known);
+        assert!(!known.contains("0"), "numeric JSONPath match was global");
+        let redactor = Redactor::new(known.iter().cloned());
+        let contextual = redact_contextual_text(body, known.contextual());
+        let rendered = redactor.redact(&contextual);
+        assert!(
+            !rendered.contains(r#""count":0"#),
+            "count field was not hidden"
+        );
+        assert!(
+            rendered.contains(r#""status":200"#),
+            "field-scoped rule corrupted other values: {rendered}"
+        );
+    }
+
+    #[test]
+    fn allow_path_skips_token_shaped_values_but_not_known_secrets() {
+        let raw = RawRedaction {
+            allow: vec![RawAllow {
+                jsonpath: "$.page.next".to_string(),
+            }],
+            ..RawRedaction::default()
+        };
+        let token = "AKIAIOSFODNN7EXAMPLE";
+        let rules = Arc::new(RedactionRules::default().with_raw(&raw, true).unwrap());
+        let mut known = Findings::with_rules(Arc::clone(&rules));
+        let body = format!(r#"{{"page":{{"next":"{token}"}}}}"#);
+        collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+        assert!(!known.contains(token), "allowed token was recorded");
+        let redactor = Redactor::new(known.iter().cloned());
+        assert!(redactor.redact(&body).contains(token));
+
+        let mut known = Findings::with_rules(rules);
+        known.add_certain("resolved-secret-55", "known");
+        let secret_body = r#"{"page":{"next":"resolved-secret-55"}}"#;
+        collect_response_credentials(secret_body, &BTreeMap::new(), &mut known);
+        let redactor = Redactor::new(known.iter().cloned());
+        assert!(!redactor.redact(secret_body).contains("resolved-secret-55"));
     }
 
     #[test]

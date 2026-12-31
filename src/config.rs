@@ -373,12 +373,16 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
     problems
 }
 
-/// Every problem in the implicit project config; `load` stops at the first one.
+/// Every problem in the implicit project config and the user config; `load` stops at the first one.
 pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
-    match parse_with_options(None, root, false, confine_to_root) {
+    let mut problems = match parse_with_options(None, root, false, confine_to_root) {
         Ok((raw, location)) => invalid_values(&raw, &location.display),
         Err(problem) => vec![problem],
+    };
+    if let Err(problem) = load_user_redaction() {
+        problems.push(problem);
     }
+    problems
 }
 
 fn user_config_path() -> Option<PathBuf> {
@@ -588,6 +592,7 @@ pub(crate) fn variable_sources(
     confine_to_root: bool,
 ) -> Result<VariableSources, String> {
     let (raw, location) = read_raw_with_options(None, root, false, confine_to_root)?;
+    let _ = load_user_redaction()?;
     let base_dir = location
         .path
         .as_deref()

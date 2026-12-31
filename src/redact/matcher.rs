@@ -3418,7 +3418,21 @@ const MIN_ENTROPY_TOKEN_LEN: usize = 24;
 const MAX_ENTROPY_TOKEN_LEN: usize = 512;
 const MIN_ENTROPY_BITS_PER_CHAR: f64 = 4.0;
 
-fn scan_json_named_rules(
+fn scan_text_rules(
+    text: &str,
+    rules: &RedactionRules,
+    known: &mut Findings,
+    include_named: bool,
+) -> bool {
+    let mut matched = scan_token_patterns(text, known);
+    matched |= scan_form_pairs(text, known);
+    if include_named {
+        matched |= rules.scan_named_text(text, known);
+    }
+    matched
+}
+
+fn scan_json_value_rules(
     value: &Value,
     path: &mut Vec<PathStep>,
     allowed: &BTreeSet<Vec<PathStep>>,
@@ -3432,45 +3446,41 @@ fn scan_json_named_rules(
     match value {
         Value::Object(map) => {
             for (key, nested) in map {
-                matched |= rules.scan_named_text(key, known);
+                matched |= scan_text_rules(key, rules, known, true);
                 path.push(PathStep::Key(key.clone()));
-                matched |= scan_json_named_rules(nested, path, allowed, rules, known);
+                matched |= scan_json_value_rules(nested, path, allowed, rules, known);
                 path.pop();
             }
         }
         Value::Array(items) => {
             for (index, nested) in items.iter().enumerate() {
                 path.push(PathStep::Index(index));
-                matched |= scan_json_named_rules(nested, path, allowed, rules, known);
+                matched |= scan_json_value_rules(nested, path, allowed, rules, known);
                 path.pop();
             }
         }
-        Value::String(text) => matched |= rules.scan_named_text(text, known),
-        Value::Number(number) => matched |= rules.scan_named_text(&number.to_string(), known),
-        Value::Bool(value) => matched |= rules.scan_named_text(&value.to_string(), known),
+        Value::String(text) => matched |= scan_text_rules(text, rules, known, true),
+        Value::Number(number) => {
+            matched |= scan_text_rules(&number.to_string(), rules, known, true);
+        }
+        Value::Bool(value) => matched |= scan_text_rules(&value.to_string(), rules, known, true),
         Value::Null => {}
     }
     matched
 }
 
-fn scan_named_text_json_aware(
+fn scan_json_text_rules(
     body: &str,
     rules: &RedactionRules,
     parsed: Option<&Value>,
     known: &mut Findings,
 ) -> bool {
-    if !rules.has_named_text_rules() {
-        return false;
-    }
-    if !rules.has_allow_paths() {
-        return rules.scan_named_text(body, known);
-    }
     if let Some(value) = parsed {
         let allowed = rules.allowed_paths_in(value);
         if allowed.is_empty() {
-            return rules.scan_named_text(body, known);
+            return scan_existing_body_patterns(body, known);
         }
-        return scan_json_named_rules(value, &mut Vec::new(), &allowed, rules, known);
+        return scan_json_value_rules(value, &mut Vec::new(), &allowed, rules, known);
     }
     let lines: Vec<&str> = body.lines().collect();
     let mut any_json = false;
@@ -3480,20 +3490,20 @@ fn scan_named_text_json_aware(
             any_json = true;
             let allowed = rules.allowed_paths_in(&value);
             if allowed.is_empty() {
-                matched |= rules.scan_named_text(line.trim(), known);
+                matched |= scan_existing_body_patterns(line.trim(), known);
             } else {
-                matched |= scan_json_named_rules(&value, &mut Vec::new(), &allowed, rules, known);
+                matched |= scan_json_value_rules(&value, &mut Vec::new(), &allowed, rules, known);
             }
         }
     }
     if any_json {
         for line in lines {
             if serde_json::from_str::<Value>(line.trim()).is_err() {
-                matched |= rules.scan_named_text(line, known);
+                matched |= scan_existing_body_patterns(line, known);
             }
         }
     } else {
-        matched |= rules.scan_named_text(body, known);
+        matched |= scan_existing_body_patterns(body, known);
     }
     matched
 }
@@ -3532,13 +3542,10 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
         (BTreeSet::new(), None)
     };
     let mut matched = if json_like && rules.has_allow_paths() {
-        scan_existing_body_patterns_parts(body, known, false)
+        scan_json_text_rules(body, &rules, parsed_json.as_ref(), known)
     } else {
         scan_existing_body_patterns(body, known)
     };
-    if json_like && rules.has_allow_paths() {
-        matched |= scan_named_text_json_aware(body, &rules, parsed_json.as_ref(), known);
-    }
     let is_json = json_like
         && scan_json_text_with_allowed(
             body,
@@ -3742,18 +3749,8 @@ fn take_covered(covered: &mut BTreeMap<(String, String), usize>, value: &str, ru
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {
-    scan_existing_body_patterns_parts(text, known, true)
-}
-
-fn scan_existing_body_patterns_parts(
-    text: &str,
-    known: &mut Findings,
-    include_named: bool,
-) -> bool {
-    let matched = scan_token_patterns(text, known);
     let rules = known.rules().clone();
-    let named = include_named && rules.scan_named_text(text, known);
-    scan_form_pairs(text, known) || matched || named
+    scan_text_rules(text, &rules, known, true)
 }
 
 fn form_pair_key(raw: &str, rules: &RedactionRules) -> Option<String> {
@@ -3978,7 +3975,7 @@ fn scan_json_text_with_allowed(
                     }
                 }
             };
-            rules.scan_json_rules(value, allowed, known);
+            rules.scan_json_rules(value, allowed, contextual, known);
         }
         return true;
     }

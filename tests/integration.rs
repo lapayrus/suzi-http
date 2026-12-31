@@ -1149,7 +1149,7 @@ struct UiChild {
 
 impl UiChild {
     fn start(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        let mut cmd = suzi_bin();
         cmd.current_dir(dir)
             .args(args)
             .env_remove("SUZI_SECRET_UI_TOK")
@@ -2136,7 +2136,7 @@ fn suzi(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn suzi_command(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let mut cmd = suzi_bin();
     let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
     let _ = fs::create_dir_all(&home);
     cmd.current_dir(dir)
@@ -2182,7 +2182,7 @@ fn spawn_suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Chil
 fn suzi_piped(dir: &Path, args: &[&str], input: &str) -> Output {
     let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
     let _ = fs::create_dir_all(&home);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+    let mut child = suzi_bin()
         .current_dir(dir)
         .args(args)
         .env("HOME", &home)
@@ -6107,7 +6107,7 @@ fn run_mcp_session(
     envs: &[(&str, &str)],
     input: &str,
 ) -> (std::process::ExitStatus, String, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let mut cmd = suzi_bin();
     cmd.current_dir(dir.path())
         .args(["mcp"])
         .env_remove("SUZI_SECRET_TOK")
@@ -7219,7 +7219,7 @@ fn mcp_handles_concurrent_calls_and_cancels_between_requests() {
         ),
     );
     let cancel_pattern = format!("{}/cancel.http", dir.path().display());
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let mut cmd = suzi_bin();
     cmd.current_dir(dir.path())
         .args(["mcp"])
         .stdin(Stdio::piped())
@@ -18374,7 +18374,7 @@ struct OAuthProcess {
 
 impl OAuthProcess {
     fn start(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        let mut cmd = suzi_bin();
         cmd.current_dir(dir)
             .args(args)
             .env_remove("SUZI_SECRET_API_TOKEN")
@@ -22279,7 +22279,7 @@ base_url = "http://mcp-parent-outside.invalid"
         serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "request.http", "dry_run": true, "env": "dev", "discover_config": true}}}),
         serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_environments", "arguments": {}}}),
     );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let mut cmd = suzi_bin();
     cmd.current_dir(&service)
         .args(["mcp"])
         .stdin(Stdio::piped())
@@ -24139,4 +24139,11 @@ fn parallel_jobs_keep_cookies_per_request_on_reused_connections() {
     }
     let connections = server.connections.load(Ordering::SeqCst);
     assert!(connections <= 24, "{connections} connections");
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

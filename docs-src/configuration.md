@@ -51,7 +51,7 @@ base_url = "https://api.example.com"
 | `[defaults]` | `timeout_secs`, `body_limit`, `session`, `env_file`, `cacert`, `client_cert`, `client_key` | `body_limit` is a non-negative integer or `"full"`. `session` must match `[A-Za-z0-9_.-]+`. `client_cert` and `client_key` must be set together; setting only one is a config error. |
 | `[secrets]` | `backend` | `"file"` (default) or `"keyring"`. Non-strings, other values, and unknown keys are config errors naming the config path. |
 | `[redact]` | `keys`, `headers`, `variables`, `packs`, `rules` | Strings and glob patterns (max 128 patterns of at most 128 bytes each); `packs` supports `"pii"`; `[[redact.rules]]` needs `name` and exactly one of `pattern` (linear-time regex, 1..=512 bytes, must not match empty text) or `jsonpath` (1..=256 bytes), max 64 rules total with directives. `[[redact.allow]] jsonpath = "..."` is accepted only in the user config outside the repo. |
-| `[environments.<name>]` | `env_file` plus arbitrary plain string variables | Variables must be valid identifiers such as `base_url`. They are plain `{{name}}` values, never secrets and never redacted. Never put secret values in `suzi.toml`. |
+| `[environments.<name>]` | `env_file` plus arbitrary plain string variables | Variables must be valid identifiers such as `base_url`. They are plain `{{name}}` values, never secrets and never redacted unless listed in `[redact] variables`. Never put secret values in `suzi.toml`. |
 
 ### Precedence and paths
 
@@ -112,7 +112,7 @@ PLAIN_NOTE="hello\nworld"
 EMPTY=
 ```
 
-`SUZI_SECRET_*` entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted.
+`SUZI_SECRET_*` entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted unless listed in `[redact] variables`.
 
 ## Variable precedence
 

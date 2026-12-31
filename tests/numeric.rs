@@ -52,7 +52,7 @@ fn serve(body: String) -> String {
 }
 
 fn suzi(dir: &TestDir, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_suzi"))
+    suzi_bin()
         .args(args)
         .current_dir(&dir.0)
         .env("SUZI_SECRET_IT_NUMERIC", SECRET)
@@ -167,4 +167,11 @@ GET {base}/second
             String::from_utf8_lossy(output)
         );
     }
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

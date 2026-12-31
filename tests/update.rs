@@ -22,6 +22,7 @@ impl TestDir {
             .current_dir(self.0.join("project"))
             .env("HOME", self.0.join("home"))
             .env("USERPROFILE", self.0.join("home"))
+            .env("XDG_CONFIG_HOME", self.0.join("home"))
             .env_remove("COPILOT_HOME")
             .output()
             .unwrap()

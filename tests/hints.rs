@@ -28,7 +28,7 @@ impl TestDir {
 
     /// Exit code, stdout, and stderr.
     fn suzi(&self, args: &[&str], envs: &[(&str, &str)], input: &str) -> (i32, String, String) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+        let mut child = suzi_bin()
             .current_dir(&self.0)
             .args(args)
             .envs(envs.iter().copied())
@@ -323,4 +323,11 @@ fn schema_prints_only_the_named_directives() {
     let (code, _, err) = dir.suzi(&["schema", SECRET], &[], "");
     assert_eq!(code, 2);
     assert!(!err.contains(SECRET), "{err}");
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

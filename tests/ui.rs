@@ -80,7 +80,7 @@ struct Ui {
 
 impl Ui {
     fn start(dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+        let mut child = suzi_bin()
             .arg("ui")
             .current_dir(dir)
             .env("SUZI_SECRET_UI_OPTIONS", SECRET)
@@ -319,4 +319,11 @@ fn fail_on_status_poll_details_and_hints_reach_the_page() {
         document["hint"].as_str().unwrap().contains("@assert"),
         "{text}"
     );
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

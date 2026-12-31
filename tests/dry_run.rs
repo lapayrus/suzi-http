@@ -28,7 +28,7 @@ impl TestDir {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        let mut command = suzi_bin();
         command
             .args(args)
             .current_dir(&self.0)
@@ -415,4 +415,11 @@ fn the_named_producer_is_redacted() {
         assert!(text.contains("request `***` captures it"), "{text}");
         assert!(!text.contains(secret), "{text}");
     }
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }
