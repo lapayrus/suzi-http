@@ -161,6 +161,28 @@ pub(super) fn redact_blocked_origin(
     result
 }
 
+/// Redact a policy refusal by redacting only its quoted origin, like blocked redirects.
+pub(super) fn redact_refused_error_message(
+    error: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    if let Some(marker) = error.find(" to `") {
+        let origin_start = marker + 5;
+        if let Some(relative_end) = error[origin_start..].find('`') {
+            let origin_end = origin_start + relative_end;
+            let redacted =
+                redact_blocked_origin(&error[origin_start..origin_end], known_values, literals);
+            let mut out = String::with_capacity(error.len());
+            out.push_str(&error[..origin_start]);
+            out.push_str(&redacted);
+            out.push_str(&error[origin_end..]);
+            return out;
+        }
+    }
+    redact_origin_with_literals(error, known_values, literals)
+}
+
 /// Redact literal sensitive values from attacker-controlled origins or URLs, using boundaries for
 /// short values so single characters do not rewrite unrelated text.
 pub(super) fn redact_origin_with_literals(

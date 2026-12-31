@@ -15,7 +15,8 @@ use super::body::ResolvedRequest;
 use super::client::DEFAULT_REDIRECTS;
 use super::redirect::{
     apply_redirect, blocked_redirect_message, followed_redirect_status, redact_blocked_origin,
-    redact_origin_with_literals, redirect_carries_cookies, redirect_target, same_origin,
+    redact_origin_with_literals, redact_refused_error_message, redirect_carries_cookies,
+    redirect_target, same_origin,
 };
 use crate::parser::{OAuthDirective, OAuthGrant};
 use crate::redact::{Findings, Redactor, collect_lowercased_values};
@@ -139,6 +140,19 @@ impl CachedOAuthToken {
     }
 }
 
+fn record_url_credentials(known: &mut Findings, value: &str) {
+    if let Ok(url) = url::Url::parse(value) {
+        if !url.username().is_empty() {
+            known.insert(url.username().to_string());
+        }
+        if let Some(password) = url.password()
+            && !password.is_empty()
+        {
+            known.insert(password.to_string());
+        }
+    }
+}
+
 fn value_has_literal_credential(known: &Findings, value: &str) -> bool {
     if let Ok(url) = url::Url::parse(value)
         && (!url.username().is_empty() || url.password().is_some())
@@ -166,6 +180,7 @@ fn resolve_tracked(
     let has_secret = !secrets.is_empty();
     secret_names.extend(secrets);
     *other_sensitive |= other;
+    record_url_credentials(known_values, &value);
     if crate::vars::has_mixed_secret_transform(raw) {
         *other_sensitive = true;
     }
@@ -1367,7 +1382,7 @@ fn acquire_oauth_token(
             return Err("OAuth token request failed: timed out".to_string());
         }
         if let Err(message) = crate::policy::check(&url, &method, secret_names, secret_hosts) {
-            let message = redact_origin_with_literals(&message, known_values, &literals);
+            let message = redact_refused_error_message(&message, known_values, &literals);
             collect_lowercased_values(&message, known_values);
             return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
         }
@@ -1411,7 +1426,7 @@ fn acquire_oauth_token(
             if let Err(message) =
                 crate::policy::check(next.as_str(), &method, secret_names, secret_hosts)
             {
-                let message = redact_origin_with_literals(&message, known_values, &literals);
+                let message = redact_refused_error_message(&message, known_values, &literals);
                 collect_lowercased_values(&message, known_values);
                 return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
             }

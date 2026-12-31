@@ -16,7 +16,7 @@ use super::detect::{
 };
 use super::formats::{
     Field, Format, decode_entities as decode_xml_entities, detect_format,
-    find_tag_end as find_xml_tag_end, parse_fields, parse_line_fields,
+    find_tag_end as find_xml_tag_end, parse_fields, parse_line_fields, split_colon_pair,
 };
 use super::issuers::token_matches;
 use super::rules::{RedactionRules, json_path_allowed};
@@ -3059,6 +3059,15 @@ fn collect_quoted_value(
     let mut index = start;
     while index < bytes.len() && bytes[index].is_ascii_whitespace() {
         index += 1;
+    }
+    if text[start..index].contains('\n') {
+        let line_end = text[index..]
+            .find('\n')
+            .map(|offset| index + offset)
+            .unwrap_or(text.len());
+        if split_colon_pair(&text[index..line_end]).is_some() {
+            return false;
+        }
     }
     let Some(&first) = bytes.get(index) else {
         return false;

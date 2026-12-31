@@ -476,7 +476,7 @@ fn split_plain_pair(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Split a YAML-style `key: value` line. Returns an owned key after unquoting.
-fn split_colon_pair(line: &str) -> Option<(String, &str)> {
+pub(super) fn split_colon_pair(line: &str) -> Option<(String, &str)> {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     let mut escaped = false;

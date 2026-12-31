@@ -1290,7 +1290,7 @@ pub fn run_file_groups_with_cancel(
                     &state.sensitive_literals,
                 );
             } else if error.starts_with("refused ") {
-                *error = super::redirect::redact_origin_with_literals(
+                *error = super::redirect::redact_refused_error_message(
                     error,
                     &state.known_values,
                     &state.sensitive_literals,
@@ -1435,6 +1435,17 @@ fn run_dry(
                     }
                 }
             }
+            for step in request.steps.iter().flatten() {
+                if let Step::Send(text) = step {
+                    crate::redact::collect_request_credentials("", &[], Some(text), known);
+                }
+            }
+            crate::redact::collect_request_credentials(
+                &resolved.url,
+                &resolved.headers,
+                resolved.dry_body.as_deref(),
+                known,
+            );
             if let Err(err) = crate::policy::check(
                 &resolved.url,
                 &request.method,
@@ -1451,17 +1462,6 @@ fn run_dry(
             {
                 return failure_result(&file.path, &request, resolved.url, err);
             }
-            for step in request.steps.iter().flatten() {
-                if let Step::Send(text) = step {
-                    crate::redact::collect_request_credentials("", &[], Some(text), known);
-                }
-            }
-            crate::redact::collect_request_credentials(
-                &resolved.url,
-                &resolved.headers,
-                resolved.dry_body.as_deref(),
-                known,
-            );
             RequestResult {
                 file: file.path.clone(),
                 name: request.name.clone(),

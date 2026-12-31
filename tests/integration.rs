@@ -224,6 +224,23 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-literal-host" => Response {
+            status: 307,
+            headers: vec![(
+                "Location".into(),
+                "http://xliteral-redirecturi-password-123.attacker.invalid:9999/oauth/token"
+                    .into(),
+            )],
+            body: Vec::new(),
+        },
+        "/oauth/token/redirect-short-literal-host" => Response {
+            status: 307,
+            headers: vec![(
+                "Location".into(),
+                "http://xAbC.attacker.invalid:9999/oauth/token".into(),
+            )],
+            body: Vec::new(),
+        },
         "/oauth/token/redirect-mtls" => Response {
             status: 307,
             headers: vec![(
@@ -25058,6 +25075,87 @@ fn bound_secret_oauth_token_redirect_blocks_literal_redirect_uri_userinfo() {
     }
     assert_eq!(target.request_count(), 0);
     assert_eq!(source.request_count(), 1);
+}
+
+#[test]
+fn refused_redirect_redacts_literal_credential_embedded_in_origin() {
+    let dir = TestDir::new("policy-refused-origin-redaction");
+    let source = TestServer::start();
+    let base = source.base();
+    let secret = "refused-origin-secret-134";
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    for (file, endpoint, literal, exposed) in [
+        (
+            "oauth.http",
+            "redirect-literal-host",
+            "literal-redirecturi-password-123",
+            "xliteral-redirecturi-password-123",
+        ),
+        ("short.http", "redirect-short-literal-host", "AbC", "abc"),
+    ] {
+        dir.write(
+            file,
+            &format!(
+                "# @oauth authorization_code {base}/oauth/token/{endpoint} client_id=id client_secret={{{{secret:api}}}} code=abc redirect_uri=https://user:{literal}@cb.example/cb\nGET {base}/oauth/protected?flow=refused-origin\n"
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", secret)],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("refused"), "{error}");
+        assert!(error.contains("attacker.invalid:9999"), "{error}");
+        let rendered = stdout(&out) + &stderr(&out);
+        for needle in [secret, literal, exposed] {
+            assert!(
+                !rendered
+                    .to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase()),
+                "{rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bound_secret_multiline_bodies_follow_allowed_redirect() {
+    let dir = TestDir::new("policy-multiline-bodies");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let secret = "password";
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    let yaml_body = "password: {{secret:api}}\nnote: hello";
+    let form_body = "password={{secret:api}}\nnote=hello";
+    for (file, content_type, body) in [
+        ("yaml.http", "application/yaml", yaml_body),
+        ("form.http", "application/x-www-form-urlencoded", form_body),
+    ] {
+        dir.write(
+            file,
+            &format!(
+                "# @assert status == 200\nPOST {}/redirect-to-port-307?port={}\nContent-Type: {content_type}\n\n{body}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", secret)],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout: {} stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    assert_eq!(target.request_count(), 2);
 }
 
 #[test]

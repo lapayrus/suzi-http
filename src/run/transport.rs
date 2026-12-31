@@ -585,7 +585,7 @@ pub(super) fn run_live_resolved(
                 return Ok((result, None));
             }
             Err(TargetSendError::Refused { status, message }) => {
-                let message = super::redirect::redact_origin_with_literals(
+                let message = super::redirect::redact_refused_error_message(
                     &message,
                     known_values,
                     sensitive_literals,
