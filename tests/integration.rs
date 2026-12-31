@@ -24507,6 +24507,14 @@ fn bound_secret_redirect_blocks_literal_credential_beside_it() {
             "transform-debug2.http",
             "X-Debug: {{base64:{{secret:api}} literal-password-124}}",
         ),
+        (
+            "transform-nested-urlencode.http",
+            "X-Debug: {{base64:{{urlencode:literal-password-555}}{{secret:api}}}}",
+        ),
+        (
+            "transform-nested-json.http",
+            "X-Debug: {{base64:{{json:literal-json-556}}{{secret:api}}}}",
+        ),
     ] {
         dir.write(
             file,
@@ -24815,6 +24823,29 @@ fn bound_secret_yaml_and_partial_key_redirects_block_literal_credentials() {
     assert!(error.contains("blocked redirect"), "{error}");
     assert!(!stdout(&out).contains("literal-space-key-password-129"));
     assert_eq!(target.request_count(), 0);
+
+    let dir = TestDir::new("policy-escaped-key");
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    let body = "{\"{{secret:api}}\\\"\": \"literal-json-key-password-999\"}";
+    dir.write(
+        "escaped.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/json\n\n{body}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "escaped.http", "--json"],
+        &[("SUZI_SECRET_API", "password")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-json-key-password-999"));
+    assert_eq!(target.request_count(), 0);
 }
 
 #[test]
@@ -25096,6 +25127,14 @@ fn bound_secret_multipart_name_blocks_redirect() {
             "multipart-spaced-template.http",
             "Content-Disposition: form-data; name={{ secret:api }}",
         ),
+        (
+            "multipart-semicolon.http",
+            "Content-Disposition: form-data; name=\"x;{{secret:api}}\"",
+        ),
+        (
+            "multipart-escaped-quote.http",
+            "Content-Disposition: form-data; name=\"x\\\"{{secret:api}}\"",
+        ),
     ] {
         dir.write(
             file,
@@ -25141,6 +25180,58 @@ fn bound_secret_url_host_with_port_follows_allowed_redirect() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(target.request_count(), 1);
+
+    let literal = "literal-url-password-555";
+    dir.write(
+        "host-blocked.http",
+        &format!(
+            "POST http://{{{{secret:host}}}}:{}/redirect-to-port-307?password={literal}&port={}\n",
+            source.addr.port(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "host-blocked.http", "--json"],
+        &[("SUZI_SECRET_HOST", host)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert_eq!(target.request_count(), 1);
+    assert!(!stdout(&out).contains(literal));
+}
+
+#[test]
+fn bound_secret_oauth_token_url_secret_host_literal_query_blocks_redirect() {
+    let dir = TestDir::new("policy-oauth-url-host-literal");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let host = "127.0.0.1";
+    let literal = "literal-oauth-url-password-556";
+    dir.write("suzi.toml", "[secrets.hosts]\nhost = [\"127.0.0.1\"]\n");
+    dir.write(
+        "oauth-url.http",
+        &format!(
+            "# @oauth client_credentials http://{{{{secret:host}}}}:{}/redirect-to-port-307?password={literal}&port={} client_id=id client_secret={{{{secret:host}}}}\nGET {}/oauth/protected?flow=url-host-literal\n",
+            source.addr.port(),
+            target.addr.port(),
+            source.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "oauth-url.http", "--json"],
+        &[("SUZI_SECRET_HOST", host)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(source.request_count(), 1);
+    assert!(!stdout(&out).contains(literal));
 }
 
 #[test]

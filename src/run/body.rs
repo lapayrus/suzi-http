@@ -82,31 +82,82 @@ fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
         let content = line.trim_end_matches(['\r', '\n']);
         let trimmed = content.trim_start();
         let leading = content.len() - trimmed.len();
-        if trimmed.len() >= HEADER.len()
-            && trimmed.as_bytes()[..HEADER.len()].eq_ignore_ascii_case(HEADER.as_bytes())
+        if trimmed.len() < HEADER.len()
+            || !trimmed.as_bytes()[..HEADER.len()].eq_ignore_ascii_case(HEADER.as_bytes())
         {
-            let rest = &trimmed[HEADER.len()..];
-            let mut base = line_offset + leading + HEADER.len();
-            for segment in rest.split(';') {
-                if let Some(eq) = segment.find('=')
-                    && segment[..eq].trim().eq_ignore_ascii_case("name")
-                {
-                    let after_eq = &segment[eq + 1..];
-                    let leading_ws = after_eq.len() - after_eq.trim_start().len();
-                    let value = &after_eq[leading_ws..];
-                    let value_offset = base + eq + 1 + leading_ws;
-                    if let Some(quote) = value.chars().next().filter(|ch| *ch == '"' || *ch == '\'')
-                    {
-                        let quote_len = quote.len_utf8();
-                        let inner = &value[quote_len..];
-                        let len = inner.find(quote).unwrap_or(inner.len());
-                        ranges.push((value_offset + quote_len, value_offset + quote_len + len));
-                    } else {
-                        let trimmed = value.trim_end();
-                        ranges.push((value_offset, value_offset + trimmed.len()));
+            line_offset += line.len();
+            continue;
+        }
+        let rest = &trimmed[HEADER.len()..];
+        let base = line_offset + leading + HEADER.len();
+        let bytes = rest.as_bytes();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            while index < bytes.len()
+                && (bytes[index] == b';' || bytes[index].is_ascii_whitespace())
+            {
+                index += 1;
+            }
+            let key_start = index;
+            while index < bytes.len() && bytes[index] != b'=' && bytes[index] != b';' {
+                index += 1;
+            }
+            if index >= bytes.len() {
+                break;
+            }
+            if bytes[index] == b';' {
+                index += 1;
+                continue;
+            }
+            let key = rest[key_start..index].trim();
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            let (value_start, value_end) =
+                if index < bytes.len() && (bytes[index] == b'"' || bytes[index] == b'\'') {
+                    let quote = bytes[index];
+                    index += 1;
+                    let start = index;
+                    let mut escaped = false;
+                    while index < bytes.len() {
+                        let byte = bytes[index];
+                        if escaped {
+                            escaped = false;
+                            index += 1;
+                        } else if byte == b'\\' {
+                            escaped = true;
+                            index += 1;
+                        } else if byte == quote {
+                            break;
+                        } else {
+                            index += 1;
+                        }
                     }
-                }
-                base += segment.len() + 1;
+                    let end = index;
+                    if index < bytes.len() {
+                        index += 1;
+                    }
+                    (start, end)
+                } else {
+                    let start = index;
+                    while index < bytes.len() && bytes[index] != b';' {
+                        index += 1;
+                    }
+                    let mut end = index;
+                    while end > start && bytes[end - 1].is_ascii_whitespace() {
+                        end -= 1;
+                    }
+                    (start, end)
+                };
+            if key.eq_ignore_ascii_case("name") {
+                ranges.push((base + value_start, base + value_end));
+            }
+            while index < bytes.len() && bytes[index] != b';' {
+                index += 1;
+            }
+            if index < bytes.len() {
+                index += 1;
             }
         }
         line_offset += line.len();
@@ -140,6 +191,12 @@ fn secret_in_key_position(input: &str) -> bool {
                     break;
                 }
                 '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => break,
+                '\\' => {
+                    pos += ch.len_utf8();
+                    if let Some(next) = input[pos..].chars().next() {
+                        pos += next.len_utf8();
+                    }
+                }
                 _ => pos += ch.len_utf8(),
             }
         }
@@ -183,6 +240,10 @@ fn url_secret_in_key_position(input: &str) -> bool {
                     .any(|(_, secret)| secret)
             })
     })
+}
+
+pub(super) fn url_has_literal_credentials(known: &Findings, url: &str) -> bool {
+    detects_credentials(known, url, &[], None) || detects_credentials(known, "", &[], Some(url))
 }
 
 pub(super) fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
@@ -475,7 +536,7 @@ fn resolve_message(
         } else {
             url.clone()
         };
-        if detects_credentials(known, &detection_url, &[], None) {
+        if url_has_literal_credentials(known, &detection_url) {
             other_sensitive = true;
         }
     }

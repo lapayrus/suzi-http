@@ -217,15 +217,7 @@ pub(super) fn apply_oauth(
             let masked = vars.resolve_without_secrets(&oauth.token_url, known_values)?;
             super::body::strip_empty_sensitive_query(&masked, known_values)
         };
-        let mut scratch = known_values.same_rules();
-        let mut literals = BTreeSet::new();
-        if crate::redact::request_has_credentials(
-            &detection_url,
-            &[],
-            None,
-            &mut scratch,
-            &mut literals,
-        ) {
+        if super::body::url_has_literal_credentials(known_values, &detection_url) {
             other_sensitive = true;
         }
     }

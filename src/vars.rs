@@ -249,18 +249,26 @@ pub(crate) fn has_mixed_secret_transform(input: &str) -> bool {
             let Ok(Some((_, operand))) = transform_inner(inner) else {
                 return false;
             };
-            operand_has_literal_text(operand)
-                || template_refs(operand)
-                    .into_iter()
-                    .any(|(_, secret)| !secret)
-                || has_mixed_secret_transform(operand)
+            template_has_literal_content(operand)
         })
 }
 
-fn operand_has_literal_text(input: &str) -> bool {
+/// True when `input` contains literal text or a non-secret template whose operand may carry
+/// literal text.
+fn template_has_literal_content(input: &str) -> bool {
     let mut last = 0;
     for (start, end) in crate::parser::template_ranges(input) {
         if input[last..start].chars().any(|ch| !ch.is_whitespace()) {
+            return true;
+        }
+        let inner = input[start + 2..end - 2].trim();
+        if inner.starts_with("secret:") || inner.starts_with('$') {
+            // Covered by a host binding or harmless built-in.
+        } else if let Ok(Some((_, operand))) = transform_inner(inner) {
+            if template_has_literal_content(operand) {
+                return true;
+            }
+        } else if !inner.is_empty() {
             return true;
         }
         last = end;
