@@ -246,8 +246,6 @@ pub(super) fn apply_oauth(
             };
             // Generated callback code and PKCE verifier are sent by this flow.
             other_sensitive = true;
-            validate_oauth_url(&token_url, "token")?;
-            validate_oauth_url(&authorize_url, "authorization")?;
             crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
             crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
             acquire_browser_oauth_token(
@@ -865,6 +863,104 @@ fn acquire_cached_oauth_token(
         },
     );
     Ok((access_token, key))
+}
+
+fn collect_template_secrets(input: &str, names: &mut BTreeSet<String>) {
+    for (name, secret) in crate::vars::template_refs(input) {
+        if secret {
+            names.insert(name);
+        }
+    }
+}
+
+/// Check the `@oauth` token and authorize URLs for host-bound secrets during `--dry-run`,
+/// without resolving secret values or sending anything.
+pub(super) fn check_directive_hosts(
+    oauth: &OAuthDirective,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let mut token_names = BTreeSet::new();
+    collect_template_secrets(&oauth.token_url, &mut token_names);
+    let mut authorize_names = BTreeSet::new();
+    let mut browser_authorize = None;
+    match &oauth.grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            collect_template_secrets(client_secret, &mut token_names);
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            collect_template_secrets(refresh_token, &mut token_names);
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            collect_template_secrets(code, &mut token_names);
+            collect_template_secrets(redirect_uri, &mut token_names);
+            if let Some(verifier) = code_verifier {
+                collect_template_secrets(verifier, &mut token_names);
+            }
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            browser_authorize = Some(authorize_url.as_str());
+            collect_template_secrets(authorize_url, &mut authorize_names);
+            collect_template_secrets(client_id, &mut token_names);
+            collect_template_secrets(client_id, &mut authorize_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+                collect_template_secrets(scope, &mut authorize_names);
+            }
+        }
+    }
+    if let Ok(token_url) = vars.resolve_without_secrets(&oauth.token_url, known) {
+        crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;
+    }
+    if let Some(authorize_url) = browser_authorize
+        && let Ok(authorize_url) = vars.resolve_without_secrets(authorize_url, known)
+    {
+        crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
+    }
+    Ok(())
 }
 
 fn resolve_oauth_optional(

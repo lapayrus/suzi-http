@@ -1413,12 +1413,33 @@ fn run_dry(
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
         Ok((resolved, request)) => {
+            let explicit_auth = resolved
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+            let mut policy_secrets = resolved.secrets.clone();
+            if !explicit_auth && let Some(auth) = &request.directives.auth {
+                for raw in [auth.user.as_str(), auth.password.as_str()] {
+                    for (name, secret) in crate::vars::template_refs(raw) {
+                        if secret {
+                            policy_secrets.insert(name);
+                        }
+                    }
+                }
+            }
             if let Err(err) = crate::policy::check(
                 &resolved.url,
                 &request.method,
-                &resolved.secrets,
+                &policy_secrets,
                 secret_hosts,
             ) {
+                return failure_result(&file.path, &request, resolved.url, err);
+            }
+            if !explicit_auth
+                && let Some(oauth) = &request.directives.oauth
+                && let Err(err) =
+                    super::oauth::check_directive_hosts(oauth, vars, known, secret_hosts)
+            {
                 return failure_result(&file.path, &request, resolved.url, err);
             }
             for step in request.steps.iter().flatten() {

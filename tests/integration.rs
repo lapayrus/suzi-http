@@ -24425,6 +24425,26 @@ fn bound_secret_redirect_blocks_literal_credential_beside_it() {
     assert!(!stdout(&out).contains(literal), "{}", stdout(&out));
     assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
     assert_eq!(target.request_count(), before);
+
+    dir.write(
+        "mixed-header.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nX-Password: {{{{secret:api}}}} literal-header-credential-91\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "mixed-header.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-header-credential-91"));
+    assert_eq!(target.request_count(), before);
 }
 
 #[test]
@@ -24481,6 +24501,104 @@ fn bound_secret_oauth_token_redirect_follows_allowed_host_and_refuses_disallowed
             .any(|request| request.target.contains("flow=refused")),
         "{requests:?}"
     );
+}
+
+#[test]
+fn bound_secret_graphql_or_key_context_blocks_mixed_redirect() {
+    let source = TestServer::start();
+    let target = TestServer::start();
+
+    let dir = TestDir::new("policy-graphql-mixed");
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "graphql.http",
+        &format!(
+            "# @graphql\n# @graphql-variables {{\"id\": {{{{secret:api}}}}, \"password\": \"literal-graphql-password-92\"}}\nPOST {}/redirect-to-port-307?port={}\nContent-Type: application/json\n\nquery {{ me }}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "graphql.http", "--json"],
+        &[("SUZI_SECRET_API", "12345")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-graphql-password-92"));
+    assert_eq!(target.request_count(), 0);
+
+    let dir = TestDir::new("policy-key-mixed");
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "key.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/json\n\n{{\"{{{{secret:api}}}}\":\"literal-key-password-93\"}}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "key.http", "--json"],
+        &[("SUZI_SECRET_API", "password")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-key-password-93"));
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn bound_secret_url_query_follows_allowed_hop_and_blocks_literal_query() {
+    let dir = TestDir::new("policy-url-query");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let secret = "url-query-secret-94";
+    let literal = "literal-query-secret-95";
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "allowed.http",
+        &format!(
+            "# @assert status == 200\nPOST {}/redirect-to-port-307?token={{{{secret:api}}}}&port={}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "allowed.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 1);
+    assert!(!stdout(&out).contains(secret));
+
+    let before = target.request_count();
+    dir.write(
+        "blocked.http",
+        &format!(
+            "POST {}/redirect-to-port-307?token={{{{secret:api}}}}&password={literal}&port={}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "blocked.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains(literal), "{}", stdout(&out));
+    assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
+    assert_eq!(target.request_count(), before);
 }
 
 fn suzi_bin() -> Command {

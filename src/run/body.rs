@@ -74,6 +74,25 @@ fn detects_credentials(
     crate::redact::request_has_credentials(url, headers, body, &mut scratch, &mut literals)
 }
 
+fn secret_in_key_position(input: &str) -> bool {
+    crate::parser::template_ranges(input)
+        .into_iter()
+        .any(|(start, end)| {
+            let secret = crate::vars::template_refs(&input[start..end])
+                .into_iter()
+                .any(|(_, secret)| secret);
+            if !secret {
+                return false;
+            }
+            let after = input[end..].trim_start();
+            if let Some(rest) = after.strip_prefix('"') {
+                rest.trim_start().starts_with(':')
+            } else {
+                after.starts_with('=') || after.starts_with('>')
+            }
+        })
+}
+
 fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
     let Ok(mut parsed) = url::Url::parse(url_str) else {
         return url_str.to_string();
@@ -331,7 +350,14 @@ fn resolve_message(
         Err(err) => return Err((err, request.url_template.clone())),
     };
     let mut secrets = url_secrets;
-    let mut other_sensitive = url_other;
+    let mut other_sensitive = url_other
+        || secret_in_key_position(&request.url_template)
+        || request.body.as_deref().is_some_and(secret_in_key_position)
+        || request
+            .directives
+            .graphql_variables
+            .as_deref()
+            .is_some_and(secret_in_key_position);
     let url_had_secrets = !secrets.is_empty();
     if !other_sensitive {
         let detection_url = if url_had_secrets {
@@ -364,17 +390,39 @@ fn resolve_message(
                 if name.eq_ignore_ascii_case("cookie") {
                     add_cookie_request_values(&resolved, known);
                 }
-                if !has_secret
-                    && !value_other
-                    && (sensitive_header
-                        || detects_credentials(
-                            known,
-                            "",
-                            std::slice::from_ref(&(name.clone(), resolved.clone())),
-                            None,
-                        ))
-                {
-                    other_sensitive = true;
+                if !value_other {
+                    let detected = if has_secret {
+                        let masked = vars
+                            .resolve_without_secrets(value, known)
+                            .map_err(|err| (err, url.clone()))?;
+                        let trimmed = masked.trim();
+                        let only_scheme = trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("Bearer")
+                            || trimmed.eq_ignore_ascii_case("Basic");
+                        if only_scheme {
+                            false
+                        } else if sensitive_header {
+                            true
+                        } else {
+                            detects_credentials(
+                                known,
+                                "",
+                                std::slice::from_ref(&(name.clone(), masked)),
+                                None,
+                            )
+                        }
+                    } else {
+                        sensitive_header
+                            || detects_credentials(
+                                known,
+                                "",
+                                std::slice::from_ref(&(name.clone(), resolved.clone())),
+                                None,
+                            )
+                    };
+                    if detected {
+                        other_sensitive = true;
+                    }
                 }
                 headers.push((name.clone(), resolved));
             }
@@ -658,7 +706,12 @@ fn resolve_message(
                     .map_err(|err| (err, url.clone()))?;
                 detection_variables = match serde_json::from_str::<Value>(&masked) {
                     Ok(value) if value.is_object() => Some(Some(value)),
-                    _ => None,
+                    _ => {
+                        // A secret in an unquoted JSON position can vanish with the placeholder.
+                        other_sensitive = true;
+                        body_other_sensitive = true;
+                        None
+                    }
                 };
             }
             let detection_operation = match &request.directives.graphql_operation {
