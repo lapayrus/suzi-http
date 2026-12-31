@@ -236,6 +236,34 @@ impl ResolvedValue {
     }
 }
 
+/// True when a template combines a secret reference with non-whitespace literal text inside a
+/// transform, where masking would otherwise hide the literal operand.
+pub(crate) fn has_mixed_secret_transform(input: &str) -> bool {
+    crate::parser::template_ranges(input)
+        .into_iter()
+        .any(|(start, end)| {
+            let inner = input[start + 2..end - 2].trim();
+            if !has_secret_ref(inner) {
+                return false;
+            }
+            let Ok(Some((_, operand))) = transform_inner(inner) else {
+                return false;
+            };
+            operand_has_literal_text(operand) || has_mixed_secret_transform(operand)
+        })
+}
+
+fn operand_has_literal_text(input: &str) -> bool {
+    let mut last = 0;
+    for (start, end) in crate::parser::template_ranges(input) {
+        if input[last..start].chars().any(|ch| !ch.is_whitespace()) {
+            return true;
+        }
+        last = end;
+    }
+    input[last..].chars().any(|ch| !ch.is_whitespace())
+}
+
 /// Run-scoped variable resolver: captured values > file variables > process env > selected
 /// environment variables > env-file.
 pub struct Vars<'a> {

@@ -90,7 +90,13 @@ impl<'a> Channel<'a> {
         let timeout_secs = request.directives.timeout.unwrap_or(self.timeout_secs);
         let mut attempt = 1;
         loop {
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+            let Some(deadline) = Instant::now().checked_add(Duration::from_secs(timeout_secs))
+            else {
+                return Err(TargetSendError::Final {
+                    status: None,
+                    message: "timeout is too large".to_string(),
+                });
+            };
             let call = self.call(method, resolved, timeout_secs);
             let outcome = match wait(&self.runtime, deadline, self.is_cancelled, call) {
                 Ok(outcome) => outcome,
@@ -121,7 +127,15 @@ impl<'a> Channel<'a> {
             }));
             let pause = async { tokio::time::sleep(delay).await };
             // Only a cancelled run ends this wait early.
-            let end = Instant::now() + delay + Duration::from_secs(1);
+            let Some(end) = Instant::now()
+                .checked_add(delay)
+                .and_then(|end| end.checked_add(Duration::from_secs(1)))
+            else {
+                return Err(TargetSendError::Final {
+                    status: None,
+                    message: "timeout is too large".to_string(),
+                });
+            };
             if let Err(Interrupted::Cancelled) = wait(&self.runtime, end, self.is_cancelled, pause)
             {
                 return Err(TargetSendError::Cancelled);

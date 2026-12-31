@@ -201,6 +201,7 @@ impl TestDir {
             .current_dir(&self.0)
             .env("SUZI_SECRET_POLICY_API", "policy-secret-value-71")
             .env("SUZI_SECRET_POLICY_UNBOUND", "policy-secret-unbound-72")
+            .env("SUZI_SECRET_TOKEN_HOST", "api.example.test")
             .output()
             .unwrap()
     }
@@ -365,6 +366,29 @@ fn dry_run_checks_auth_and_oauth_directive_hosts() {
     assert!(browser_error.contains("policy_api"));
     assert!(browser_error.contains("evil.example.test"));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("policy-secret-value-71"));
+}
+
+#[test]
+fn dry_run_oauth_host_from_secret_passes_allowed_binding() {
+    let dir = TestDir::new("dry-run-oauth-secret-host");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\ntoken_host = [\"api.example.test\"]\npolicy_api = [\"api.example.test\"]\n",
+    );
+    dir.write(
+        "host.http",
+        "# @oauth client_credentials https://{{secret:token_host}}/token client_id=c client_secret={{secret:policy_api}}\nGET https://api.example.test/me\n",
+    );
+    let out = dir.suzi(&["run", "host.http", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    assert!(doc["results"][0]["error"].is_null(), "{doc}");
 }
 
 #[test]

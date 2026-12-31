@@ -164,6 +164,9 @@ fn resolve_tracked(
     let has_secret = !secrets.is_empty();
     secret_names.extend(secrets);
     *other_sensitive |= other;
+    if crate::vars::has_mixed_secret_transform(raw) {
+        *other_sensitive = true;
+    }
     if has_secret {
         let masked = vars.resolve_without_secrets(raw, known_values)?;
         if !masked.trim().is_empty() {
@@ -968,12 +971,23 @@ pub(super) fn check_directive_hosts(
             }
         }
     }
-    if let Ok(token_url) = vars.resolve_without_secrets(&oauth.token_url, known) {
+    if let Ok(ResolvedValue {
+        value: token_url,
+        secrets,
+        other_sensitive: _,
+    }) = vars.resolve_inner(&oauth.token_url, known)
+    {
+        token_names.extend(secrets);
         crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;
     }
     if let Some(authorize_url) = browser_authorize
-        && let Ok(authorize_url) = vars.resolve_without_secrets(authorize_url, known)
+        && let Ok(ResolvedValue {
+            value: authorize_url,
+            secrets,
+            other_sensitive: _,
+        }) = vars.resolve_inner(authorize_url, known)
     {
+        authorize_names.extend(secrets);
         crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
     }
     Ok(())

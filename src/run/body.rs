@@ -84,25 +84,37 @@ fn secret_in_key_position(input: &str) -> bool {
             if !secret {
                 return false;
             }
-            let mut key = false;
-            let mut chars = input[end..].chars().peekable();
-            while let Some(ch) = chars.next() {
+            let rest = &input[end..];
+            let mut index = 0usize;
+            while index < rest.len() {
+                let ch = rest[index..].chars().next().expect("non-empty slice");
+                if ch == '{' && rest[index..].starts_with("{{") {
+                    if let Some((range_start, range_end)) =
+                        crate::parser::template_ranges(&rest[index..])
+                            .into_iter()
+                            .next()
+                            .filter(|(range_start, _)| *range_start == 0)
+                    {
+                        let _ = range_start;
+                        index += range_end;
+                        continue;
+                    }
+                    return false;
+                }
                 match ch {
-                    ':' | '=' | '>' => {
-                        key = true;
-                        break;
+                    ':' | '=' | '>' => return true,
+                    '"' | '\'' => {
+                        let next = rest[index + ch.len_utf8()..]
+                            .chars()
+                            .find(|ch| !ch.is_whitespace());
+                        return matches!(next, Some(':') | Some('='));
                     }
-                    '"' => {
-                        let next = chars.clone().find(|ch| !ch.is_whitespace());
-                        key = matches!(next, Some(':') | Some('='));
-                        break;
-                    }
-                    '/' | '?' | '\'' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' | '\n'
-                    | '\r' | ' ' | '\t' => break,
-                    _ => {}
+                    '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' | '\n' | '\r'
+                    | ' ' | '\t' => return false,
+                    _ => index += ch.len_utf8(),
                 }
             }
-            key
+            false
         })
 }
 
@@ -365,12 +377,27 @@ fn resolve_message(
     let mut secrets = url_secrets;
     let mut other_sensitive = url_other
         || secret_in_key_position(&request.url_template)
+        || crate::vars::has_mixed_secret_transform(&request.url_template)
         || request.body.as_deref().is_some_and(secret_in_key_position)
+        || request
+            .body
+            .as_deref()
+            .is_some_and(crate::vars::has_mixed_secret_transform)
         || request
             .directives
             .graphql_variables
             .as_deref()
-            .is_some_and(secret_in_key_position);
+            .is_some_and(secret_in_key_position)
+        || request
+            .directives
+            .graphql_variables
+            .as_deref()
+            .is_some_and(crate::vars::has_mixed_secret_transform)
+        || request
+            .directives
+            .graphql_operation
+            .as_deref()
+            .is_some_and(crate::vars::has_mixed_secret_transform);
     let url_had_secrets = !secrets.is_empty();
     if !other_sensitive {
         let detection_url = if url_had_secrets {
@@ -402,6 +429,9 @@ fn resolve_message(
                     || name.eq_ignore_ascii_case("authorization");
                 if name.eq_ignore_ascii_case("cookie") {
                     add_cookie_request_values(&resolved, known);
+                }
+                if secret_in_key_position(value) || crate::vars::has_mixed_secret_transform(value) {
+                    other_sensitive = true;
                 }
                 if !value_other {
                     let detected = if has_secret {
@@ -527,6 +557,11 @@ fn resolve_message(
                     let has_secret = !value_secrets.is_empty();
                     secrets.extend(value_secrets);
                     other_sensitive |= value_other;
+                    if secret_in_key_position(value)
+                        || crate::vars::has_mixed_secret_transform(value)
+                    {
+                        other_sensitive = true;
+                    }
                     if mode == BodyMode::Live {
                         let field_sensitive = crate::redact::register_sensitive_form_field(
                             name,
