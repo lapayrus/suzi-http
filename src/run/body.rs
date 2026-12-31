@@ -640,7 +640,7 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer\\u0020rawbodysecret91\"}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralPrefixedNestedSecret91\"}}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralPrefixedArraySecret91\"]}\n",
-            "POST https://example.test/\nContent-Type: text/plain\n\nprefix key=LiteralPrefixKeySecret91\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix api_key=LiteralPrefixKeySecret91\n",
             "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"LiteralGraphqlSecret91\") { ok } }\n",
             "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": \"LiteralUnterminatedSecret91\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralTruncatedSecret91\"\n",

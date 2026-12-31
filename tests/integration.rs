@@ -17187,7 +17187,7 @@ fn prefixed_sensitive_body_pair_blocks_cross_origin_redirect() {
     dir.write(
         "prefixed.http",
         &format!(
-            "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\nprefix key=LiteralPrefixKeySecret91\n",
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\nprefix api_key=LiteralPrefixKeySecret91\n",
             source.base(),
             target.addr.port()
         ),

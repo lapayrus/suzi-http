@@ -1,10 +1,10 @@
 {
-  "key names": {"found": 0, "hide_total": 9, "left": 0, "show_total": 0},
+  "key names": {"found": 9, "hide_total": 9, "left": 0, "show_total": 0},
   "value types": {"found": 3, "hide_total": 3, "left": 0, "show_total": 0},
-  "structure": {"found": 0, "hide_total": 2, "left": 0, "show_total": 0},
-  "formats": {"found": 2, "hide_total": 11, "left": 0, "show_total": 0},
-  "known shapes": {"found": 0, "hide_total": 4, "left": 0, "show_total": 0},
-  "headers": {"found": 0, "hide_total": 2, "left": 0, "show_total": 0},
+  "structure": {"found": 2, "hide_total": 2, "left": 0, "show_total": 0},
+  "formats": {"found": 5, "hide_total": 11, "left": 0, "show_total": 0},
+  "known shapes": {"found": 1, "hide_total": 4, "left": 0, "show_total": 0},
+  "headers": {"found": 2, "hide_total": 2, "left": 0, "show_total": 0},
   "hidden by mistake": {"found": 2, "hide_total": 2, "left": 2, "show_total": 5},
   "issuer tokens": {"found": 21, "hide_total": 21, "left": 0, "show_total": 0},
   "ordinary responses": {"found": 0, "hide_total": 0, "left": 24, "show_total": 24}

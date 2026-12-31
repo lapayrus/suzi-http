@@ -7,11 +7,13 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use regex::Regex;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::detect::{
     Finding, Findings, Location, PathStep, Strength, field_strength, is_json_number_token,
     partial_json_contextual, skip_comments_and_space,
 };
+use super::keys::{is_sensitive_key, is_sensitive_key_under};
 
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
@@ -1206,43 +1208,6 @@ const MIN_GENERIC_SECRET_LEN: usize = 6;
 const MIN_LOWERCASED_LEN: usize = 6;
 const MAX_NESTED_JSON: usize = 3;
 
-/// JSON keys whose string values are credentials, lowercase without `_` and `-`.
-const SENSITIVE_KEYS: &[&str] = &[
-    "password",
-    "passwd",
-    "passphrase",
-    "secret",
-    "clientsecret",
-    "accesstoken",
-    "refreshtoken",
-    "idtoken",
-    "sessiontoken",
-    "authtoken",
-    "xauthtoken",
-    "bearertoken",
-    "apikey",
-    "xapikey",
-    "authorization",
-    "proxyauthorization",
-    "privatekey",
-    "secretkey",
-    "secretaccesskey",
-    "token",
-];
-
-/// Response headers whose value is a credential.
-const SENSITIVE_HEADERS: &[&str] = &[
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-access-token",
-    "x-refresh-token",
-    "x-session-token",
-    "x-csrf-token",
-    "x-xsrf-token",
-    "x-amz-security-token",
-];
-
 static BEARER_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})").unwrap());
 static BASIC_TOKEN: LazyLock<Regex> =
@@ -1266,9 +1231,9 @@ static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-static SENSITIVE_FORM_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+static FORM_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:^|[?&#;\s"']|\\u0026)(?:password|passwd|secret|client_secret|access_token|refresh_token|id_token|api_key|apikey|authorization|private_key|token)=([^&\s;"'<>]+)"#,
+        r#"(?i)(?:^|[?&#;\s"']|\\u0026)((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&\s;"'<>]+)"#,
     )
     .unwrap()
 });
@@ -1329,8 +1294,8 @@ pub fn collect_response_credentials(
                 }
             }
             // Challenges name schemes and parameters, not credentials.
-            "www-authenticate" | "proxy-authenticate" => continue,
-            _ if SENSITIVE_HEADERS.contains(&name.as_str()) => {
+            "www-authenticate" | "proxy-authenticate" | "cookie" => continue,
+            _ if is_sensitive_key(&name) => {
                 matched |= insert_header_field(&name, value, value, known);
             }
             _ => {}
@@ -1392,7 +1357,7 @@ fn collect_request_credentials_into(
     for (name, value) in headers {
         let header = BTreeMap::from([(name.clone(), value.clone())]);
         matched |= collect_response_credentials("", &header, known);
-        if crate::import::is_sensitive_key(name) {
+        if is_sensitive_key(name) {
             matched |= insert_header_credential(name, value, known);
             record_header_literals(name, value, literals);
         }
@@ -1415,7 +1380,7 @@ pub fn register_sensitive_form_field(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
-    if crate::import::is_sensitive_key(name) {
+    if is_sensitive_key(name) {
         if value.is_empty() {
             return false;
         }
@@ -1471,9 +1436,7 @@ pub fn request_has_credentials(
     literals: &mut BTreeSet<String>,
 ) -> bool {
     let matched = collect_request_credentials_into(url, headers, body, known, literals);
-    let sensitive_header = headers
-        .iter()
-        .any(|(name, _)| crate::import::is_sensitive_key(name));
+    let sensitive_header = headers.iter().any(|(name, _)| is_sensitive_key(name));
     let sensitive_url = url_has_sensitive_parts(url, known, literals);
     matched || sensitive_header || sensitive_url
 }
@@ -1558,7 +1521,7 @@ fn url_has_sensitive_parts(
         let raw_key = raw_key.trim();
         let raw_key = raw_key.split_whitespace().last().unwrap_or(raw_key);
         let decoded_key = percent_decode(raw_key).unwrap_or_else(|| raw_key.to_string());
-        if crate::import::is_sensitive_key(&decoded_key) {
+        if is_sensitive_key(&decoded_key) {
             matched = true;
             if !raw_value.is_empty() {
                 insert_url_credential(raw_value, known);
@@ -1612,7 +1575,7 @@ fn text_has_credential_shape_at(
         let key = key.trim();
         let key = key.split_whitespace().last().unwrap_or(key);
         let decoded_key = percent_decode(key);
-        if crate::import::is_sensitive_key(decoded_key.as_deref().unwrap_or(key)) {
+        if is_sensitive_key(decoded_key.as_deref().unwrap_or(key)) {
             matched = true;
             let raw = extract_pair_value(value);
             insert_credential(&raw, known);
@@ -1648,9 +1611,7 @@ fn text_has_credential_shape_at(
         &mut unclosed,
     );
     let xml = collect_sensitive_xml_elements(text, known, literals, depth.saturating_sub(1));
-    let form_pattern = SENSITIVE_FORM_PAIR
-        .captures_iter(text)
-        .any(|captures| !captures[1].is_empty());
+    let form_pattern = has_sensitive_form_pair(text);
     matched || quoted || unquoted || xml || form_pattern
 }
 
@@ -1674,7 +1635,7 @@ fn content_disposition_field_name(line: &str) -> Option<String> {
 }
 
 fn content_disposition_sensitivity(line: &str) -> Option<bool> {
-    content_disposition_field_name(line).map(|name| crate::import::is_sensitive_key(&name))
+    content_disposition_field_name(line).map(|name| is_sensitive_key(&name))
 }
 
 fn register_multipart_value(
@@ -1733,7 +1694,7 @@ fn collect_multipart_field_values(
         else {
             continue;
         };
-        if !crate::import::is_sensitive_key(&name) {
+        if !is_sensitive_key(&name) {
             continue;
         }
         matched |= register_multipart_value(&chunk[content_start..], known, literals);
@@ -1823,6 +1784,23 @@ fn collect_content_disposition_fields(
 }
 
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
+fn scan_request_json_raw(
+    raw: &str,
+    sensitive: bool,
+    depth: usize,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let mut source = serde_json::Deserializer::from_str(raw);
+    let scan = RequestJsonScan {
+        sensitive,
+        depth,
+        known,
+        literals,
+    };
+    scan.deserialize(&mut source).unwrap_or(false)
+}
+
 fn scan_request_json(
     text: &str,
     known: &mut Findings,
@@ -1942,16 +1920,46 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<bool, A::Error> {
         let known = self.known;
         let literals = self.literals;
+        let depth = self.depth;
+        let base_sensitive = self.sensitive;
         let mut matched = false;
+        let mut pending_name: Option<String> = None;
+        let mut deferred: Vec<Box<RawValue>> = Vec::new();
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
-            let sensitive = self.sensitive || crate::import::is_sensitive_key(&key);
+            if key.eq_ignore_ascii_case("name") {
+                let raw = entries.next_value_seed(RawValueSeed)?;
+                let raw_text = raw.get();
+                let sensitive = base_sensitive || is_sensitive_key_under("name", base_sensitive);
+                matched |=
+                    scan_request_json_raw(raw_text, sensitive, depth, &mut *known, &mut *literals);
+                pending_name = raw_text
+                    .trim_start()
+                    .starts_with('"')
+                    .then(|| serde_json::from_str::<String>(raw_text).ok())
+                    .flatten();
+                continue;
+            }
+            let pair_sensitive = key.eq_ignore_ascii_case("value")
+                && pending_name.as_deref().is_some_and(is_sensitive_key);
+            let sensitive =
+                base_sensitive || is_sensitive_key_under(&key, base_sensitive) || pair_sensitive;
+            if key.eq_ignore_ascii_case("value") && !sensitive {
+                deferred.push(entries.next_value_seed(RawValueSeed)?);
+                continue;
+            }
             let value = entries.next_value_seed(RequestJsonScan {
                 sensitive,
-                depth: self.depth,
+                depth,
                 known: &mut *known,
                 literals: &mut *literals,
             })?;
             matched |= value;
+        }
+        for raw in deferred {
+            let pair_sensitive = pending_name.as_deref().is_some_and(is_sensitive_key);
+            let sensitive =
+                base_sensitive || is_sensitive_key_under("value", base_sensitive) || pair_sensitive;
+            matched |= scan_request_json_raw(raw.get(), sensitive, depth, known, literals);
         }
         Ok(matched)
     }
@@ -1960,6 +1968,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
 fn collect_xml_attribute_values(
     text: &str,
     tag_sensitive: bool,
+    parent_sensitive: bool,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
@@ -2024,7 +2033,7 @@ fn collect_xml_attribute_values(
                 .unwrap_or(bytes.len());
             (&text[value_start..end], end)
         };
-        if tag_sensitive || crate::import::is_sensitive_key(name) {
+        if tag_sensitive || is_sensitive_key_under(name, parent_sensitive) {
             matched |= register_xml_value(raw, known, literals, depth);
         }
         index = next;
@@ -2196,12 +2205,14 @@ fn collect_sensitive_xml_elements(
         }
         let name = &text[name_start..cursor];
         let local = name.rsplit(':').next().unwrap_or(name);
-        let tag_sensitive = crate::import::is_sensitive_key(local);
+        let parent_sensitive = active_sensitive_end.is_some();
+        let tag_sensitive = is_sensitive_key_under(local, parent_sensitive);
         let Some(tag_end) = find_xml_tag_end(text, cursor) else {
             if cursor < text.len() {
                 matched |= collect_xml_attribute_values(
                     &text[cursor..],
                     tag_sensitive,
+                    parent_sensitive,
                     known,
                     literals,
                     depth,
@@ -2215,6 +2226,7 @@ fn collect_sensitive_xml_elements(
             matched |= collect_xml_attribute_values(
                 &text[cursor..attributes_end],
                 tag_sensitive,
+                parent_sensitive,
                 known,
                 literals,
                 depth,
@@ -2307,7 +2319,7 @@ fn collect_sensitive_quoted_pairs(
             after += 1;
         }
         if after < bytes.len() && bytes[after] == b':' {
-            let sensitive = crate::import::is_sensitive_key(&key);
+            let sensitive = is_sensitive_key(&key);
             matched |= collect_quoted_value(
                 text,
                 after + 1,
@@ -2551,7 +2563,7 @@ fn collect_unquoted_sensitive_pairs(
                 break;
             }
         }
-        if start < end && crate::import::is_sensitive_key(&text[start..end]) {
+        if start < end && is_sensitive_key(&text[start..end]) {
             matched |= collect_quoted_value(
                 text,
                 index + 1,
@@ -2833,6 +2845,10 @@ fn scan_body_credentials(body: &str, known: &mut Findings) -> bool {
             }
         }
         matched |= scan_quoted_pairs(body, known, &mut covered);
+        if !json_like {
+            let mut literals = BTreeSet::new();
+            matched |= collect_sensitive_xml_elements(body, known, &mut literals, 0);
+        }
     }
     matched
 }
@@ -2883,7 +2899,36 @@ fn take_covered(covered: &mut BTreeMap<(String, String), usize>, value: &str, ru
 
 fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {
     let matched = scan_token_patterns(text, known);
-    scan_pairs(&SENSITIVE_FORM_PAIR, text, known, "form") || matched
+    scan_form_pairs(text, known) || matched
+}
+
+fn form_pair_key(raw: &str) -> Option<String> {
+    let decoded = percent_decode(raw).unwrap_or_else(|| raw.to_string());
+    is_sensitive_key(&decoded).then_some(decoded)
+}
+
+fn has_sensitive_form_pair(text: &str) -> bool {
+    FORM_PAIR
+        .captures_iter(text)
+        .any(|captures| form_pair_key(&captures[1]).is_some())
+}
+
+fn scan_form_pairs(text: &str, known: &mut Findings) -> bool {
+    let mut matched = false;
+    for captures in FORM_PAIR.captures_iter(text) {
+        let Some(key) = form_pair_key(&captures[1]) else {
+            continue;
+        };
+        let raw = clean_pair_value(&captures[2]);
+        let rule = format!("form:{key}");
+        matched |= insert_generic_rule(&raw, known, &rule);
+        if let Some(decoded) = percent_decode(&raw)
+            && decoded != raw
+        {
+            matched |= insert_generic_rule(&decoded, known, &rule);
+        }
+    }
+    matched
 }
 
 fn collect_body_url_password_literals(
@@ -3155,6 +3200,40 @@ impl Place {
     }
 }
 
+struct RawValueSeed;
+
+impl<'de> DeserializeSeed<'de> for RawValueSeed {
+    type Value = Box<RawValue>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        serde::Deserialize::deserialize(deserializer)
+    }
+}
+
+fn scan_json_raw(
+    raw: &str,
+    place: Place,
+    key: Option<String>,
+    path: Vec<PathStep>,
+    depth: usize,
+    contextual: bool,
+    known: &mut Findings,
+) {
+    let mut source = serde_json::Deserializer::from_str(raw);
+    let scan = JsonScan {
+        place,
+        key,
+        path,
+        depth,
+        contextual,
+        known,
+    };
+    let _ = scan.deserialize(&mut source);
+}
+
 struct JsonScan<'a> {
     place: Place,
     /// The sensitive key for this value, when `place` is not ordinary.
@@ -3331,12 +3410,62 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
         let mut scan = self;
+        let mut pending_name: Option<String> = None;
+        let mut deferred: Vec<(Box<RawValue>, Vec<PathStep>)> = Vec::new();
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
-            let sensitive = is_sensitive_key(&key);
             let key_text = key.into_owned();
+            let parent_sensitive = scan
+                .path
+                .iter()
+                .any(|step| matches!(step, PathStep::Key(key) if is_sensitive_key(key)));
+            if key_text.eq_ignore_ascii_case("name") {
+                let raw = entries.next_value_seed(RawValueSeed)?;
+                let raw_text = raw.get();
+                let sensitive = is_sensitive_key_under(&key_text, parent_sensitive);
+                scan.path.push(PathStep::Key(key_text.clone()));
+                let path = scan.path.clone();
+                scan.path.pop();
+                let depth = scan.depth;
+                let contextual = scan.contextual;
+                let known = &mut *scan.known;
+                scan_json_raw(
+                    raw_text,
+                    if sensitive {
+                        Place::Sensitive
+                    } else {
+                        Place::Ordinary
+                    },
+                    sensitive.then_some(key_text),
+                    path,
+                    depth,
+                    contextual,
+                    known,
+                );
+                pending_name = raw_text
+                    .trim_start()
+                    .starts_with('"')
+                    .then(|| serde_json::from_str::<String>(raw_text).ok())
+                    .flatten();
+                continue;
+            }
+            let pair_name = pending_name
+                .as_deref()
+                .filter(|name| is_sensitive_key_under(name, parent_sensitive));
+            let pair_sensitive = key_text.eq_ignore_ascii_case("value") && pair_name.is_some();
+            let sensitive = is_sensitive_key_under(&key_text, parent_sensitive) || pair_sensitive;
+            let rule_key = if pair_sensitive {
+                pair_name.unwrap_or(&key_text).to_string()
+            } else {
+                key_text.clone()
+            };
             scan.path.push(PathStep::Key(key_text.clone()));
             let path = scan.path.clone();
             scan.path.pop();
+            if key_text.eq_ignore_ascii_case("value") && !sensitive {
+                let raw = entries.next_value_seed(RawValueSeed)?;
+                deferred.push((raw, path));
+                continue;
+            }
             let depth = scan.depth;
             let contextual = scan.contextual;
             let known = &mut *scan.known;
@@ -3346,31 +3475,78 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                 } else {
                     Place::Ordinary
                 },
-                key: sensitive.then_some(key_text),
+                key: sensitive.then_some(rule_key),
                 path,
                 depth,
                 contextual,
                 known,
             })?;
         }
+        let parent_sensitive = scan
+            .path
+            .iter()
+            .any(|step| matches!(step, PathStep::Key(key) if is_sensitive_key(key)));
+        for (raw, path) in deferred {
+            let pair_sensitive = pending_name
+                .as_deref()
+                .is_some_and(|name| is_sensitive_key_under(name, parent_sensitive));
+            let sensitive = is_sensitive_key_under("value", parent_sensitive) || pair_sensitive;
+            let rule_key = if pair_sensitive {
+                pending_name.clone().unwrap_or_else(|| "value".to_string())
+            } else {
+                "value".to_string()
+            };
+            let depth = scan.depth;
+            let contextual = scan.contextual;
+            let known = &mut *scan.known;
+            scan_json_raw(
+                raw.get(),
+                if sensitive {
+                    Place::Sensitive
+                } else {
+                    Place::Ordinary
+                },
+                sensitive.then_some(rule_key),
+                path,
+                depth,
+                contextual,
+                known,
+            );
+        }
         Ok(())
     }
 }
 
 fn scan_json_sensitive(value: &Value, known: &mut Findings) -> bool {
+    scan_json_sensitive_under(value, known, false)
+}
+
+fn scan_json_sensitive_under(value: &Value, known: &mut Findings, parent_sensitive: bool) -> bool {
     let mut matched = false;
     match value {
         Value::Object(map) => {
+            let pair_name = map
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| is_sensitive_key_under(name, parent_sensitive))
+                .map(str::to_string);
             for (key, nested) in map {
-                if is_sensitive_key(key) {
-                    matched |= insert_sensitive_value(nested, known, key);
+                let sensitive = is_sensitive_key_under(key, parent_sensitive)
+                    || (key.eq_ignore_ascii_case("value") && pair_name.is_some());
+                if sensitive {
+                    let rule_key = if key.eq_ignore_ascii_case("value") {
+                        pair_name.as_deref().unwrap_or(key.as_str())
+                    } else {
+                        key.as_str()
+                    };
+                    matched |= insert_sensitive_value(nested, known, rule_key);
                 }
-                matched |= scan_json_sensitive(nested, known);
+                matched |= scan_json_sensitive_under(nested, known, parent_sensitive || sensitive);
             }
         }
         Value::Array(items) => {
             for item in items {
-                matched |= scan_json_sensitive(item, known);
+                matched |= scan_json_sensitive_under(item, known, parent_sensitive);
             }
         }
         _ => {}
@@ -3490,15 +3666,6 @@ fn decode_text_base64(candidate: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-pub(crate) fn is_sensitive_key(key: &str) -> bool {
-    let plain: String = key
-        .chars()
-        .filter(|ch| !matches!(ch, '_' | '-'))
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect();
-    SENSITIVE_KEYS.contains(&plain.as_str())
 }
 
 fn insert_generic_secret(value: &str, known: &mut Findings) -> bool {
@@ -3733,6 +3900,114 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
         assert_eq!(finding.rule, "key:authorization");
         let redactor = Redactor::new(findings.iter().cloned());
         assert!(!redactor.redact(body).contains("abcdefghijklmnop"));
+    }
+
+    #[test]
+    fn key_name_scoring_reaches_headers_forms_urls_xml_and_pairs() {
+        let headers = BTreeMap::from([
+            ("X-Acme-Secret".to_string(), "header-secret-123".to_string()),
+            ("X-Request-Id".to_string(), "req-12345".to_string()),
+        ]);
+        let mut known = Findings::new();
+        collect_response_credentials(
+            "db_password=form-secret-123&token_type=bearer https://x.invalid/?api_key=url-secret-123",
+            &headers,
+            &mut known,
+        );
+        assert!(known.contains("header-secret-123"), "{known:?}");
+        assert!(known.contains("form-secret-123"), "{known:?}");
+        assert!(known.contains("url-secret-123"), "{known:?}");
+        assert!(!known.contains("req-12345"), "{known:?}");
+        let mut known = Findings::new();
+        collect_response_credentials(
+            "db%5Fpassword=encoded-secret-123",
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("encoded-secret-123"), "{known:?}");
+
+        let mut known = Findings::new();
+        let mut literals = BTreeSet::new();
+        assert!(request_has_credentials(
+            "",
+            &[],
+            Some(r#"{"name":"DB_PASSWORD","value":"pair-secret-123"}"#),
+            &mut known,
+            &mut literals,
+        ));
+        assert!(known.contains("pair-secret-123"), "{known:?}");
+        for body in [
+            r#"{"value":"rev-secret-123","name":"DB_PASSWORD"}"#,
+            r#"{"name":{"password":"nested-name-secret-123"}}"#,
+            r#"{"name":"{"password":"nested-string-secret-123"}"}"#,
+        ] {
+            let mut known = Findings::new();
+            collect_response_credentials(body, &BTreeMap::new(), &mut known);
+            let expected = if body.contains("rev-secret-123") {
+                "rev-secret-123"
+            } else if body.contains("nested-name-secret-123") {
+                "nested-name-secret-123"
+            } else {
+                "nested-string-secret-123"
+            };
+            assert!(known.contains(expected), "{body}: {known:?}");
+            let mut request_known = Findings::new();
+            let mut literals = BTreeSet::new();
+            assert!(request_has_credentials(
+                "",
+                &[],
+                Some(body),
+                &mut request_known,
+                &mut literals,
+            ));
+            assert!(
+                request_known.contains(expected),
+                "{body}: {request_known:?}"
+            );
+        }
+
+        let mut known = Findings::new();
+        let mut literals = BTreeSet::new();
+        let xml = "<credentials><key>xml-secret-123</key></credentials>";
+        assert!(request_has_credentials(
+            "",
+            &[],
+            Some(xml),
+            &mut known,
+            &mut literals,
+        ));
+        let redacted = Redactor::new(known.iter().cloned()).redact(xml);
+        assert!(!redacted.contains("xml-secret-123"), "{redacted}");
+
+        let mut known = Findings::new();
+        let mut literals = BTreeSet::new();
+        let xml = r#"<credentials><entry key="xml-attr-secret-123"/></credentials>"#;
+        assert!(request_has_credentials(
+            "",
+            &[],
+            Some(xml),
+            &mut known,
+            &mut literals,
+        ));
+        let redacted = Redactor::new(known.iter().cloned()).redact(xml);
+        assert!(!redacted.contains("xml-attr-secret-123"), "{redacted}");
+
+        let mut known = Findings::new();
+        collect_response_credentials(
+            r#"<account><password>xml-response-secret-123</password></account>"#,
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("xml-response-secret-123"), "{known:?}");
+
+        let encoded = STANDARD.encode(r#"{"credentials":{"data":{"key":"base64-secret-123"}}}"#);
+        let mut known = Findings::new();
+        collect_response_credentials(
+            &format!(r#"{{"blob":"{encoded}"}}"#),
+            &BTreeMap::new(),
+            &mut known,
+        );
+        assert!(known.contains("base64-secret-123"), "{known:?}");
     }
 
     #[test]
