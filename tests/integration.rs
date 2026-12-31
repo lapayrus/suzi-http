@@ -24559,6 +24559,75 @@ fn bound_secret_redirect_blocks_literal_credential_beside_it() {
         assert!(!stdout(&out).contains("literal-spaced"));
         assert_eq!(target.request_count(), before);
     }
+
+    let plain_header = "X-Debug: {{base64:{{secret:api}} {{password}}}}";
+    dir.write(
+        "transform-plain.http",
+        &format!(
+            "@password = password=literal-password-130\nPOST {}/redirect-to-port-307?port={}\n{plain_header}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "transform-plain.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert_eq!(target.request_count(), before);
+}
+
+#[test]
+fn uppercase_secret_reference_follows_allowed_http_and_oauth_redirects() {
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let secret = "uppercase-secret-131";
+    let dir = TestDir::new("uppercase-http-binding");
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "upper.http",
+        &format!(
+            "# @assert status == 200\nPOST {}/redirect-to-port-307?port={}\nX-Api-Key: {{{{secret:API}}}}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "upper.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 1);
+
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let dir = TestDir::new("uppercase-oauth-binding");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"127.0.0.1\"]\n",
+    );
+    dir.write(
+        "upper.http",
+        &format!(
+            "# @oauth client_credentials {}/oauth/token/redirect-to-port?port={} client_id=id client_secret={{{{secret:OAUTH_SECRET}}}}\n# @assert status == 200\nGET {}/oauth/protected?flow=upper\n",
+            source.base(),
+            target.addr.port(),
+            source.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "upper.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(target.requests()[0].target, "/oauth/token");
 }
 
 #[test]
@@ -25022,6 +25091,10 @@ fn bound_secret_multipart_name_blocks_redirect() {
         (
             "multipart-single.http",
             "Content-Disposition: form-data; name='{{secret:api}}'",
+        ),
+        (
+            "multipart-spaced-template.http",
+            "Content-Disposition: form-data; name={{ secret:api }}",
         ),
     ] {
         dir.write(

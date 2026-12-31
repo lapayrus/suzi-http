@@ -181,6 +181,28 @@ fn secret_bindings_match_reference_case_insensitively() {
         };
         assert!(!unbound, "{doc}");
     }
+
+    let dir = TestDir::new("case-unbound-dedupe");
+    dir.write(
+        "api.http",
+        "GET https://api.example.test/?a={{secret:POLICY_API}}&b={{secret:policy_api}}\n",
+    );
+    let out = dir.suzi(&["check", "api.http", "--json"]);
+    let doc = json(&out);
+    let warnings: Vec<&serde_json::Value> = doc["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|warning| warning["code"] == "unbound_secret")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{doc}");
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("POLICY_API"),
+        "{doc}"
+    );
 }
 
 #[test]

@@ -311,14 +311,15 @@ impl Checker {
         let mut reported_secrets: BTreeSet<String> = BTreeSet::new();
         for (request, span) in file.requests.iter().zip(&parsed.spans) {
             let mut missing = BTreeSet::new();
-            let mut unbound = BTreeSet::new();
+            let mut unbound: BTreeMap<String, String> = BTreeMap::new();
             for_each_request_template(request, |template| {
                 for (name, secret) in template_refs(template) {
+                    let canonical = name.to_ascii_uppercase();
                     if secret
-                        && !self.bound_secrets.contains(&name.to_ascii_uppercase())
-                        && !reported_secrets.contains(&name)
+                        && !self.bound_secrets.contains(&canonical)
+                        && !reported_secrets.contains(&canonical)
                     {
-                        unbound.insert(name);
+                        unbound.entry(canonical).or_insert(name);
                     }
                 }
                 for name in required_plain_refs(template) {
@@ -334,7 +335,7 @@ impl Checker {
             });
             if (!missing.is_empty() || !unbound.is_empty()) && !self.sources_failed {
                 let used_on = reference_lines(lines, span, request);
-                for name in &unbound {
+                for name in unbound.values() {
                     self.report.warnings.push(CheckWarning {
                         code: WarningCode::UnboundSecret,
                         file: display.to_string(),
@@ -363,7 +364,7 @@ impl Checker {
                 }
             }
             reported.extend(missing);
-            reported_secrets.extend(unbound);
+            reported_secrets.extend(unbound.into_keys());
             // Captures outlive their file, as they do in a run.
             self.defined.extend(
                 request

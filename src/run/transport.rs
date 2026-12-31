@@ -258,7 +258,7 @@ fn send_target_request(
                     && resolved
                         .secrets
                         .iter()
-                        .all(|name| secret_hosts.contains_key(name))
+                        .all(|name| crate::policy::is_bound(name, secret_hosts))
                     && !resolved.other_sensitive;
                 if !same_origin(&current, &next)
                     && ((!policy_governed && resolved.sensitive)

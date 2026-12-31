@@ -102,10 +102,8 @@ fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
                         let len = inner.find(quote).unwrap_or(inner.len());
                         ranges.push((value_offset + quote_len, value_offset + quote_len + len));
                     } else {
-                        let len = value
-                            .find(|ch: char| ch.is_whitespace() || ch == ';')
-                            .unwrap_or(value.len());
-                        ranges.push((value_offset, value_offset + len));
+                        let trimmed = value.trim_end();
+                        ranges.push((value_offset, value_offset + trimmed.len()));
                     }
                 }
                 base += segment.len() + 1;

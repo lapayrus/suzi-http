@@ -1366,7 +1366,7 @@ fn acquire_oauth_token(
             let policy_governed = !secret_names.is_empty()
                 && secret_names
                     .iter()
-                    .all(|name| secret_hosts.contains_key(name))
+                    .all(|name| crate::policy::is_bound(name, secret_hosts))
                 && !other_sensitive;
             if !same_origin(&current, &next)
                 && ((!policy_governed) || redirect_carries_cookies(cookie_jar, &current, &next))

@@ -249,7 +249,11 @@ pub(crate) fn has_mixed_secret_transform(input: &str) -> bool {
             let Ok(Some((_, operand))) = transform_inner(inner) else {
                 return false;
             };
-            operand_has_literal_text(operand) || has_mixed_secret_transform(operand)
+            operand_has_literal_text(operand)
+                || template_refs(operand)
+                    .into_iter()
+                    .any(|(_, secret)| !secret)
+                || has_mixed_secret_transform(operand)
         })
 }
 

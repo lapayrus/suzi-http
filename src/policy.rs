@@ -54,6 +54,13 @@ pub fn check(
     Ok(())
 }
 
+/// True when `name` matches a `[secrets.hosts]` key, ignoring case.
+pub(crate) fn is_bound(name: &str, secret_hosts: &BTreeMap<String, Vec<String>>) -> bool {
+    secret_hosts
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(name))
+}
+
 /// True when `host` (no scheme or port) matches a configured host pattern.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
     let pattern = pattern
