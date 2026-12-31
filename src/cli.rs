@@ -1264,7 +1264,6 @@ fn redact_command(
         &mut findings,
     );
     let redactor = crate::redact::Redactor::from_findings(&findings);
-    let report_redactor = crate::redact::Redactor::for_report(&findings);
     let output = if explain {
         let mut log = crate::redact::RedactionLog::default();
         log.add_contextual(&findings);
@@ -1288,7 +1287,7 @@ fn redact_command(
             }
             log.add_text(&rest, &redactor);
         }
-        format!("{}\n", log.to_json(&report_redactor))
+        format!("{}\n", log.to_json(&redactor, &findings))
     } else {
         let redacted = crate::redact::redact_contextual_text(&input, findings.contextual());
         let redacted = redact_header_lines(&redacted, &rules, findings.contextual());

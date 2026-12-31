@@ -93,27 +93,6 @@ impl Redactor {
         )
     }
 
-    /// Redactor for explanation locations and rules: also hides contextual field values and
-    /// lowercase header-name spellings so a hidden value never leaks through metadata.
-    pub(crate) fn for_report(findings: &Findings) -> Self {
-        let mut pairs = Vec::new();
-        for finding in findings.findings() {
-            pairs.push((finding.value.clone(), finding.rule.clone()));
-            let lower = finding.value.to_ascii_lowercase();
-            if lower != finding.value {
-                pairs.push((lower, finding.rule));
-            }
-        }
-        for finding in findings.contextual() {
-            pairs.push((finding.value.clone(), finding.rule.clone()));
-            let lower = finding.value.to_ascii_lowercase();
-            if lower != finding.value {
-                pairs.push((lower, finding.rule.clone()));
-            }
-        }
-        Self::from_pairs(pairs)
-    }
-
     /// Redactor for HTTP header names: known global values plus their lowercase spellings.
     pub(crate) fn for_header_names(findings: &Findings) -> Self {
         let mut pairs = Vec::new();

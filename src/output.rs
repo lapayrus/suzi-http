@@ -127,6 +127,11 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             ));
             if let Some(request) = &result.dry_run_request {
                 for (name, value) in &request.headers {
+                    let value = crate::redact::redact_contextual_header(
+                        name,
+                        value,
+                        output.findings.contextual(),
+                    );
                     lines.push(format!(
                         "  {}: {}",
                         redact_header_name(name),
@@ -151,7 +156,9 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
                 }
                 if let Some(body) = &request.body {
                     lines.push(String::new());
-                    let redacted_body = redactor.redact(body);
+                    let body =
+                        crate::redact::redact_contextual_text(body, output.findings.contextual());
+                    let redacted_body = redactor.redact(&body);
                     for body_line in redacted_body.split('\n') {
                         lines.push(format!("  {body_line}"));
                     }
@@ -347,15 +354,7 @@ fn render_redacted_body(redactor: &Redactor, body: &str, limit: BodyLimit) -> (S
 }
 
 fn header_name_redactor(known_values: &crate::redact::Findings) -> Redactor {
-    let mut values = Vec::with_capacity(known_values.len() * 2);
-    for value in known_values {
-        values.push(value.clone());
-        let lower = value.to_ascii_lowercase();
-        if lower != *value {
-            values.push(lower);
-        }
-    }
-    Redactor::new(values)
+    Redactor::for_header_names(known_values)
 }
 
 fn push_verbose_response_lines(
@@ -397,10 +396,12 @@ fn dry_run_request_json(
     request: &DryRunRequest,
     redactor: &Redactor,
     header_redactor: &Redactor,
+    contextual: &[crate::redact::ContextualFinding],
     limit: BodyLimit,
 ) -> Value {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in &request.headers {
+        let value = crate::redact::redact_contextual_header(name, value, contextual);
         let value = redactor.redact(value);
         headers
             .entry(header_redactor.redact(&name.to_ascii_lowercase()))
@@ -412,7 +413,8 @@ fn dry_run_request_json(
     }
     let (body, truncated) = match &request.body {
         Some(body) => {
-            let (body, truncated) = render_redacted_body(redactor, body, limit);
+            let body = crate::redact::redact_contextual_text(body, contextual);
+            let (body, truncated) = render_redacted_body(redactor, &body, limit);
             (Some(body), truncated)
         }
         None => (None, false),
@@ -444,7 +446,6 @@ pub fn to_compact_json_value(output: &RunOutput) -> Value {
 fn json_document(output: &RunOutput, compact: bool) -> Value {
     let redactor = Redactor::from_findings(&output.findings);
     let header_redactor = header_name_redactor(&output.findings);
-    let report_redactor = Redactor::for_report(&output.findings);
     let redactions = collect_redactions(output, &redactor);
     let results: Vec<Value> = output
         .results
@@ -512,7 +513,13 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                 // Kept when compact: a dry run is asked for precisely to see the request.
                 obj.insert(
                     "request".into(),
-                    dry_run_request_json(request, &redactor, &header_redactor, output.body_limit),
+                    dry_run_request_json(
+                        request,
+                        &redactor,
+                        &header_redactor,
+                        output.findings.contextual(),
+                        output.body_limit,
+                    ),
                 );
             }
             if brief {
@@ -597,7 +604,7 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
             "passed": output.summary.passed,
             "failed": output.summary.failed,
         },
-        "redactions": redactions.to_json(&report_redactor),
+        "redactions": redactions.to_json(&redactor, &output.findings),
     });
     if compact {
         document["compact"] = json!(true);
@@ -623,6 +630,7 @@ fn collect_redactions(output: &RunOutput, redactor: &Redactor) -> crate::redact:
     let mut log = crate::redact::RedactionLog::default();
     let header_redactor = Redactor::for_header_names(&output.findings);
     log.add_contextual(&output.findings);
+    log.add_recorded(&output.findings);
     for result in &output.results {
         log.add_matches(&result.file, "file", redactor);
         log.add_matches(&result.name, "name", redactor);

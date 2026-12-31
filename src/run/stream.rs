@@ -47,7 +47,7 @@ fn stream_redactor(stream: &mut StreamRead<'_>) -> Arc<Redactor> {
     {
         return Arc::clone(redactor);
     }
-    let redactor = Arc::new(Redactor::new(stream.known_values.iter().cloned()));
+    let redactor = Arc::new(Redactor::from_findings(stream.known_values));
     stream.cached_redactor = Some((count, Arc::clone(&redactor)));
     redactor
 }
@@ -151,6 +151,9 @@ fn emit_stream_event(
     hidden_tail: Option<&str>,
 ) -> Result<(), TargetSendError> {
     let redactor = stream_redactor(stream);
+    let mut reported = crate::redact::RedactionLog::default();
+    reported.add_text(raw, &redactor);
+    reported.merge_into(stream.known_values);
     let data = redact_contextual_text(raw, contextual);
     let mut redacted = redactor.redact(&data);
     if let Some(hidden) = hidden_tail {

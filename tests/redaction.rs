@@ -4627,7 +4627,7 @@ LOGS_TOKEN = "config-variable-value-111"
     );
     dir.write(
         "log.txt",
-        "X-Custom-Foo: header-value-123\nplain config-variable-value-111\n",
+        "X-Custom-Foo: header-value-123\nX-Custom-Bar: active\nplain config-variable-value-111\n",
     );
     let out = command(&dir.0, &["redact", "--env", "dev", "log.txt"], &[])
         .output()
@@ -4635,8 +4635,9 @@ LOGS_TOKEN = "config-variable-value-111"
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let rendered = text(&out);
     assert!(rendered.contains("X-Custom-Foo: ***"), "{rendered}");
+    assert!(rendered.contains("X-Custom-Bar: ***"), "{rendered}");
     assert!(rendered.contains("plain ***"), "{rendered}");
-    for value in ["header-value-123", "config-variable-value-111"] {
+    for value in ["header-value-123", "config-variable-value-111", "active"] {
         assert!(!rendered.contains(value), "{rendered}");
     }
 
@@ -4653,11 +4654,12 @@ LOGS_TOKEN = "config-variable-value-111"
         entries,
         json!([
             {"where": "$", "rule": "variable:LOGS_TOKEN", "count": 1},
+            {"where": "header:x-custom-bar", "rule": "header:x-custom-bar", "count": 1},
             {"where": "header:x-custom-foo", "rule": "header:x-custom-foo", "count": 1},
         ])
     );
     let explained = text(&explain);
-    for value in ["header-value-123", "config-variable-value-111"] {
+    for value in ["header-value-123", "config-variable-value-111", "active"] {
         assert!(!explained.contains(value), "{explained}");
     }
 
@@ -4701,4 +4703,96 @@ LOGS_TOKEN = "config-variable-value-111"
         rendered.contains("config-variable-value-111"),
         "process environment must override the configured variable: {rendered}"
     );
+}
+
+#[test]
+fn json_output_reports_stream_redactions_without_values() {
+    let dir = TestDir::new("json-stream-redactions");
+    dir.write(
+        "suzi.toml",
+        r#"
+[[redact.rules]]
+name = "ticket"
+pattern = "ticket-[0-9]{8}"
+"#,
+    );
+    let server = Server::one(
+        reply("data: {\"ticket\":\"ticket-12345678\",\"status\":\"ticket-87654321\"}\n\n")
+            .header("Content-Type", "text/event-stream"),
+    );
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let response = &document["results"][0]["response"];
+    assert!(
+        response["body"]
+            .as_str()
+            .unwrap()
+            .contains("\"ticket\":\"***\"")
+    );
+    assert!(
+        response["stream"]["events"][0]["data"]
+            .as_str()
+            .unwrap()
+            .contains("\"status\":\"***\"")
+    );
+    assert_eq!(
+        document["redactions"],
+        json!([
+            {"where": "$.status", "rule": "ticket", "count": 1},
+            {"where": "$.ticket", "rule": "ticket", "count": 1},
+        ])
+    );
+    let rendered = text(&out);
+    for value in ["ticket-12345678", "ticket-87654321"] {
+        assert!(!rendered.contains(value), "{rendered}");
+    }
+}
+
+#[test]
+fn dry_run_short_sensitive_headers_are_hidden_and_reported() {
+    let dir = TestDir::new("dry-run-short-headers");
+    dir.write(
+        "api.http",
+        "GET https://x.invalid/\nX-Api-Key: abc\nAuthorization: Bearer abc\n",
+    );
+    let out = command(&dir.0, &["run", "api.http", "--dry-run", "--json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let headers = &document["results"][0]["request"]["headers"];
+    assert_eq!(headers["authorization"], "***");
+    assert_eq!(headers["x-api-key"], "***");
+    assert_eq!(
+        document["redactions"],
+        json!([
+            {"where": "header:authorization", "rule": "header:authorization", "count": 1},
+            {"where": "header:x-api-key", "rule": "header:x-api-key", "count": 1},
+        ])
+    );
+    assert!(!text(&out).contains("abc"), "{}", text(&out));
+
+    let human = command(&dir.0, &["run", "api.http", "--dry-run"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{}", text(&human));
+    let rendered = text(&human);
+    assert!(rendered.contains("  Authorization: ***"), "{rendered}");
+    assert!(rendered.contains("  X-Api-Key: ***"), "{rendered}");
+    assert!(!rendered.contains("abc"), "{rendered}");
 }
