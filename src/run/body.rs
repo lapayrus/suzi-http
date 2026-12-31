@@ -274,59 +274,56 @@ fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn quote_closes_before_separator(input: &str, start: usize, quote: char) -> bool {
-    let mut escaped = false;
-    for (offset, ch) in input[start..].char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == quote {
-            let next = input[start + offset + ch.len_utf8()..]
-                .chars()
-                .find(|ch| !ch.is_whitespace());
-            return matches!(next, Some(':') | Some('='));
-        }
-    }
-    false
-}
-
 fn secret_in_key_position(input: &str) -> bool {
     let ranges = crate::parser::template_ranges(input);
-    let mut quoted = vec![None; ranges.len()];
+    let mut quoted_result: Vec<Option<bool>> = vec![None; ranges.len()];
     let mut quote = None;
     let mut escaped = false;
+    let mut quote_indices = Vec::new();
     let mut cursor = 0usize;
-    for (index, (start, end)) in ranges.iter().enumerate() {
-        for ch in input[cursor..*start].chars() {
+    for step in 0..=ranges.len() {
+        let segment_end = ranges.get(step).map_or(input.len(), |(start, _)| *start);
+        let mut pos = cursor;
+        while pos < segment_end {
+            let ch = input[pos..].chars().next().expect("non-empty slice");
+            let next_pos = pos + ch.len_utf8();
             if ch == '\n' || ch == '\r' {
-                quote = None;
-                escaped = false;
-                continue;
-            }
-            if let Some(current) = quote {
+                if quote.take().is_some() {
+                    quote_indices.clear();
+                    escaped = false;
+                }
+            } else if let Some(current) = quote {
                 if escaped {
                     escaped = false;
                 } else if ch == '\\' {
                     escaped = true;
                 } else if ch == current {
+                    let next = input[next_pos..].chars().find(|ch| !ch.is_whitespace());
+                    let is_key = matches!(next, Some(':') | Some('='));
+                    for index in quote_indices.drain(..) {
+                        quoted_result[index] = Some(is_key);
+                    }
                     quote = None;
+                    escaped = false;
                 }
             } else if ch == '"' || ch == '\'' {
                 quote = Some(ch);
+                escaped = false;
+                quote_indices.clear();
             }
+            pos = next_pos;
         }
-        quoted[index] = quote;
-        cursor = *end;
+        if let Some((_, end)) = ranges.get(step) {
+            if quote.is_some() {
+                quote_indices.push(step);
+            }
+            cursor = *end;
+        }
     }
     let mut key_after_range = vec![false; ranges.len()];
     for index in (0..ranges.len()).rev() {
-        if let Some(quote) = quoted[index] {
-            key_after_range[index] = quote_closes_before_separator(input, ranges[index].1, quote);
+        if let Some(result) = quoted_result[index] {
+            key_after_range[index] = result;
             continue;
         }
         let mut pos = ranges[index].1;
@@ -351,11 +348,17 @@ fn secret_in_key_position(input: &str) -> bool {
                     break;
                 }
                 ch if ch.is_whitespace() => {
-                    let next = input[pos + ch.len_utf8()..]
-                        .chars()
-                        .find(|ch| !ch.is_whitespace());
+                    let mut next_pos = input.len();
+                    let mut next = None;
+                    for (offset, candidate) in input[pos..].char_indices() {
+                        if !candidate.is_whitespace() {
+                            next_pos = pos + offset;
+                            next = Some(candidate);
+                            break;
+                        }
+                    }
                     if matches!(next, Some(':') | Some('=') | Some('>')) {
-                        pos += ch.len_utf8();
+                        pos = next_pos;
                     } else {
                         break;
                     }
@@ -1544,6 +1547,37 @@ mod sensitivity_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "separated secret scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn quoted_secret_placeholders_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::from([("api".to_string(), "secret-value".to_string())]);
+        let body = format!("\"{}\": \"value\"", "{{secret:api}}.".repeat(4000));
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/json\n\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "quoted secret scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn padded_secret_placeholders_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::from([("api".to_string(), "secret-value".to_string())]);
+        let body = format!("{{{{secret:api}}}}{}: value", " ".repeat(32_000));
+        let source = format!("POST https://example.test/\nContent-Type: text/plain\n\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "padded secret scan took {:?}",
             started.elapsed()
         );
     }

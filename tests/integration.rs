@@ -25177,6 +25177,7 @@ fn bound_secret_header_text_with_colon_follows_allowed_redirect() {
             "url.http",
             "X-Note: {{secret:api}} see https://example.test/path",
         ),
+        ("quote-time.http", "X-Note: say \"{{secret:api}} at 12:30"),
     ] {
         dir.write(
             file,
@@ -25199,7 +25200,49 @@ fn bound_secret_header_text_with_colon_follows_allowed_redirect() {
             stderr(&out)
         );
     }
-    assert_eq!(target.request_count(), 2);
+    assert_eq!(target.request_count(), 3);
+}
+
+#[test]
+fn bound_secret_unmatched_quote_key_blocks_redirect() {
+    let dir = TestDir::new("policy-unmatched-quote-key");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    let cases = [
+        (
+            "body.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\nit's {{{{secret:api}}}}: literal-key-password-999\n",
+                source.base(),
+                target.addr.port()
+            ),
+            "literal-key-password-999",
+        ),
+        (
+            "header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Note: say \"{{{{secret:api}}}}: literal-header-password-999\n",
+                source.base(),
+                target.addr.port()
+            ),
+            "literal-header-password-999",
+        ),
+    ];
+    for (file, content, literal) in cases {
+        dir.write(file, &content);
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", "password")],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(!stdout(&out).contains(literal));
+        assert_eq!(target.request_count(), 0);
+    }
 }
 
 #[test]
