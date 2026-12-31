@@ -236,21 +236,23 @@ impl ResolvedValue {
     }
 }
 
-/// True when a template combines a secret reference with non-whitespace literal text inside a
-/// transform, where masking would otherwise hide the literal operand.
-pub(crate) fn has_mixed_secret_transform(input: &str) -> bool {
+/// True when `input` has a transform whose operand contains literal or non-secret template content.
+pub(crate) fn has_literal_transform(input: &str) -> bool {
     crate::parser::template_ranges(input)
         .into_iter()
         .any(|(start, end)| {
             let inner = input[start + 2..end - 2].trim();
-            if !has_secret_ref(inner) {
-                return false;
-            }
             let Ok(Some((_, operand))) = transform_inner(inner) else {
                 return false;
             };
             template_has_literal_content(operand)
         })
+}
+
+/// True when a template combines a secret reference with non-whitespace literal text inside a
+/// transform, where masking would otherwise hide the literal operand.
+pub(crate) fn has_mixed_secret_transform(input: &str) -> bool {
+    template_refs(input).into_iter().any(|(_, secret)| secret) && has_literal_transform(input)
 }
 
 /// True when `input` contains literal text or a non-secret template whose operand may carry

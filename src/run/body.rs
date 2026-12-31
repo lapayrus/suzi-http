@@ -225,7 +225,37 @@ fn secret_in_key_position(input: &str) -> bool {
     false
 }
 
-fn url_secret_in_key_position(input: &str) -> bool {
+fn request_has_literal_transform(request: &Request) -> bool {
+    crate::vars::has_literal_transform(&request.url_template)
+        || request
+            .headers
+            .iter()
+            .any(|(_, value)| crate::vars::has_literal_transform(value))
+        || request
+            .body
+            .as_deref()
+            .is_some_and(crate::vars::has_literal_transform)
+        || request
+            .directives
+            .graphql_variables
+            .as_deref()
+            .is_some_and(crate::vars::has_literal_transform)
+        || request
+            .directives
+            .graphql_operation
+            .as_deref()
+            .is_some_and(crate::vars::has_literal_transform)
+        || request.directives.form.iter().any(|part| match part {
+            FormPart::Field { value, .. } => crate::vars::has_literal_transform(value),
+            FormPart::File { .. } => false,
+        })
+        || request.directives.auth.as_ref().is_some_and(|auth| {
+            crate::vars::has_literal_transform(&auth.user)
+                || crate::vars::has_literal_transform(&auth.password)
+        })
+}
+
+pub(super) fn url_secret_in_key_position(input: &str) -> bool {
     let Some((_, rest)) = input.split_once('?') else {
         return false;
     };
@@ -290,10 +320,19 @@ fn apply_basic_auth(
     let mut secrets = BTreeSet::new();
     secrets.extend(user.secrets.iter().cloned());
     secrets.extend(password.secrets.iter().cloned());
-    let other_sensitive = user.other_sensitive
+    let mut other_sensitive = user.other_sensitive
         || password.other_sensitive
         || user.secrets.is_empty()
-        || password.secrets.is_empty();
+        || password.secrets.is_empty()
+        || crate::vars::has_mixed_secret_transform(&auth.user)
+        || crate::vars::has_mixed_secret_transform(&auth.password);
+    if !user.secrets.is_empty() && !password.secrets.is_empty() {
+        let masked_user = vars.resolve_without_secrets(&auth.user, known)?;
+        let masked_password = vars.resolve_without_secrets(&auth.password, known)?;
+        if !masked_user.trim().is_empty() || !masked_password.trim().is_empty() {
+            other_sensitive = true;
+        }
+    }
     let (user, password) = (user.value, password.value);
     known.insert(user.clone());
     known.insert(password.clone());
@@ -494,6 +533,7 @@ fn resolve_message(
     mode: BodyMode,
 ) -> Result<ResolvedRequest, (String, String)> {
     // On error, carry the best URL available for the result (raw template if URL failed).
+    let literal_transform = request_has_literal_transform(request);
     let ResolvedValue {
         value: url,
         secrets: url_secrets,
@@ -656,6 +696,9 @@ fn resolve_message(
             }
             BodyMode::Replay => {}
         }
+        if literal_transform && !secrets.is_empty() {
+            other_sensitive = true;
+        }
         return Ok(ResolvedRequest {
             url,
             headers,
@@ -784,6 +827,9 @@ fn resolve_message(
                 dry_body = Some(lines.join("\n"));
             }
             BodyMode::Replay => {}
+        }
+        if literal_transform && !secrets.is_empty() {
+            other_sensitive = true;
         }
         return Ok(ResolvedRequest {
             url,
@@ -966,6 +1012,9 @@ fn resolve_message(
         BodyMode::Live => body = message.or(text_body.map(String::into_bytes)),
         BodyMode::DryRun => dry_body = text_body,
         BodyMode::Replay => {}
+    }
+    if literal_transform && !secrets.is_empty() {
+        other_sensitive = true;
     }
     Ok(ResolvedRequest {
         url,

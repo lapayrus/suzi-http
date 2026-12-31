@@ -210,6 +210,9 @@ pub(super) fn apply_oauth(
     if has_client_identity {
         other_sensitive = true;
     }
+    if super::body::url_secret_in_key_position(&oauth.token_url) {
+        other_sensitive = true;
+    }
     if !other_sensitive {
         let detection_url = if secret_names.is_empty() {
             token_url.clone()
@@ -265,6 +268,9 @@ pub(super) fn apply_oauth(
             };
             // Generated callback code and PKCE verifier are sent by this flow.
             other_sensitive = true;
+            if !secret_names.is_empty() && oauth_has_literal_transform(oauth) {
+                other_sensitive = true;
+            }
             crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
             crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
             acquire_browser_oauth_token(
@@ -293,6 +299,9 @@ pub(super) fn apply_oauth(
                 &mut secret_names,
                 &mut other_sensitive,
             )?;
+            if !secret_names.is_empty() && oauth_has_literal_transform(oauth) {
+                other_sensitive = true;
+            }
             crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
             acquire_cached_oauth_token(
                 &token_url,
@@ -892,6 +901,57 @@ fn collect_template_secrets(input: &str, names: &mut BTreeSet<String>) {
     for (name, secret) in crate::vars::template_refs(input) {
         if secret {
             names.insert(name);
+        }
+    }
+}
+
+fn oauth_has_literal_transform(oauth: &OAuthDirective) -> bool {
+    let check = crate::vars::has_literal_transform;
+    if check(&oauth.token_url) {
+        return true;
+    }
+    match &oauth.grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => check(client_id) || check(client_secret) || scope.as_deref().is_some_and(check),
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            check(client_id)
+                || client_secret.as_deref().is_some_and(check)
+                || check(refresh_token)
+                || scope.as_deref().is_some_and(check)
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            check(client_id)
+                || client_secret.as_deref().is_some_and(check)
+                || check(code)
+                || check(redirect_uri)
+                || code_verifier.as_deref().is_some_and(check)
+                || scope.as_deref().is_some_and(check)
+        }
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            check(authorize_url)
+                || check(client_id)
+                || client_secret.as_deref().is_some_and(check)
+                || scope.as_deref().is_some_and(check)
         }
     }
 }
