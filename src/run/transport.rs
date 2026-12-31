@@ -132,7 +132,7 @@ fn send_target_request(
     request: &Request,
     resolved: &ResolvedRequest,
     client: &HttpClient,
-    request_timeout: Option<Duration>,
+    request_timeout: Duration,
     download: Option<DownloadSpec<'_>>,
     record: bool,
     skip_unauthorized_body: bool,
@@ -145,7 +145,8 @@ fn send_target_request(
     let make_request = |method: &str,
                         url: &str,
                         headers: &[(String, String)],
-                        body: Option<&[u8]>|
+                        body: Option<&[u8]>,
+                        timeout: Duration|
      -> Result<reqwest::blocking::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| format!("invalid method `{method}`: {e}"))?;
@@ -160,9 +161,7 @@ fn send_target_request(
         if let Some(body) = body {
             builder = builder.body(body.to_vec());
         }
-        if let Some(timeout) = request_timeout {
-            builder = builder.timeout(timeout);
-        }
+        builder = builder.timeout(timeout);
         Ok(builder)
     };
 
@@ -190,8 +189,14 @@ fn send_target_request(
         let mut hops = 0usize;
         *timing = None;
         let started = client.start();
+        let deadline = Instant::now() + request_timeout;
         let (mut response, received_at) = loop {
-            let builder = make_request(&method, &url, &headers, body.as_deref())
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_error = Some((None, "request failed: operation timed out".to_string()));
+                continue 'attempts;
+            }
+            let builder = make_request(&method, &url, &headers, body.as_deref(), remaining)
                 .map_err(TargetSendError::Build)?;
             let response = match builder.send() {
                 Ok(response) => response,
@@ -438,6 +443,7 @@ pub(super) fn run_live_resolved(
     known_values: &mut Findings,
     sensitive_literals: &BTreeSet<String>,
     secret_hosts: &BTreeMap<String, Vec<String>>,
+    timeout_secs: u64,
     root: &Path,
     record: bool,
     confine_download: bool,
@@ -466,7 +472,7 @@ pub(super) fn run_live_resolved(
     if let Ok(url) = url::Url::parse(&resolved.url) {
         collect_lowercased_values(url.host_str().unwrap_or_default(), known_values);
     }
-    let request_timeout = request.directives.timeout.map(Duration::from_secs);
+    let request_timeout = Duration::from_secs(request.directives.timeout.unwrap_or(timeout_secs));
     let mut elapsed = Duration::ZERO;
     let mut retried_after_401 = false;
     let unauthorized = if grpc.is_some() {

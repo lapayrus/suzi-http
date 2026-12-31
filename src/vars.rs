@@ -330,6 +330,31 @@ impl<'a> Vars<'a> {
         })
     }
 
+    /// Resolve templates like [`Self::resolve`], but replace secret-bearing placeholders with an
+    /// empty string so literal credentials beside them can still be detected.
+    pub(crate) fn resolve_without_secrets(
+        &self,
+        input: &str,
+        known: &mut Findings,
+    ) -> Result<String, String> {
+        let ranges = template_ranges_checked(input)?;
+        if ranges.is_empty() {
+            return Ok(input.to_string());
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut last = 0;
+        for (start, end) in ranges {
+            out.push_str(&input[last..start]);
+            let inner = input[start + 2..end - 2].trim();
+            if !has_secret_ref(inner) {
+                out.push_str(&self.resolve_template(inner, known)?.value);
+            }
+            last = end;
+        }
+        out.push_str(&input[last..]);
+        Ok(out)
+    }
+
     fn resolve_template(&self, inner: &str, known: &mut Findings) -> Result<ResolvedValue, String> {
         if let Some(secret_rest) = inner.strip_prefix("secret:") {
             if inner.contains("??") {

@@ -166,7 +166,7 @@ pub(super) fn apply_oauth(
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
     no_browser: bool,
@@ -205,15 +205,21 @@ pub(super) fn apply_oauth(
             client_secret,
             scope,
         } => {
-            let authorize_url = vars.resolve(authorize_url, known_values)?;
-            let client_id = resolve_tracked(
-                vars,
-                client_id,
-                known_values,
-                &mut secret_names,
-                &mut other_sensitive,
-                false,
-            )?;
+            let ResolvedValue {
+                value: authorize_url,
+                secrets: authorize_secrets,
+                other_sensitive: authorize_other,
+            } = vars.resolve_inner(authorize_url, known_values)?;
+            let mut authorize_names = authorize_secrets;
+            other_sensitive |= authorize_other;
+            let ResolvedValue {
+                value: client_id,
+                secrets: client_id_secrets,
+                other_sensitive: client_id_other,
+            } = vars.resolve_inner(client_id, known_values)?;
+            authorize_names.extend(client_id_secrets.iter().cloned());
+            secret_names.extend(client_id_secrets);
+            other_sensitive |= client_id_other;
             let client_secret = match client_secret {
                 Some(raw) => Some(resolve_tracked(
                     vars,
@@ -226,19 +232,24 @@ pub(super) fn apply_oauth(
                 None => None,
             };
             let scope = match scope {
-                Some(raw) => Some(resolve_tracked(
-                    vars,
-                    raw,
-                    known_values,
-                    &mut secret_names,
-                    &mut other_sensitive,
-                    false,
-                )?),
+                Some(raw) => {
+                    let ResolvedValue {
+                        value: scope,
+                        secrets: scope_secrets,
+                        other_sensitive: _,
+                    } = vars.resolve_inner(raw, known_values)?;
+                    authorize_names.extend(scope_secrets.iter().cloned());
+                    secret_names.extend(scope_secrets);
+                    Some(scope)
+                }
                 None => None,
             };
             // Generated callback code and PKCE verifier are sent by this flow.
             other_sensitive = true;
+            validate_oauth_url(&token_url, "token")?;
+            validate_oauth_url(&authorize_url, "authorization")?;
             crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
+            crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
             acquire_browser_oauth_token(
                 &token_url,
                 &authorize_url,
@@ -299,7 +310,7 @@ fn acquire_browser_oauth_token(
     scope: Option<String>,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
     no_browser: bool,
@@ -692,7 +703,7 @@ fn request_refreshed_oauth_token(
     refresh_token: Option<&str>,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     known_values: &mut Findings,
     secret_hosts: &BTreeMap<String, Vec<String>>,
     secret_names: &BTreeSet<String>,
@@ -753,7 +764,7 @@ pub(super) fn refresh_cached_oauth_token(
     key: &str,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
     secret_hosts: &BTreeMap<String, Vec<String>>,
@@ -795,7 +806,7 @@ fn acquire_cached_oauth_token(
     grant: &OAuthGrant,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
     secret_hosts: &BTreeMap<String, Vec<String>>,
@@ -1135,7 +1146,7 @@ fn acquire_oauth_token(
     form_body: &str,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     known_values: &mut Findings,
     secret_hosts: &BTreeMap<String, Vec<String>>,
     secret_names: &BTreeSet<String>,
@@ -1157,7 +1168,12 @@ fn acquire_oauth_token(
     )];
     let mut body = Some(form_body.as_bytes().to_vec());
     let mut hops = 0usize;
+    let deadline = Instant::now() + timeout;
     let response = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("OAuth token request failed: timed out".to_string());
+        }
         if let Err(message) = crate::policy::check(&url, &method, secret_names, secret_hosts) {
             let message = redact_origin_with_literals(&message, known_values, &literals);
             collect_lowercased_values(&message, known_values);
@@ -1172,9 +1188,7 @@ fn acquire_oauth_token(
         if let Some(body) = &body {
             builder = builder.body(body.clone());
         }
-        if let Some(timeout) = timeout {
-            builder = builder.timeout(timeout);
-        }
+        builder = builder.timeout(remaining);
         let response = builder.send().map_err(|err| {
             let message = format!("OAuth token request failed: {err}");
             redact_origin_with_literals(&message, known_values, &literals)

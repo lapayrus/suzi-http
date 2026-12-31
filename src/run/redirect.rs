@@ -23,12 +23,6 @@ pub(super) fn redirect_target(response: &Response) -> Option<Url> {
     response.url().join(location).ok()
 }
 
-fn cross_origin(left: &Url, right: &Url) -> bool {
-    left.host_str() != right.host_str()
-        || left.port_or_known_default() != right.port_or_known_default()
-        || left.scheme() != right.scheme()
-}
-
 fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
     headers.retain(|(header, _)| !header.eq_ignore_ascii_case(name));
 }
@@ -70,7 +64,7 @@ pub(super) fn apply_redirect(
         }
         _ => {}
     }
-    if cross_origin(previous, next) {
+    if !same_origin(previous, next) {
         for header in [
             "authorization",
             "cookie",

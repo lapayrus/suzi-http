@@ -74,10 +74,34 @@ fn detects_credentials(
     crate::redact::request_has_credentials(url, headers, body, &mut scratch, &mut literals)
 }
 
-fn has_secret_ref(input: &str) -> bool {
-    crate::vars::template_refs(input)
-        .into_iter()
-        .any(|(_, secret)| secret)
+fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
+    let Ok(mut parsed) = url::Url::parse(url_str) else {
+        return url_str.to_string();
+    };
+    let rules = known.rules();
+    let kept: Vec<String> = parsed
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|pair| {
+            if pair.is_empty() {
+                return None;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let decoded = crate::redact::percent_decode(key).unwrap_or_else(|| key.to_string());
+            if value.is_empty() && rules.is_sensitive_key(&decoded, false) {
+                None
+            } else {
+                Some(pair.to_string())
+            }
+        })
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        parsed.set_query(Some(&kept.join("&")));
+    }
+    parsed.to_string()
 }
 
 fn apply_basic_auth(
@@ -308,8 +332,19 @@ fn resolve_message(
     };
     let mut secrets = url_secrets;
     let mut other_sensitive = url_other;
-    if secrets.is_empty() && !other_sensitive && detects_credentials(known, &url, &[], None) {
-        other_sensitive = true;
+    let url_had_secrets = !secrets.is_empty();
+    if !other_sensitive {
+        let detection_url = if url_had_secrets {
+            let masked = vars
+                .resolve_without_secrets(&request.url_template, known)
+                .map_err(|err| (err, url.clone()))?;
+            strip_empty_sensitive_query(&masked, known)
+        } else {
+            url.clone()
+        };
+        if detects_credentials(known, &detection_url, &[], None) {
+            other_sensitive = true;
+        }
     }
     let mut sensitive_literals = BTreeSet::new();
     let mut headers = Vec::with_capacity(request.headers.len());
@@ -438,8 +473,23 @@ fn resolve_message(
                             known,
                             &mut sensitive_literals,
                         );
-                        if field_sensitive && !has_secret && !value_other {
-                            other_sensitive = true;
+                        if !value_other {
+                            let literal = if has_secret {
+                                let masked = vars
+                                    .resolve_without_secrets(value, known)
+                                    .map_err(|err| (err, url.clone()))?;
+                                detects_credentials(
+                                    known,
+                                    "",
+                                    &[],
+                                    Some(&format!("{name}={masked}")),
+                                )
+                            } else {
+                                field_sensitive
+                            };
+                            if literal {
+                                other_sensitive = true;
+                            }
                         }
                     }
                     parts.push(ResolvedFormPart::Field {
@@ -525,34 +575,25 @@ fn resolve_message(
         });
     }
 
-    let mut text_body = match &request.body {
-        Some(body) => match vars.resolve_inner(body, known) {
-            Ok(resolved) => {
-                let ResolvedValue {
-                    value,
-                    secrets: body_secrets,
-                    other_sensitive: body_other,
-                } = resolved;
-                secrets.extend(body_secrets);
-                other_sensitive |= body_other;
-                Some(value)
-            }
-            Err(err) => return Err((err, url)),
-        },
-        None => None,
-    };
+    let mut text_body = None;
+    let mut detection_body = None;
+    if let Some(body) = &request.body {
+        let ResolvedValue {
+            value,
+            secrets: body_secrets,
+            other_sensitive: body_other,
+        } = vars
+            .resolve_inner(body, known)
+            .map_err(|err| (err, url.clone()))?;
+        secrets.extend(body_secrets);
+        other_sensitive |= body_other;
+        text_body = Some(value);
+        detection_body = Some(
+            vars.resolve_without_secrets(body, known)
+                .map_err(|err| (err, url.clone()))?,
+        );
+    }
     let mut body_other_sensitive = false;
-    let raw_body_has_secret = request.body.as_deref().is_some_and(has_secret_ref)
-        || request
-            .directives
-            .graphql_variables
-            .as_deref()
-            .is_some_and(has_secret_ref)
-        || request
-            .directives
-            .graphql_operation
-            .as_deref()
-            .is_some_and(has_secret_ref);
     if request.directives.graphql {
         let query = text_body.as_deref().unwrap_or("").trim();
         if query.is_empty() {
@@ -608,6 +649,40 @@ fn resolve_message(
         }
         json.push('}');
         text_body = Some(json);
+        if let Some(query_detect) = detection_body.as_deref() {
+            let mut detection_json = None;
+            let mut detection_variables: Option<Option<Value>> = Some(None);
+            if let Some(raw) = &request.directives.graphql_variables {
+                let masked = vars
+                    .resolve_without_secrets(raw, known)
+                    .map_err(|err| (err, url.clone()))?;
+                detection_variables = match serde_json::from_str::<Value>(&masked) {
+                    Ok(value) if value.is_object() => Some(Some(value)),
+                    _ => None,
+                };
+            }
+            let detection_operation = match &request.directives.graphql_operation {
+                Some(raw) => Some(
+                    vars.resolve_without_secrets(raw, known)
+                        .map_err(|err| (err, url.clone()))?,
+                ),
+                None => None,
+            };
+            if let Some(variables) = detection_variables {
+                let mut json = format!("{{\"query\":{}", Value::String(query_detect.to_string()));
+                if let Some(variables) = variables {
+                    json.push_str(",\"variables\":");
+                    json.push_str(&variables.to_string());
+                }
+                if let Some(operation) = detection_operation {
+                    json.push_str(",\"operationName\":");
+                    json.push_str(&Value::String(operation).to_string());
+                }
+                json.push('}');
+                detection_json = Some(json);
+            }
+            detection_body = detection_json;
+        }
         if !has_header(&headers, "content-type") {
             headers.push(("Content-Type".to_string(), "application/json".to_string()));
         }
@@ -632,9 +707,9 @@ fn resolve_message(
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .cloned()
         .collect();
-    if !raw_body_has_secret
-        && !body_other_sensitive
-        && detects_credentials(known, "", &body_headers, text_body.as_deref())
+    if !body_other_sensitive
+        && let Some(body) = detection_body.as_deref()
+        && detects_credentials(known, "", &body_headers, Some(body))
     {
         other_sensitive = true;
     }

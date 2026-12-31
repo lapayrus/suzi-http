@@ -452,7 +452,9 @@ fn execute_request_inner(
                                 &vars,
                                 oauth_client,
                                 &state.cookie_jar,
-                                request.directives.timeout.map(Duration::from_secs),
+                                Duration::from_secs(
+                                    request.directives.timeout.unwrap_or(ctx.timeout_secs),
+                                ),
                                 &mut state.token_cache,
                                 &mut state.known_values,
                                 options.no_browser,
@@ -551,6 +553,7 @@ fn execute_request_inner(
                     &mut state.known_values,
                     &state.sensitive_literals,
                     ctx.secret_hosts,
+                    ctx.timeout_secs,
                     &options.root,
                     ctx.record_fixtures,
                     ctx.confine,
