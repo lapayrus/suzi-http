@@ -736,7 +736,9 @@ fn parse_yaml(text: &str) -> Vec<Field> {
         {
             let rest = rest.trim();
             if !rest.is_empty() && split_colon_pair(rest).is_none() {
-                if let Some((_, parent)) = stack.last() {
+                if let Some((parent_indent, parent)) = stack.last()
+                    && *parent_indent < indent
+                {
                     let path: Vec<String> = stack[..stack.len() - 1]
                         .iter()
                         .map(|(_, key)| key.clone())

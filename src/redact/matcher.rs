@@ -2134,11 +2134,7 @@ fn url_has_sensitive_parts(
         insert_url_credential(password, known);
         record_literal(password, literals);
     }
-    for pair in parsed
-        .query()
-        .unwrap_or("")
-        .split(['&', ';', ',', '\n', '\r'])
-    {
+    for pair in query_pairs(parsed.query().unwrap_or("")) {
         if pair.is_empty() {
             continue;
         }
@@ -2155,6 +2151,10 @@ fn url_has_sensitive_parts(
         }
     }
     matched
+}
+
+pub(crate) fn query_pairs(query: &str) -> impl Iterator<Item = &str> {
+    query.split(['&', ';', ',', '\n', '\r'])
 }
 
 fn insert_url_credential(value: &str, known: &mut Findings) {
@@ -3061,11 +3061,16 @@ fn collect_quoted_value(
         index += 1;
     }
     if text[start..index].contains('\n') {
+        let indentation = text[start..index].rsplit(['\n', '\r']).next().unwrap_or("");
+        if !indentation.starts_with([' ', '\t']) {
+            return false;
+        }
         let line_end = text[index..]
             .find('\n')
             .map(|offset| index + offset)
             .unwrap_or(text.len());
-        if split_colon_pair(&text[index..line_end]).is_some() {
+        let line = &text[index..line_end];
+        if line.starts_with('#') || split_colon_pair(line).is_some() {
             return false;
         }
     }

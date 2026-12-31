@@ -105,6 +105,44 @@ fn record_url_literal_pieces(value: &str, literals: &mut BTreeSet<String>) {
 
 /// Scan the non-secret remainder of a template as a credential field and record its literal values
 /// for refusal-origin redaction.
+const TEMPLATE_SENTINEL: &str = "zzsuzitemplatezz";
+
+fn record_mixed_url_literal_pieces(raw: &str, literals: &mut BTreeSet<String>) {
+    let ranges = crate::parser::template_ranges(raw);
+    if ranges.is_empty() {
+        return;
+    }
+    let mut probe = String::with_capacity(raw.len() + TEMPLATE_SENTINEL.len() * ranges.len());
+    let mut last = 0;
+    for (start, end) in ranges {
+        probe.push_str(&raw[last..start]);
+        probe.push_str(TEMPLATE_SENTINEL);
+        last = end;
+    }
+    probe.push_str(&raw[last..]);
+    let Ok(url) = url::Url::parse(probe.trim()) else {
+        return;
+    };
+    if let Some(host) = url.host_str() {
+        for label in host.split('.') {
+            if label.contains(TEMPLATE_SENTINEL) {
+                let piece = label.replace(TEMPLATE_SENTINEL, "");
+                if !piece.is_empty() && !piece.chars().all(|ch| ch.is_ascii_digit()) {
+                    literals.insert(piece);
+                }
+            }
+        }
+    }
+    for segment in url.path_segments().into_iter().flatten() {
+        if segment.contains(TEMPLATE_SENTINEL) {
+            let piece = segment.replace(TEMPLATE_SENTINEL, "");
+            if !piece.is_empty() && !piece.chars().all(|ch| ch.is_ascii_digit()) {
+                literals.insert(piece);
+            }
+        }
+    }
+}
+
 pub(super) fn record_masked_literal(
     field: &str,
     raw: &str,
@@ -135,10 +173,12 @@ pub(super) fn record_masked_literal(
         literals,
     );
     if masked.contains("://") {
-        if !matches!(
+        if matches!(
             field,
             "token_url" | "authorize_url" | "redirect_uri" | "value"
         ) {
+            record_mixed_url_literal_pieces(raw, literals);
+        } else {
             record_url_literal_pieces(&masked, literals);
         }
     } else {
@@ -298,6 +338,10 @@ fn secret_in_key_position(input: &str) -> bool {
                 } else if ch == '\\' {
                     escaped = true;
                 } else if ch == current {
+                    if current == '\'' && input[next_pos..].starts_with('\'') {
+                        pos = next_pos + 1;
+                        continue;
+                    }
                     let next = input[next_pos..].chars().find(|ch| !ch.is_whitespace());
                     let is_key = matches!(next, Some(':') | Some('='));
                     for index in quote_indices.drain(..) {
@@ -336,7 +380,15 @@ fn secret_in_key_position(input: &str) -> bool {
                 break;
             }
             match ch {
-                ':' | '=' | '>' => {
+                ':' | '=' => {
+                    let followed = input[pos + ch.len_utf8()..].chars().next();
+                    if followed.is_none_or(|next| next.is_whitespace()) {
+                        result = true;
+                        break;
+                    }
+                    pos += ch.len_utf8();
+                }
+                '>' => {
                     result = true;
                     break;
                 }
@@ -347,23 +399,7 @@ fn secret_in_key_position(input: &str) -> bool {
                     result = matches!(next, Some(':') | Some('='));
                     break;
                 }
-                ch if ch.is_whitespace() => {
-                    let mut next_pos = input.len();
-                    let mut next = None;
-                    for (offset, candidate) in input[pos..].char_indices() {
-                        if !candidate.is_whitespace() {
-                            next_pos = pos + offset;
-                            next = Some(candidate);
-                            break;
-                        }
-                    }
-                    if matches!(next, Some(':') | Some('=') | Some('>')) {
-                        pos = next_pos;
-                    } else {
-                        break;
-                    }
-                }
-                '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => break,
+                '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' | '\n' | '\r' => break,
                 '\\' => {
                     pos += ch.len_utf8();
                     if let Some(next) = input[pos..].chars().next() {
@@ -433,7 +469,7 @@ pub(super) fn url_secret_in_key_position(input: &str) -> bool {
         return false;
     };
     let query = rest.split('#').next().unwrap_or(rest);
-    query.split(['&', ';']).any(|pair| {
+    crate::redact::query_pairs(query).any(|pair| {
         let (key, _) = pair.split_once('=').unwrap_or((pair, ""));
         crate::parser::template_ranges(key)
             .into_iter()
@@ -459,10 +495,7 @@ pub(super) fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> St
         return url_str.to_string();
     };
     let rules = known.rules();
-    let kept: Vec<String> = parsed
-        .query()
-        .unwrap_or("")
-        .split('&')
+    let kept: Vec<String> = crate::redact::query_pairs(parsed.query().unwrap_or(""))
         .filter_map(|pair| {
             if pair.is_empty() {
                 return None;

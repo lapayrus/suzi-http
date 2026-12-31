@@ -93,15 +93,33 @@ fn origin_label(url: &Url) -> String {
 
 const MIN_BOUNDED_LITERAL_LEN: usize = 6;
 
+fn push_needles_with_percent_decoding(needles: &mut Vec<String>, value: &str) {
+    if value.is_empty() || value.chars().all(|ch| ch == '*') {
+        return;
+    }
+    let mut current = value.to_string();
+    for _ in 0..3 {
+        let lower = current.to_ascii_lowercase();
+        if !lower.is_empty() {
+            needles.push(lower);
+        }
+        let Some(decoded) = crate::redact::percent_decode(&current) else {
+            break;
+        };
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+}
+
 /// Redact known values from rendered text, matching case-insensitively without adding short
 /// lowercase strings to the run's global known values. Host parsing lowercases hostnames.
 pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<String>) -> String {
-    let mut needles: Vec<String> = known_values
-        .iter()
-        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut needles = Vec::new();
+    for value in known_values {
+        push_needles_with_percent_decoding(&mut needles, value);
+    }
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     let mut redacted = text.to_string();
@@ -145,13 +163,10 @@ pub(super) fn redact_blocked_origin(
     known_values: &BTreeSet<String>,
     literals: &BTreeSet<String>,
 ) -> String {
-    let mut needles: Vec<String> = known_values
-        .iter()
-        .chain(literals.iter())
-        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut needles = Vec::new();
+    for value in known_values.iter().chain(literals.iter()) {
+        push_needles_with_percent_decoding(&mut needles, value);
+    }
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     let mut result = text.to_string();
@@ -191,12 +206,10 @@ pub(super) fn redact_origin_with_literals(
     literals: &BTreeSet<String>,
 ) -> String {
     let redacted = redact_known_case_insensitive(text, known_values);
-    let mut needles: Vec<String> = literals
-        .iter()
-        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut needles = Vec::new();
+    for value in literals {
+        push_needles_with_percent_decoding(&mut needles, value);
+    }
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     let mut result = redacted;
@@ -310,6 +323,20 @@ mod tests {
             Url::parse("https://user:pass@attacker.example:9443/collect?token=hidden#fragment")
                 .unwrap();
         assert_eq!(origin_label(&url), "https://attacker.example:9443");
+    }
+
+    #[test]
+    fn refused_and_blocked_errors_redact_percent_decoded_origins() {
+        let known = BTreeSet::from(["secret%2Dvalue-71".to_string()]);
+        let literals = BTreeSet::new();
+        let blocked = blocked_redirect_message("http://xsecret-value-71.evil.example:9999");
+        let redacted = redact_blocked_error_message(&blocked, &known, &literals);
+        assert!(!redacted.contains("secret-value-71"), "{redacted}");
+        assert!(redacted.contains("x***.evil.example:9999"), "{redacted}");
+        let refused = "refused GET to `https://xsecret-value-71.evil.example`: secret `api` is not bound to this host; add it under [secrets.hosts] api in suzi.toml";
+        let redacted = redact_refused_error_message(refused, &known, &literals);
+        assert!(!redacted.contains("secret-value-71"), "{redacted}");
+        assert!(redacted.contains("x***.evil.example"), "{redacted}");
     }
 
     #[test]
