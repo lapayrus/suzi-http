@@ -299,6 +299,12 @@ fn check_and_doctor_warn_about_unbound_secrets_until_they_are_bound() {
         "suzi.toml",
         "[secrets.hosts]\npolicy_unbound = [\"api.example.test\"]\n",
     );
+    let out = dir.suzi(&["config", "show"]);
+    assert_eq!(out.status.code(), Some(0));
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(human.contains("secret_hosts:"), "{human}");
+    assert!(human.contains("api.example.test"), "{human}");
+
     let out = dir.suzi(&["check", "api.http", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let check = json(&out);

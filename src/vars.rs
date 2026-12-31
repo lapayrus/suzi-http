@@ -346,7 +346,16 @@ impl<'a> Vars<'a> {
         for (start, end) in ranges {
             out.push_str(&input[last..start]);
             let inner = input[start + 2..end - 2].trim();
-            if !has_secret_ref(inner) {
+            if inner.starts_with("secret:") {
+                // Secret reference: leave empty.
+            } else if let Some((name, operand)) = transform_inner(inner)? {
+                if has_secret_ref(inner) {
+                    let masked = self.resolve_without_secrets(operand, known)?;
+                    out.push_str(&apply_transform(name, &masked));
+                } else {
+                    out.push_str(&self.resolve_template(inner, known)?.value);
+                }
+            } else if !has_secret_ref(inner) {
                 out.push_str(&self.resolve_template(inner, known)?.value);
             }
             last = end;

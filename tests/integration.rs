@@ -658,6 +658,14 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        _ if path.starts_with("/redirect-to-port-307/") => Response {
+            status: 307,
+            headers: vec![(
+                "Location".into(),
+                format!("http://127.0.0.1:{}/collect", target_port(req)),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-via-same-origin" => Response {
             status: 302,
             headers: vec![("Location".into(), "/redirect-external/302".into())],
@@ -24445,6 +24453,26 @@ fn bound_secret_redirect_blocks_literal_credential_beside_it() {
     assert!(error.contains("blocked redirect"), "{error}");
     assert!(!stdout(&out).contains("literal-header-credential-91"));
     assert_eq!(target.request_count(), before);
+
+    dir.write(
+        "transform-header.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nX-Password: {{{{base64:literal-transform-password-96:{{{{secret:api}}}}}}}}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "transform-header.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-transform-password-96"));
+    assert_eq!(target.request_count(), before);
 }
 
 #[test]
@@ -24566,6 +24594,100 @@ fn bound_secret_yaml_and_partial_key_redirects_block_literal_credentials() {
     assert!(error.contains("blocked redirect"), "{error}");
     assert!(!stdout(&out).contains("literal-partial-key-password-123"));
     assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn bound_secret_oauth_token_redirect_blocks_literal_redirect_uri_userinfo() {
+    let dir = TestDir::new("policy-oauth-redirect-userinfo");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let base = source.base();
+    let secret = "bound-oauth-userinfo-77";
+    let literal = "literal-redirecturi-password-123";
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"127.0.0.1\"]\n",
+    );
+    dir.write(
+        "mixed-uri.http",
+        &format!(
+            "# @oauth authorization_code {base}/oauth/token/redirect-to-port?port={} client_id=id client_secret={{{{secret:oauth_secret}}}} code={{{{secret:oauth_secret}}}} redirect_uri=https://user:{literal}@cb.example/cb\nGET {base}/oauth/protected?flow=uri\n",
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "mixed-uri.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+        "{error}"
+    );
+    let rendered = stdout(&out) + &stderr(&out);
+    for needle in [secret, literal] {
+        assert!(!rendered.contains(needle), "{rendered}");
+    }
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(source.request_count(), 1);
+}
+
+#[test]
+fn bound_secret_url_path_follows_allowed_redirect_with_query() {
+    let dir = TestDir::new("policy-url-path");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let secret = "path-secret-97";
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "path.http",
+        &format!(
+            "# @assert status == 200\nPOST {}/redirect-to-port-307/{{{{secret:api}}}}?port={}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "path.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 1);
+    assert!(!stdout(&out).contains(secret));
+}
+
+#[test]
+fn huge_timeout_is_rejected_without_panicking() {
+    let dir = TestDir::new("huge-timeout");
+    dir.write(
+        "huge.http",
+        "# @timeout 18446744073709551615\nGET https://example.test/\n",
+    );
+    let out = suzi(dir.path(), &["run", "huge.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("@timeout"), "{}", stderr(&out));
+    dir.write("plain.http", "GET https://example.test/\n");
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "plain.http",
+            "--timeout",
+            "18446744073709551615",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("timeout is too large"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

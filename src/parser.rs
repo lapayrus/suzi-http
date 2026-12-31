@@ -1579,7 +1579,11 @@ fn parse_timeout(rest: &str) -> Result<u64, String> {
         return Err(malformed());
     }
     let secs: u64 = tokens[0].parse().map_err(|_| malformed())?;
-    if secs == 0 {
+    if secs == 0
+        || std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(secs))
+            .is_none()
+    {
         return Err(malformed());
     }
     Ok(secs)

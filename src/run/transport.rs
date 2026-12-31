@@ -189,7 +189,12 @@ fn send_target_request(
         let mut hops = 0usize;
         *timing = None;
         let started = client.start();
-        let deadline = Instant::now() + request_timeout;
+        let Some(deadline) = Instant::now().checked_add(request_timeout) else {
+            return Err(TargetSendError::Final {
+                status: None,
+                message: "timeout is too large".to_string(),
+            });
+        };
         let (mut response, received_at) = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

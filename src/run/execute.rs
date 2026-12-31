@@ -665,6 +665,12 @@ pub fn run_file_groups_with_cancel(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    if std::time::Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .is_none()
+    {
+        return Err(RunFailure::Config("timeout is too large".to_string()));
+    }
     let session_name = options.session_override.clone().or(config.session.clone());
     if let Some(name) = session_name.as_deref()
         && !crate::session::is_valid_name(name)

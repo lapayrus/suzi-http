@@ -85,13 +85,20 @@ fn secret_in_key_position(input: &str) -> bool {
                 return false;
             }
             let mut key = false;
-            for ch in input[end..].chars() {
+            let mut chars = input[end..].chars().peekable();
+            while let Some(ch) = chars.next() {
                 match ch {
                     ':' | '=' | '>' => {
                         key = true;
                         break;
                     }
-                    ',' | '}' | ']' | '<' | '{' | '[' | '\n' | '\r' | '&' | ';' => break,
+                    '"' => {
+                        let next = chars.clone().find(|ch| !ch.is_whitespace());
+                        key = matches!(next, Some(':') | Some('='));
+                        break;
+                    }
+                    '/' | '?' | '\'' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' | '\n'
+                    | '\r' | ' ' | '\t' => break,
                     _ => {}
                 }
             }

@@ -137,6 +137,17 @@ impl CachedOAuthToken {
     }
 }
 
+fn value_has_literal_credential(known: &Findings, value: &str) -> bool {
+    if let Ok(url) = url::Url::parse(value)
+        && (!url.username().is_empty() || url.password().is_some())
+    {
+        return true;
+    }
+    let mut scratch = known.same_rules();
+    let mut literals = BTreeSet::new();
+    crate::redact::request_has_credentials("", &[], Some(value), &mut scratch, &mut literals)
+}
+
 fn resolve_tracked(
     vars: &Vars<'_>,
     raw: &str,
@@ -158,7 +169,7 @@ fn resolve_tracked(
         if !masked.trim().is_empty() {
             *other_sensitive = true;
         }
-    } else if credential {
+    } else if credential || value_has_literal_credential(known_values, &value) {
         *other_sensitive = true;
     }
     Ok(value)
@@ -1269,7 +1280,9 @@ fn acquire_oauth_token(
     )];
     let mut body = Some(form_body.as_bytes().to_vec());
     let mut hops = 0usize;
-    let deadline = Instant::now() + timeout;
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Err("OAuth token request failed: timeout is too large".to_string());
+    };
     let response = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
