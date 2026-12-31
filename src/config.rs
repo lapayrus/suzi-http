@@ -644,7 +644,12 @@ pub(crate) fn variable_sources(
         .and_then(Path::parent)
         .unwrap_or(root);
     let mut sources = VariableSources {
-        bound_secrets: raw.secrets.hosts.into_keys().collect(),
+        bound_secrets: raw
+            .secrets
+            .hosts
+            .into_keys()
+            .map(|name| name.to_ascii_uppercase())
+            .collect(),
         ..VariableSources::default()
     };
     let mut env_files: Vec<String> = raw.defaults.env_file.into_iter().collect();

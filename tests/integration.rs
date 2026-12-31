@@ -25006,25 +25006,44 @@ fn bound_secret_multipart_name_blocks_redirect() {
     let secret = "password";
     let literal = "literal-multipart-password-124";
     dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
-    dir.write(
-        "multipart.http",
-        &format!(
-            "POST {}/redirect-to-port-307?port={}\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"{{{{secret:api}}}}\"\n\n{literal}\n--b--\n",
-            source.base(),
-            target.addr.port()
+    for (file, disposition) in [
+        (
+            "multipart-quoted.http",
+            "Content-Disposition: form-data; name=\"{{secret:api}}\"",
         ),
-    );
-    let out = suzi_with_env(
-        dir.path(),
-        &["run", "multipart.http", "--json"],
-        &[("SUZI_SECRET_API", secret)],
-    );
-    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
-    let doc = json(&out);
-    let error = doc["results"][0]["error"].as_str().unwrap_or("");
-    assert!(error.contains("blocked redirect"), "{error}");
-    assert_eq!(target.request_count(), 0);
-    assert!(!stdout(&out).contains(literal));
+        (
+            "multipart-spaced.http",
+            "Content-Disposition: form-data; name = \"{{secret:api}}\"",
+        ),
+        (
+            "multipart-unquoted.http",
+            "Content-Disposition: form-data; name={{secret:api}}",
+        ),
+        (
+            "multipart-single.http",
+            "Content-Disposition: form-data; name='{{secret:api}}'",
+        ),
+    ] {
+        dir.write(
+            file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: multipart/form-data; boundary=b\n\n--b\n{disposition}\n\n{literal}\n--b--\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", secret)],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert_eq!(target.request_count(), 0);
+        assert!(!stdout(&out).contains(literal));
+    }
 }
 
 #[test]

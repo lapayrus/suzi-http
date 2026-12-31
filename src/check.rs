@@ -111,7 +111,7 @@ struct Checker {
     sources_failed: bool,
     /// Secret values already at hand from the environment and env files, for redaction only.
     known_values: BTreeSet<String>,
-    /// Secret names bound under `[secrets.hosts]` in the project config.
+    /// Secret names bound under `[secrets.hosts]` in the project config, uppercased.
     bound_secrets: BTreeSet<String>,
 }
 
@@ -315,7 +315,7 @@ impl Checker {
             for_each_request_template(request, |template| {
                 for (name, secret) in template_refs(template) {
                     if secret
-                        && !self.bound_secrets.contains(&name)
+                        && !self.bound_secrets.contains(&name.to_ascii_uppercase())
                         && !reported_secrets.contains(&name)
                     {
                         unbound.insert(name);

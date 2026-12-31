@@ -251,17 +251,13 @@ pub(super) fn apply_oauth(
             authorize_names.extend(client_id_secrets.iter().cloned());
             secret_names.extend(client_id_secrets);
             other_sensitive |= client_id_other;
-            let client_secret = match client_secret {
-                Some(raw) => Some(resolve_tracked(
-                    vars,
-                    raw,
-                    known_values,
-                    &mut secret_names,
-                    &mut other_sensitive,
-                    true,
-                )?),
-                None => None,
-            };
+            let client_secret = resolve_oauth_optional_sensitive(
+                client_secret,
+                vars,
+                known_values,
+                &mut secret_names,
+                &mut other_sensitive,
+            )?;
             let scope = match scope {
                 Some(raw) => {
                     let ResolvedValue {

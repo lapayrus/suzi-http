@@ -12,9 +12,16 @@ pub fn check(
     secret_names: &BTreeSet<String>,
     secret_hosts: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
-    let bound: Vec<(&String, &Vec<String>)> = secret_names
+    let bound: Vec<(&String, Vec<&Vec<String>>)> = secret_names
         .iter()
-        .filter_map(|name| secret_hosts.get(name).map(|patterns| (name, patterns)))
+        .filter_map(|name| {
+            let patterns: Vec<&Vec<String>> = secret_hosts
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, patterns)| patterns)
+                .collect();
+            (!patterns.is_empty()).then_some((name, patterns))
+        })
         .collect();
     if bound.is_empty() {
         return Ok(());
@@ -30,7 +37,10 @@ pub fn check(
     let secure = matches!(parsed.scheme(), "https" | "wss");
     let origin = origin_label(&parsed);
     for (name, patterns) in bound {
-        if !patterns.iter().any(|pattern| host_matches(pattern, &host)) {
+        if !patterns
+            .iter()
+            .any(|patterns| patterns.iter().any(|pattern| host_matches(pattern, &host)))
+        {
             return Err(format!(
                 "refused {method} to `{origin}`: secret `{name}` is not bound to this host; add it under [secrets.hosts] {name} in suzi.toml"
             ));

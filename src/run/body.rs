@@ -75,34 +75,43 @@ fn detects_credentials(
 }
 
 fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
-    let bytes = input.as_bytes();
+    const HEADER: &str = "content-disposition:";
     let mut ranges = Vec::new();
-    let mut index = 0usize;
-    while index + 5 <= bytes.len() {
-        if !bytes[index..index + 5].eq_ignore_ascii_case(b"name=") {
-            index += 1;
-            continue;
-        }
-        let boundary_before =
-            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
-        if !boundary_before {
-            index += 1;
-            continue;
-        }
-        let mut cursor = index + 5;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor < bytes.len() && bytes[cursor] == b'"' {
-            let value_start = cursor + 1;
-            if let Some(close) = bytes[value_start..].iter().position(|&byte| byte == b'"') {
-                let value_end = value_start + close;
-                ranges.push((value_start, value_end));
-                index = value_end + 1;
-                continue;
+    let mut line_offset = 0usize;
+    for line in input.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim_start();
+        let leading = content.len() - trimmed.len();
+        if trimmed.len() >= HEADER.len()
+            && trimmed.as_bytes()[..HEADER.len()].eq_ignore_ascii_case(HEADER.as_bytes())
+        {
+            let rest = &trimmed[HEADER.len()..];
+            let mut base = line_offset + leading + HEADER.len();
+            for segment in rest.split(';') {
+                if let Some(eq) = segment.find('=')
+                    && segment[..eq].trim().eq_ignore_ascii_case("name")
+                {
+                    let after_eq = &segment[eq + 1..];
+                    let leading_ws = after_eq.len() - after_eq.trim_start().len();
+                    let value = &after_eq[leading_ws..];
+                    let value_offset = base + eq + 1 + leading_ws;
+                    if let Some(quote) = value.chars().next().filter(|ch| *ch == '"' || *ch == '\'')
+                    {
+                        let quote_len = quote.len_utf8();
+                        let inner = &value[quote_len..];
+                        let len = inner.find(quote).unwrap_or(inner.len());
+                        ranges.push((value_offset + quote_len, value_offset + quote_len + len));
+                    } else {
+                        let len = value
+                            .find(|ch: char| ch.is_whitespace() || ch == ';')
+                            .unwrap_or(value.len());
+                        ranges.push((value_offset, value_offset + len));
+                    }
+                }
+                base += segment.len() + 1;
             }
         }
-        index += 5;
+        line_offset += line.len();
     }
     ranges
 }
