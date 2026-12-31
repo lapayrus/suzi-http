@@ -2484,6 +2484,112 @@ fn stream_releases_non_continuing_tail_and_handles_double_percent_splits() {
 }
 
 #[test]
+fn stream_holds_unicode_capped_lowercase_percent_and_colonless_sse_splits() {
+    let dir = TestDir::new("stream-split-round3");
+    let run_stream = |body: String, secret: &str| -> (String, Value) {
+        let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+        dir.write(
+            "api.http",
+            &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", server.addr),
+        );
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--stream",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[("one", secret), ("two", "x-unused-x")],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (rendered, document)
+    };
+
+    let (rendered, document) = run_stream(
+        "data: pre caf\\u00\n\ndata: e9 x post\n\n".to_string(),
+        "café",
+    );
+    assert!(!rendered.contains("caf"), "unicode escape secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: *** x post\n\n");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["data"], "pre ");
+    assert_eq!(events[1]["data"], "*** x post");
+
+    let (rendered, document) = run_stream(
+        "data: pre \\u0073e\n\ndata: cret x post\n\n".to_string(),
+        "secret",
+    );
+    assert!(!rendered.contains("secret"), "ascii unicode escape leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: *** x post\n\n");
+
+    let (rendered, document) =
+        run_stream("data: pre a%2\n\ndata: bb x post\n\n".to_string(), "a+b");
+    assert!(
+        !rendered.contains("a%2bb"),
+        "lowercase percent secret leaked"
+    );
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: *** x post\n\n");
+
+    let long = "Ab3dE5fG7hI9jK1lM2nO4pQ6".repeat(200);
+    let (rendered, document) = run_stream(format!("data: pre {}\n\n", &long[..4096]), &long);
+    assert!(!rendered.contains(&long[..4096]), "capped secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre ***\n\n");
+
+    let (first, rest) = long.split_at(3000);
+    let (middle, remaining) = rest.split_at(1096);
+    let (rendered, document) =
+        run_stream(format!("data: pre {first}\n\ndata: {middle}\n\n"), &long);
+    assert!(!rendered.contains(first), "capped split secret leaked");
+    assert!(!rendered.contains(middle), "capped split secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: ***\n\n");
+
+    let (rendered, document) = run_stream(
+        format!("data: pre {first}\n\ndata: {middle}\n\ndata: {remaining} post\n\n"),
+        &long,
+    );
+    assert!(!rendered.contains(first), "capped complete secret leaked");
+    assert!(!rendered.contains(middle), "capped complete secret leaked");
+    assert!(
+        !rendered.contains(remaining),
+        "capped complete secret leaked"
+    );
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: \n\ndata: *** post\n\n");
+
+    let secret = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+    let (first, rest) = secret.split_at(16);
+    let (rendered, document) = run_stream(
+        format!("data\n\ndata: pre {first}\n\ndata: {rest} post\n\n"),
+        secret,
+    );
+    assert!(!rendered.contains(secret), "colonless sse secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: \n\ndata: pre \n\ndata: *** post\n\n");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["data"], "");
+    assert_eq!(events[1]["data"], "pre ");
+    assert_eq!(events[2]["data"], "*** post");
+}
+
+#[test]
 fn truncated_stream_sensitive_array_is_hidden() {
     let body = r#"data: {"password":["required"]"#;
     let mut response = reply(body);

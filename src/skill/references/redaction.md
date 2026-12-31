@@ -13,7 +13,7 @@ Known values are replaced with `***` in everything suzi renders: URLs, headers, 
 - Credentials written literally in request headers, under sensitive body keys, in a token format below, or in sensitive-named URL query parameters in live requests. Literal credentials shorter than 6 characters are used for redirect protection but not globally redacted (resolved secrets, captures, and cookies have no minimum). Dry runs keep named URL parameters readable unless they match a token pattern.
 
 Each is matched raw (ASCII upper/lower case for 4+ chars), percent-encoded or JSON-escaped (once or twice), as HTML character references, as hex or SHA-256/MD5 hex in any case, and as case-sensitive Base64 (also inside larger Base64 text or Base64-encoded twice).
-- A 12+ byte piece of a random, non-word-like token-like value up to 512 bytes is hidden (not when preceded by ASCII alphanumeric). Stream events hold a tail that could start a whole-value spelling (first 4096 bytes of each spelling) with its owning event: if the next continues it, both are redacted; else the tail is released. A trailing tail becomes `***`, no synthetic event is added, and `response.body` matches the redacted events.
+- 12+ random non-word-like token bytes up to 512 are hidden (not after ASCII alphanumeric). Stream events hold a tail starting a whole-value spelling (with `\uXXXX`/percent escapes in either case; 4096-byte prefix plus 4096 continuation) with its owning event: both are redacted if continued, else the tail is released. A trailing tail becomes `***`; no synthetic event; `response.body` matches redacted events.
 
 **Not redacted:** plain variables, `--var` values, `suzi.toml` environment variables, other env-file entries, defaults, and built-ins.
 
@@ -42,6 +42,6 @@ These are **not scanned** or not detected:
 - Generic values outside sensitive names that are shorter than 6 characters or have no ASCII letters or digits. Short or numeric values under sensitive JSON keys and non-cookie response headers are still hidden in that field. Resolved secrets and captures have no minimum.
 - Entropy and Base64 in bodies that are not valid JSON or NDJSON lines, and long random tokens in plain text outside a sensitive key or token pattern.
 - A reversed known value, or case variants of values under 4 chars.
-- Other hashes, compression, short pieces (<12 bytes), pieces preceded by alphanumeric, or pieces of word-like/over-512-byte values (except cut tails from 4 chars); stream splits after 4096-byte spelling prefixes.
+- Other hashes, compression, short pieces (<12 bytes), pieces preceded by alphanumeric, or pieces of word-like/over-512-byte values (except cut tails from 4 chars); stream splits after 4096-byte spelling prefixes or continuations.
 - A secret split across two JSON fields.
 - Raw files: downloads, sessions, and `--record-raw` fixtures. Do not print or share them. Other [fixtures](fixtures.md) have placeholders for known values.

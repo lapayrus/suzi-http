@@ -348,7 +348,7 @@ pub(super) fn sanitize_stream_split_body(
 
 fn apply_event_data_to_lines(
     lines: &mut [(String, String)],
-    data_lines: &[(usize, usize)],
+    data_lines: &[(usize, String)],
     data: &str,
 ) {
     if data_lines.is_empty() {
@@ -357,18 +357,16 @@ fn apply_event_data_to_lines(
     let replacements: Vec<&str> = data.split('\n').collect();
     if replacements.len() == data_lines.len() {
         for ((index, prefix), replacement) in data_lines.iter().zip(replacements) {
-            let keep = lines[*index].0[..*prefix].to_string();
-            lines[*index].0 = format!("{keep}{replacement}");
+            lines[*index].0 = format!("{prefix}{replacement}");
         }
     } else {
         for (position, (index, prefix)) in data_lines.iter().enumerate() {
-            let keep = lines[*index].0[..*prefix].to_string();
             let replacement = if position == 0 {
                 data.replace('\n', " ")
             } else {
                 String::new()
             };
-            lines[*index].0 = format!("{keep}{replacement}");
+            lines[*index].0 = format!("{prefix}{replacement}");
         }
     }
 }
@@ -386,7 +384,12 @@ fn sanitize_sse_body(text: &str, events: &[StreamEvent]) -> String {
         while index < lines.len() && !lines[index].0.is_empty() {
             let (field, value) = sse_field_value(&lines[index].0);
             if field == "data" {
-                let prefix = lines[index].0.len() - value.len();
+                let raw_prefix = &lines[index].0[..lines[index].0.len() - value.len()];
+                let prefix = if raw_prefix.contains(':') {
+                    raw_prefix.to_string()
+                } else {
+                    format!("{raw_prefix}: ")
+                };
                 data_lines.push((index, prefix));
             }
             index += 1;
@@ -524,6 +527,13 @@ fn sse_field_value(content: &str) -> (&str, &str) {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
         {
             (field, rest.strip_prefix(' ').unwrap_or(rest))
+        }
+        None if !line.is_empty()
+            && line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
+        {
+            (line, "")
         }
         _ => ("", content),
     }

@@ -109,16 +109,25 @@ impl Redactor {
                 }
             }
         }
-        let mut split_set: BTreeSet<(String, bool)> = BTreeSet::new();
+        let mut split_set: BTreeSet<(String, String, bool, bool)> = BTreeSet::new();
         let mut insert_split = |text: &str, ignore_case: bool| {
             if text.is_empty() {
                 return;
             }
             let end = text.floor_char_boundary(text.len().min(MAX_SPLIT_VALUE_LEN));
-            let capped = &text[..end];
-            if !capped.is_empty() {
-                split_set.insert((capped.to_string(), ignore_case));
+            let value = &text[..end];
+            if value.is_empty() {
+                return;
             }
+            let capped = text.len() > end;
+            let continuation = if capped {
+                let next_end = text
+                    .floor_char_boundary(text.len().min(end.saturating_add(MAX_SPLIT_VALUE_LEN)));
+                text[end..next_end].to_string()
+            } else {
+                String::new()
+            };
+            split_set.insert((value.to_string(), continuation, ignore_case, capped));
         };
         for ((value, form), source) in &forms {
             let ignore_case = match form {
@@ -126,21 +135,24 @@ impl Redactor {
                 Form::Base64 | Form::Base64Inner { .. } => false,
                 Form::Text => case_fold.get(*source).copied().unwrap_or(true),
             };
-            let end = value.floor_char_boundary(MAX_SPLIT_VALUE_LEN.min(value.len()));
-            let capped = &value[..end];
             if matches!(form, Form::Hex | Form::Digest | Form::Base64) {
-                insert_split(capped, ignore_case);
+                insert_split(value, ignore_case);
             }
             if matches!(form, Form::Text | Form::Base64) {
-                insert_split(capped, ignore_case);
-                for variant in split_encodings(capped) {
+                insert_split(value, ignore_case);
+                for variant in split_encodings(value) {
                     insert_split(&variant, ignore_case);
                 }
             }
         }
         let split_values: Vec<SplitValue> = split_set
             .into_iter()
-            .map(|(value, ignore_case)| SplitValue { value, ignore_case })
+            .map(|(value, continuation, ignore_case, capped)| SplitValue {
+                value,
+                continuation,
+                ignore_case,
+                capped,
+            })
             .collect();
         let matchers: Vec<ValueMatcher> = forms
             .into_iter()
@@ -202,7 +214,11 @@ impl Redactor {
             if prefix.len() <= MIN_STREAM_HOLD_LEN {
                 continue;
             }
-            let max = bytes.len().min(prefix.len() - 1);
+            let max = bytes.len().min(if split.capped {
+                prefix.len()
+            } else {
+                prefix.len() - 1
+            });
             if max <= best || max < MIN_STREAM_HOLD_LEN {
                 continue;
             }
@@ -226,7 +242,8 @@ impl Redactor {
     fn ends_with_full_spelling(&self, bytes: &[u8]) -> bool {
         self.split_values.iter().any(|split| {
             let value = split.value.as_bytes();
-            !value.is_empty()
+            !split.capped
+                && !value.is_empty()
                 && bytes.len() >= value.len()
                 && bytes_match_mode(
                     &bytes[bytes.len() - value.len()..],
@@ -253,7 +270,11 @@ impl Redactor {
             if spelling.len() <= MIN_STREAM_HOLD_LEN {
                 continue;
             }
-            let max = bytes.len().min(spelling.len() - 1);
+            let max = bytes.len().min(if split.capped {
+                spelling.len()
+            } else {
+                spelling.len() - 1
+            });
             if max <= best {
                 continue;
             }
@@ -268,7 +289,13 @@ impl Redactor {
                 if !bytes_match_mode(&bytes[start..], &spelling[..len], split.ignore_case) {
                     continue;
                 }
-                let remaining = &spelling[len..];
+                let remaining = if len < spelling.len() {
+                    &spelling[len..]
+                } else if split.capped {
+                    split.continuation.as_bytes()
+                } else {
+                    continue;
+                };
                 let compare = remaining.len().min(next.len());
                 if compare > 0
                     && bytes_match_mode(&next[..compare], &remaining[..compare], split.ignore_case)
@@ -719,7 +746,10 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[derive(Debug, Clone)]
 struct SplitValue {
     value: String,
+    /// Bytes after a capped prefix, used only to check continuation beyond the cap.
+    continuation: String,
     ignore_case: bool,
+    capped: bool,
 }
 
 fn bytes_match_mode(left: &[u8], right: &[u8], ignore_case: bool) -> bool {
@@ -753,7 +783,7 @@ impl Default for PartialIndex {
     }
 }
 
-fn percent_encode_split(value: &str, all: bool, space_plus: bool) -> String {
+fn percent_encode_split(value: &str, all: bool, space_plus: bool, upper: bool) -> String {
     let mut encoded = String::new();
     for &byte in value.as_bytes() {
         let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
@@ -761,11 +791,56 @@ fn percent_encode_split(value: &str, all: bool, space_plus: bool) -> String {
             encoded.push(byte as char);
         } else if space_plus && byte == b' ' {
             encoded.push('+');
-        } else {
+        } else if upper {
             encoded.push_str(&format!("%{byte:02X}"));
+        } else {
+            encoded.push_str(&format!("%{byte:02x}"));
         }
     }
     encoded
+}
+
+fn json_unicode_escape(value: &str, only_non_ascii: bool, upper: bool) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if only_non_ascii && ch.is_ascii() {
+            out.push(ch);
+            continue;
+        }
+        let mut buffer = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buffer) {
+            if upper {
+                out.push_str(&format!("\\u{unit:04X}"));
+            } else {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+fn single_char_unicode_escapes(value: &str, upper: bool) -> Vec<String> {
+    let mut variants = Vec::new();
+    if value.chars().count() > 128 {
+        return variants;
+    }
+    for (index, ch) in value.char_indices() {
+        let mut buffer = [0u16; 2];
+        let mut escaped = String::new();
+        for unit in ch.encode_utf16(&mut buffer) {
+            if upper {
+                escaped.push_str(&format!("\\u{unit:04X}"));
+            } else {
+                escaped.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+        let after = index + ch.len_utf8();
+        let variant = format!("{}{}{}", &value[..index], escaped, &value[after..]);
+        if variant != value {
+            variants.push(variant);
+        }
+    }
+    variants
 }
 
 fn push_split_variant(variants: &mut Vec<String>, value: &str, variant: String) {
@@ -797,15 +872,31 @@ fn split_encodings(value: &str) -> Vec<String> {
             }
         }
     }
+    if value.len() <= 512 {
+        for upper in [false, true] {
+            for only_non_ascii in [false, true] {
+                push_split_variant(
+                    &mut variants,
+                    value,
+                    json_unicode_escape(value, only_non_ascii, upper),
+                );
+            }
+            for variant in single_char_unicode_escapes(value, upper) {
+                push_split_variant(&mut variants, value, variant);
+            }
+        }
+    }
     let mut once = Vec::new();
     for all in [false, true] {
         for space_plus in [false, true] {
             if space_plus && !value.contains(' ') {
                 continue;
             }
-            let encoded = percent_encode_split(value, all, space_plus);
-            if encoded != value && !once.contains(&encoded) {
-                once.push(encoded);
+            for upper in [true, false] {
+                let encoded = percent_encode_split(value, all, space_plus, upper);
+                if encoded != value && !once.contains(&encoded) {
+                    once.push(encoded);
+                }
             }
         }
     }
@@ -818,11 +909,13 @@ fn split_encodings(value: &str) -> Vec<String> {
                 if space_plus && !encoded.contains(' ') {
                     continue;
                 }
-                push_split_variant(
-                    &mut variants,
-                    value,
-                    percent_encode_split(&encoded, all, space_plus),
-                );
+                for upper in [true, false] {
+                    push_split_variant(
+                        &mut variants,
+                        value,
+                        percent_encode_split(&encoded, all, space_plus, upper),
+                    );
+                }
             }
         }
     }
@@ -5648,10 +5741,36 @@ mod tests {
             rslash.split_tail_len(&format!("x {}", &double_secret[..12])),
             12
         );
+        let unicode = "café";
+        let ru = Redactor::new(vec![unicode.to_string()]);
+        assert_eq!(ru.split_tail_len("pre caf\\u00"), 7);
+        assert_eq!(ru.split_tail_len("pre caf\\u00E"), 8);
+        assert_eq!(ru.extending_tail_len("pre caf\\u00", "e9 x post"), 7);
+        let ra = Redactor::new(vec!["secret".to_string()]);
+        assert_eq!(ra.split_tail_len("pre \\u0073e"), 7);
+        assert_eq!(ra.extending_tail_len("pre \\u0073e", "cret x"), 7);
+        let short_percent = Redactor::new(vec!["a+b".to_string()]);
+        assert_eq!(short_percent.split_tail_len("pre a%2"), 3);
+        assert_eq!(short_percent.extending_tail_len("pre a%2", "bb x"), 3);
         let long = "Ab3dE5fG7hI9jK1lM2nO4pQ6".repeat(200);
         let half = long.len() / 2;
+        let cap = MAX_SPLIT_VALUE_LEN;
+        assert!(long.len() > cap);
         let rlong = Redactor::new(vec![long.clone()]);
         assert_eq!(rlong.split_tail_len(&long[..half]), half);
+        assert_eq!(rlong.split_tail_len(&long[..cap]), cap);
+        assert_eq!(
+            rlong.split_tail_len(&format!("pre {}", &long[..3000])),
+            3000
+        );
+        assert_eq!(
+            rlong.extending_tail_len(&format!("pre {}", &long[..3000]), &long[3000..cap]),
+            3000
+        );
+        assert_eq!(
+            rlong.extending_tail_len(&format!("pre {}", &long[..cap]), &long[cap..]),
+            cap
+        );
     }
 
     #[test]
