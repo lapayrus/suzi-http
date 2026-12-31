@@ -49,8 +49,8 @@ A known value is replaced in these forms:
 - HTML character references (`&amp;`, `&#38;`, `&#x26;`)
 - hex in any case, for values of at least 4 bytes, and SHA-256 and MD5 hex digests of the value in any case
 - case-sensitive standard and URL-safe Base64, padded or not, also wrapped over lines, inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes, or Base64-encoded twice
-- a contiguous piece of at least 12 bytes from a random, non-word-like, token-like known value up to 512 bytes with enough entropy (such as a truncated token in an error message)
-- for streamed responses, a suffix of an event that could start a supported whole-value spelling (raw, hex, Base64, Base64-of-Base64, digest, or whole-string JSON/percent escaped) is held back; that event is delivered with its original index and time once the next event arrives or the stream ends, and a trailing held tail becomes `***`
+- a contiguous piece of at least 12 bytes from a random, non-word-like, token-like known value up to 512 bytes with enough entropy, unless preceded by an ASCII alphanumeric character (such as a truncated token in an error message)
+- for streamed responses, a suffix of an event that could start a supported whole-value spelling (raw, hex, Base64, Base64-of-Base64, digest, or whole-string JSON/percent escaped, including twice percent-encoded) is held back, comparing at most the first 4096 bytes of each spelling. The event stays pending with its original index and time: if the next event continues the spelling, the tail is carried into it and both are redacted together; otherwise the tail is released back to its owning event and the next event is unchanged. A trailing held tail at stream end becomes `***`, no synthetic event is added, and the aggregated `response.body` is rewritten to match the redacted events
 
 The search for a value with hundreds of backslashes in a row is limited: past a fixed amount of work, suzi replaces the rest of the text with one `***`.
 
@@ -121,8 +121,8 @@ The [threat model](#threat-model) lists what redaction does not cover.
 
 - A known value that the server reversed, or a case variant of a known value shorter than 4 characters.
 - Other transformations of a known value: other hashes (not SHA-256 or MD5), encryption, compression, hex with separators, three or more levels of escaping.
-- A short piece of a value (under 12 bytes) or a piece of a word-like or over-512-byte value, such as a server that prints only the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
-- A value split across two JSON fields. Stream events handle supported whole-value spellings by holding back a tail that could start one, and splits between network chunks are joined first.
+- A short piece of a value (under 12 bytes), a piece preceded by an ASCII alphanumeric character, or a piece of a word-like or over-512-byte value, such as a server that prints only the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
+- A stream split after the first 4096 bytes of a known spelling, or a value split across two JSON fields. Stream events handle supported whole-value spellings as described above, and splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
 - Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.

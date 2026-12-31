@@ -439,7 +439,6 @@ pub(super) fn run_live_resolved(
                 known_values: &mut *known_values,
                 cookie_jar,
                 is_cancelled,
-                held_tail: String::new(),
                 pending: None,
                 next_index: 1,
                 cached_redactor: None,
@@ -551,7 +550,12 @@ pub(super) fn run_live_resolved(
             known_values.merge(&local);
             let body = redact_contextual_text(&body, &contextual);
             let body = if let Some(stream) = &response.stream {
-                sanitize_stream_body(&body, &stream.content_type).0
+                let body = sanitize_stream_body(&body, &stream.content_type).0;
+                super::stream::sanitize_stream_split_body(
+                    &body,
+                    &stream.content_type,
+                    &stream.events,
+                )
             } else {
                 body
             };
@@ -659,6 +663,13 @@ pub(super) fn run_live_resolved(
             let (sanitized, stream_contextual) = sanitize_stream_body(&body, &content_type);
             body = sanitized;
             recorded_contextual.extend(stream_contextual);
+            if let Some(stream) = stream_result.as_ref() {
+                body = super::stream::sanitize_stream_split_body(
+                    &body,
+                    &stream.content_type,
+                    &stream.events,
+                );
+            }
         }
         let mut seen_contextual = BTreeSet::new();
         recorded_contextual.retain(|finding| seen_contextual.insert(finding.clone()));
