@@ -129,7 +129,7 @@ pub fn validate_header_pattern(pattern: &str) -> Result<(), String> {
     }
     if !pattern
         .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'*' | b'?'))
+        .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~?".contains(&byte))
     {
         return Err("invalid header pattern".to_string());
     }
@@ -456,37 +456,45 @@ impl RedactionRules {
     }
 
     /// Scan text for custom regex rules and the enabled PII packs.
-    pub fn scan_named_text(
-        &self,
-        text: &str,
-        known: &mut Findings,
-        skip_values: &BTreeSet<String>,
-    ) -> bool {
+    pub fn scan_named_text(&self, text: &str, known: &mut Findings) -> bool {
         let mut matched = false;
         if self.packs.contains("pii") {
             for email in EMAIL.find_iter(text) {
                 let value = email.as_str();
-                if !skip_values.contains(value) && value != "***" {
+                if value != "***" {
                     matched |= known.add_certain(value.to_string(), "pii:email");
                 }
             }
             for candidate in CARD.find_iter(text) {
                 let value = candidate.as_str();
-                if !skip_values.contains(value) && luhn_valid(value) {
+                if luhn_valid(value) {
                     matched |= known.add_certain(value.to_string(), "pii:card");
                 }
             }
             for candidate in IBAN.find_iter(text) {
-                let value = candidate.as_str();
-                if !skip_values.contains(value) && iban_valid(value) {
-                    matched |= known.add_certain(value.to_ascii_uppercase(), "pii:iban");
+                let mut value = candidate.as_str();
+                while !value.is_empty() {
+                    if iban_valid(value) {
+                        let compact: String = value
+                            .chars()
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_uppercase();
+                        matched |= known.add_certain(value.to_string(), "pii:iban");
+                        matched |= known.add_certain(compact, "pii:iban");
+                        break;
+                    }
+                    let Some(space) = value.rfind(' ') else {
+                        break;
+                    };
+                    value = &value[..space];
                 }
             }
         }
         for rule in &self.regex_rules {
             for found in rule.regex.find_iter(text) {
                 let value = found.as_str();
-                if value != "***" && !skip_values.contains(value) {
+                if value != "***" {
                     matched |= known.add_certain(value.to_string(), rule.name.clone());
                 }
             }
@@ -632,8 +640,12 @@ static EMAIL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 });
 static CARD: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\b[0-9](?:[0-9 -]{10,22})[0-9]\b").unwrap());
-static IBAN: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"\b[A-Za-z]{2}[0-9]{2}[A-Za-z0-9]{11,30}\b").unwrap());
+static IBAN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}|[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{2,4}){1,8})\b",
+    )
+    .unwrap()
+});
 
 fn luhn_valid(candidate: &str) -> bool {
     let digits: Vec<u32> = candidate
@@ -661,7 +673,11 @@ fn luhn_valid(candidate: &str) -> bool {
 }
 
 fn iban_valid(candidate: &str) -> bool {
-    let upper = candidate.to_ascii_uppercase();
+    let upper: String = candidate
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
     let bytes = upper.as_bytes();
     if !(15..=34).contains(&bytes.len())
         || !bytes[0].is_ascii_uppercase()
@@ -690,7 +706,10 @@ fn iban_valid(candidate: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redact::{Findings, Redactor, collect_response_credentials, redact_contextual_text};
+    use crate::redact::{
+        Findings, Redactor, collect_request_credentials, collect_response_credentials,
+        redact_contextual_text,
+    };
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -706,7 +725,8 @@ mod tests {
         };
         let mut known = Findings::with_rules(rules(raw));
         let body = "mail ops@example.test card 4111 1111 1111 1111 \n\
-            iban GB82WEST12345698765432 order 1234567890123456 badcard 4111111111111112 badiban GB83WEST12345698765432";
+            iban GB82WEST12345698765432 spaced GB82 WEST 1234 5698 7654 32 \n\
+            order 1234567890123456 badcard 4111111111111112 badiban GB83WEST12345698765432 badspaced GB83 WEST 1234 5698 7654 32";
         collect_response_credentials(body, &BTreeMap::new(), &mut known);
         let redactor = Redactor::new(known.iter().cloned());
         let rendered = redactor.redact(body);
@@ -722,11 +742,19 @@ mod tests {
             !rendered.contains("GB82WEST12345698765432"),
             "iban was not hidden"
         );
+        assert!(
+            !rendered.contains("GB82 WEST 1234 5698 7654 32"),
+            "spaced iban was not hidden"
+        );
         assert!(rendered.contains("1234567890123456"), "order was hidden");
         assert!(rendered.contains("4111111111111112"), "bad card was hidden");
         assert!(
             rendered.contains("GB83WEST12345698765432"),
             "bad iban was hidden"
+        );
+        assert!(
+            rendered.contains("GB83 WEST 1234 5698 7654 32"),
+            "bad spaced iban was hidden"
         );
         let rules: Vec<String> = known.findings().map(|finding| finding.rule).collect();
         for expected in ["pii:email", "pii:card", "pii:iban"] {
@@ -845,6 +873,68 @@ mod tests {
     }
 
     #[test]
+    fn request_urls_scan_named_regex_and_pii_rules() {
+        let raw = RawRedaction {
+            packs: vec!["pii".to_string()],
+            rules: vec![RawRule {
+                name: "ticket".to_string(),
+                pattern: Some("ticket-[0-9]{8}".to_string()),
+                jsonpath: None,
+            }],
+            ..RawRedaction::default()
+        };
+        let mut known = Findings::with_rules(rules(raw));
+        let url =
+            "https://x.invalid/?email=ops@example.test&card=4111111111111111&q=ticket-12345678";
+        collect_request_credentials(url, &[], None, &mut known);
+        let redactor = Redactor::new(known.iter().cloned());
+        let rendered = redactor.redact(url);
+        for hidden in ["ops@example.test", "4111111111111111", "ticket-12345678"] {
+            assert!(
+                !rendered.contains(hidden),
+                "request URL value was not hidden"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_path_is_scoped_to_occurrences_not_values() {
+        let raw = RawRedaction {
+            packs: vec!["pii".to_string()],
+            allow: vec![RawAllow {
+                jsonpath: "$.page.email".to_string(),
+            }],
+            ..RawRedaction::default()
+        };
+        let rules = Arc::new(RedactionRules::default().with_raw(&raw, true).unwrap());
+        let mut known = Findings::with_rules(Arc::clone(&rules));
+        let allowed_only = r#"{"page":{"email":"ops@example.test"}}"#;
+        collect_response_credentials(allowed_only, &BTreeMap::new(), &mut known);
+        assert!(
+            !known.contains("ops@example.test"),
+            "allowed path leaked a finding"
+        );
+        let redactor = Redactor::new(known.iter().cloned());
+        assert!(redactor.redact(allowed_only).contains("ops@example.test"));
+
+        let mut known = Findings::with_rules(rules);
+        let body = r#"{"page":{"email":"ops@example.test"},"contact":"ops@example.test","other":"other@example.test"}"#;
+        collect_response_credentials(body, &BTreeMap::new(), &mut known);
+        assert!(
+            known.contains("ops@example.test"),
+            "non-allowed occurrence was skipped"
+        );
+        assert!(
+            known.contains("other@example.test"),
+            "non-allowed occurrence was skipped"
+        );
+        let redactor = Redactor::new(known.iter().cloned());
+        let rendered = redactor.redact(body);
+        assert!(!rendered.contains("ops@example.test"));
+        assert!(!rendered.contains("other@example.test"));
+    }
+
+    #[test]
     fn validation_rejects_empty_matches_bad_paths_and_project_allow() {
         let raw = RawRedaction {
             rules: vec![RawRule {
@@ -881,5 +971,8 @@ mod tests {
                 .iter()
                 .any(|problem| problem.contains("JSONPath"))
         );
+        assert!(validate_header_pattern("X.Acme").is_ok());
+        assert!(validate_header_pattern("X-Acme_*").is_ok());
+        assert!(validate_header_pattern("X Acme").is_err());
     }
 }

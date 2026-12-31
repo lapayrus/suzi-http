@@ -10,8 +10,9 @@ use super::results::{
 };
 use super::transport::{TargetSendError, body_too_large_message};
 use crate::redact::{
-    ContextualFinding, Findings, Redactor, collect_response_credentials, redact_contextual_text,
-    replace_contextual_json_with, replace_contextual_json_with_preserving_lines,
+    ContextualFinding, Findings, RedactionRules, Redactor, collect_response_credentials,
+    redact_contextual_text, replace_contextual_json_with,
+    replace_contextual_json_with_preserving_lines,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,8 +432,9 @@ fn sanitize_ndjson_body(text: &str, events: &[StreamEvent]) -> String {
 pub(super) fn sanitize_stream_body(
     text: &str,
     content_type: &str,
+    rules: &RedactionRules,
 ) -> (String, Vec<ContextualFinding>) {
-    sanitize_stream_body_with(text, content_type, |_, is_string| {
+    sanitize_stream_body_with(text, content_type, rules, |_, is_string| {
         if is_string {
             "***".to_string()
         } else {
@@ -445,6 +447,7 @@ pub(super) fn sanitize_stream_body(
 pub(super) fn sanitize_stream_body_with(
     text: &str,
     content_type: &str,
+    rules: &RedactionRules,
     mut replacement: impl FnMut(&ContextualFinding, bool) -> String,
 ) -> (String, Vec<ContextualFinding>) {
     let media = content_type
@@ -454,9 +457,9 @@ pub(super) fn sanitize_stream_body_with(
         .trim()
         .to_ascii_lowercase();
     if media == "application/x-ndjson" {
-        sanitize_ndjson(text, &mut replacement)
+        sanitize_ndjson(text, rules, &mut replacement)
     } else if media == "text/event-stream" {
-        sanitize_sse(text, &mut replacement)
+        sanitize_sse(text, rules, &mut replacement)
     } else {
         (text.to_string(), Vec::new())
     }
@@ -563,8 +566,8 @@ fn collect_sse_block_credentials(
     matched
 }
 
-fn stream_contextual(text: &str) -> Vec<ContextualFinding> {
-    let mut local = Findings::new();
+fn stream_contextual(text: &str, rules: &RedactionRules) -> Vec<ContextualFinding> {
+    let mut local = Findings::with_rules(Arc::new(rules.clone()));
     collect_response_credentials(text, &BTreeMap::new(), &mut local);
     local.contextual().to_vec()
 }
@@ -594,6 +597,7 @@ fn join_lines(lines: &[(String, String)]) -> String {
 
 fn sanitize_ndjson(
     text: &str,
+    rules: &RedactionRules,
     replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
 ) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
@@ -609,7 +613,7 @@ fn sanitize_ndjson(
             Some(rest) => (true, rest),
             None => (false, content.as_str()),
         };
-        let contextual = stream_contextual(scan);
+        let contextual = stream_contextual(scan, rules);
         if !contextual.is_empty() {
             findings.extend(contextual.iter().cloned());
             let updated = replace_contextual_json_with(scan, &contextual, |finding, is_string| {
@@ -628,6 +632,7 @@ fn sanitize_ndjson(
 
 fn sanitize_sse(
     text: &str,
+    rules: &RedactionRules,
     replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
 ) -> (String, Vec<ContextualFinding>) {
     let mut lines = split_lines(text);
@@ -640,11 +645,11 @@ fn sanitize_sse(
         .collect();
     let mut start = 0;
     for index in flushes {
-        sanitize_sse_block(&mut lines[start..=index], &mut findings, replacement);
+        sanitize_sse_block(&mut lines[start..=index], &mut findings, rules, replacement);
         start = index + 1;
     }
     if start < lines.len() {
-        sanitize_sse_block(&mut lines[start..], &mut findings, replacement);
+        sanitize_sse_block(&mut lines[start..], &mut findings, rules, replacement);
     }
     (join_lines(&lines), findings.into_iter().collect())
 }
@@ -652,6 +657,7 @@ fn sanitize_sse(
 fn sanitize_sse_block(
     lines: &mut [(String, String)],
     findings: &mut std::collections::BTreeSet<ContextualFinding>,
+    rules: &RedactionRules,
     replacement: &mut impl FnMut(&ContextualFinding, bool) -> String,
 ) {
     let mut data_lines = Vec::new();
@@ -669,7 +675,7 @@ fn sanitize_sse_block(
         }
     }
     for (index, prefix, value) in plain_lines {
-        let contextual = stream_contextual(&value);
+        let contextual = stream_contextual(&value, rules);
         if contextual.is_empty() {
             continue;
         }
@@ -689,7 +695,7 @@ fn sanitize_sse_block(
         .map(|(_, _, value)| value.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let contextual = stream_contextual(&combined);
+    let contextual = stream_contextual(&combined, rules);
     if contextual.is_empty() {
         return;
     }

@@ -2137,8 +2137,12 @@ fn suzi(dir: &Path, args: &[&str]) -> Output {
 
 fn suzi_command(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
+    let _ = fs::create_dir_all(&home);
     cmd.current_dir(dir)
         .args(args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
         .env_remove("SUZI_SECRET_API_TOKEN")
         .env_remove("SUZI_SECRET_DRY_TOK")
         .env_remove("BASE_URL")
@@ -2176,9 +2180,13 @@ fn spawn_suzi_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Chil
 }
 
 fn suzi_piped(dir: &Path, args: &[&str], input: &str) -> Output {
+    let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
+    let _ = fs::create_dir_all(&home);
     let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
         .current_dir(dir)
         .args(args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
         .env_remove("SUZI_SECRET_API_TOKEN")
         .env_remove("SUZI_SECRET_DRY_TOK")
         .env_remove("BASE_URL")
@@ -11328,10 +11336,7 @@ customer_email = "customer.secret-991"
         "header-session-abc123",
         "customer.secret-991",
     ] {
-        assert!(
-            !rendered.contains(secret),
-            "configured redaction leaked: {secret}"
-        );
+        assert!(!rendered.contains(secret), "configured redaction leaked");
     }
     let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
     let body: Value =
@@ -11393,6 +11398,42 @@ customer_email = "customer.secret-991"
         shown["settings"]["redaction"]["keys"],
         serde_json::json!(["pin"])
     );
+}
+
+#[test]
+fn named_redaction_rules_scan_request_urls() {
+    let dir = TestDir::new("redact-url");
+    let server = TestServer::start();
+    dir.write(
+        "suzi.toml",
+        r#"
+[redact]
+packs = ["pii"]
+
+[[redact.rules]]
+name = "ticket"
+pattern = "ticket-[0-9]{8}"
+"#,
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            "GET {}/status/200?email=ops@example.test&card=4111111111111111&q=ticket-12345678\n",
+            server.base()
+        ),
+    );
+    for args in [
+        &["run", "api.http", "--dry-run", "--json"][..],
+        &["run", "api.http", "--json"][..],
+    ] {
+        let out = suzi(dir.path(), args);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let rendered = stdout(&out);
+        for secret in ["ops@example.test", "4111111111111111", "ticket-12345678"] {
+            assert!(!rendered.contains(secret), "request URL redaction leaked");
+        }
+        assert!(rendered.contains("***"), "{}", rendered);
+    }
 }
 
 #[test]

@@ -257,8 +257,11 @@ pub(super) fn scrubbed_fixtures(
             });
         let raw = if let Some(content_type) = &stream_type {
             let text = decode_body(&raw, &fixture.headers, []);
-            let (sanitized, _) =
-                sanitize_stream_body_with(&text, content_type, |finding, is_string| {
+            let (sanitized, _) = sanitize_stream_body_with(
+                &text,
+                content_type,
+                known.rules(),
+                |finding, is_string| {
                     contextual_json_placeholder(
                         &mut scrubber,
                         &mut used,
@@ -266,7 +269,8 @@ pub(super) fn scrubbed_fixtures(
                         finding,
                         is_string,
                     )
-                });
+                },
+            );
             sanitized.into_bytes()
         } else {
             apply_contextual_body(
@@ -718,7 +722,7 @@ pub(super) fn replay_response(
             .trim()
             .to_ascii_lowercase();
         if matches!(media.as_str(), "text/event-stream" | "application/x-ndjson") {
-            text = sanitize_stream_body(&text, &content_type).0;
+            text = sanitize_stream_body(&text, &content_type, known_values.rules()).0;
         }
     }
     hide_expected_values(request, &assertions, &fixture.redacted, known_values);

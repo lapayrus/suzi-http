@@ -36,9 +36,13 @@ impl Mcp {
         for (name, content) in files {
             fs::write(dir.join(name), content).unwrap();
         }
+        let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
             .arg("mcp")
             .current_dir(&dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
             .env("SUZI_SECRET_IT_TOOLS", SECRET)
             .env("NO_PROXY", "127.0.0.1")
             .stdin(Stdio::piped())
@@ -221,7 +225,7 @@ fn run_requests_redact_adds_rules_for_a_call_and_rejects_exceptions() {
     assert_eq!(result["isError"], false, "{result}");
     let rendered = result.to_string();
     for secret in ["432100", "ticket-12345678", "ops@example.test"] {
-        assert!(!rendered.contains(secret), "redact rule leaked: {secret}");
+        assert!(!rendered.contains(secret), "redact rule leaked");
     }
     let result = mcp.call("run_requests", json!({"source": source, "dry_run": true}));
     assert_eq!(result["isError"], false, "{result}");
