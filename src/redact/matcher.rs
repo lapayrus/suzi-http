@@ -5042,10 +5042,7 @@ mod tests {
         let mut known = Findings::new();
         collect_response_credentials(&body, &BTreeMap::new(), &mut known);
         for (_, value) in ordinary {
-            assert!(
-                !known.contains(value),
-                "ordinary value hidden: {value}: {known:?}"
-            );
+            assert!(!known.contains(value), "ordinary value was hidden");
         }
         assert!(known.contains(random), "random token not hidden: {known:?}");
 
@@ -5057,10 +5054,7 @@ mod tests {
         let redactor = Redactor::new(known.iter().cloned());
         let redacted = redactor.redact(&sensitive);
         for secret in [uuid, commit, integrity, date, order_id] {
-            assert!(
-                !redacted.contains(secret),
-                "sensitive field leaked {secret}: {known:?} / {redacted}"
-            );
+            assert!(!redacted.contains(secret), "sensitive field leaked");
         }
     }
 
@@ -5122,7 +5116,7 @@ mod tests {
                 .next()
                 .expect("example token")
                 .0;
-            assert!(known.contains(&secret), "missing {secret}: {known:?}");
+            assert!(known.contains(&secret), "missing example secret");
         }
         assert!(!known.contains(examples[4]), "slack URL prefix hidden");
         assert!(
