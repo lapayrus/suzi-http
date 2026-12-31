@@ -75,47 +75,55 @@ fn detects_credentials(
 }
 
 fn secret_in_key_position(input: &str) -> bool {
-    crate::parser::template_ranges(input)
-        .into_iter()
-        .any(|(start, end)| {
-            let secret = crate::vars::template_refs(&input[start..end])
-                .into_iter()
-                .any(|(_, secret)| secret);
-            if !secret {
-                return false;
+    let ranges = crate::parser::template_ranges(input);
+    let mut chain_end: Vec<usize> = ranges.iter().map(|(_, end)| *end).collect();
+    let mut chain_next: Vec<usize> = (1..=ranges.len()).collect();
+    for index in (0..ranges.len().saturating_sub(1)).rev() {
+        if ranges[index].1 == ranges[index + 1].0 {
+            chain_end[index] = chain_end[index + 1];
+            chain_next[index] = chain_next[index + 1];
+        }
+    }
+    for (range_index, (start, end)) in ranges.iter().enumerate() {
+        let secret = crate::vars::template_refs(&input[*start..*end])
+            .into_iter()
+            .any(|(_, secret)| secret);
+        if !secret {
+            continue;
+        }
+        let mut pos = *end;
+        let mut next_range = range_index + 1;
+        loop {
+            if pos >= input.len() {
+                break;
             }
-            let rest = &input[end..];
-            let mut index = 0usize;
-            while index < rest.len() {
-                let ch = rest[index..].chars().next().expect("non-empty slice");
-                if ch == '{' && rest[index..].starts_with("{{") {
-                    if let Some((range_start, range_end)) =
-                        crate::parser::template_ranges(&rest[index..])
-                            .into_iter()
-                            .next()
-                            .filter(|(range_start, _)| *range_start == 0)
-                    {
-                        let _ = range_start;
-                        index += range_end;
-                        continue;
-                    }
-                    return false;
+            let ch = input[pos..].chars().next().expect("non-empty slice");
+            if ch.is_whitespace() {
+                let rest = input[pos..].trim_start();
+                if matches!(rest.chars().next(), Some(':') | Some('=') | Some('>')) {
+                    return true;
                 }
-                match ch {
-                    ':' | '=' | '>' => return true,
-                    '"' | '\'' => {
-                        let next = rest[index + ch.len_utf8()..]
-                            .chars()
-                            .find(|ch| !ch.is_whitespace());
-                        return matches!(next, Some(':') | Some('='));
-                    }
-                    '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' | '\n' | '\r'
-                    | ' ' | '\t' => return false,
-                    _ => index += ch.len_utf8(),
-                }
+                break;
             }
-            false
-        })
+            if next_range < ranges.len() && ranges[next_range].0 == pos {
+                pos = chain_end[next_range];
+                next_range = chain_next[next_range];
+                continue;
+            }
+            match ch {
+                ':' | '=' | '>' => return true,
+                '"' | '\'' => {
+                    let next = input[pos + ch.len_utf8()..]
+                        .chars()
+                        .find(|ch| !ch.is_whitespace());
+                    return matches!(next, Some(':') | Some('='));
+                }
+                '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => break,
+                _ => pos += ch.len_utf8(),
+            }
+        }
+    }
+    false
 }
 
 fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
@@ -1142,6 +1150,21 @@ mod sensitivity_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "escaped quote scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn adjacent_secret_placeholders_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::from([("api".to_string(), "secret-value".to_string())]);
+        let body = "{{secret:api}}".repeat(800);
+        let source = format!("POST https://example.test/\nContent-Type: text/plain\n\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "adjacent secret scan took {:?}",
             started.elapsed()
         );
     }

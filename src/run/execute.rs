@@ -1059,6 +1059,7 @@ pub fn run_file_groups_with_cancel(
                     access_token: entry.access_token.clone(),
                     expires_at: entry.expires_at,
                     refresh_token: entry.refresh_token.clone(),
+                    server_refresh_token: entry.refresh_token.is_some(),
                     token_url: entry.token_url.clone(),
                     grant,
                 },

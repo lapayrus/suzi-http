@@ -33,6 +33,8 @@ pub(super) struct CachedOAuthToken {
     pub(super) access_token: String,
     pub(super) expires_at: Option<u64>,
     pub(super) refresh_token: Option<String>,
+    /// True when the refresh token came from a server response, not a configured secret.
+    pub(super) server_refresh_token: bool,
     pub(super) token_url: String,
     pub(super) grant: CachedOAuthGrant,
 }
@@ -773,6 +775,7 @@ fn apply_refreshed_oauth_token(entry: &mut CachedOAuthToken, response: OAuthToke
     entry.expires_at = response.expires_at;
     if let Some(refresh_token) = response.refresh_token {
         entry.refresh_token = Some(refresh_token);
+        entry.server_refresh_token = true;
     }
 }
 
@@ -788,7 +791,7 @@ pub(super) fn refresh_cached_oauth_token(
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<String, String> {
-    let (token_url, grant, refresh_token) = {
+    let (token_url, grant, refresh_token, server_refresh_token) = {
         let entry = token_cache
             .get(key)
             .ok_or_else(|| "OAuth token cache entry is missing".to_string())?;
@@ -796,6 +799,7 @@ pub(super) fn refresh_cached_oauth_token(
             entry.token_url.clone(),
             entry.grant.clone(),
             entry.refresh_token.clone(),
+            entry.server_refresh_token,
         )
     };
     let response = request_refreshed_oauth_token(
@@ -808,7 +812,7 @@ pub(super) fn refresh_cached_oauth_token(
         known_values,
         secret_hosts,
         secret_names,
-        other_sensitive,
+        other_sensitive || server_refresh_token,
     )?;
     let entry = token_cache
         .get_mut(key)
@@ -870,6 +874,7 @@ fn acquire_cached_oauth_token(
     )?;
     register_oauth_token_values(&acquired, known_values);
     let access_token = acquired.access_token.clone();
+    let server_refresh_token = acquired.refresh_token.is_some();
     let refresh_token = acquired.refresh_token.or(initial_refresh_token);
     token_cache.insert(
         key.clone(),
@@ -877,6 +882,7 @@ fn acquire_cached_oauth_token(
             access_token: access_token.clone(),
             expires_at: acquired.expires_at,
             refresh_token,
+            server_refresh_token,
             token_url: token_url.to_string(),
             grant: cached_grant,
         },

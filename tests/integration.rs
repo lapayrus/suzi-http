@@ -187,6 +187,22 @@ fn route(req: &Recorded) -> Response {
             200,
             r#"{"access_token":"oauth-bearer-token-7c3d","token_type":"Bearer"}"#,
         ),
+        "/oauth/token/with-refresh" => json_response(
+            200,
+            r#"{"access_token":"server-access-token-77","refresh_token":"server-issued-refresh-77c1","token_type":"Bearer"}"#,
+        ),
+        "/oauth/token/redirect-to-refresh-port" => Response {
+            status: 307,
+            headers: vec![(
+                "Location".into(),
+                format!(
+                    "http://127.0.0.1:{}/oauth/token/with-refresh",
+                    target_port(req)
+                ),
+            )],
+            body: Vec::new(),
+        },
+        "/oauth/protected-401" => json_response(401, r#"{"error":"unauthorized"}"#),
         "/oauth/token/redirect" => Response {
             status: 302,
             headers: vec![("Location".into(), "/oauth/token".into())],
@@ -24504,6 +24520,37 @@ fn bound_secret_redirect_blocks_literal_credential_beside_it() {
         assert!(!stdout(&out).contains("literal-password-12"));
         assert_eq!(target.request_count(), before);
     }
+
+    for (file, content) in [
+        (
+            "spaced-equals.http",
+            "Content-Type: text/plain\n\n{{secret:api}} = literal-spaced-password-126\n",
+        ),
+        (
+            "spaced-yaml.http",
+            "Content-Type: application/yaml\n\n{{secret:api}} : literal-spaced-yaml-password-127\n",
+        ),
+    ] {
+        dir.write(
+            file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\n{content}",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", secret)],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(!stdout(&out).contains("literal-spaced"));
+        assert_eq!(target.request_count(), before);
+    }
 }
 
 #[test]
@@ -24810,6 +24857,57 @@ fn huge_timeout_is_rejected_without_panicking() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn server_issued_refresh_token_blocks_cross_origin_token_redirect() {
+    let dir = TestDir::new("policy-oauth-server-refresh");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let base = source.base();
+    let secret = "bound-refresh-secret-78";
+    let initial_refresh = "bound-refresh-init-79";
+    let server_refresh = "server-issued-refresh-77c1";
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"127.0.0.1\"]\nrefresh_secret = [\"127.0.0.1\"]\n",
+    );
+    dir.write(
+        "refresh.http",
+        &format!(
+            "# @name first\n# @oauth refresh_token {base}/oauth/token/redirect-to-refresh-port?port={} client_id=id client_secret={{{{secret:oauth_secret}}}} refresh_token={{{{secret:refresh_secret}}}}\nGET {base}/oauth/protected\n\n###\n# @name second\n# @oauth refresh_token {base}/oauth/token/redirect-to-refresh-port?port={} client_id=id client_secret={{{{secret:oauth_secret}}}} refresh_token={{{{secret:refresh_secret}}}}\nGET {base}/oauth/protected-401\n",
+            target.addr.port(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "refresh.http", "--json"],
+        &[
+            ("SUZI_SECRET_OAUTH_SECRET", secret),
+            ("SUZI_SECRET_REFRESH_SECRET", initial_refresh),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], 200, "{doc}");
+    let error = results[1]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+        "{error}"
+    );
+    let rendered = stdout(&out) + &stderr(&out);
+    for needle in [
+        secret,
+        initial_refresh,
+        server_refresh,
+        "server-access-token-77",
+    ] {
+        assert!(!rendered.contains(needle), "{rendered}");
+    }
+    assert_eq!(target.request_count(), 1);
 }
 
 #[test]
