@@ -22,7 +22,7 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 - **Fixtures** records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have [placeholders for known secrets](fixtures.html#what-fixtures-hide) but can hold personal data, so review them before you share them. While it is on, the Run buttons read **Record** or **Replay**. Dry-run is off while replaying.
 - Requests with `# @poll` show their attempts and interval.
 - Environment selector populated from the working directory's `suzi.toml` via `/api/environments`.
-- A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as `suzi run --json`.
+- A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as `suzi run --json`, including top-level `redactions` entries (`{where, rule, count}`, never values).
 - Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.
 - Runs use the normal parser, runner, config, secrets, assertions, captures, and redaction pipeline. `--dry-run` behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server.
 
@@ -61,7 +61,7 @@ A missing config returns an empty array. Config errors return `400` JSON.
 
 ### `POST /api/run`
 
-Runs selected requests through the normal run pipeline and returns the same JSON document as `suzi run --json`, including known-value redaction.
+Runs selected requests through the normal run pipeline and returns the same JSON document as `suzi run --json`, including known-value redaction and top-level `redactions` entries with no values.
 
 The request **must** have an `X-Suzi-Token` header or `token` query parameter and `Content-Type: application/json` (media type matched case-insensitively; parameters are ignored). A missing or different media type returns `415` JSON.
 

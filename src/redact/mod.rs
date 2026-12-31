@@ -3,6 +3,7 @@ mod formats;
 mod issuers;
 mod keys;
 mod matcher;
+mod report;
 mod rules;
 
 pub use detect::{
@@ -20,6 +21,7 @@ pub use matcher::{
     register_sensitive_form_field, request_has_credentials,
 };
 pub(crate) use matcher::{is_canonical_uuid, percent_decode};
+pub(crate) use report::RedactionLog;
 pub use rules::{
     MAX_REDACTION_RULES, RawRedaction, RawRule, RedactionRules, validate_header_pattern,
     validate_jsonpath, validate_raw, validate_regex_pattern,

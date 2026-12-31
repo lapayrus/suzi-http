@@ -4367,3 +4367,201 @@ fn recorded_stream_fixtures_use_configured_redaction_rules() {
     }
     assert_eq!(fixtures, 1);
 }
+
+#[test]
+fn json_output_explains_redactions_without_values() {
+    let server = Server::one(
+        reply(r#"{"data":{"pin":"4930","status":"ok"}}"#)
+            .header("Content-Type", "application/json"),
+    );
+    let dir = TestDir::new("json-redactions");
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body: Value =
+        serde_json::from_str(document["results"][0]["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["data"]["pin"], "***");
+    assert_eq!(body["data"]["status"], "ok");
+    assert_eq!(
+        document["redactions"],
+        json!([{"where": "$.data.pin", "rule": "key:pin", "count": 1}])
+    );
+    assert!(!text(&out).contains("4930"), "{}", text(&out));
+
+    let compact = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--json",
+            "--compact",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(compact.status.code(), Some(0), "{}", text(&compact));
+    let compact_doc: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(compact_doc["redactions"], document["redactions"]);
+}
+
+#[test]
+fn standalone_redact_and_explain_test_rules_without_values() {
+    let dir = TestDir::new("redact-command");
+    dir.write(
+        "suzi.toml",
+        r#"
+[redact]
+packs = ["pii"]
+
+[[redact.rules]]
+name = "ticket"
+pattern = "ticket-[0-9]{8}"
+"#,
+    );
+    dir.write(
+        "response.json",
+        r#"{"data":{"pin":"4930","notes":"ticket-12345678 and ticket-87654321"},"email":"ops@example.test","page":{"cursor":"keep-visible"}}"#,
+    );
+
+    let out = command(&dir.0, &["redact", "response.json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["data"]["pin"], "***");
+    assert_eq!(shown["data"]["notes"], "*** and ***");
+    assert_eq!(shown["email"], "***");
+    assert_eq!(shown["page"]["cursor"], "keep-visible");
+    let rendered = text(&out);
+    for value in [
+        "4930",
+        "ticket-12345678",
+        "ticket-87654321",
+        "ops@example.test",
+    ] {
+        assert!(!rendered.contains(value), "{rendered}");
+    }
+
+    let explain = command(&dir.0, &["redact", "--explain", "response.json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(explain.status.code(), Some(0), "{}", text(&explain));
+    let entries: Value = serde_json::from_slice(&explain.stdout).unwrap();
+    assert_eq!(
+        entries,
+        json!([
+            {"where": "$.data.notes", "rule": "ticket", "count": 2},
+            {"where": "$.data.pin", "rule": "key:pin", "count": 1},
+            {"where": "$.email", "rule": "pii:email", "count": 1},
+        ])
+    );
+    let explained = text(&explain);
+    for value in [
+        "4930",
+        "ticket-12345678",
+        "ticket-87654321",
+        "ops@example.test",
+    ] {
+        assert!(!explained.contains(value), "{explained}");
+    }
+
+    let mut child = command(
+        &dir.0,
+        &["redact"],
+        &[("LOGS_TOKEN", "stored-log-secret-42")],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Authorization: Bearer fakeBearerToken123456\nplain stored-log-secret-42\n")
+        .unwrap();
+    let piped = child.wait_with_output().unwrap();
+    assert_eq!(piped.status.code(), Some(0), "{}", text(&piped));
+    let rendered = text(&piped);
+    for value in ["fakeBearerToken123456", "stored-log-secret-42"] {
+        assert!(!rendered.contains(value), "{rendered}");
+    }
+    assert!(rendered.contains("***"), "{rendered}");
+}
+
+#[test]
+fn redact_command_reports_config_errors() {
+    let dir = TestDir::new("redact-config-error");
+    dir.write(
+        "suzi.toml",
+        "[[redact.allow]]\njsonpath = \"$.page.cursor\"\n",
+    );
+    let out = command(&dir.0, &["redact", "--explain", "--error-json"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(out.stdout.is_empty());
+    let envelope: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(envelope["error"]["code"], "config");
+    assert_eq!(envelope["error"]["context"]["command"], "redact");
+}
+
+#[test]
+fn json_output_explains_global_rules_with_json_paths() {
+    let dir = TestDir::new("json-global-redactions");
+    dir.write(
+        "suzi.toml",
+        r#"
+[redact]
+packs = ["pii"]
+
+[[redact.rules]]
+name = "ticket"
+pattern = "ticket-[0-9]{8}"
+"#,
+    );
+    let server = Server::one(
+        reply(
+            r#"{"data":{"pin":"4930","notes":"ticket-12345678 and ticket-87654321"},"email":"ops@example.test"}"#,
+        )
+        .header("Content-Type", "application/json"),
+    );
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["redactions"],
+        json!([
+            {"where": "$.data.notes", "rule": "ticket", "count": 2},
+            {"where": "$.data.pin", "rule": "key:pin", "count": 1},
+            {"where": "$.email", "rule": "pii:email", "count": 1},
+        ])
+    );
+    let rendered = text(&out);
+    for value in [
+        "4930",
+        "ticket-12345678",
+        "ticket-87654321",
+        "ops@example.test",
+    ] {
+        assert!(!rendered.contains(value), "{rendered}");
+    }
+}

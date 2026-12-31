@@ -36,6 +36,11 @@ After each response, suzi looks for credentials it was not told about and redact
 - Such strings are also Base64-decoded; if the text matches a rule above, both forms are redacted.
 - For `@stream`, each event and the whole body are scanned. A tail that could start a supported whole-value spelling is held with its event: continued tails merge into the next event; otherwise the tail is released. A trailing held tail becomes `***`; `response.body` is rewritten to match redacted events. For `@download`, only the first 4 MiB.
 
+## Text and explanations
+
+- `suzi redact [PATH|-] [--explain]` runs the engine on stdin or a file using `[redact]` rules (no HTTP, no `.suzi/` or keyring read). Plain mode preserves input except `***` replacements; `--explain` prints JSON `[{where, rule, count}]` with JSON paths, `$` for other text, or `header:<name>`, and never values. Use it to test a new rule.
+- `suzi run --json` always includes top-level `redactions` in the same shape, covering contextual fields and global redactions in rendered result fields. Path keys and rule names are redacted.
+
 ## Limits
 
 These are **not scanned** or not detected:

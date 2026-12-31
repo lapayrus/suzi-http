@@ -76,21 +76,35 @@ pub struct Redactor {
     partials: PartialIndex,
     /// Known-value spellings used to hold back a stream event tail that could start one.
     split_values: Vec<SplitValue>,
+    /// Rule names parallel to the sources passed to the constructor, for redaction reports.
+    source_rules: Vec<String>,
 }
 
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
+        Self::from_pairs(values.into_iter().map(|value| (value, "known".to_string())))
+    }
+
+    pub(crate) fn from_findings(findings: &Findings) -> Self {
+        Self::from_pairs(
+            findings
+                .findings()
+                .map(|finding| (finding.value, finding.rule)),
+        )
+    }
+
+    fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let (values, source_rules): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
         let mut forms: BTreeMap<(String, Form), usize> = BTreeMap::new();
         let mut partials = PartialIndex::default();
-        let values: Vec<String> = values.into_iter().collect();
         let case_fold: Vec<bool> = values
             .iter()
             .map(|value| value.trim().chars().count() >= MIN_CASE_FOLD_LEN)
             .collect();
-        for (source, value) in values.into_iter().enumerate() {
+        for (source, value) in values.iter().enumerate() {
             let mut add = |value: &str| add_value_forms(value, source, &mut forms);
-            add(&value);
-            add_partial_secret(&mut partials, source, &value);
+            add(value);
+            add_partial_secret(&mut partials, source, value);
             let trimmed = value.trim();
             if trimmed.len() != value.len() {
                 add(trimmed);
@@ -195,6 +209,7 @@ impl Redactor {
             by_char,
             partials,
             split_values,
+            source_rules,
         }
     }
 
@@ -320,6 +335,28 @@ impl Redactor {
     ) -> String {
         self.redact_impl(input, None, |found| replacement(found).into())
             .0
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.matchers.is_empty()
+    }
+
+    /// Count the replacements each configured rule would make in `input`, without returning values.
+    pub(crate) fn rule_matches(&self, input: &str) -> BTreeMap<String, usize> {
+        if self.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut counts = BTreeMap::new();
+        let rules = &self.source_rules;
+        let _ = self.redact_impl(input, None, |found| {
+            let rule = rules
+                .get(found.source)
+                .cloned()
+                .unwrap_or_else(|| "known".to_string());
+            *counts.entry(rule).or_default() += 1;
+            "***".into()
+        });
+        counts
     }
 
     /// Redact up to `max_bytes` bytes of output, stopping once the limit is exceeded.

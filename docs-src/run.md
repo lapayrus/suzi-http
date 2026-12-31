@@ -139,7 +139,8 @@ Precedence for effective settings: CLI flags > selected environment (`env_file`)
       }
     }
   ],
-  "summary": { "total": 1, "passed": 1, "failed": 0 }
+  "summary": { "total": 1, "passed": 1, "failed": 0 },
+  "redactions": []
 }
 ```
 
@@ -160,6 +161,7 @@ A request without assertions passes whatever status the server returns. Its resu
 - With a streamed response (`--stream` auto-detected or `# @stream`), the response adds `"stream": {"content_type": "text/event-stream", "event_count": N, "events": [{"index": 1, "elapsed_ms": 12, "data": "..."}]}`. Event `data` is redacted with the run's known values and response credentials; `content_type` and event data are redacted again at final render. `response.body` remains the aggregated raw body (redacted and truncated to the body limit). Incremental event lines are written to stderr in `--json` mode unless `--error-json` is also set; MCP returns only the aggregated document.
 - With `--dry-run`, each result that resolved has `"request": {"headers": {...}, "body": "...", "truncated": false}`: the redacted headers and body that human dry-run output shows. Header names, the body limit, and `truncated` work as in `response`, and `body` is `null` when there is none. `@body-file` and form requests show placeholder lines such as `@body-file <path> (<N> bytes)`, never file contents; `@graphql` shows the JSON body that would be sent. `@auth` and `@oauth` are skipped, so their headers are absent. Results with an `error` have no `request`.
 - URLs, errors, and warnings use the same redaction as human output.
+- Top-level `redactions` is always an array of `{where, rule, count}` entries grouped by location and rule, never values. JSON response/request bodies use paths such as `$.data.pin` (root `$` for non-JSON text); headers use `header:<lowercase-name>`; other locations include `file`, `name`, `method`, `url`, `error`, `assertion`, `request`, `stream`, `websocket`, `download`, and `warning`. Counts are replacements at that location for that rule, and path keys/rule names are redacted.
 - Top-level `warnings` is present only when dependency expansion added a potentially mutating request; it is an array of redacted warning strings. Human output prints matching `WARN  ...` lines before the summary.
 
 Example pipeline:

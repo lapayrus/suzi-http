@@ -442,8 +442,9 @@ pub fn to_compact_json_value(output: &RunOutput) -> Value {
 }
 
 fn json_document(output: &RunOutput, compact: bool) -> Value {
-    let redactor = Redactor::new(output.findings.iter().cloned());
+    let redactor = Redactor::from_findings(&output.findings);
     let header_redactor = header_name_redactor(&output.findings);
+    let redactions = collect_redactions(output, &redactor);
     let results: Vec<Value> = output
         .results
         .iter()
@@ -594,7 +595,8 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
             "total": output.summary.total,
             "passed": output.summary.passed,
             "failed": output.summary.failed,
-        }
+        },
+        "redactions": redactions.to_json(&redactor),
     });
     if compact {
         document["compact"] = json!(true);
@@ -614,6 +616,77 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
         );
     }
     document
+}
+
+fn collect_redactions(output: &RunOutput, redactor: &Redactor) -> crate::redact::RedactionLog {
+    let mut log = crate::redact::RedactionLog::default();
+    log.add_contextual(&output.findings);
+    for result in &output.results {
+        log.add_matches(&result.file, "file", redactor);
+        log.add_matches(&result.name, "name", redactor);
+        log.add_matches(&result.method, "method", redactor);
+        log.add_matches(&result.url, "url", redactor);
+        if let Some(error) = &result.error {
+            log.add_matches(error, "error", redactor);
+        }
+        for assertion in &result.assertions {
+            log.add_matches(&assertion.expr, "assertion", redactor);
+            log.add_matches(&assertion.actual, "assertion", redactor);
+            if let Some(expected) = &assertion.expected {
+                log.add_matches(expected, "assertion", redactor);
+            }
+        }
+        if let Some(request) = &result.dry_run_request {
+            for (name, value) in &request.headers {
+                log.add_matches(
+                    value,
+                    &format!("header:{}", name.to_ascii_lowercase()),
+                    redactor,
+                );
+            }
+            if let Some(body) = &request.body {
+                log.add_text(body, redactor);
+            }
+            for step in request.steps.iter().flatten() {
+                if let Some(data) = &step.data {
+                    log.add_matches(data, "request", redactor);
+                }
+            }
+        }
+        if let Some(response) = &result.response {
+            for (name, value) in &response.headers {
+                log.add_matches(
+                    value,
+                    &format!("header:{}", name.to_ascii_lowercase()),
+                    redactor,
+                );
+            }
+            log.add_text(&response.body, redactor);
+            if let Some(download) = &response.download {
+                log.add_matches(&download.path, "download", redactor);
+            }
+            if let Some(stream) = &response.stream {
+                log.add_matches(&stream.content_type, "stream", redactor);
+                for event in &stream.events {
+                    log.add_text(&event.data, redactor);
+                }
+            }
+            if let Some(websocket) = &response.websocket {
+                for message in &websocket.messages {
+                    if let MessageData::Text(text) = &message.data {
+                        log.add_text(text, redactor);
+                    }
+                }
+                if let Some(close) = &websocket.close {
+                    log.add_matches(&close.reason, "websocket", redactor);
+                }
+            }
+        }
+    }
+    for warning in &output.warnings {
+        log.add_matches(warning, "warning", redactor);
+    }
+    log
 }
 
 /// Download and stream facts worth keeping when a passing response is omitted.
@@ -1138,7 +1211,8 @@ Summary: 1 passed, 1 failed, 2 total
                     "assertions": [],
                     "error": "missing variable `x`"
                 }],
-                "summary": {"total": 1, "passed": 0, "failed": 1}
+                "summary": {"total": 1, "passed": 0, "failed": 1},
+                "redactions": [],
             })
         );
         let result_obj = value["results"][0].as_object().unwrap();

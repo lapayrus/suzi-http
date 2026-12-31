@@ -169,6 +169,24 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Redact secrets and credentials in any text or JSON file, or explain which rules matched
+    Redact {
+        /// File to redact, or `-` for stdin (default: stdin)
+        #[arg(default_value = "-")]
+        path: String,
+        /// Print the matched rules as JSON with locations and counts, never values
+        #[arg(long)]
+        explain: bool,
+        /// Load project config from PATH instead of ./suzi.toml
+        #[arg(long, value_name = "PATH")]
+        config: Option<std::path::PathBuf>,
+        /// Search parent directories for suzi.toml when --config is not set
+        #[arg(long)]
+        discover_config: bool,
+        /// Select [environments.<NAME>] for configured `[redact] variables`
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+    },
     /// Report which OpenAPI operations .http files test, without sending HTTP
     Coverage(crate::coverage::CoverageArgs),
     /// Add a small working example to this project, without overwriting anything
@@ -556,6 +574,20 @@ fn execute_command(cli: Cli) -> i32 {
             data,
             json,
         } => check_command(&path, no_ignore, data.as_deref(), json, error_json),
+        Command::Redact {
+            path,
+            explain,
+            config,
+            discover_config,
+            env,
+        } => redact_command(
+            &path,
+            explain,
+            config.as_deref(),
+            discover_config,
+            env.as_deref(),
+            error_json,
+        ),
         Command::Coverage(args) => coverage_command(&args, error_json),
         Command::Init { json } => init_command(json, error_json),
         Command::Doctor { json } => doctor_command(json, error_json),
@@ -724,6 +756,7 @@ fn scan_cli_args() -> (bool, ErrorContext) {
                 "run"
                     | "list"
                     | "check"
+                    | "redact"
                     | "coverage"
                     | "schema"
                     | "import"
@@ -1150,6 +1183,98 @@ fn check_command(
         }
     }
     if report.ok { 0 } else { 2 }
+}
+
+fn redact_command(
+    path: &str,
+    explain: bool,
+    config: Option<&std::path::Path>,
+    discover_config: bool,
+    env: Option<&str>,
+    error_json: bool,
+) -> i32 {
+    let root = match current_root(error_json, "redact") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let settings =
+        match crate::config::load_with_discovery(config, &root, env, discover_config, false) {
+            Ok(settings) => settings,
+            Err(err) => {
+                let hint = crate::config::environment_hint(
+                    &err,
+                    config,
+                    &root,
+                    env,
+                    discover_config,
+                    false,
+                );
+                let error = SuziError::classify(err)
+                    .with_hint(hint)
+                    .with_command("redact");
+                return report_error(error_json, error, 2);
+            }
+        };
+    let input = if path == "-" {
+        match std::io::read_to_string(std::io::stdin().lock()) {
+            Ok(input) => input,
+            Err(err) => {
+                let error =
+                    SuziError::io(format!("failed to read stdin: {err}")).with_command("redact");
+                return report_error(error_json, error, 2);
+            }
+        }
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(input) => input,
+            Err(err) => {
+                let error = SuziError::io(format!("failed to read `{path}`: {err}"))
+                    .with_file(path)
+                    .with_command("redact");
+                return report_error(error_json, error, 2);
+            }
+        }
+    };
+    let mut findings = crate::redact::Findings::with_rules(std::sync::Arc::new(settings.redaction));
+    let mut variables = std::collections::BTreeMap::new();
+    for (name, value) in &settings.env_vars {
+        if findings.rules().redacts_variable(name) {
+            variables.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in std::env::vars_os() {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        if name.starts_with("SUZI_SECRET_") {
+            if !value.is_empty() {
+                findings.insert(value.to_string());
+            }
+        } else if findings.rules().redacts_variable(name) {
+            variables.insert(name.to_string(), value.to_string());
+        }
+    }
+    for (name, value) in variables {
+        if !value.is_empty() {
+            findings.add_certain(value, format!("variable:{name}"));
+        }
+    }
+    crate::redact::collect_response_credentials(
+        &input,
+        &std::collections::BTreeMap::new(),
+        &mut findings,
+    );
+    let redactor = crate::redact::Redactor::from_findings(&findings);
+    let output = if explain {
+        let mut log = crate::redact::RedactionLog::default();
+        log.add_contextual(&findings);
+        log.add_text(&input, &redactor);
+        format!("{}\n", log.to_json(&redactor))
+    } else {
+        let redacted = crate::redact::redact_contextual_text(&input, findings.contextual());
+        redactor.redact(&redacted)
+    };
+    write_stdout_or_exit(&output, error_json, "redact").unwrap_or(0)
 }
 
 fn coverage_command(args: &crate::coverage::CoverageArgs, error_json: bool) -> i32 {

@@ -85,7 +85,7 @@ suzi config show --json --env dev        # env_vars values are always ***
 
 Adding protection works from project config, `.http` directives, and MCP `run_requests` (`redact` object). Removing protection works only in the user's own config outside the repo: `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml` with `[[redact.allow]] jsonpath = "$.page.cursor"` (a `[[redact.allow]]` table in project `suzi.toml` is a config error). An allow exception skips automatic findings at that path, never resolved secrets, captures, or cookies, which stay hidden everywhere. MCP can add rules for a call but has no allow argument.
 
-Limits: at most 64 regex/JSONPath rules combined (including per-request directives), regex patterns are 1..=512 bytes with a bounded compiled size and rejected if they match empty text, JSONPaths are 1..=256 bytes, and `suzi config show --json` includes a `redaction` summary.
+Limits: at most 64 regex/JSONPath rules combined (including per-request directives), regex patterns are 1..=512 bytes with a bounded compiled size and rejected if they match empty text, JSONPaths are 1..=256 bytes, and `suzi config show --json` includes a `redaction` summary. Test a rule on sample text with `suzi redact --explain <file>`; it lists where/rule/count and never the hidden value.
 
 ## Env files
 

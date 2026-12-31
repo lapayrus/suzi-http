@@ -112,6 +112,19 @@ jsonpath = "$.page.cursor"
 
 A project `suzi.toml` or `.http` file cannot add `[[redact.allow]]`; that is a config error. An exception only skips automatic findings at that JSON path: a resolved secret, capture, or cookie is still hidden everywhere, including at an allowed path. MCP `run_requests` can add rules with its `redact` object for that call but never accepts exceptions.
 
+## Redact text and explain rules
+
+`suzi redact [PATH|-] [--explain] [--config <path>] [--discover-config] [--env <name>]` runs the same scanning and redaction engine on arbitrary text or a file without sending HTTP:
+
+```bash
+kubectl logs api | suzi redact             # hide detected secrets in any text
+suzi redact --explain response.json        # list where/rule/count; never values
+```
+
+Without `--explain`, it prints the input with matches and contextual JSON fields replaced by `***`, preserving other bytes and newlines. `--explain` is the quick way to test a new `[redact]` rule: it prints a JSON array of `{where, rule, count}` grouped by location and rule and never includes a hidden value. JSON input uses paths such as `$.data.pin`, non-JSON text uses `$`, and headers use `header:<name>`.
+
+Project and user `[redact]` rules, `SUZI_SECRET_*` process environment values, and configured `[redact] variables` from the selected environment or process environment apply. The command reads the config from `./suzi.toml` by default (`--config`, `--discover-config`, `--env` work as for `run`), never opens `.suzi/` or the keyring, and exits `2` for malformed config or unreadable input (`context.command = "redact"`).
+
 ## Response credential scanning
 
 After every HTTP response, suzi scans the response body and sensitive response headers for credential-like values **before** rendering human, JSON, error, JUnit, MCP, or UI output. Each finding records its value, rule, and strength:
@@ -121,6 +134,8 @@ After every HTTP response, suzi scans the response body and sensitive response h
 - **Contextual** findings (short, common, or numeric values under a sensitive JSON key or non-cookie sensitive response header, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. The same word under an ordinary key or in prose remains readable. When an assertion reads a contextual field, its `actual` value is hidden as well. Quoted pairs, form/URL pairs, and `Set-Cookie` values keep global redaction and are not contextual.
 
 Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and are redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
+
+JSON output always includes top-level `redactions`: an array of `{where, rule, count}` entries grouped by location and rule, with no hidden values. Contextual findings use their JSON path or header location; global matches are located in each rendered result field. Path keys and rule names are redacted before output. `suzi redact --explain` prints the same shape for arbitrary text, which makes it easy to test a new rule.
 
 Sensitive headers (case-insensitive):
 

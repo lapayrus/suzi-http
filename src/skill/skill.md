@@ -21,6 +21,8 @@ description: Run, author, and debug .http API requests with suzi, keeping secret
 
 **`--compact`** (MCP `compact: true`) omits passing responses and keeps failures whole. Add it only when pass or fail is all you need, such as for a whole suite. If you may need a value from a response, leave it off the first time: getting the value later means sending the request again, which repeats its effects.
 
+Top-level `redactions` in JSON lists `{where, rule, count}` for hidden output, never values. To test a `[redact]` rule on sample text or JSON, run `suzi redact --explain <file>` (it sends nothing).
+
 **Capture only what a later request needs.** suzi replaces a captured value with `***` everywhere in the output, including the response it came from. To report a value to the human, do not capture it: read it from the response.
 
 With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `validate`, and `run_requests` (the last two take one-off `.http` text as `source`).

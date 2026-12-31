@@ -26,6 +26,7 @@
 - These cannot be combined: `source` with `pattern`; `record` with `replay`; `dry_run` with `replay` or `update_snapshots`; `data` with `session`, `record`, `replay`, or `@download`. `client_cert` and `client_key` need each other.
 - `jobs` (default 1) above 1 rejects sessions, `@oauth`, and `@download` paths that overlap each other or a `@body-file`/`@form-file` input. `fail_fast` runs sequentially, so it skips these checks.
 - `stream: true` returns recognized SSE and NDJSON responses as redacted events in `response.stream`.
+- `run_requests` returns the same JSON shape as `suzi run --json`, including top-level `redactions` (`{where, rule, count}`, never values).
 - `timeout` and `oauth_login_timeout` are seconds, at least 1. `body_limit` is a string: bytes or `full`.
 - `with_deps: true` returns a tool error without running if a dependency is cyclic, produced only later, or in another file.
 

@@ -355,6 +355,7 @@ fn output_schema(tool: &str) -> Arc<JsonObject> {
                 "failed": {"type": "integer"},
             }},
             "results": objects(&["file", "name", "row", "status", "error", "assertions", "request", "response"]),
+            "redactions": objects(&["where", "rule", "count"]),
             "warnings": strings,
         }),
         "validate" => json!({

@@ -724,7 +724,22 @@ fn fail_fast_and_replay_work_with_captures_and_jobs() {
     let sent = server.arrivals.seen.lock().unwrap().len();
     let replayed = run(&["--replay", "fixtures"]);
     assert_eq!(server.arrivals.seen.lock().unwrap().len(), sent);
-    assert_eq!(replayed, recorded);
+    // Fixture placeholders report the internal `fixture` rule instead of the live capture rule,
+    // while the locations and counts match.
+    let mut recorded_body = recorded.clone();
+    let mut replayed_body = replayed.clone();
+    recorded_body.as_object_mut().unwrap().remove("redactions");
+    replayed_body.as_object_mut().unwrap().remove("redactions");
+    assert_eq!(replayed_body, recorded_body);
+    let locations = |doc: &Value| {
+        doc["redactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry["where"].clone(), entry["count"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(locations(&replayed), locations(&recorded));
     assert!(!recorded.to_string().contains(TOKEN));
 
     let stopped = run(&["--fail-fast"]);

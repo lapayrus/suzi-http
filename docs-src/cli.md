@@ -1,6 +1,6 @@
 # Commands
 
-`suzi` exposes one binary with commands for running, listing, storing secrets, managing sessions, agent integration, local UI, and shell completions.
+`suzi` exposes one binary with commands for running, listing, redacting, storing secrets, managing sessions, agent integration, local UI, and shell completions.
 
 ```text
 suzi run [PATH|-] [--dry-run] [--json] [--compact] [--fail-fast] [--fail-on-status] [--jobs <N>] [--timeout <secs>] [--verbose]
@@ -16,6 +16,7 @@ suzi list [PATH|-] [--tag <tag>]... [--request <name>]... [--json] [--detailed] 
 suzi init [--json]
 suzi doctor [--json]
 suzi check [PATH|-] [--data <FILE>] [--json] [--no-ignore]
+suzi redact [PATH|-] [--explain] [--config <path>] [--discover-config] [--env <name>]
 suzi coverage --spec <FILE> [PATH|-] [--fail-under <PERCENT>] [--json] [--no-ignore]
 suzi schema [DIRECTIVE]... [--json]
 suzi import <openapi|postman|har|curl> <FILE|-> [--out <DIR>]
@@ -93,6 +94,19 @@ Sends the requests in a file or folder and reports what passed. See [Run request
 - [Data-driven runs](run.html#data-driven-runs)
 - [Requests from stdin](run.html#requests-from-stdin)
 - [Common run examples](run.html#common-run-examples)
+
+## suzi redact
+
+`suzi redact [PATH|-] [--explain] [--config <path>] [--discover-config] [--env <name>]` applies the response-redaction engine to arbitrary text or a JSON file (stdin by default, or `-` explicitly). It uses the project/user `[redact]` rules, `SUZI_SECRET_*` process environment values, configured `[redact] variables` values from the selected environment or process environment, and response scanning. It sends nothing and never opens `.suzi/` or the keyring.
+
+```bash
+kubectl logs api | suzi redact             # hide secrets in any text
+suzi redact --explain response.json        # JSON list of where/rule/count; never values
+```
+
+- Normal output preserves the input (including newlines) with detected credentials, rule matches, and contextual JSON fields replaced by `***`.
+- `--explain` prints one JSON array `[{where, rule, count}]`, grouped by location and rule, never values. JSON input uses paths such as `$.data.pin`; non-JSON text uses `$`; headers use `header:<name>`. Use it to test a new key/header/PII/regex/JSONPath rule before running requests.
+- Config is loaded from `./suzi.toml` by default; `--config`, `--discover-config`, `--env`, and user-config `[[redact.allow]]` follow the `run` rules. Malformed config or unreadable input exits `2` with `context.command = "redact"`.
 
 ## suzi list
 
