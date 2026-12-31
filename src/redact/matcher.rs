@@ -37,10 +37,14 @@ const MIN_LINE_LEN: usize = 8;
 const MIN_PARTIAL_CHARS: usize = 4;
 /// A truncated piece of a random secret is hidden from this many bytes on.
 const MIN_SECRET_PIECE_LEN: usize = 12;
-/// A stream event tail that could start a known value is held back from this many bytes on.
-const MIN_STREAM_HOLD_LEN: usize = 4;
-/// Case-fold known values only when they are long enough not to be common short words.
+/// Partial-secret indexing is bounded to avoid large memory use on huge captures.
+const MAX_PARTIAL_SECRET_LEN: usize = 512;
+/// Hold back any non-empty proper prefix of a known value in a stream event tail.
+const MIN_STREAM_HOLD_LEN: usize = 1;
+/// Case-fold raw known values only when they are long enough not to be common short words.
 const MIN_CASE_FOLD_LEN: usize = 4;
+/// Longest spelling kept for stream-split tail checks.
+const MAX_SPLIT_VALUE_LEN: usize = 4096;
 /// Steps to spend on overlapping long values, plus some for each byte of input. Only values with
 /// hundreds of backslashes in a row need more; the text from there on is then hidden unread.
 const BACKWARD_STEPS: usize = 5_000_000;
@@ -78,7 +82,6 @@ impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         let mut forms: BTreeMap<(String, Form), usize> = BTreeMap::new();
         let mut partials = PartialIndex::default();
-        let mut split_values = Vec::new();
         let values: Vec<String> = values.into_iter().collect();
         let case_fold: Vec<bool> = values
             .iter()
@@ -88,12 +91,10 @@ impl Redactor {
             let mut add = |value: &str| add_value_forms(value, source, &mut forms);
             add(&value);
             add_partial_secret(&mut partials, source, &value);
-            split_values.push(value.clone());
             let trimmed = value.trim();
             if trimmed.len() != value.len() {
                 add(trimmed);
                 add_partial_secret(&mut partials, source, trimmed);
-                split_values.push(trimmed.to_string());
             }
             if trimmed.contains('\n') {
                 // Indented, re-wrapped, or line-prefixed copies only keep the single lines.
@@ -108,10 +109,31 @@ impl Redactor {
                 }
             }
         }
+        let mut split_set = BTreeSet::new();
+        for (value, form) in forms.keys() {
+            if value.is_empty() || value.len() > MAX_SPLIT_VALUE_LEN {
+                continue;
+            }
+            if matches!(form, Form::Text | Form::Hex | Form::Digest | Form::Base64) {
+                split_set.insert(value.clone());
+            }
+            if matches!(form, Form::Text | Form::Base64) {
+                for variant in split_encodings(value) {
+                    if !variant.is_empty() && variant.len() <= MAX_SPLIT_VALUE_LEN {
+                        split_set.insert(variant);
+                    }
+                }
+            }
+        }
+        let split_values: Vec<String> = split_set.into_iter().collect();
         let matchers: Vec<ValueMatcher> = forms
             .into_iter()
             .map(|((value, form), source)| {
-                let either_case = case_fold.get(source).copied().unwrap_or(true);
+                let either_case = match form {
+                    Form::Hex | Form::Digest => true,
+                    Form::Base64 | Form::Base64Inner { .. } => false,
+                    Form::Text => case_fold.get(source).copied().unwrap_or(true),
+                };
                 ValueMatcher::new(&value, form, source, either_case)
             })
             .collect();
@@ -155,6 +177,14 @@ impl Redactor {
             return 0;
         }
         let bytes = text.as_bytes();
+        if self.split_values.iter().any(|value| {
+            let value = value.as_bytes();
+            !value.is_empty()
+                && bytes.len() >= value.len()
+                && bytes[bytes.len() - value.len()..].eq_ignore_ascii_case(value)
+        }) {
+            return 0;
+        }
         let mut best = 0usize;
         for value in &self.split_values {
             let prefix = value.as_bytes();
@@ -572,7 +602,7 @@ impl Found {
     /// Spell an alphanumeric `placeholder` the way the value was spelled.
     pub(crate) fn encode(&self, placeholder: &str) -> String {
         match self.form {
-            Form::Text => placeholder.to_string(),
+            Form::Text | Form::Digest => placeholder.to_string(),
             Form::Hex => hex_encode(placeholder.as_bytes()),
             Form::Base64 if self.padded => STANDARD.encode(placeholder),
             Form::Base64 => STANDARD_NO_PAD.encode(placeholder),
@@ -605,6 +635,8 @@ enum Form {
     Text,
     /// Lowercase hex, matched in either case.
     Hex,
+    /// SHA-256 or MD5 hex digest, matched in either case.
+    Digest,
     /// A complete Base64 encoding, possibly wrapped over lines.
     Base64,
     /// The characters of a larger Base64 text that the value decides completely.
@@ -641,9 +673,62 @@ impl Default for PartialIndex {
     }
 }
 
+fn split_encodings(value: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    if let Ok(quoted) = serde_json::to_string(value)
+        && quoted.len() >= 2
+    {
+        let escaped = quoted[1..quoted.len() - 1].to_string();
+        let slash_escaped = escaped.replace('/', r"\/");
+        for variant in [escaped, slash_escaped] {
+            if variant != value && !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+        for base in variants.clone() {
+            if let Ok(quoted_twice) = serde_json::to_string(&base)
+                && quoted_twice.len() >= 2
+            {
+                let twice = quoted_twice[1..quoted_twice.len() - 1].to_string();
+                let twice_slash = twice.replace('/', r"\/");
+                for variant in [twice, twice_slash] {
+                    if variant != value && !variants.contains(&variant) {
+                        variants.push(variant);
+                    }
+                }
+            }
+        }
+    }
+    for all in [false, true] {
+        for space_plus in [false, true] {
+            if space_plus && !value.contains(' ') {
+                continue;
+            }
+            let mut encoded = String::new();
+            for &byte in value.as_bytes() {
+                let unreserved =
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+                if !all && unreserved {
+                    encoded.push(byte as char);
+                } else if space_plus && byte == b' ' {
+                    encoded.push('+');
+                } else {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            if encoded != value && !variants.contains(&encoded) {
+                variants.push(encoded);
+            }
+        }
+    }
+    variants
+}
+
 fn add_partial_secret(index: &mut PartialIndex, source: usize, value: &str) {
     let bytes = value.as_bytes();
     if bytes.len() <= MIN_SECRET_PIECE_LEN
+        || bytes.len() > MAX_PARTIAL_SECRET_LEN
+        || is_word_like_id(value)
         || !bytes.iter().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'_' | b'-' | b'.' | b'/' | b'+' | b'=' | b'~')
@@ -757,8 +842,8 @@ fn add_value_forms(value: &str, source: usize, forms: &mut BTreeMap<(String, For
     if bytes.len() >= MIN_HEX_LEN {
         insert(hex_encode(bytes), Form::Hex);
     }
-    insert(hex_encode(&Sha256::digest(bytes)), Form::Text);
-    insert(md5_hex(bytes), Form::Text);
+    insert(hex_encode(&Sha256::digest(bytes)), Form::Digest);
+    insert(md5_hex(bytes), Form::Digest);
     let first_base64 = [
         STANDARD.encode(bytes),
         STANDARD_NO_PAD.encode(bytes),
@@ -5344,6 +5429,20 @@ mod tests {
             md5_hex(b"message digest"),
             "f96b697d7cb7938d525a2f31aaf161d0"
         );
+        assert_eq!(
+            md5_hex(
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+            ),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+        for (input, expected) in [
+            (vec![b'a'; 55], "ef1772b6dff9a122358552954ad0df65"),
+            (vec![b'a'; 56], "3b0c8ac703f828b04c6c197006d17218"),
+            (vec![b'a'; 64], "014842d480b571495a4a0363793f7367"),
+            (vec![b'a'; 65], "c743a45e0d2e6a95cb859adae0248435"),
+        ] {
+            assert_eq!(md5_hex(&input), expected);
+        }
     }
 
     #[test]
@@ -5351,6 +5450,7 @@ mod tests {
         let secret = "limit-Secret-0123456789";
         let r = Redactor::new(vec![secret.to_string()]);
         let sha = hex_encode(&Sha256::digest(secret.as_bytes()));
+        let md5 = md5_hex(secret.as_bytes());
         for form in [
             secret.to_string(),
             secret.to_uppercase(),
@@ -5358,11 +5458,8 @@ mod tests {
             STANDARD.encode(STANDARD.encode(secret)),
             sha.clone(),
             sha.to_uppercase(),
-            md5_hex(secret.as_bytes()),
-            secret[..12].to_string(),
-            secret[5..20].to_string(),
-            secret[secret.len() - 12..].to_string(),
-            secret[..12].to_uppercase(),
+            md5.clone(),
+            md5.to_uppercase(),
         ] {
             assert_eq!(
                 r.redact(&form),
@@ -5370,12 +5467,81 @@ mod tests {
                 "known value spelling was not hidden"
             );
         }
-        let short = &secret[..11];
-        assert_eq!(r.redact(short), short);
+        let start = &secret[..12];
+        assert_eq!(r.redact(start), start);
         let reversed: String = secret.chars().rev().collect();
         assert_eq!(r.redact(&reversed), reversed);
         let base64 = STANDARD.encode(secret.as_bytes());
-        assert_eq!(r.redact(&base64.to_uppercase()), "***");
+        let upper_base64 = base64.to_uppercase();
+        assert_eq!(r.redact(&upper_base64), upper_base64);
+
+        let random = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        let rp = Redactor::new(vec![random.to_string()]);
+        for piece in [
+            random[..12].to_string(),
+            random[5..20].to_string(),
+            random[random.len() - 12..].to_string(),
+            random[..12].to_uppercase(),
+        ] {
+            assert_eq!(rp.redact(&piece), "***", "random piece was not hidden");
+        }
+        let short = &random[..11];
+        assert_eq!(rp.redact(short), short);
+    }
+
+    #[test]
+    fn short_hex_and_digest_forms_stay_case_insensitive() {
+        let short = "éé";
+        let r = Redactor::new(vec![short.to_string()]);
+        assert_eq!(r.redact("C3A9C3A9"), "***");
+        let r = Redactor::new(vec!["abc".to_string()]);
+        let sha = hex_encode(&Sha256::digest(b"abc")).to_uppercase();
+        let md5 = md5_hex(b"abc").to_uppercase();
+        assert_eq!(r.redact(&sha), "***");
+        assert_eq!(r.redact(&md5), "***");
+        assert_eq!(r.redact("ABC"), "ABC");
+    }
+
+    #[test]
+    fn encoded_value_spellings_are_held_at_stream_tail() {
+        let secret = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        let r = Redactor::new(vec![secret.to_string()]);
+        let base64 = STANDARD.encode(secret);
+        assert_eq!(r.split_tail_len(&format!("x {}", &base64[..10])), 10);
+        let hex = hex_encode(secret.as_bytes());
+        assert_eq!(r.split_tail_len(&format!("x {}", &hex[..12])), 12);
+        let sha = hex_encode(&Sha256::digest(secret.as_bytes()));
+        assert_eq!(r.split_tail_len(&format!("x {}", &sha[..12])), 12);
+        let escaped = serde_json::to_string(secret).unwrap();
+        let escaped = &escaped[1..escaped.len() - 1];
+        let encoded = escaped.replace('/', r"\/");
+        assert_eq!(r.split_tail_len(&format!("x {}", &encoded[..12])), 12);
+        let short = Redactor::new(vec!["abcd".to_string()]);
+        assert_eq!(short.split_tail_len("x ab"), 2);
+        let slash_secret = "Zx9/Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+        let escaped_secret = slash_secret.replace('/', r"\/");
+        let percent_secret = slash_secret.replace('/', "%2F");
+        let rslash = Redactor::new(vec![slash_secret.to_string()]);
+        assert_eq!(
+            rslash.split_tail_len(&format!("x {}", &escaped_secret[..12])),
+            12
+        );
+        assert_eq!(
+            rslash.split_tail_len(&format!("x {}", &percent_secret[..12])),
+            12
+        );
+    }
+
+    #[test]
+    fn large_captures_skip_partial_index_and_ordinary_ids_are_not_piece_matched() {
+        let big = "A1b2C3d4E5f6G7h8".repeat(6_250);
+        let r = Redactor::new(vec![big]);
+        assert!(r.partials.windows.is_empty());
+        let order = "order-2026-12-29-shipping-label-7";
+        let r = Redactor::new(vec![order.to_string()]);
+        assert_eq!(r.redact("shipping-lab"), "shipping-lab");
+        let r = Redactor::new(vec!["application/json".to_string()]);
+        assert_eq!(r.redact("application/"), "application/");
     }
 
     #[test]
@@ -5385,7 +5551,7 @@ mod tests {
         assert_eq!(r.split_tail_len("prefix limit-Se"), 8);
         assert_eq!(r.split_tail_len("prefix LIMIT-SE"), 8);
         assert_eq!(r.split_tail_len("send limit-"), 6);
-        assert_eq!(r.split_tail_len("send lim"), 0);
+        assert_eq!(r.split_tail_len("send lim"), 3);
         assert_eq!(r.split_tail_len("ordinary words"), 0);
         assert_eq!(r.split_tail_len(secret), 0);
     }

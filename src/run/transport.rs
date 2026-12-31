@@ -440,6 +440,9 @@ pub(super) fn run_live_resolved(
                 cookie_jar,
                 is_cancelled,
                 held_tail: String::new(),
+                pending: None,
+                next_index: 1,
+                cached_redactor: None,
             });
             send_target_request(
                 request,

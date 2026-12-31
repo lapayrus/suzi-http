@@ -43,15 +43,14 @@ Known values are replaced with `***` in every string suzi renders: URLs, request
 
 A known value is replaced in these forms:
 
-- raw, including each line of 8 or more bytes of a multi-line value, and the value without surrounding whitespace, matched in ASCII upper- or lower-case
+- raw, including each line of 8 or more bytes of a multi-line value, and the value without surrounding whitespace; ASCII upper/lower case variants are matched only for values of at least 4 characters (shorter values match exactly)
 - percent-encoded once or twice, with `+` for a space, in any hex case
 - JSON-escaped once or twice (`\"`, `\/`, `\u0041`), and as `\x41`
 - HTML character references (`&amp;`, `&#38;`, `&#x26;`)
-- hex in any case, for values of at least 4 bytes
-- SHA-256 and MD5 hex digests of the value
-- standard and URL-safe Base64, padded or not, also wrapped over lines, inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes, or Base64-encoded twice
-- a contiguous piece of at least 12 bytes from a token-like known value with enough entropy (such as a truncated token in an error message)
-- for streamed responses, a held-back event tail that could start a known value is combined with the next event; a trailing held tail is redacted at stream end
+- hex in any case, for values of at least 4 bytes, and SHA-256 and MD5 hex digests of the value in any case
+- case-sensitive standard and URL-safe Base64, padded or not, also wrapped over lines, inside a larger Base64 text at any alignment (such as `user:<secret>` in a Basic token) for values of at least 5 bytes, or Base64-encoded twice
+- a contiguous piece of at least 12 bytes from a random, non-word-like, token-like known value up to 512 bytes with enough entropy (such as a truncated token in an error message)
+- for streamed responses, a suffix of an event that could start a supported whole-value spelling (raw, hex, Base64, Base64-of-Base64, digest, or whole-string JSON/percent escaped) is held back; that event is delivered with its original index and time once the next event arrives or the stream ends, and a trailing held tail becomes `***`
 
 The search for a value with hundreds of backslashes in a row is limited: past a fixed amount of work, suzi replaces the rest of the text with one `***`.
 
@@ -120,10 +119,10 @@ The [threat model](#threat-model) lists what redaction does not cover.
 
 **Not covered:**
 
-- A known value that the server reversed.
+- A known value that the server reversed, or a case variant of a known value shorter than 4 characters.
 - Other transformations of a known value: other hashes (not SHA-256 or MD5), encryption, compression, hex with separators, three or more levels of escaping.
-- A short piece of a value (under 12 bytes), such as a server that prints only the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
-- A value split across two JSON fields. Stream events are handled by holding back a tail that could start a known value, and splits between network chunks are joined first.
+- A short piece of a value (under 12 bytes) or a piece of a word-like or over-512-byte value, such as a server that prints only the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
+- A value split across two JSON fields. Stream events handle supported whole-value spellings by holding back a tail that could start one, and splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
 - Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.

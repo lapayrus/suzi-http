@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::results::{
@@ -27,6 +28,29 @@ pub(super) struct StreamRead<'a> {
     pub(super) cookie_jar: &'a crate::session::SessionCookieJar,
     pub(super) is_cancelled: &'a (dyn Fn() -> bool + Sync),
     pub(super) held_tail: String,
+    pub(super) pending: Option<PendingStreamEvent>,
+    pub(super) next_index: usize,
+    pub(super) cached_redactor: Option<(usize, Arc<Redactor>)>,
+}
+
+pub(super) struct PendingStreamEvent {
+    index: usize,
+    elapsed_ms: u64,
+    raw: String,
+    contextual: Vec<ContextualFinding>,
+    carried: String,
+}
+
+fn stream_redactor(stream: &mut StreamRead<'_>) -> Arc<Redactor> {
+    let count = stream.known_values.len();
+    if let Some((cached_count, redactor)) = &stream.cached_redactor
+        && *cached_count == count
+    {
+        return Arc::clone(redactor);
+    }
+    let redactor = Arc::new(Redactor::new(stream.known_values.iter().cloned()));
+    stream.cached_redactor = Some((count, Arc::clone(&redactor)));
+    redactor
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,38 +140,27 @@ impl StreamDecoder {
     }
 }
 
-fn push_stream_event(
+#[allow(clippy::too_many_arguments)]
+fn emit_stream_event(
     stream: &mut StreamRead<'_>,
     events: &mut Vec<StreamEvent>,
     request_name: &str,
-    start: Instant,
-    data: String,
+    index: usize,
+    elapsed_ms: u64,
+    raw: &str,
+    contextual: &[ContextualFinding],
+    carried: &str,
+    hidden_tail: Option<&str>,
 ) -> Result<(), TargetSendError> {
-    if (stream.is_cancelled)() {
-        return Err(TargetSendError::Cancelled);
+    let redactor = stream_redactor(stream);
+    let data = redact_contextual_text(raw, contextual);
+    let mut redacted = redactor.redact(&data);
+    if !carried.is_empty() && redacted.starts_with(carried) {
+        redacted.replace_range(..carried.len(), "***");
     }
-    let data = if stream.held_tail.is_empty() {
-        data
-    } else {
-        let mut combined = std::mem::take(&mut stream.held_tail);
-        combined.push_str(&data);
-        combined
-    };
-    let empty_headers = BTreeMap::new();
-    let mut local = Findings::new();
-    collect_response_credentials(&data, &empty_headers, &mut local);
-    let contextual = local.contextual().to_vec();
-    stream.known_values.merge(&local);
-    let redactor = Redactor::new(stream.known_values.iter().cloned());
-    let hold_len = redactor.split_tail_len(&data);
-    let split = data.len() - hold_len;
-    if hold_len > 0 {
-        stream.held_tail = data[split..].to_string();
+    if let Some(hidden) = hidden_tail {
+        redacted.push_str(hidden);
     }
-    let data = redact_contextual_text(&data[..split], &contextual);
-    let index = events.len() + 1;
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let redacted = redactor.redact(&data);
     let emitted = stream.sink.map(|sink| {
         (
             sink,
@@ -155,14 +168,14 @@ fn push_stream_event(
                 request: redactor.redact(request_name),
                 index,
                 elapsed_ms,
-                data: redacted,
+                data: redacted.clone(),
             },
         )
     });
     events.push(StreamEvent {
         index,
         elapsed_ms,
-        data,
+        data: redacted,
     });
     if let Some((sink, event)) = emitted {
         sink.emit(&event);
@@ -173,35 +186,96 @@ fn push_stream_event(
     Ok(())
 }
 
-fn flush_held_tail(
+fn finalize_pending_event(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+) -> Result<(), TargetSendError> {
+    if let Some(pending) = stream.pending.take() {
+        emit_stream_event(
+            stream,
+            events,
+            request_name,
+            pending.index,
+            pending.elapsed_ms,
+            &pending.raw,
+            &pending.contextual,
+            &pending.carried,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn push_stream_event(
     stream: &mut StreamRead<'_>,
     events: &mut Vec<StreamEvent>,
     request_name: &str,
     start: Instant,
+    data: String,
 ) -> Result<(), TargetSendError> {
-    if stream.held_tail.is_empty() {
-        return Ok(());
-    }
-    let held = std::mem::take(&mut stream.held_tail);
-    let redactor = Redactor::new(stream.known_values.iter().cloned());
-    let data = redactor.redact_cut_tail(&held);
-    let index = events.len() + 1;
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    if let Some(sink) = stream.sink {
-        sink.emit(&EmittedStreamEvent {
-            request: redactor.redact(request_name),
-            index,
-            elapsed_ms,
-            data: data.clone(),
-        });
-    }
-    events.push(StreamEvent {
-        index,
-        elapsed_ms,
-        data,
-    });
     if (stream.is_cancelled)() {
         return Err(TargetSendError::Cancelled);
+    }
+    let index = stream.next_index;
+    stream.next_index += 1;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    finalize_pending_event(stream, events, request_name)?;
+    let carried = std::mem::take(&mut stream.held_tail);
+    let mut combined = carried.clone();
+    combined.push_str(&data);
+    let empty_headers = BTreeMap::new();
+    let mut local = Findings::new();
+    collect_response_credentials(&combined, &empty_headers, &mut local);
+    let contextual = local.contextual().to_vec();
+    stream.known_values.merge(&local);
+    let redactor = stream_redactor(stream);
+    let hold_len = redactor.split_tail_len(&combined);
+    let split = combined.len() - hold_len;
+    if hold_len > 0 {
+        stream.pending = Some(PendingStreamEvent {
+            index,
+            elapsed_ms,
+            raw: combined[..split].to_string(),
+            contextual,
+            carried,
+        });
+        stream.held_tail = combined[split..].to_string();
+    } else {
+        emit_stream_event(
+            stream,
+            events,
+            request_name,
+            index,
+            elapsed_ms,
+            &combined,
+            &contextual,
+            &carried,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn flush_pending_tail(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+) -> Result<(), TargetSendError> {
+    if let Some(pending) = stream.pending.take() {
+        let hidden = (!stream.held_tail.is_empty()).then_some("***");
+        stream.held_tail.clear();
+        emit_stream_event(
+            stream,
+            events,
+            request_name,
+            pending.index,
+            pending.elapsed_ms,
+            &pending.raw,
+            &pending.contextual,
+            &pending.carried,
+            hidden,
+        )?;
     }
     Ok(())
 }
@@ -548,7 +622,7 @@ pub(super) fn read_stream_body(
             }
         }
     }
-    flush_held_tail(stream, &mut events, request_name, start)?;
+    flush_pending_tail(stream, &mut events, request_name)?;
     Ok((
         bytes,
         StreamResult {
