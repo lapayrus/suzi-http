@@ -178,7 +178,7 @@ Every finding has a `fix`; `file` and `line` are `null` when they do not apply. 
 | Severity | Codes |
 | --- | --- |
 | `error` | `invalid_config`, `parse_error`, `invalid_request` (`@stream` with `@download`), `unreadable_file`, `unreadable_default_env_file`, `missing_tls_file`, `missing_secret`, `invalid_secret_name`, `unreadable_secret_store`, `secret_store_not_ignored` |
-| `warning` | `unasserted_request`, `undefined_variable`, `duplicate_name` (as in `suzi check`), `unreadable_env_file` (of one environment), `environment_missing_variable` (requests use it and another environment defines it), `env_file_not_ignored` (an env file with `SUZI_SECRET_*` values), `gitignore_entry_missing`, `stale_skill`, `unreadable_skill`, `no_requests` |
+| `warning` | `unasserted_request`, `undefined_variable`, `unbound_secret`, `duplicate_name` (as in `suzi check`), `unreadable_env_file` (of one environment), `environment_missing_variable` (requests use it and another environment defines it), `env_file_not_ignored` (an env file with `SUZI_SECRET_*` values), `gitignore_entry_missing`, `stale_skill`, `unreadable_skill`, `no_requests` |
 | `info` | `secrets_not_checked`, `not_a_git_repository`, `skill_not_installed` |
 
 - A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring backend or a broken `suzi.toml`, the remaining names are listed under `secrets_not_checked` instead of being called missing.
@@ -221,7 +221,7 @@ suzi config show --discover-config     # opt in to closest parent suzi.toml
 ```
 
 - `env list` prints `[environments.<name>]` names from the effective config only (never values), one per line, or `{"environments":[...]}` with `--json`.
-- `config show` prints the effective settings, config path (`null` when no config), whether it was discovered, selected environment, resolved config paths, secret backend, `env_vars`, and the merged `redaction` rules. Every `env_vars` value is always redacted as `***`; secret values are never read or printed. `--json` emits `{"config":...,"discovered":...,"env":...,"settings":{"timeout_secs":...,"body_limit":...,"session":...,"env_file":...,"cacert":...,"client_cert":...,"client_key":...,"secret_backend":...,"env_vars":{...},"redaction":{"keys":[...],"headers":[...],"variables":[...],"packs":[...],"rules":[...],"allow":[...]}}}`; `allow` comes only from the user config.
+- `config show` prints the effective settings, config path (`null` when no config), whether it was discovered, selected environment, resolved config paths, secret backend and host bindings, `env_vars`, and the merged `redaction` rules. Every `env_vars` value is always redacted as `***`; secret values are never read or printed. `--json` emits `{"config":...,"discovered":...,"env":...,"settings":{"timeout_secs":...,"body_limit":...,"session":...,"env_file":...,"cacert":...,"client_cert":...,"client_key":...,"secret_backend":...,"secret_hosts":{...},"env_vars":{...},"redaction":{"keys":[...],"headers":[...],"variables":[...],"packs":[...],"rules":[...],"allow":[...]}}}`; `allow` comes only from the user config.
 - `--config`/`--discover-config` follow the same rules as `run`: explicit `--config` wins; discovery is opt-in, picks the closest `suzi.toml`, and stops at the nearest `.git` directory boundary. Malformed configs exit `2` with an actionable error naming the config path.
 
 ## suzi secret and session

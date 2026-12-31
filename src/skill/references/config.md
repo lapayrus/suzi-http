@@ -15,6 +15,9 @@ client_key = "client.key"
 [secrets]
 backend = "file"           # or "keyring"
 
+[secrets.hosts]
+api_token = ["api.example.com", "*.staging.example.com"]
+
 [redact]
 keys = ["pin", "*_passcode"]
 headers = ["X-Acme-*"]
@@ -41,6 +44,7 @@ base_url = "http://localhost:3000"
 - Settings precedence: CLI flags > selected environment > `[defaults]` > built-in defaults.
 - Paths in the config resolve from its directory. CLI paths and the secret store resolve from the working directory.
 - Environment variables here are plain and never redacted unless listed in `[redact] variables`. **Never put secret values in `suzi.toml`.**
+- `[secrets.hosts]` maps each secret name to an array of exact host names or leading `*.` wildcard patterns. Bound secrets require HTTPS (or `wss`) except on loopback and are refused before sending to any other host, across HTTP/WebSocket/gRPC/OAuth token URLs and every redirect hop; `--dry-run` shows refusals. Unbound secrets warn in `check`/`doctor` in 2.x; 3.0 will require binding.
 - `[redact]` adds key/header globs, secret variables, `pii` pack, and named `pattern`/`jsonpath` rules. Limits: 128 glob/variable entries, globs <=128 bytes, 64 rules total, regex <=512 bytes (linear, bounded size, no empty match), JSONPath <=256 bytes.
 - Exceptions removing protection work only in the user config `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`: `[[redact.allow]] jsonpath = "$.page.cursor"`. Project config `[[redact.allow]]` is an error; an allow path never reveals a resolved secret, capture, or cookie.
 - `suzi env list` prints environment names. `suzi config show` prints effective settings with values masked.
@@ -62,6 +66,7 @@ base_url = "http://localhost:3000"
 ## Secrets
 
 - `backend = "file"` (default) uses plaintext `.suzi/secrets.local.toml`. `backend = "keyring"` uses the OS credential store, isolated per project directory, and never touches `.suzi/`. **Never read either.**
+- Bind secrets to hosts with `[secrets.hosts]`. Unbound secrets still work in 2.x and get an `unbound_secret` warning from `suzi check` and `suzi doctor`; 3.0 requires binding.
 - `suzi secret set NAME` stores a value from a hidden prompt, or one line of piped stdin. `suzi secret list [--json]` prints sorted names; JSON is `{"secrets":[...]}`. `suzi secret rm NAME` removes one; a missing name succeeds.
 - These commands use `./suzi.toml` and have no `--config` flag. They print only names, never values. Failures and invalid names exit `2`.
 - In keyring mode `list` reads only this project's index and never scans other credentials.

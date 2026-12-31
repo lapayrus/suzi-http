@@ -394,7 +394,11 @@ fn doctor_lists_every_problem_at_once() {
             "error invalid_config suzi.toml",
             "error secret_store_not_ignored .suzi/secrets.local.toml",
             "error secret_store_not_ignored .suzi/sessions",
+            "warning unbound_secret a.http:3",
+            "warning unbound_secret a.http:4",
+            "warning unbound_secret a.http:4",
             "warning unasserted_request a.http:7",
+            "warning unbound_secret a.http:7",
             "warning unreadable_env_file .env.prod",
             "warning environment_missing_variable suzi.toml",
             "warning env_file_not_ignored .env.test",
@@ -474,7 +478,10 @@ fn doctor_reports_broken_user_config() {
 #[test]
 fn doctor_does_not_open_the_keyring() {
     let project = Project::git(&[
-        ("suzi.toml", "[secrets]\nbackend = \"keyring\"\n"),
+        (
+            "suzi.toml",
+            "[secrets]\nbackend = \"keyring\"\n[secrets.hosts]\nkept = [\"127.0.0.1\"]\ngiven = [\"127.0.0.1\"]\n",
+        ),
         (".gitignore", ".suzi/\n"),
         (
             "a.http",

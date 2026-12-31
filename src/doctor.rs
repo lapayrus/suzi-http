@@ -45,6 +45,7 @@ pub enum FindingCode {
     SecretStoreNotIgnored,
     UnassertedRequest,
     UndefinedVariable,
+    UnboundSecret,
     DuplicateName,
     UnreadableEnvFile,
     EnvironmentMissingVariable,
@@ -73,6 +74,7 @@ impl FindingCode {
             | Self::SecretStoreNotIgnored => Severity::Error,
             Self::UnassertedRequest
             | Self::UndefinedVariable
+            | Self::UnboundSecret
             | Self::DuplicateName
             | Self::UnreadableEnvFile
             | Self::EnvironmentMissingVariable
@@ -297,6 +299,10 @@ fn add_check_findings(findings: &mut Findings, report: &CheckReport) {
             WarningCode::UndefinedVariable => (
                 FindingCode::UndefinedVariable,
                 "define it with `@name = value` in the file, in suzi.toml, or in an env file",
+            ),
+            WarningCode::UnboundSecret => (
+                FindingCode::UnboundSecret,
+                "add it under [secrets.hosts] in suzi.toml, for example `api_token = [\"api.example.com\"]`",
             ),
             WarningCode::DuplicateName => (
                 FindingCode::DuplicateName,

@@ -242,6 +242,17 @@ pub fn schema_value() -> Value {
                     ],
                 },
                 {
+                    "name": "secrets.hosts",
+                    "settings": [
+                        {
+                            "name": "<secret>",
+                            "type": "array of host names or *.domain patterns",
+                            "default": "{}",
+                            "description": "Hosts this secret may be sent to. Exact hosts or a leading *. wildcard; HTTPS is required outside loopback. Unbound secrets warn from check and doctor in 2.x and are required to be bound in 3.0.",
+                        },
+                    ],
+                },
+                {
                     "name": "redact",
                     "settings": [
                         {

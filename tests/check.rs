@@ -334,7 +334,7 @@ fn undefined_variables_account_for_every_source() {
     let dir = TestDir::new(&[
         (
             "suzi.toml",
-            "[defaults]\nenv_file = \"base.env\"\n[environments.dev]\nfrom_dev = \"1\"\n[environments.prod]\nenv_file = \"prod.env\"\n",
+            "[defaults]\nenv_file = \"base.env\"\n[environments.dev]\nfrom_dev = \"1\"\n[environments.prod]\nenv_file = \"prod.env\"\n[secrets.hosts]\nTOKEN = [\"x\"]\n",
         ),
         ("base.env", "from_base=1\n"),
         ("prod.env", "from_prod=1\n"),

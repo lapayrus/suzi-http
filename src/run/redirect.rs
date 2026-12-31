@@ -4,17 +4,17 @@ use std::collections::BTreeSet;
 
 use crate::session::SessionCookieJar;
 use reqwest::blocking::Response;
-use url::{Host, Url};
+use url::Url;
 
 pub(super) fn same_origin(left: &Url, right: &Url) -> bool {
     left.origin() == right.origin()
 }
 
-fn followed_redirect_status(status: u16) -> bool {
+pub(super) fn followed_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-fn redirect_target(response: &Response) -> Option<Url> {
+pub(super) fn redirect_target(response: &Response) -> Option<Url> {
     let location = response
         .headers()
         .get(reqwest::header::LOCATION)?
@@ -23,17 +23,64 @@ fn redirect_target(response: &Response) -> Option<Url> {
     response.url().join(location).ok()
 }
 
-/// Return a safe origin label for a cross-origin redirect response. Never include its path,
-/// query, fragment, or userinfo: any of those may contain credentials.
-pub(super) fn blocked_redirect_origin(response: &Response) -> Option<String> {
-    if !followed_redirect_status(response.status().as_u16()) {
-        return None;
+fn cross_origin(left: &Url, right: &Url) -> bool {
+    left.host_str() != right.host_str()
+        || left.port_or_known_default() != right.port_or_known_default()
+        || left.scheme() != right.scheme()
+}
+
+fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
+    headers.retain(|(header, _)| !header.eq_ignore_ascii_case(name));
+}
+
+fn drop_payload_headers(headers: &mut Vec<(String, String)>) {
+    for header in [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+    ] {
+        remove_header(headers, header);
     }
-    let target = redirect_target(response)?;
-    if same_origin(response.url(), &target) {
-        return None;
+}
+
+/// Update `method`, `headers`, and `body` for a redirect from `previous` to `next`, as a browser
+/// and reqwest do: 301/302 turn POST into GET, 303 turns anything but HEAD into GET, and
+/// cross-origin redirects drop authentication and cookie headers.
+pub(super) fn apply_redirect(
+    status: u16,
+    previous: &Url,
+    next: &Url,
+    method: &mut String,
+    headers: &mut Vec<(String, String)>,
+    body: &mut Option<Vec<u8>>,
+) {
+    match status {
+        301 | 302 if method.eq_ignore_ascii_case("POST") => {
+            *method = "GET".to_string();
+            *body = None;
+            drop_payload_headers(headers);
+        }
+        303 => {
+            if !method.eq_ignore_ascii_case("HEAD") {
+                *method = "GET".to_string();
+            }
+            *body = None;
+            drop_payload_headers(headers);
+        }
+        _ => {}
     }
-    Some(origin_label(&target))
+    if cross_origin(previous, next) {
+        for header in [
+            "authorization",
+            "cookie",
+            "cookie2",
+            "proxy-authorization",
+            "www-authenticate",
+        ] {
+            remove_header(headers, header);
+        }
+    }
 }
 
 /// True when a stored cookie would be attached to the request or its redirect target.
@@ -45,27 +92,9 @@ pub(super) fn redirect_carries_cookies(
     cookie_jar.has_cookies_for(previous) || cookie_jar.has_cookies_for(next)
 }
 
-/// True when a response redirect would carry a stored or freshly set cookie.
-pub(super) fn response_redirect_carries_cookies(
-    cookie_jar: &SessionCookieJar,
-    response: &Response,
-) -> bool {
-    redirect_target(response)
-        .is_some_and(|next| redirect_carries_cookies(cookie_jar, response.url(), &next))
-}
-
+#[cfg(test)]
 fn origin_label(url: &Url) -> String {
-    let host = match url.host() {
-        Some(Host::Domain(host)) => host.to_string(),
-        Some(Host::Ipv4(host)) => host.to_string(),
-        Some(Host::Ipv6(host)) => format!("[{host}]"),
-        None => "unknown host".to_string(),
-    };
-    let authority = match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    };
-    format!("{}://{authority}", url.scheme())
+    crate::policy::origin_label(url)
 }
 
 const MIN_BOUNDED_LITERAL_LEN: usize = 6;

@@ -6,15 +6,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `[secrets.hosts]` in `suzi.toml` binds a secret to the hosts that may receive it, for example `api_token = ["api.example.com", "*.staging.example.com"]`. Bound secrets require HTTPS except on loopback and are checked before requests and at every redirect hop; refusals appear in `--dry-run`. `suzi check` and `suzi doctor` warn about unbound secrets in 2.x.
 - `//` comments are accepted wherever `#` comments are accepted in `.http` files.
 
 ### Fixed
 
-- Literal bodies containing JetBrains file-body (`< path`, `<@ path`) or response-handler (`> {%`, `> file.js`, `>> file`, `< {%`) syntax are rejected at parse time with a hint, instead of being sent to the server as text.
+- Literal bodies containing JetBrains file-body (`< path`, `<@ path`) or response-handler syntax (`> {%`, `> file.js`, `>> file`, `< {%`) are rejected at parse time with a hint, instead of being sent to the server as text.
 
 ### Security
 
-- Requests carrying secrets, captured values, literal credentials, file bodies (`@body-file`/`@form-file`), cookies that match the request or redirect target, or a client-certificate identity stop at redirects that change scheme, host, or port; OAuth token requests use the same policy. Redirect diagnostics expose only the target origin, automatic `Referer` forwarding is disabled, and blocked redirects are not retried by `@poll`.
+- Requests carrying unbound secrets, captured values, literal credentials, file bodies (`@body-file`/`@form-file`), cookies that match the request or redirect target, or a client-certificate identity stop at redirects that change scheme, host, or port; bound secrets follow redirects only to their approved hosts. OAuth token requests use the same host and redirect policy. Redirect diagnostics expose only the target origin, automatic `Referer` forwarding is disabled, and blocked redirects are not retried by `@poll`.
 
 ## [2.4.0] - 2026-12-25
 

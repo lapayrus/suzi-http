@@ -14,7 +14,7 @@ use crate::parser::{
     AuthDirective, FormPart, GRPC, Request, confined_file_metadata, read_confined_file,
 };
 use crate::redact::{Findings, Redactor};
-use crate::vars::Vars;
+use crate::vars::{ResolvedValue, Vars};
 
 pub(super) struct ResolvedRequest {
     pub(super) url: String,
@@ -22,8 +22,13 @@ pub(super) struct ResolvedRequest {
     pub(super) body: Option<Vec<u8>>,
     pub(super) dry_body: Option<String>,
     pub(super) auth_values: Vec<String>,
+    /// Names of `{{secret:NAME}}` references resolved into this request.
+    pub(super) secrets: BTreeSet<String>,
     /// True when a secret, capture, or credential is sent in this request.
     pub(super) sensitive: bool,
+    /// True when a non-secret sensitive value (capture, literal credential, file body, ...) is
+    /// sent in this request.
+    pub(super) other_sensitive: bool,
     /// Literal sensitive values for blocked-origin redaction, including values shorter than the
     /// generic-secret minimum.
     pub(super) sensitive_literals: BTreeSet<String>,
@@ -58,23 +63,48 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
         .any(|(header, _)| header.eq_ignore_ascii_case(name))
 }
 
+fn detects_credentials(
+    known: &Findings,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> bool {
+    let mut scratch = known.same_rules();
+    let mut literals = BTreeSet::new();
+    crate::redact::request_has_credentials(url, headers, body, &mut scratch, &mut literals)
+}
+
+fn has_secret_ref(input: &str) -> bool {
+    crate::vars::template_refs(input)
+        .into_iter()
+        .any(|(_, secret)| secret)
+}
+
 fn apply_basic_auth(
     auth: &AuthDirective,
     headers: &mut Vec<(String, String)>,
     vars: &Vars<'_>,
     known: &mut Findings,
-) -> Result<(Vec<String>, bool), String> {
+) -> Result<(Vec<String>, BTreeSet<String>, bool), String> {
     if has_header(headers, "authorization") {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), BTreeSet::new(), false));
     }
-    let (user, _) = vars.resolve_inner(&auth.user, known)?;
+    let user = vars.resolve_inner(&auth.user, known)?;
+    let password = vars.resolve_inner(&auth.password, known)?;
+    let mut secrets = BTreeSet::new();
+    secrets.extend(user.secrets.iter().cloned());
+    secrets.extend(password.secrets.iter().cloned());
+    let other_sensitive = user.other_sensitive
+        || password.other_sensitive
+        || user.secrets.is_empty()
+        || password.secrets.is_empty();
+    let (user, password) = (user.value, password.value);
     known.insert(user.clone());
-    let (password, _) = vars.resolve_inner(&auth.password, known)?;
     known.insert(password.clone());
     let token = STANDARD.encode(format!("{user}:{password}"));
     known.insert(token.clone());
     headers.push(("Authorization".to_string(), format!("Basic {token}")));
-    Ok((vec![user, password, token], true))
+    Ok((vec![user, password, token], secrets, other_sensitive))
 }
 
 pub(super) fn sanitize_fixture_bytes(raw: &[u8], values: &[String]) -> Vec<u8> {
@@ -249,9 +279,13 @@ pub(super) fn resolve_request<'a>(
     known: &mut Findings,
     mode: BodyMode,
 ) -> Result<(ResolvedRequest, Cow<'a, Request>), (String, String)> {
-    let resolved = resolve_message(request, base_dir, vars, known, mode)?;
-    match resolve_assertions(request, vars, known) {
-        Ok(request) => Ok((resolved, request)),
+    let mut resolved = resolve_message(request, base_dir, vars, known, mode)?;
+    let mut step_secrets = BTreeSet::new();
+    match resolve_assertions(request, vars, known, &mut step_secrets) {
+        Ok(request) => {
+            resolved.secrets.extend(step_secrets);
+            Ok((resolved, request))
+        }
         Err(err) => Err((err, resolved.url)),
     }
 }
@@ -264,20 +298,48 @@ fn resolve_message(
     mode: BodyMode,
 ) -> Result<ResolvedRequest, (String, String)> {
     // On error, carry the best URL available for the result (raw template if URL failed).
-    let (url, mut sensitive) = match vars.resolve_inner(&request.url_template, known) {
-        Ok(url) => url,
+    let ResolvedValue {
+        value: url,
+        secrets: url_secrets,
+        other_sensitive: url_other,
+    } = match vars.resolve_inner(&request.url_template, known) {
+        Ok(resolved) => resolved,
         Err(err) => return Err((err, request.url_template.clone())),
     };
+    let mut secrets = url_secrets;
+    let mut other_sensitive = url_other;
+    if secrets.is_empty() && !other_sensitive && detects_credentials(known, &url, &[], None) {
+        other_sensitive = true;
+    }
     let mut sensitive_literals = BTreeSet::new();
     let mut headers = Vec::with_capacity(request.headers.len());
     for (name, value) in &request.headers {
         match vars.resolve_inner(value, known) {
-            Ok((resolved, value_sensitive)) => {
-                sensitive |= value_sensitive
-                    || name.eq_ignore_ascii_case("cookie")
+            Ok(resolved_use) => {
+                let ResolvedValue {
+                    value: resolved,
+                    secrets: value_secrets,
+                    other_sensitive: value_other,
+                } = resolved_use;
+                let has_secret = !value_secrets.is_empty();
+                secrets.extend(value_secrets);
+                other_sensitive |= value_other;
+                let sensitive_header = name.eq_ignore_ascii_case("cookie")
                     || name.eq_ignore_ascii_case("authorization");
                 if name.eq_ignore_ascii_case("cookie") {
                     add_cookie_request_values(&resolved, known);
+                }
+                if !has_secret
+                    && !value_other
+                    && (sensitive_header
+                        || detects_credentials(
+                            known,
+                            "",
+                            std::slice::from_ref(&(name.clone(), resolved.clone())),
+                            None,
+                        ))
+                {
+                    other_sensitive = true;
                 }
                 headers.push((name.clone(), resolved));
             }
@@ -288,22 +350,27 @@ fn resolve_message(
         && let Some(auth) = &request.directives.auth
     {
         {
-            let (values, auth_sensitive) = apply_basic_auth(auth, &mut headers, vars, known)
-                .map_err(|err| (err, url.clone()))?;
-            sensitive |= auth_sensitive;
+            let (values, auth_secrets, auth_other) =
+                apply_basic_auth(auth, &mut headers, vars, known)
+                    .map_err(|err| (err, url.clone()))?;
+            secrets.extend(auth_secrets);
+            other_sensitive |= auth_other;
             values
         }
     } else {
         Vec::new()
     };
     if mode == BodyMode::Live {
-        sensitive |= crate::redact::request_has_credentials(
+        let matched = crate::redact::request_has_credentials(
             &url,
             &headers,
             None,
             known,
             &mut sensitive_literals,
         );
+        if matched && secrets.is_empty() {
+            other_sensitive = true;
+        }
     }
 
     if let Some(path) = &request.directives.body_file {
@@ -317,7 +384,7 @@ fn resolve_message(
         let mut dry_body = None;
         match mode {
             BodyMode::Live => {
-                sensitive = true;
+                other_sensitive = true;
                 let bytes = read_confined_file(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
                 crate::redact::register_file_body_bytes(
@@ -341,7 +408,9 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
-            sensitive,
+            sensitive: other_sensitive || !secrets.is_empty(),
+            secrets,
+            other_sensitive,
             sensitive_literals,
             grpc: None,
         });
@@ -352,17 +421,26 @@ fn resolve_message(
         for directive in &request.directives.form {
             match directive {
                 FormPart::Field { name, value } => {
-                    let (resolved, value_sensitive) = vars
+                    let ResolvedValue {
+                        value: resolved,
+                        secrets: value_secrets,
+                        other_sensitive: value_other,
+                    } = vars
                         .resolve_inner(value, known)
                         .map_err(|err| (err, url.clone()))?;
-                    sensitive |= value_sensitive;
+                    let has_secret = !value_secrets.is_empty();
+                    secrets.extend(value_secrets);
+                    other_sensitive |= value_other;
                     if mode == BodyMode::Live {
-                        sensitive |= crate::redact::register_sensitive_form_field(
+                        let field_sensitive = crate::redact::register_sensitive_form_field(
                             name,
                             &resolved,
                             known,
                             &mut sensitive_literals,
                         );
+                        if field_sensitive && !has_secret && !value_other {
+                            other_sensitive = true;
+                        }
                     }
                     parts.push(ResolvedFormPart::Field {
                         name: name.clone(),
@@ -371,7 +449,7 @@ fn resolve_message(
                 }
                 FormPart::File { name, path } => {
                     if mode == BodyMode::Live {
-                        sensitive = true;
+                        other_sensitive = true;
                     }
                     let filename = sanitize_form_filename(path);
                     let (bytes, size) = match mode {
@@ -439,7 +517,9 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
-            sensitive,
+            sensitive: other_sensitive || !secrets.is_empty(),
+            secrets,
+            other_sensitive,
             sensitive_literals,
             grpc: None,
         });
@@ -447,14 +527,32 @@ fn resolve_message(
 
     let mut text_body = match &request.body {
         Some(body) => match vars.resolve_inner(body, known) {
-            Ok((resolved, body_sensitive)) => {
-                sensitive |= body_sensitive;
-                Some(resolved)
+            Ok(resolved) => {
+                let ResolvedValue {
+                    value,
+                    secrets: body_secrets,
+                    other_sensitive: body_other,
+                } = resolved;
+                secrets.extend(body_secrets);
+                other_sensitive |= body_other;
+                Some(value)
             }
             Err(err) => return Err((err, url)),
         },
         None => None,
     };
+    let mut body_other_sensitive = false;
+    let raw_body_has_secret = request.body.as_deref().is_some_and(has_secret_ref)
+        || request
+            .directives
+            .graphql_variables
+            .as_deref()
+            .is_some_and(has_secret_ref)
+        || request
+            .directives
+            .graphql_operation
+            .as_deref()
+            .is_some_and(has_secret_ref);
     if request.directives.graphql {
         let query = text_body.as_deref().unwrap_or("").trim();
         if query.is_empty() {
@@ -462,10 +560,15 @@ fn resolve_message(
         }
         let variables = match &request.directives.graphql_variables {
             Some(raw) => {
-                let (resolved, value_sensitive) = vars
+                let ResolvedValue {
+                    value: resolved,
+                    secrets: value_secrets,
+                    other_sensitive: value_other,
+                } = vars
                     .resolve_inner(raw, known)
                     .map_err(|err| (err, url.clone()))?;
-                sensitive |= value_sensitive;
+                secrets.extend(value_secrets);
+                body_other_sensitive |= value_other;
                 let value: Value = serde_json::from_str(&resolved).map_err(|err| {
                     (
                         format!("invalid @graphql-variables JSON: {err}"),
@@ -481,10 +584,15 @@ fn resolve_message(
         };
         let operation = match &request.directives.graphql_operation {
             Some(raw) => {
-                let (resolved, value_sensitive) = vars
+                let ResolvedValue {
+                    value: resolved,
+                    secrets: value_secrets,
+                    other_sensitive: value_other,
+                } = vars
                     .resolve_inner(raw, known)
                     .map_err(|err| (err, url.clone()))?;
-                sensitive |= value_sensitive;
+                secrets.extend(value_secrets);
+                body_other_sensitive |= value_other;
                 Some(resolved)
             }
             None => None,
@@ -508,13 +616,27 @@ fn resolve_message(
     if mode == BodyMode::Live
         && let Some(body) = text_body.as_deref()
     {
-        sensitive |= crate::redact::request_has_credentials(
+        let matched = crate::redact::request_has_credentials(
             "",
             &headers,
             Some(body),
             known,
             &mut sensitive_literals,
         );
+        if matched && secrets.is_empty() {
+            other_sensitive = true;
+        }
+    }
+    let body_headers: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .cloned()
+        .collect();
+    if !raw_body_has_secret
+        && !body_other_sensitive
+        && detects_credentials(known, "", &body_headers, text_body.as_deref())
+    {
+        other_sensitive = true;
     }
 
     // A fixture has the response as JSON, so a replay needs no `.proto` file.
@@ -545,7 +667,9 @@ fn resolve_message(
         body,
         dry_body,
         auth_values,
-        sensitive,
+        sensitive: other_sensitive || !secrets.is_empty(),
+        secrets,
+        other_sensitive,
         sensitive_literals,
         grpc,
     })

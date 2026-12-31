@@ -1,0 +1,342 @@
+//! Host-bound secret policy: matcher, dry-run refusals, and unbound secret warnings.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn hosts(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    entries
+        .iter()
+        .map(|(name, hosts)| {
+            (
+                name.to_string(),
+                hosts.iter().map(|host| host.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn names(entries: &[&str]) -> BTreeSet<String> {
+    entries.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn policy_allows_unbound_and_checks_exact_wildcard_https_and_loopback() {
+    let bindings = hosts(&[
+        ("api_token", &["api.example.test", "*.staging.example.test"]),
+        ("loop_secret", &["127.0.0.1", "localhost"]),
+    ]);
+    assert!(
+        suzi_http::policy::check(
+            "http://unbound.example.test/",
+            "GET",
+            &names(&["not_bound"]),
+            &bindings,
+        )
+        .is_ok()
+    );
+
+    for url in [
+        "https://api.example.test/v1",
+        "https://canary.staging.example.test/v1",
+        "https://deep.canary.staging.example.test/v1",
+        "https://api.example.test:8443/v1",
+    ] {
+        assert!(
+            suzi_http::policy::check(url, "GET", &names(&["api_token"]), &bindings).is_ok(),
+            "{url}"
+        );
+    }
+    for url in [
+        "https://staging.example.test/v1",
+        "https://other.example.test/v1",
+        "https://api.example.test.attacker.test/v1",
+    ] {
+        let err =
+            suzi_http::policy::check(url, "POST", &names(&["api_token"]), &bindings).unwrap_err();
+        assert!(err.contains("api_token"), "{err}");
+        assert!(err.contains("[secrets.hosts]"), "{err}");
+        assert!(!err.contains("/v1"), "{err}");
+    }
+
+    let err = suzi_http::policy::check(
+        "http://api.example.test/v1?token=hidden",
+        "GET",
+        &names(&["api_token"]),
+        &bindings,
+    )
+    .unwrap_err();
+    assert!(err.contains("requires HTTPS"), "{err}");
+    assert!(err.contains("api.example.test"), "{err}");
+    assert!(!err.contains("hidden"), "{err}");
+
+    for url in [
+        "http://127.0.0.1:3000/v1",
+        "http://localhost:3000/v1",
+        "https://127.0.0.1:3000/v1",
+    ] {
+        assert!(
+            suzi_http::policy::check(url, "GET", &names(&["loop_secret"]), &bindings).is_ok(),
+            "{url}"
+        );
+    }
+    let err = suzi_http::policy::check(
+        "http://127.0.0.1:3000/v1",
+        "GET",
+        &names(&["api_token"]),
+        &bindings,
+    )
+    .unwrap_err();
+    assert!(err.contains("not bound"), "{err}");
+}
+
+#[test]
+fn policy_accepts_websocket_and_grpc_secure_schemes_only() {
+    let bindings = hosts(&[("api_token", &["api.example.test"])]);
+    assert!(
+        suzi_http::policy::check(
+            "wss://api.example.test/ws",
+            "WEBSOCKET",
+            &names(&["api_token"]),
+            &bindings
+        )
+        .is_ok()
+    );
+    let err = suzi_http::policy::check(
+        "ws://api.example.test/ws",
+        "WEBSOCKET",
+        &names(&["api_token"]),
+        &bindings,
+    )
+    .unwrap_err();
+    assert!(err.contains("requires HTTPS"), "{err}");
+    assert!(
+        suzi_http::policy::check(
+            "https://api.example.test/pkg.Svc/M",
+            "GRPC",
+            &names(&["api_token"]),
+            &bindings
+        )
+        .is_ok()
+    );
+    let err = suzi_http::policy::check(
+        "http://api.example.test/pkg.Svc/M",
+        "GRPC",
+        &names(&["api_token"]),
+        &bindings,
+    )
+    .unwrap_err();
+    assert!(err.contains("requires HTTPS"), "{err}");
+}
+
+#[test]
+fn policy_refuses_when_any_secret_is_not_bound_to_the_host() {
+    let bindings = hosts(&[
+        ("allowed", &["api.example.test"]),
+        ("blocked", &["other.example.test"]),
+    ]);
+    let err = suzi_http::policy::check(
+        "https://api.example.test/",
+        "GET",
+        &names(&["blocked", "allowed"]),
+        &bindings,
+    )
+    .unwrap_err();
+    assert!(err.contains("blocked"), "{err}");
+    assert!(err.contains("not bound"), "{err}");
+}
+
+#[test]
+fn host_pattern_validation_rejects_urls_ports_and_mid_wildcards() {
+    for good in [
+        "api.example.com",
+        "*.staging.example.com",
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ] {
+        assert!(
+            suzi_http::policy::validate_host_pattern(good).is_ok(),
+            "{good}"
+        );
+    }
+    for bad in [
+        "",
+        "https://api.example.com",
+        "api.example.com/path",
+        "api.example.com:8443",
+        "api.*.example.com",
+        "*",
+        "*.",
+        "api example.com",
+    ] {
+        assert!(
+            suzi_http::policy::validate_host_pattern(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("suzi-policy-test-{}-{label}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        fs::write(self.0.join(name), content).unwrap();
+    }
+
+    fn suzi(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_suzi"))
+            .args(args)
+            .current_dir(&self.0)
+            .env("SUZI_SECRET_POLICY_API", "policy-secret-value-71")
+            .env("SUZI_SECRET_POLICY_UNBOUND", "policy-secret-unbound-72")
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn json(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "stdout is not JSON: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+#[test]
+fn dry_run_shows_host_and_https_refusals_without_sending() {
+    let dir = TestDir::new("dry-run-refusal");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\npolicy_api = [\"api.example.test\"]\n",
+    );
+    dir.write(
+        "api.http",
+        "# @name insecure\nGET http://api.example.test/?k={{secret:policy_api}}\n\n###\n\
+         # @name wrong-host\nGET https://other.example.test/?k={{secret:policy_api}}\n",
+    );
+    let out = dir.suzi(&["run", "api.http", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    let insecure = results[0]["error"].as_str().unwrap();
+    assert!(insecure.contains("refused GET"), "{insecure}");
+    assert!(insecure.contains("requires HTTPS"), "{insecure}");
+    assert!(insecure.contains("api.example.test"), "{insecure}");
+    let wrong = results[1]["error"].as_str().unwrap();
+    assert!(wrong.contains("refused GET"), "{wrong}");
+    assert!(wrong.contains("not bound"), "{wrong}");
+    assert!(wrong.contains("other.example.test"), "{wrong}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("policy-secret-value-71"));
+}
+
+#[test]
+fn check_and_doctor_warn_about_unbound_secrets_until_they_are_bound() {
+    let dir = TestDir::new("unbound-warning");
+    dir.write(
+        "api.http",
+        "GET https://api.example.test/?k={{secret:policy_unbound}}\n",
+    );
+
+    let out = dir.suzi(&["check", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let check = json(&out);
+    let warning = check["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|warning| warning["code"] == "unbound_secret")
+        .unwrap_or_else(|| panic!("{check}"));
+    assert!(
+        warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy_unbound")
+    );
+
+    let out = dir.suzi(&["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let doctor = json(&out);
+    let finding = doctor["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "unbound_secret")
+        .unwrap_or_else(|| panic!("{doctor}"));
+    assert_eq!(finding["severity"], "warning");
+    assert!(
+        finding["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy_unbound")
+    );
+
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\npolicy_unbound = [\"api.example.test\"]\n",
+    );
+    let out = dir.suzi(&["check", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let check = json(&out);
+    assert!(
+        check["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|warning| warning["code"] != "unbound_secret"),
+        "{check}"
+    );
+    let out = dir.suzi(&["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let doctor = json(&out);
+    assert!(
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["code"] != "unbound_secret"),
+        "{doctor}"
+    );
+}
+
+#[test]
+fn invalid_secret_hosts_config_is_reported() {
+    let dir = TestDir::new("invalid-config");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\napi = \"api.example.test\"\nbad-name = [\"api.example.test\"]\ndaily = [\"*\"]\n",
+    );
+    dir.write("api.http", "GET https://api.example.test/\n");
+    let out = dir.suzi(&["check", "api.http", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let doc = json(&out);
+    let errors = doc["errors"].as_array().unwrap();
+    let text = serde_json::to_string(errors).unwrap();
+    assert!(text.contains("must be an array"), "{text}");
+    assert!(text.contains("bad-name"), "{text}");
+    assert!(text.contains("wildcard"), "{text}");
+}

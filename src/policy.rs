@@ -1,0 +1,131 @@
+//! Request policy: which hosts may receive bound secrets.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use url::{Host, Url};
+
+/// Refuse to send `secret_names` to `url` unless every bound secret allows that host and the
+/// transport is HTTPS (except on loopback). Unbound secrets are allowed for 2.x.
+pub fn check(
+    url: &str,
+    method: &str,
+    secret_names: &BTreeSet<String>,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let bound: Vec<(&String, &Vec<String>)> = secret_names
+        .iter()
+        .filter_map(|name| secret_hosts.get(name).map(|patterns| (name, patterns)))
+        .collect();
+    if bound.is_empty() {
+        return Ok(());
+    }
+    let parsed = Url::parse(url).map_err(|_| {
+        format!(
+            "refused {method}: secret `{}` was resolved into an invalid URL",
+            bound[0].0
+        )
+    })?;
+    let host = host_name(&parsed).unwrap_or_default();
+    let loopback = is_loopback(&parsed);
+    let secure = matches!(parsed.scheme(), "https" | "wss");
+    let origin = origin_label(&parsed);
+    for (name, patterns) in bound {
+        if !patterns.iter().any(|pattern| host_matches(pattern, &host)) {
+            return Err(format!(
+                "refused {method} to `{origin}`: secret `{name}` is not bound to this host; add it under [secrets.hosts] {name} in suzi.toml"
+            ));
+        }
+        if !secure && !loopback {
+            return Err(format!(
+                "refused {method} to `{origin}`: secret `{name}` requires HTTPS outside loopback; use https or wss"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True when `host` (no scheme or port) matches a configured host pattern.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        host.len() > suffix.len() && host.ends_with(&format!(".{suffix}"))
+    } else {
+        host == pattern
+    }
+}
+
+/// Validate a configured host pattern for `[secrets.hosts]`.
+pub fn validate_host_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Err("host pattern must not be empty".to_string());
+    }
+    if pattern
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '?' | '#' | ','))
+        || pattern.contains("://")
+    {
+        return Err(format!(
+            "invalid host pattern `{pattern}`: use a host name such as `api.example.com` or `*.staging.example.com`"
+        ));
+    }
+    if pattern.contains(':') {
+        let raw = pattern.trim_start_matches('[').trim_end_matches(']');
+        if raw.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "invalid host pattern `{pattern}`: use only the host name, without a scheme or port"
+            ));
+        }
+    }
+    if pattern.contains('*') {
+        let Some(rest) = pattern.strip_prefix("*.") else {
+            return Err(format!(
+                "invalid host pattern `{pattern}`: a wildcard must be a leading `*.` followed by a domain"
+            ));
+        };
+        if rest.is_empty() || rest.contains('*') || rest.starts_with('.') || rest.ends_with('.') {
+            return Err(format!(
+                "invalid host pattern `{pattern}`: a wildcard must be a leading `*.` followed by a domain"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn host_name(url: &Url) -> Option<String> {
+    match url.host()? {
+        Host::Domain(domain) => Some(domain.to_string()),
+        Host::Ipv4(ip) => Some(ip.to_string()),
+        Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+pub(crate) fn origin_label(url: &Url) -> String {
+    let host = match url.host() {
+        Some(Host::Domain(host)) => host.to_string(),
+        Some(Host::Ipv4(host)) => host.to_string(),
+        Some(Host::Ipv6(host)) => format!("[{host}]"),
+        None => "unknown host".to_string(),
+    };
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    format!("{}://{authority}", url.scheme())
+}

@@ -8,6 +8,22 @@ A request names a secret as `{{secret:NAME}}`. Suzi looks up the value when it r
 
 A missing secret fails the request before any HTTP call. `suzi.toml` is never a secret source. Everything suzi prints then has the value replaced with `***`; the [threat model](#threat-model) says what that does not cover.
 
+## Host-bound secrets
+
+Bind a secret to the hosts that may receive it under `[secrets.hosts]` in `suzi.toml`:
+
+```toml
+[secrets.hosts]
+api_token = ["api.example.com", "*.staging.example.com"]
+```
+
+- Entries are exact host names or a leading `*.` wildcard (`*.staging.example.com` matches subdomains, not the apex). Ports are not part of the pattern; matching is case-insensitive.
+- Bound secrets require HTTPS (or `wss`) except on loopback (`localhost`, `127.0.0.0/8`, `::1`).
+- Before anything is sent, and at every redirect hop, suzi checks the request URL, method, and secret names against these bindings for HTTP, WebSocket, and gRPC requests, and separately for OAuth token URLs. A refusal fails the request before the offending send; `--dry-run` shows the refusal too.
+- Requests whose only sensitive content is bound secrets may follow a cross-origin redirect to another allowed host; other sensitive requests keep the same-origin redirect protection.
+- Unbound secrets keep working in 2.x, and `suzi check` and `suzi doctor` warn about them. 3.0 will require binding.
+- Invalid entries (a non-array value, invalid secret name, URL, port, or misplaced wildcard) are config errors (exit `2`).
+
 ## File backend
 
 `[secrets] backend = "file"` (the default) stores secrets in `.suzi/secrets.local.toml` relative to the working directory. Writes are atomic with mode `0600`, and `.suzi/.gitignore` is created to ignore the store. The root `.suzi/` remains the working directory even with `--config` elsewhere.
@@ -186,6 +202,7 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - A stream split after the first 4096 bytes of a known spelling (or a continuation longer than 4096 bytes), or a value split across two JSON fields. Stream events handle supported whole-value spellings as described above, and splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data (unless `packs = ["pii"]` is enabled or a configured key/rule covers it).
 - Plain variables (unless listed in `[redact] variables`), `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
+- In 2.x, a secret with no `[secrets.hosts]` binding can still be sent to any host a request names (with HTTPS not required); `suzi check` and `suzi doctor` warn about it, and 3.0 will require binding. Host binding does not stop a process that can edit `suzi.toml` or the `.http` file from choosing an allowed host.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.
 

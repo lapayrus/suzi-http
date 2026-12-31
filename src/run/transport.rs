@@ -10,13 +10,15 @@ use serde_json::Value;
 use super::assertions::{evaluate_assertions, evaluate_response_with_findings};
 use super::body::{ResolvedRequest, set_authorization_header};
 use super::charset::decode_body_owned;
+use super::client::DEFAULT_REDIRECTS;
 use super::discovery::normalize_display_path;
 use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
 use super::grpc::Channel;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
 use super::redirect::{
-    blocked_redirect_message, blocked_redirect_origin, response_redirect_carries_cookies,
+    apply_redirect, blocked_redirect_message, followed_redirect_status, redirect_carries_cookies,
+    redirect_target, same_origin,
 };
 use super::results::{
     DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RecordedResponse, RequestResult, RequestTiming,
@@ -88,6 +90,10 @@ pub(super) enum TargetSendError {
         status: Option<u16>,
         origin: String,
     },
+    Refused {
+        status: Option<u16>,
+        message: String,
+    },
     Cancelled,
 }
 
@@ -130,24 +136,29 @@ fn send_target_request(
     download: Option<DownloadSpec<'_>>,
     record: bool,
     skip_unauthorized_body: bool,
-    redirects_enabled: bool,
+    redirect_limit: usize,
     cookie_jar: &crate::session::SessionCookieJar,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
     mut stream: Option<&mut StreamRead<'_>>,
     timing: &mut Option<RequestTiming>,
 ) -> Result<TargetResponse, TargetSendError> {
-    let make_request = || -> Result<reqwest::blocking::RequestBuilder, String> {
-        let method = reqwest::Method::from_bytes(request.method.as_bytes())
-            .map_err(|e| format!("invalid method `{}`: {e}", request.method))?;
-        let mut builder = client.request(method, &resolved.url);
-        for (name, value) in &resolved.headers {
+    let make_request = |method: &str,
+                        url: &str,
+                        headers: &[(String, String)],
+                        body: Option<&[u8]>|
+     -> Result<reqwest::blocking::RequestBuilder, String> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| format!("invalid method `{method}`: {e}"))?;
+        let mut builder = client.request(method, url);
+        for (name, value) in headers {
             let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|e| format!("invalid header name `{name}`: {e}"))?;
             let header_value = reqwest::header::HeaderValue::from_str(value)
                 .map_err(|e| format!("invalid header value for `{name}`: {e}"))?;
             builder = builder.header(header_name, header_value);
         }
-        if let Some(body) = &resolved.body {
-            builder = builder.body(body.clone());
+        if let Some(body) = body {
+            builder = builder.body(body.to_vec());
         }
         if let Some(timeout) = request_timeout {
             builder = builder.timeout(timeout);
@@ -160,7 +171,7 @@ fn send_target_request(
     let mut last_error: Option<(Option<u16>, String)> = None;
     let mut retry_after_ms: Option<u64> = None;
 
-    for attempt in 1..=attempts {
+    'attempts: for attempt in 1..=attempts {
         if attempt > 1 {
             let delay_ms = match retry_after_ms.take() {
                 Some(delay_ms) => delay_ms,
@@ -172,35 +183,100 @@ fn send_target_request(
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
-        let builder = make_request().map_err(TargetSendError::Build)?;
+        let mut method = request.method.clone();
+        let mut url = resolved.url.clone();
+        let mut headers = resolved.headers.clone();
+        let mut body = resolved.body.clone();
+        let mut hops = 0usize;
         *timing = None;
         let started = client.start();
-        let mut response = match builder.send() {
-            Ok(response) => response,
-            Err(err) => {
-                last_error = Some((None, request_error_message(&err)));
+        let (mut response, received_at) = loop {
+            let builder = make_request(&method, &url, &headers, body.as_deref())
+                .map_err(TargetSendError::Build)?;
+            let response = match builder.send() {
+                Ok(response) => response,
+                Err(err) => {
+                    last_error = Some((None, request_error_message(&err)));
+                    continue 'attempts;
+                }
+            };
+            let received = Instant::now();
+            *timing = Some(client.timing(started, received, &response));
+            let status = response.status().as_u16();
+            if redirect_limit > 0
+                && followed_redirect_status(status)
+                && let Some(next) = redirect_target(&response)
+            {
+                if hops >= redirect_limit {
+                    last_error = Some((None, "too many redirects".to_string()));
+                    continue 'attempts;
+                }
+                if !matches!(next.scheme(), "http" | "https") {
+                    last_error = Some((
+                        None,
+                        format!(
+                            "redirected to an unsupported URL scheme `{}`",
+                            next.scheme()
+                        ),
+                    ));
+                    continue 'attempts;
+                }
+                let current = response.url().clone();
+                let mut next_method = method.clone();
+                let mut next_headers = headers.clone();
+                let mut next_body = body.clone();
+                apply_redirect(
+                    status,
+                    &current,
+                    &next,
+                    &mut next_method,
+                    &mut next_headers,
+                    &mut next_body,
+                );
+                if let Err(message) = crate::policy::check(
+                    next.as_str(),
+                    &next_method,
+                    &resolved.secrets,
+                    secret_hosts,
+                ) {
+                    return Err(TargetSendError::Refused {
+                        status: Some(status),
+                        message,
+                    });
+                }
+                let policy_governed = !resolved.secrets.is_empty()
+                    && resolved
+                        .secrets
+                        .iter()
+                        .all(|name| secret_hosts.contains_key(name))
+                    && !resolved.other_sensitive;
+                if !same_origin(&current, &next)
+                    && ((!policy_governed && resolved.sensitive)
+                        || redirect_carries_cookies(cookie_jar, &current, &next))
+                {
+                    return Err(TargetSendError::BlockedRedirect {
+                        status: Some(status),
+                        origin: crate::policy::origin_label(&next),
+                    });
+                }
+                method = next_method;
+                headers = next_headers;
+                body = next_body;
+                url = next.to_string();
+                hops += 1;
                 continue;
             }
+            break (response, received);
         };
-        let received = Instant::now();
-        let phases = timing.insert(client.timing(started, received, &response));
+        let phases = timing.as_mut().expect("send sets timing");
         let status = response.status().as_u16();
-        if redirects_enabled
-            && let Some(origin) = blocked_redirect_origin(&response)
-            && (resolved.sensitive || response_redirect_carries_cookies(cookie_jar, &response))
-        {
-            return Err(TargetSendError::BlockedRedirect {
-                status: Some(status),
-                origin,
-            });
-        }
         if attempt < attempts && is_retryable_status(status) {
             retry_after_ms = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| parse_retry_after_ms(value, SystemTime::now()));
-            continue;
+            continue 'attempts;
         }
         if status == 401 && skip_unauthorized_body {
             return Ok(TargetResponse {
@@ -275,7 +351,7 @@ fn send_target_request(
         };
         if let Some((bytes, stream_result, read_error)) = streamed {
             if read_error.is_none() {
-                phases.download_ms = Some(millis(received.elapsed()));
+                phases.download_ms = Some(millis(received_at.elapsed()));
             }
             let body_len = bytes.len();
             return Ok(TargetResponse {
@@ -324,7 +400,7 @@ fn send_target_request(
                 }
             }
         };
-        phases.download_ms = Some(millis(received.elapsed()));
+        phases.download_ms = Some(millis(received_at.elapsed()));
         return Ok(TargetResponse {
             status,
             headers,
@@ -361,6 +437,7 @@ pub(super) fn run_live_resolved(
     captures: &mut BTreeMap<String, String>,
     known_values: &mut Findings,
     sensitive_literals: &BTreeSet<String>,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
     root: &Path,
     record: bool,
     confine_download: bool,
@@ -451,12 +528,9 @@ pub(super) fn run_live_resolved(
                 download_spec,
                 record,
                 can_refresh_401,
-                request
-                    .directives
-                    .redirects
-                    .unwrap_or(super::client::DEFAULT_REDIRECTS)
-                    > 0,
+                usize::from(request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS)),
                 cookie_jar,
+                secret_hosts,
                 stream_ctx.as_mut(),
                 &mut timing,
             )
@@ -499,6 +573,20 @@ pub(super) fn run_live_resolved(
                 result.error = Some(message);
                 return Ok((result, None));
             }
+            Err(TargetSendError::Refused { status, message }) => {
+                let message = super::redirect::redact_origin_with_literals(
+                    &message,
+                    known_values,
+                    sensitive_literals,
+                );
+                collect_error_credentials(&message, known_values);
+                let mut result = base(resolved.url);
+                result.status = status;
+                result.duration_ms = elapsed.as_millis() as u64;
+                result.timing = timing;
+                result.error = Some(message);
+                return Ok((result, None));
+            }
             Err(TargetSendError::Cancelled) => {
                 return Err(RunFailure::Config("run cancelled".to_string()));
             }
@@ -521,6 +609,9 @@ pub(super) fn run_live_resolved(
                     request_timeout,
                     token_cache,
                     known_values,
+                    secret_hosts,
+                    &session.secret_names,
+                    session.other_sensitive,
                 ) {
                     Ok(token) => {
                         set_authorization_header(&mut resolved, &token);

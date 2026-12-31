@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod mock;
 pub mod output;
 pub mod parser;
+pub mod policy;
 pub mod redact;
 pub mod run;
 pub mod schema;

@@ -21778,6 +21778,7 @@ plain_note = "plain-env-marker-91"
                 "client_cert": "client.pem",
                 "client_key": "client.key",
                 "secret_backend": "file",
+                "secret_hosts": {},
                 "env_vars": {"base_url": "***", "plain_note": "***"},
                 "redaction": {
                     "keys": [],
@@ -24139,6 +24140,223 @@ fn parallel_jobs_keep_cookies_per_request_on_reused_connections() {
     }
     let connections = server.connections.load(Ordering::SeqCst);
     assert!(connections <= 24, "{connections} connections");
+}
+
+#[test]
+fn bound_secret_is_sent_only_to_allowed_http_hosts_and_dry_run_refuses_others() {
+    let dir = TestDir::new("policy-http");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "bound-policy-secret-71";
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\napi = [\"127.0.0.1\", \"api.example.test\"]\n",
+    );
+    dir.write(
+        "allowed.http",
+        &format!("GET {base}/collect\nX-Api-Key: {{{{secret:api}}}}\n"),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "allowed.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("x-api-key").map(String::as_str),
+        Some(secret)
+    );
+    assert!(!stdout(&out).contains(secret));
+
+    let port = server.addr.port();
+    dir.write(
+        "wrong-host.http",
+        &format!("GET http://localhost:{port}/collect\nX-Api-Key: {{{{secret:api}}}}\n"),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "wrong-host.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused GET"), "{error}");
+    assert!(error.contains("not bound"), "{error}");
+    assert!(error.contains("localhost"), "{error}");
+    assert!(!stdout(&out).contains(secret));
+    assert_eq!(
+        server.request_count(),
+        1,
+        "refused host must receive nothing"
+    );
+
+    dir.write(
+        "insecure.http",
+        "GET http://api.example.test/?k={{secret:api}}\n",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "insecure.http", "--dry-run", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused GET"), "{error}");
+    assert!(error.contains("requires HTTPS"), "{error}");
+    assert!(error.contains("api.example.test"), "{error}");
+    assert!(!stdout(&out).contains(secret));
+}
+
+#[test]
+fn bound_secret_follows_allowed_redirect_hop_and_refuses_disallowed_one() {
+    let dir = TestDir::new("policy-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let secret = "bound-redirect-secret-72";
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "allowed-hop.http",
+        &format!(
+            "# @assert status == 200\nGET {}/redirect-to-port?port={}\nX-Api-Key: {{{{secret:api}}}}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "allowed-hop.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(
+        target.requests()[0]
+            .headers
+            .get("x-api-key")
+            .map(String::as_str),
+        Some(secret)
+    );
+    assert!(!stdout(&out).contains(secret));
+
+    let before = source.request_count();
+    dir.write(
+        "refused-hop.http",
+        &format!(
+            "GET {}/redirect-external/302\nX-Api-Key: {{{{secret:api}}}}\n",
+            source.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "refused-hop.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 302, "{doc}");
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused GET"), "{error}");
+    assert!(error.contains("not bound"), "{error}");
+    assert!(error.contains("attacker.invalid:9999"), "{error}");
+    assert!(!stdout(&out).contains(secret));
+    assert_eq!(source.request_count(), before + 1);
+}
+
+#[test]
+fn bound_secret_oauth_token_url_is_checked_before_token_and_target_requests() {
+    let dir = TestDir::new("policy-oauth");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "bound-oauth-secret-73";
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"127.0.0.1\"]\n",
+    );
+    dir.write(
+        "allowed.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/token client_id=id client_secret={{{{secret:oauth_secret}}}}\nGET {base}/oauth/protected\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "allowed.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(server.request_count(), 2);
+    assert!(!stdout(&out).contains(secret));
+
+    let before = server.request_count();
+    let port = server.addr.port();
+    dir.write(
+        "refused.http",
+        &format!(
+            "# @oauth client_credentials http://localhost:{port}/oauth/token client_id=id client_secret={{{{secret:oauth_secret}}}}\nGET {base}/oauth/protected\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "refused.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused POST"), "{error}");
+    assert!(error.contains("not bound"), "{error}");
+    assert!(error.contains("localhost"), "{error}");
+    assert!(!stdout(&out).contains(secret));
+    assert_eq!(
+        server.request_count(),
+        before,
+        "refused token URL must not be sent"
+    );
+
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"api.example.test\"]\n",
+    );
+    dir.write(
+        "insecure.http",
+        &format!(
+            "# @oauth client_credentials http://api.example.test/oauth/token client_id=id client_secret={{{{secret:oauth_secret}}}}\nGET {base}/oauth/protected\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "insecure.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused POST"), "{error}");
+    assert!(error.contains("requires HTTPS"), "{error}");
+    assert!(error.contains("api.example.test"), "{error}");
+    assert!(!stdout(&out).contains(secret));
+    assert_eq!(server.request_count(), before);
 }
 
 fn suzi_bin() -> Command {

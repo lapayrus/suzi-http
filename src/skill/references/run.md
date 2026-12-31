@@ -26,7 +26,7 @@
 
 ## Flags
 
-- `--dry-run` resolves variables and prints requests without sending HTTP. It skips `@auth`/`@oauth`, so missing auth secrets do not fail it. Nothing is captured, so a request that uses an earlier capture fails with exit `1` and an error naming the request that captures it; that is expected.
+- `--dry-run` resolves variables and prints requests without sending HTTP. It skips `@auth`/`@oauth`, so missing auth secrets do not fail it. Host-binding refusals fail the request with the rule and send nothing. Nothing is captured, so a request that uses an earlier capture fails with exit `1` and an error naming the request that captures it; that is expected.
 - `--var <NAME=VALUE>` (repeatable) overrides a plain variable for this run. The value is literal and beats everything except captures. It is not redacted, so never pass a secret.
 - `--data <file>` runs the selection once per row: see "Data-driven runs" below.
 - `--fail-fast` stops after the first failure. `--fail-on-status` fails requests without assertions on a 4xx or 5xx status.

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -222,6 +222,20 @@ pub fn parse_env_file(path: &str, content: &str) -> Result<BTreeMap<String, Stri
     Ok(vars)
 }
 
+/// A resolved template value, with the secrets it used and whether it carries a non-secret
+/// sensitive value (a capture or a redacted plain variable).
+pub(crate) struct ResolvedValue {
+    pub(crate) value: String,
+    pub(crate) secrets: BTreeSet<String>,
+    pub(crate) other_sensitive: bool,
+}
+
+impl ResolvedValue {
+    pub(crate) fn is_sensitive(&self) -> bool {
+        self.other_sensitive || !self.secrets.is_empty()
+    }
+}
+
 /// Run-scoped variable resolver: captured values > file variables > process env > selected
 /// environment variables > env-file.
 pub struct Vars<'a> {
@@ -276,39 +290,47 @@ impl<'a> Vars<'a> {
 
     /// Resolve every `{{...}}` placeholder in `input`. Records resolved secret values in `known`.
     pub fn resolve(&self, input: &str, known: &mut Findings) -> Result<String, String> {
-        self.resolve_inner(input, known).map(|(value, _)| value)
+        self.resolve_inner(input, known)
+            .map(|resolved| resolved.value)
     }
 
-    /// Like [`Self::resolve`]; also returns whether a secret or capture went into the value.
+    /// Like [`Self::resolve`]; also returns the secret names used and whether any non-secret
+    /// sensitive value (a capture or a redacted plain variable) went into the value.
     pub(crate) fn resolve_inner(
         &self,
         input: &str,
         known: &mut Findings,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<ResolvedValue, String> {
         let ranges = template_ranges_checked(input)?;
         if ranges.is_empty() {
-            return Ok((input.to_string(), false));
+            return Ok(ResolvedValue {
+                value: input.to_string(),
+                secrets: BTreeSet::new(),
+                other_sensitive: false,
+            });
         }
         let mut out = String::with_capacity(input.len());
+        let mut secrets = BTreeSet::new();
+        let mut other_sensitive = false;
         let mut last = 0;
-        let mut sensitive = false;
         for (start, end) in ranges {
             out.push_str(&input[last..start]);
             let inner = input[start + 2..end - 2].trim();
-            let (resolved, item_sensitive) = self.resolve_template(inner, known)?;
-            sensitive |= item_sensitive;
-            out.push_str(&resolved);
+            let resolved = self.resolve_template(inner, known)?;
+            secrets.extend(resolved.secrets);
+            other_sensitive |= resolved.other_sensitive;
+            out.push_str(&resolved.value);
             last = end;
         }
         out.push_str(&input[last..]);
-        Ok((out, sensitive))
+        Ok(ResolvedValue {
+            value: out,
+            secrets,
+            other_sensitive,
+        })
     }
 
-    fn resolve_template(
-        &self,
-        inner: &str,
-        known: &mut Findings,
-    ) -> Result<(String, bool), String> {
+    fn resolve_template(&self, inner: &str, known: &mut Findings) -> Result<ResolvedValue, String> {
         if let Some(secret_rest) = inner.strip_prefix("secret:") {
             if inner.contains("??") {
                 return Err(format!(
@@ -341,7 +363,11 @@ impl<'a> Vars<'a> {
                     return Err(message);
                 }
             };
-            return Ok((value, true));
+            return Ok(ResolvedValue {
+                value,
+                secrets: BTreeSet::from([name.to_string()]),
+                other_sensitive: false,
+            });
         }
         if inner.is_empty() {
             return Err("empty variable reference `{{}}`".to_string());
@@ -358,15 +384,23 @@ impl<'a> Vars<'a> {
                     value
                 }
             };
-            return Ok((value, false));
+            return Ok(ResolvedValue {
+                value,
+                secrets: BTreeSet::new(),
+                other_sensitive: false,
+            });
         }
         if let Some((name, operand)) = transform_inner(inner)? {
-            let (operand_value, operand_sensitive) = self.resolve_inner(operand, known)?;
-            let value = apply_transform(name, &operand_value);
-            if operand_sensitive && !value.is_empty() {
+            let operand = self.resolve_inner(operand, known)?;
+            let value = apply_transform(name, &operand.value);
+            if operand.is_sensitive() && !value.is_empty() {
                 known.insert(value.clone());
             }
-            return Ok((value, operand_sensitive));
+            return Ok(ResolvedValue {
+                value,
+                secrets: operand.secrets,
+                other_sensitive: operand.other_sensitive,
+            });
         }
         if let Some((name_part, fallback_part)) = inner.split_once("??") {
             let name = name_part.trim();
@@ -390,18 +424,34 @@ impl<'a> Vars<'a> {
                     if !value.is_empty() {
                         known.add_certain(value.clone(), format!("variable:{name}"));
                     }
-                    return Ok((value, true));
+                    return Ok(ResolvedValue {
+                        value,
+                        secrets: BTreeSet::new(),
+                        other_sensitive: true,
+                    });
                 }
-                return Ok((value, self.captures.contains_key(name)));
+                return Ok(ResolvedValue {
+                    value,
+                    secrets: BTreeSet::new(),
+                    other_sensitive: self.captures.contains_key(name),
+                });
             }
             if redacted {
                 let fallback = fallback.to_string();
                 if !fallback.is_empty() {
                     known.add_certain(fallback.clone(), format!("variable:{name}"));
                 }
-                return Ok((fallback, true));
+                return Ok(ResolvedValue {
+                    value: fallback,
+                    secrets: BTreeSet::new(),
+                    other_sensitive: true,
+                });
             }
-            return Ok((fallback.to_string(), false));
+            return Ok(ResolvedValue {
+                value: fallback.to_string(),
+                secrets: BTreeSet::new(),
+                other_sensitive: false,
+            });
         }
         let redacted = known.rules().redacts_variable(inner);
         match self.lookup_plain(inner) {
@@ -411,9 +461,17 @@ impl<'a> Vars<'a> {
                     if !value.is_empty() {
                         known.add_certain(value.clone(), format!("variable:{inner}"));
                     }
-                    Ok((value, true))
+                    Ok(ResolvedValue {
+                        value,
+                        secrets: BTreeSet::new(),
+                        other_sensitive: true,
+                    })
                 } else {
-                    Ok((value, self.captures.contains_key(inner)))
+                    Ok(ResolvedValue {
+                        value,
+                        secrets: BTreeSet::new(),
+                        other_sensitive: self.captures.contains_key(inner),
+                    })
                 }
             }
             None => Err(missing_var_message(inner, &self.capture_names())),
