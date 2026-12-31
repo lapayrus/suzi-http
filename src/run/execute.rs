@@ -430,6 +430,19 @@ fn execute_request_inner(
                     state
                         .sensitive_literals
                         .extend(resolved.sensitive_literals.iter().cloned());
+                    if let Some(oauth) = request.directives.oauth.as_ref()
+                        && !resolved
+                            .headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    {
+                        super::oauth::collect_directive_credentials(
+                            oauth,
+                            &vars,
+                            &mut state.known_values,
+                            &mut state.sensitive_literals,
+                        );
+                    }
                     if let Err(err) = crate::policy::check(
                         &resolved.url,
                         &request.method,
@@ -458,6 +471,7 @@ fn execute_request_inner(
                                 ),
                                 &mut state.token_cache,
                                 &mut state.known_values,
+                                &mut state.sensitive_literals,
                                 options.no_browser,
                                 options.oauth_login_timeout_secs,
                                 ctx.secret_hosts,
@@ -1464,6 +1478,15 @@ fn run_dry(
                 &mut scratch,
                 literals,
             );
+            if !explicit_auth && let Some(auth) = &request.directives.auth {
+                super::body::scan_auth_credentials(auth, vars, known, literals);
+            }
+            if !explicit_auth
+                && request.directives.auth.is_none()
+                && let Some(oauth) = &request.directives.oauth
+            {
+                super::oauth::collect_directive_credentials(oauth, vars, known, literals);
+            }
             if let Err(err) = crate::policy::check(
                 &resolved.url,
                 &request.method,

@@ -68,10 +68,76 @@ fn detects_credentials(
     url: &str,
     headers: &[(String, String)],
     body: Option<&str>,
+    literals: &mut BTreeSet<String>,
 ) -> bool {
     let mut scratch = known.same_rules();
-    let mut literals = BTreeSet::new();
-    crate::redact::request_has_credentials(url, headers, body, &mut scratch, &mut literals)
+    crate::redact::request_has_credentials(url, headers, body, &mut scratch, literals)
+}
+
+/// Scan the non-secret remainder of a template as a credential field and record its literal values
+/// for refusal-origin redaction.
+pub(super) fn record_masked_literal(
+    field: &str,
+    raw: &str,
+    vars: &Vars<'_>,
+    known: &Findings,
+    literals: &mut BTreeSet<String>,
+) -> Result<bool, String> {
+    if !crate::vars::template_refs(raw)
+        .into_iter()
+        .any(|(_, secret)| secret)
+    {
+        return Ok(false);
+    }
+    let mut scratch = known.same_rules();
+    let masked = vars.resolve_without_secrets(raw, &mut scratch)?;
+    let trimmed = masked.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Bearer")
+        || trimmed.eq_ignore_ascii_case("Basic")
+        || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        return Ok(false);
+    }
+    let _ = crate::redact::request_has_credentials(
+        &masked,
+        &[],
+        Some(&format!("{field}={masked}")),
+        &mut scratch,
+        literals,
+    );
+    if !masked.contains("://") {
+        literals.insert(trimmed.to_string());
+    }
+    Ok(true)
+}
+
+/// Resolve `@auth basic` fields and register their literal credentials for `--dry-run` refusals.
+pub(super) fn scan_auth_credentials(
+    auth: &AuthDirective,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) {
+    let mut scratch = known.same_rules();
+    for (field, raw) in [
+        ("user", auth.user.as_str()),
+        ("password", auth.password.as_str()),
+    ] {
+        if let Ok(ResolvedValue { value, .. }) = vars.resolve_inner(raw, known)
+            && !value.is_empty()
+        {
+            literals.insert(value.clone());
+            let _ = crate::redact::request_has_credentials(
+                &value,
+                &[],
+                Some(&format!("{field}={value}")),
+                &mut scratch,
+                literals,
+            );
+        }
+        let _ = record_masked_literal(field, raw, vars, known, literals);
+    }
 }
 
 fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
@@ -274,8 +340,13 @@ pub(super) fn url_secret_in_key_position(input: &str) -> bool {
     })
 }
 
-pub(super) fn url_has_literal_credentials(known: &Findings, url: &str) -> bool {
-    detects_credentials(known, url, &[], None) || detects_credentials(known, "", &[], Some(url))
+pub(super) fn url_has_literal_credentials(
+    known: &mut Findings,
+    url: &str,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    detects_credentials(known, url, &[], None, literals)
+        || detects_credentials(known, "", &[], Some(url), literals)
 }
 
 pub(super) fn strip_empty_sensitive_query(url_str: &str, known: &Findings) -> String {
@@ -313,6 +384,7 @@ fn apply_basic_auth(
     headers: &mut Vec<(String, String)>,
     vars: &Vars<'_>,
     known: &mut Findings,
+    literals: &mut BTreeSet<String>,
 ) -> Result<(Vec<String>, BTreeSet<String>, bool), String> {
     if has_header(headers, "authorization") {
         return Ok((Vec::new(), BTreeSet::new(), false));
@@ -322,19 +394,16 @@ fn apply_basic_auth(
     let mut secrets = BTreeSet::new();
     secrets.extend(user.secrets.iter().cloned());
     secrets.extend(password.secrets.iter().cloned());
-    let mut other_sensitive = user.other_sensitive
+    let masked_user = record_masked_literal("user", &auth.user, vars, known, literals)?;
+    let masked_password = record_masked_literal("password", &auth.password, vars, known, literals)?;
+    let other_sensitive = user.other_sensitive
         || password.other_sensitive
         || user.secrets.is_empty()
         || password.secrets.is_empty()
         || crate::vars::has_mixed_secret_transform(&auth.user)
-        || crate::vars::has_mixed_secret_transform(&auth.password);
-    if !user.secrets.is_empty() && !password.secrets.is_empty() {
-        let masked_user = vars.resolve_without_secrets(&auth.user, known)?;
-        let masked_password = vars.resolve_without_secrets(&auth.password, known)?;
-        if !masked_user.trim().is_empty() || !masked_password.trim().is_empty() {
-            other_sensitive = true;
-        }
-    }
+        || crate::vars::has_mixed_secret_transform(&auth.password)
+        || masked_user
+        || masked_password;
     let (user, password) = (user.value, password.value);
     known.insert(user.clone());
     known.insert(password.clone());
@@ -568,6 +637,7 @@ fn resolve_message(
             .graphql_operation
             .as_deref()
             .is_some_and(crate::vars::has_mixed_secret_transform);
+    let mut sensitive_literals = BTreeSet::new();
     let url_had_secrets = !secrets.is_empty();
     if !other_sensitive {
         let detection_url = if url_had_secrets {
@@ -578,11 +648,10 @@ fn resolve_message(
         } else {
             url.clone()
         };
-        if url_has_literal_credentials(known, &detection_url) {
+        if url_has_literal_credentials(known, &detection_url, &mut sensitive_literals) {
             other_sensitive = true;
         }
     }
-    let mut sensitive_literals = BTreeSet::new();
     let mut headers = Vec::with_capacity(request.headers.len());
     for (name, value) in &request.headers {
         match vars.resolve_inner(value, known) {
@@ -603,6 +672,11 @@ fn resolve_message(
                 if secret_in_key_position(value) || crate::vars::has_mixed_secret_transform(value) {
                     other_sensitive = true;
                 }
+                if has_secret {
+                    let _ =
+                        record_masked_literal(name, value, vars, known, &mut sensitive_literals)
+                            .map_err(|err| (err, url.clone()))?;
+                }
                 if !value_other {
                     let detected = if has_secret {
                         let masked = vars
@@ -622,6 +696,7 @@ fn resolve_message(
                                 "",
                                 std::slice::from_ref(&(name.clone(), masked)),
                                 None,
+                                &mut sensitive_literals,
                             )
                         }
                     } else {
@@ -631,6 +706,7 @@ fn resolve_message(
                                 "",
                                 std::slice::from_ref(&(name.clone(), resolved.clone())),
                                 None,
+                                &mut sensitive_literals,
                             )
                     };
                     if detected {
@@ -647,7 +723,7 @@ fn resolve_message(
     {
         {
             let (values, auth_secrets, auth_other) =
-                apply_basic_auth(auth, &mut headers, vars, known)
+                apply_basic_auth(auth, &mut headers, vars, known, &mut sensitive_literals)
                     .map_err(|err| (err, url.clone()))?;
             secrets.extend(auth_secrets);
             other_sensitive |= auth_other;
@@ -735,13 +811,21 @@ fn resolve_message(
                     {
                         other_sensitive = true;
                     }
-                    if mode == BodyMode::Live {
+                    if mode != BodyMode::Replay {
                         let field_sensitive = crate::redact::register_sensitive_form_field(
                             name,
                             &resolved,
                             known,
                             &mut sensitive_literals,
                         );
+                        let _ = record_masked_literal(
+                            name,
+                            value,
+                            vars,
+                            known,
+                            &mut sensitive_literals,
+                        )
+                        .map_err(|err| (err, url.clone()))?;
                         if !value_other {
                             let literal = if has_secret {
                                 let masked = vars
@@ -752,6 +836,7 @@ fn resolve_message(
                                     "",
                                     &[],
                                     Some(&format!("{name}={masked}")),
+                                    &mut sensitive_literals,
                                 )
                             } else {
                                 field_sensitive
@@ -988,7 +1073,13 @@ fn resolve_message(
         .collect();
     if !body_other_sensitive
         && let Some(body) = detection_body.as_deref()
-        && detects_credentials(known, "", &body_headers, Some(body))
+        && detects_credentials(
+            known,
+            "",
+            &body_headers,
+            Some(body),
+            &mut sensitive_literals,
+        )
     {
         other_sensitive = true;
     }

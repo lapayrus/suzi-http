@@ -153,21 +153,24 @@ fn record_url_credentials(known: &mut Findings, value: &str) {
     }
 }
 
-fn value_has_literal_credential(known: &Findings, value: &str) -> bool {
+fn value_has_literal_credential(
+    known: &mut Findings,
+    value: &str,
+    literals: &mut BTreeSet<String>,
+) -> bool {
     if let Ok(url) = url::Url::parse(value)
         && (!url.username().is_empty() || url.password().is_some())
     {
         return true;
     }
-    let mut scratch = known.same_rules();
-    let mut literals = BTreeSet::new();
-    crate::redact::request_has_credentials("", &[], Some(value), &mut scratch, &mut literals)
+    crate::redact::request_has_credentials("", &[], Some(value), known, literals)
 }
 
 fn resolve_tracked(
     vars: &Vars<'_>,
     raw: &str,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_names: &mut BTreeSet<String>,
     other_sensitive: &mut bool,
     credential: bool,
@@ -181,15 +184,15 @@ fn resolve_tracked(
     secret_names.extend(secrets);
     *other_sensitive |= other;
     record_url_credentials(known_values, &value);
+    let _ = crate::redact::request_has_credentials(&value, &[], None, known_values, literals);
     if crate::vars::has_mixed_secret_transform(raw) {
         *other_sensitive = true;
     }
     if has_secret {
-        let masked = vars.resolve_without_secrets(raw, known_values)?;
-        if !masked.trim().is_empty() {
+        if super::body::record_masked_literal("value", raw, vars, known_values, literals)? {
             *other_sensitive = true;
         }
-    } else if credential || value_has_literal_credential(known_values, &value) {
+    } else if credential || value_has_literal_credential(known_values, &value, literals) {
         *other_sensitive = true;
     }
     Ok(value)
@@ -205,6 +208,7 @@ pub(super) fn apply_oauth(
     timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
     secret_hosts: &BTreeMap<String, Vec<String>>,
@@ -217,11 +221,13 @@ pub(super) fn apply_oauth(
     {
         return Ok(None);
     }
+    collect_directive_credentials(oauth, vars, known_values, literals);
     let ResolvedValue {
         value: token_url,
         secrets: mut secret_names,
         mut other_sensitive,
     } = vars.resolve_inner(&oauth.token_url, known_values)?;
+    record_url_credentials(known_values, &token_url);
     if has_client_identity {
         other_sensitive = true;
     }
@@ -235,7 +241,7 @@ pub(super) fn apply_oauth(
             let masked = vars.resolve_without_secrets(&oauth.token_url, known_values)?;
             super::body::strip_empty_sensitive_query(&masked, known_values)
         };
-        if super::body::url_has_literal_credentials(known_values, &detection_url) {
+        if super::body::url_has_literal_credentials(known_values, &detection_url, literals) {
             other_sensitive = true;
         }
     }
@@ -251,6 +257,7 @@ pub(super) fn apply_oauth(
                 secrets: authorize_secrets,
                 other_sensitive: authorize_other,
             } = vars.resolve_inner(authorize_url, known_values)?;
+            record_url_credentials(known_values, &authorize_url);
             let mut authorize_names = authorize_secrets;
             other_sensitive |= authorize_other;
             let ResolvedValue {
@@ -258,6 +265,7 @@ pub(super) fn apply_oauth(
                 secrets: client_id_secrets,
                 other_sensitive: client_id_other,
             } = vars.resolve_inner(client_id, known_values)?;
+            record_url_credentials(known_values, &client_id);
             authorize_names.extend(client_id_secrets.iter().cloned());
             secret_names.extend(client_id_secrets);
             other_sensitive |= client_id_other;
@@ -265,6 +273,7 @@ pub(super) fn apply_oauth(
                 client_secret,
                 vars,
                 known_values,
+                literals,
                 &mut secret_names,
                 &mut other_sensitive,
             )?;
@@ -275,6 +284,7 @@ pub(super) fn apply_oauth(
                         secrets: scope_secrets,
                         other_sensitive: _,
                     } = vars.resolve_inner(raw, known_values)?;
+                    record_url_credentials(known_values, &scope);
                     authorize_names.extend(scope_secrets.iter().cloned());
                     secret_names.extend(scope_secrets);
                     Some(scope)
@@ -311,6 +321,7 @@ pub(super) fn apply_oauth(
                 grant,
                 vars,
                 known_values,
+                literals,
                 &mut secret_names,
                 &mut other_sensitive,
             )?;
@@ -993,32 +1004,22 @@ fn collect_oauth_field_credentials(
         known,
         literals,
     );
+    let _ = super::body::record_masked_literal(name, raw, vars, known, literals);
 }
 
-/// Check the `@oauth` token and authorize URLs for host-bound secrets during `--dry-run`,
-/// without sending anything.
-pub(super) fn check_directive_hosts(
+pub(super) fn collect_directive_credentials(
     oauth: &OAuthDirective,
     vars: &Vars<'_>,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
-) -> Result<(), String> {
-    let mut token_names = BTreeSet::new();
-    collect_template_secrets(&oauth.token_url, &mut token_names);
-    let mut authorize_names = BTreeSet::new();
-    let mut browser_authorize = None;
+) {
+    collect_oauth_field_credentials("token_url", &oauth.token_url, false, vars, known, literals);
     match &oauth.grant {
         OAuthGrant::ClientCredentials {
             client_id,
             client_secret,
             scope,
         } => {
-            collect_template_secrets(client_id, &mut token_names);
-            collect_template_secrets(client_secret, &mut token_names);
-            if let Some(scope) = scope {
-                collect_template_secrets(scope, &mut token_names);
-            }
             collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
             collect_oauth_field_credentials(
                 "client_secret",
@@ -1038,14 +1039,6 @@ pub(super) fn check_directive_hosts(
             refresh_token,
             scope,
         } => {
-            collect_template_secrets(client_id, &mut token_names);
-            if let Some(secret) = client_secret {
-                collect_template_secrets(secret, &mut token_names);
-            }
-            collect_template_secrets(refresh_token, &mut token_names);
-            if let Some(scope) = scope {
-                collect_template_secrets(scope, &mut token_names);
-            }
             collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
             if let Some(secret) = client_secret {
                 collect_oauth_field_credentials(
@@ -1077,18 +1070,6 @@ pub(super) fn check_directive_hosts(
             code_verifier,
             scope,
         } => {
-            collect_template_secrets(client_id, &mut token_names);
-            if let Some(secret) = client_secret {
-                collect_template_secrets(secret, &mut token_names);
-            }
-            collect_template_secrets(code, &mut token_names);
-            collect_template_secrets(redirect_uri, &mut token_names);
-            if let Some(verifier) = code_verifier {
-                collect_template_secrets(verifier, &mut token_names);
-            }
-            if let Some(scope) = scope {
-                collect_template_secrets(scope, &mut token_names);
-            }
             collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
             if let Some(secret) = client_secret {
                 collect_oauth_field_credentials(
@@ -1129,17 +1110,14 @@ pub(super) fn check_directive_hosts(
             client_secret,
             scope,
         } => {
-            browser_authorize = Some(authorize_url.as_str());
-            collect_template_secrets(authorize_url, &mut authorize_names);
-            collect_template_secrets(client_id, &mut token_names);
-            collect_template_secrets(client_id, &mut authorize_names);
-            if let Some(secret) = client_secret {
-                collect_template_secrets(secret, &mut token_names);
-            }
-            if let Some(scope) = scope {
-                collect_template_secrets(scope, &mut token_names);
-                collect_template_secrets(scope, &mut authorize_names);
-            }
+            collect_oauth_field_credentials(
+                "authorize_url",
+                authorize_url,
+                false,
+                vars,
+                known,
+                literals,
+            );
             collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
             if let Some(secret) = client_secret {
                 collect_oauth_field_credentials(
@@ -1156,6 +1134,89 @@ pub(super) fn check_directive_hosts(
             }
         }
     }
+}
+
+/// Check the `@oauth` token and authorize URLs for host-bound secrets during `--dry-run`,
+/// without sending anything.
+pub(super) fn check_directive_hosts(
+    oauth: &OAuthDirective,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    collect_directive_credentials(oauth, vars, known, literals);
+    let mut token_names = BTreeSet::new();
+    collect_template_secrets(&oauth.token_url, &mut token_names);
+    let mut authorize_names = BTreeSet::new();
+    let mut browser_authorize = None;
+    match &oauth.grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            collect_template_secrets(client_secret, &mut token_names);
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            collect_template_secrets(refresh_token, &mut token_names);
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            collect_template_secrets(code, &mut token_names);
+            collect_template_secrets(redirect_uri, &mut token_names);
+            if let Some(verifier) = code_verifier {
+                collect_template_secrets(verifier, &mut token_names);
+            }
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            browser_authorize = Some(authorize_url.as_str());
+            collect_template_secrets(authorize_url, &mut authorize_names);
+            collect_template_secrets(client_id, &mut token_names);
+            collect_template_secrets(client_id, &mut authorize_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+                collect_template_secrets(scope, &mut authorize_names);
+            }
+        }
+    }
     if let Ok(ResolvedValue {
         value: token_url,
         secrets,
@@ -1163,7 +1224,6 @@ pub(super) fn check_directive_hosts(
     }) = vars.resolve_inner(&oauth.token_url, known)
     {
         token_names.extend(secrets);
-        let _ = crate::redact::request_has_credentials(&token_url, &[], None, known, literals);
         crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;
     }
     if let Some(authorize_url) = browser_authorize
@@ -1174,7 +1234,6 @@ pub(super) fn check_directive_hosts(
         }) = vars.resolve_inner(authorize_url, known)
     {
         authorize_names.extend(secrets);
-        let _ = crate::redact::request_has_credentials(&authorize_url, &[], None, known, literals);
         crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
     }
     Ok(())
@@ -1184,6 +1243,7 @@ fn resolve_oauth_optional(
     raw: &Option<String>,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_names: &mut BTreeSet<String>,
     other_sensitive: &mut bool,
 ) -> Result<Option<String>, String> {
@@ -1192,6 +1252,7 @@ fn resolve_oauth_optional(
             vars,
             raw,
             known_values,
+            literals,
             secret_names,
             other_sensitive,
             false,
@@ -1204,10 +1265,19 @@ fn resolve_oauth_sensitive(
     raw: &str,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_names: &mut BTreeSet<String>,
     other_sensitive: &mut bool,
 ) -> Result<String, String> {
-    let value = resolve_tracked(vars, raw, known_values, secret_names, other_sensitive, true)?;
+    let value = resolve_tracked(
+        vars,
+        raw,
+        known_values,
+        literals,
+        secret_names,
+        other_sensitive,
+        true,
+    )?;
     if !value.is_empty() {
         known_values.insert(value.clone());
     }
@@ -1218,6 +1288,7 @@ fn resolve_oauth_optional_sensitive(
     raw: &Option<String>,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_names: &mut BTreeSet<String>,
     other_sensitive: &mut bool,
 ) -> Result<Option<String>, String> {
@@ -1226,6 +1297,7 @@ fn resolve_oauth_optional_sensitive(
             raw,
             vars,
             known_values,
+            literals,
             secret_names,
             other_sensitive,
         )?)),
@@ -1237,6 +1309,7 @@ fn resolve_oauth_grant(
     grant: &OAuthGrant,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_names: &mut BTreeSet<String>,
     other_sensitive: &mut bool,
 ) -> Result<OAuthGrant, String> {
@@ -1250,6 +1323,7 @@ fn resolve_oauth_grant(
                 vars,
                 client_id,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
                 false,
@@ -1258,11 +1332,18 @@ fn resolve_oauth_grant(
                 client_secret,
                 vars,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
             )?;
-            let scope =
-                resolve_oauth_optional(scope, vars, known_values, secret_names, other_sensitive)?;
+            let scope = resolve_oauth_optional(
+                scope,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             Ok(OAuthGrant::ClientCredentials {
                 client_id,
                 client_secret,
@@ -1279,6 +1360,7 @@ fn resolve_oauth_grant(
                 vars,
                 client_id,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
                 false,
@@ -1287,6 +1369,7 @@ fn resolve_oauth_grant(
                 client_secret,
                 vars,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
             )?;
@@ -1294,11 +1377,18 @@ fn resolve_oauth_grant(
                 refresh_token,
                 vars,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
             )?;
-            let scope =
-                resolve_oauth_optional(scope, vars, known_values, secret_names, other_sensitive)?;
+            let scope = resolve_oauth_optional(
+                scope,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             Ok(OAuthGrant::RefreshToken {
                 client_id,
                 client_secret,
@@ -1318,6 +1408,7 @@ fn resolve_oauth_grant(
                 vars,
                 client_id,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
                 false,
@@ -1326,15 +1417,23 @@ fn resolve_oauth_grant(
                 client_secret,
                 vars,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
             )?;
-            let code =
-                resolve_oauth_sensitive(code, vars, known_values, secret_names, other_sensitive)?;
+            let code = resolve_oauth_sensitive(
+                code,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             let redirect_uri = resolve_tracked(
                 vars,
                 redirect_uri,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
                 false,
@@ -1343,11 +1442,18 @@ fn resolve_oauth_grant(
                 code_verifier,
                 vars,
                 known_values,
+                literals,
                 secret_names,
                 other_sensitive,
             )?;
-            let scope =
-                resolve_oauth_optional(scope, vars, known_values, secret_names, other_sensitive)?;
+            let scope = resolve_oauth_optional(
+                scope,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             Ok(OAuthGrant::AuthorizationCode {
                 client_id,
                 client_secret,
