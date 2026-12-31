@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn examples_match_their_patterns_and_checksums() {
         for issuer in ISSUERS {
-            let regex = Regex::new(&format!("^{}$", issuer.pattern)).unwrap();
+            let regex = Regex::new(&format!("^(?:{})$", issuer.pattern)).unwrap();
             assert!(
                 regex.is_match(issuer.example),
                 "{} example does not match its pattern",

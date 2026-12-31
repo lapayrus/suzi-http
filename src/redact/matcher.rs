@@ -3133,6 +3133,7 @@ fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextua
         path: Vec::new(),
         depth,
         contextual,
+        escapes: text.contains('\\'),
         known: &mut found,
     };
     let valid = scan.deserialize(&mut source).is_ok() && source.end().is_ok();
@@ -3224,6 +3225,7 @@ fn scan_json_raw(
         path,
         depth,
         contextual,
+        escapes: raw.contains('\\'),
         known,
     };
     let _ = scan.deserialize(&mut source);
@@ -3237,6 +3239,8 @@ struct JsonScan<'a> {
     /// How many levels of JSON inside strings to scan.
     depth: usize,
     contextual: bool,
+    /// The JSON source had string escapes, so decoded values may differ from raw text.
+    escapes: bool,
     known: &'a mut Findings,
 }
 
@@ -3364,7 +3368,20 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
             add_json_field(text, self.known, key, &self.path, self.contextual);
         }
         scan_json_string_candidate(text, self.known);
-        let _ = scan_token_patterns(text, self.known);
+        if self.escapes {
+            let _ = scan_token_patterns(text, self.known);
+        }
+        if text.contains('%')
+            && let Some(decoded) = percent_decode(text)
+        {
+            let _ = scan_token_patterns(&decoded, self.known);
+            if decoded.contains('%')
+                && let Some(decoded_twice) = percent_decode(&decoded)
+                && decoded_twice != decoded
+            {
+                let _ = scan_token_patterns(&decoded_twice, self.known);
+            }
+        }
         if self.depth > 0 && text.starts_with(['{', '[']) {
             scan_json_text_with(text, self.depth - 1, self.known, false);
         }
@@ -3393,6 +3410,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                     path,
                     depth,
                     contextual,
+                    escapes: scan.escapes,
                     known,
                 })?
                 .is_none()
@@ -3406,6 +3424,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
         let mut scan = self;
+        let escapes = scan.escapes;
         let mut pending_name: Option<String> = None;
         let mut deferred: Vec<(Box<RawValue>, Vec<PathStep>)> = Vec::new();
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
@@ -3475,6 +3494,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                 path,
                 depth,
                 contextual,
+                escapes,
                 known,
             })?;
         }
@@ -5146,7 +5166,11 @@ mod tests {
                 .next()
                 .expect("webhook secret")
                 .0;
-            for escaped in [example.replace('/', r"\/"), example.replace('/', r"\u002f")] {
+            for escaped in [
+                example.replace('/', r"\/"),
+                example.replace('/', r"\u002f"),
+                example.replace(':', "%3A").replace('/', "%2F"),
+            ] {
                 let body = format!(r#"{{"url":"{escaped}"}}"#);
                 let mut known = Findings::new();
                 collect_response_credentials(&body, &BTreeMap::new(), &mut known);
