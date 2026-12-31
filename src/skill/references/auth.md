@@ -1,7 +1,7 @@
 # Authentication
 
 - An explicit `Authorization` header (any case) wins. suzi then skips `@auth` and `@oauth` completely: no token call, browser, listener, or placeholder resolution.
-- `--dry-run` and `--replay` skip both, so missing auth secrets do not fail them. No `Authorization` header is added.
+- `--dry-run` and `--replay` do not add an `Authorization` header, and missing auth secrets do not fail them. `--dry-run` still resolves available `@auth` values for redaction.
 - Malformed or duplicate directives and unknown, duplicate, missing, or empty fields are parse errors (`file:line`, exit `2`).
 - Values support `{{name}}` and `{{secret:NAME}}`. Missing values fail before HTTP and name only the variable, never a value.
 

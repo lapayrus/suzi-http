@@ -74,6 +74,35 @@ fn detects_credentials(
     crate::redact::request_has_credentials(url, headers, body, &mut scratch, literals)
 }
 
+/// Record host labels and path segments from a URL-shaped literal remainder.
+fn record_url_literal_pieces(value: &str, literals: &mut BTreeSet<String>) {
+    for token in value.split_whitespace() {
+        let Some((_, rest)) = token.split_once("://") else {
+            literals.insert(token.to_string());
+            continue;
+        };
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let host = host
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()))
+            .map_or(host, |(host, _)| host);
+        for label in host.split('.') {
+            if !label.is_empty() && !label.chars().all(|ch| ch.is_ascii_digit()) {
+                literals.insert(label.to_string());
+            }
+        }
+        for segment in path.split('/') {
+            if !segment.is_empty() && !segment.chars().all(|ch| ch.is_ascii_digit()) {
+                literals.insert(segment.to_string());
+            }
+        }
+    }
+}
+
 /// Scan the non-secret remainder of a template as a credential field and record its literal values
 /// for refusal-origin redaction.
 pub(super) fn record_masked_literal(
@@ -95,7 +124,6 @@ pub(super) fn record_masked_literal(
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("Bearer")
         || trimmed.eq_ignore_ascii_case("Basic")
-        || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
     {
         return Ok(false);
     }
@@ -106,7 +134,14 @@ pub(super) fn record_masked_literal(
         &mut scratch,
         literals,
     );
-    if !masked.contains("://") {
+    if masked.contains("://") {
+        if !matches!(
+            field,
+            "token_url" | "authorize_url" | "redirect_uri" | "value"
+        ) {
+            record_url_literal_pieces(&masked, literals);
+        }
+    } else {
         literals.insert(trimmed.to_string());
     }
     Ok(true)
@@ -120,16 +155,19 @@ pub(super) fn scan_auth_credentials(
     literals: &mut BTreeSet<String>,
 ) {
     let mut scratch = known.same_rules();
-    for (field, raw) in [
-        ("user", auth.user.as_str()),
-        ("password", auth.password.as_str()),
+    let user = vars.resolve_inner(&auth.user, known).ok();
+    let password = vars.resolve_inner(&auth.password, known).ok();
+    for (field, raw, resolved) in [
+        ("user", auth.user.as_str(), user.as_ref()),
+        ("password", auth.password.as_str(), password.as_ref()),
     ] {
-        if let Ok(ResolvedValue { value, .. }) = vars.resolve_inner(raw, known)
+        if let Some(ResolvedValue { value, .. }) = resolved
             && !value.is_empty()
         {
+            known.insert(value.clone());
             literals.insert(value.clone());
             let _ = crate::redact::request_has_credentials(
-                &value,
+                value,
                 &[],
                 Some(&format!("{field}={value}")),
                 &mut scratch,
@@ -137,6 +175,11 @@ pub(super) fn scan_auth_credentials(
             );
         }
         let _ = record_masked_literal(field, raw, vars, known, literals);
+    }
+    if let (Some(user), Some(password)) = (&user, &password) {
+        let token = STANDARD.encode(format!("{}:{}", user.value, password.value));
+        known.insert(token.clone());
+        literals.insert(token);
     }
 }
 
@@ -231,10 +274,61 @@ fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+fn quote_closes_before_separator(input: &str, start: usize, quote: char) -> bool {
+    let mut escaped = false;
+    for (offset, ch) in input[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            let next = input[start + offset + ch.len_utf8()..]
+                .chars()
+                .find(|ch| !ch.is_whitespace());
+            return matches!(next, Some(':') | Some('='));
+        }
+    }
+    false
+}
+
 fn secret_in_key_position(input: &str) -> bool {
     let ranges = crate::parser::template_ranges(input);
+    let mut quoted = vec![None; ranges.len()];
+    let mut quote = None;
+    let mut escaped = false;
+    let mut cursor = 0usize;
+    for (index, (start, end)) in ranges.iter().enumerate() {
+        for ch in input[cursor..*start].chars() {
+            if ch == '\n' || ch == '\r' {
+                quote = None;
+                escaped = false;
+                continue;
+            }
+            if let Some(current) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == current {
+                    quote = None;
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+            }
+        }
+        quoted[index] = quote;
+        cursor = *end;
+    }
     let mut key_after_range = vec![false; ranges.len()];
     for index in (0..ranges.len()).rev() {
+        if let Some(quote) = quoted[index] {
+            key_after_range[index] = quote_closes_before_separator(input, ranges[index].1, quote);
+            continue;
+        }
         let mut pos = ranges[index].1;
         let next_range = index + 1;
         let mut result = false;
@@ -256,9 +350,17 @@ fn secret_in_key_position(input: &str) -> bool {
                     result = matches!(next, Some(':') | Some('='));
                     break;
                 }
-                '\n' | '\r' | '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => {
-                    break;
+                ch if ch.is_whitespace() => {
+                    let next = input[pos + ch.len_utf8()..]
+                        .chars()
+                        .find(|ch| !ch.is_whitespace());
+                    if matches!(next, Some(':') | Some('=') | Some('>')) {
+                        pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
+                '/' | '?' | '&' | ';' | ',' | '}' | ']' | '<' | '{' | '[' => break,
                 '\\' => {
                     pos += ch.len_utf8();
                     if let Some(next) = input[pos..].chars().next() {

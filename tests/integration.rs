@@ -21622,12 +21622,7 @@ hello
     assert_no_leaks(&out, &leaks, "replay");
     assert_eq!(server.request_count(), 1);
 
-    // Dry runs skip `@auth`, so the literal username in `X-Custom` is ordinary text there.
-    let dry_leaks: Vec<&str> = leaks
-        .iter()
-        .copied()
-        .filter(|value| *value != "alice")
-        .collect();
+    // Dry runs still scan resolved `@auth` values for redaction, so repeated literals are hidden.
     let out = suzi(dir.path(), &["run", "auth.http", "--dry-run", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let doc: Value = serde_json::from_str(&stdout(&out)).unwrap();
@@ -21636,10 +21631,10 @@ hello
     assert!(doc["results"][0].get("dry_run_request").is_none(), "{doc}");
     assert_eq!(
         doc["results"][0]["request"]["headers"],
-        serde_json::json!({"x-custom": "alice", "content-type": "text/plain"}),
+        serde_json::json!({"x-custom": "***", "content-type": "text/plain"}),
         "{doc}"
     );
-    assert_no_leaks(&out, &dry_leaks, "dry-run-json");
+    assert_no_leaks(&out, &leaks, "dry-run-json");
 
     let out = suzi(dir.path(), &["run", "auth.http", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -21648,7 +21643,7 @@ hello
         !text.to_ascii_lowercase().contains("authorization"),
         "{text}"
     );
-    assert_no_leaks(&out, &dry_leaks, "dry-run-human");
+    assert_no_leaks(&out, &leaks, "dry-run-human");
     assert_eq!(server.request_count(), 1);
 }
 
@@ -25167,6 +25162,121 @@ fn refused_redirect_redacts_literal_credential_embedded_in_origin() {
                 "{rendered}"
             );
         }
+    }
+}
+
+#[test]
+fn bound_secret_header_text_with_colon_follows_allowed_redirect() {
+    let dir = TestDir::new("policy-header-colon-text");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    for (file, header) in [
+        ("time.http", "X-Note: {{secret:api}} at 12:30"),
+        (
+            "url.http",
+            "X-Note: {{secret:api}} see https://example.test/path",
+        ),
+    ] {
+        dir.write(
+            file,
+            &format!(
+                "# @assert status == 200\nGET {}/redirect-to-port-307?port={}\n{header}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", "password")],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout: {} stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    assert_eq!(target.request_count(), 2);
+}
+
+#[test]
+fn dry_run_redacts_resolved_basic_auth_values_and_token() {
+    let dir = TestDir::new("auth-dry-run-redaction");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\npolicy_api = [\"127.0.0.1\"]\n",
+    );
+    let user = "basic-dry-user-555";
+    let pass = "literal-basic-pass-555";
+    let token = STANDARD.encode(format!("{user}:{pass}"));
+    let secret = "policy-secret-value-71";
+    let url = format!(
+        "http://127.0.0.1:9/x/{pass}?user={user}&token={token}&k={{{{secret:policy_api}}}}"
+    );
+    dir.write(
+        "auth.http",
+        &format!(
+            "@basic_user = {user}\n# @auth basic user={{{{basic_user}}}} password={pass}\nGET {url}\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "auth.http", "--dry-run", "--json"],
+        &[("SUZI_SECRET_POLICY_API", secret)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let rendered_url = doc["results"][0]["url"].as_str().unwrap();
+    assert!(rendered_url.contains("***"), "{rendered_url}");
+    let rendered = stdout(&out);
+    for needle in [user, pass, token.as_str(), secret] {
+        assert!(!rendered.contains(needle), "{rendered}");
+    }
+}
+
+#[test]
+fn bound_secret_non_ascii_and_punctuation_suffix_blocks_redirect() {
+    let dir = TestDir::new("policy-mixed-unicode-punct");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let secret = "bound-mixed-76";
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"127.0.0.1\"]\n",
+    );
+    for (file, literal) in [("unicode.http", "пароль"), ("punct.http", "!!!")] {
+        let flow = file.trim_end_matches(".http");
+        dir.write(
+            file,
+            &format!(
+                "# @oauth client_credentials {}/oauth/token/redirect-to-port?port={} client_id=c client_secret={literal}{{{{secret:oauth_secret}}}}\nGET {}/oauth/protected?flow={flow}\n",
+                source.base(),
+                target.addr.port(),
+                source.base()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_OAUTH_SECRET", secret)],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        let rendered = stdout(&out) + &stderr(&out);
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(literal), "{rendered}");
+        assert_eq!(target.request_count(), 0);
     }
 }
 

@@ -126,7 +126,7 @@ With `--error-json`, each error is one line on stderr. MCP tool errors have the 
 - Do not ask for a secret in chat. When one is missing, the person runs `suzi secret set NAME` or sets `SUZI_SECRET_<NAME>`.
 - Do not write secret values into `.http` files or `suzi.toml`, or pass them with `--var`. Plain variables are not redacted unless listed in `[redact] variables`.
 - Do not read, print, commit, or share `.suzi/sessions/`, `# @download` files, or recorded fixtures. They can hold raw tokens or personal data.
-- Dry-run before the first request that changes something. A dry run skips `@auth` and `@oauth`.
+- Dry-run before the first request that changes something. A dry run does not add `@auth`/`@oauth` headers or token requests.
 - Treat a printed OAuth login URL as sensitive.
 - Redaction has limits: short unknown tokens, hashes, and UUIDs are not detected. See [Secrets and redaction](secrets.html#threat-model).
 

