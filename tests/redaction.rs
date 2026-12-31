@@ -2166,6 +2166,65 @@ fn stream_short_sensitive_value_keeps_ordinary_word_readable() {
 }
 
 #[test]
+fn stream_holds_secret_split_across_events() {
+    let secret = "split-Secret-0123456789-ABCDEF";
+    let (first, rest) = secret.split_at(12);
+    let dir = TestDir::new("stream-split-secret");
+    for (content_type, body) in [
+        (
+            "text/event-stream",
+            format!("data: before {first}\n\ndata: {rest} after\n\n"),
+        ),
+        (
+            "application/x-ndjson",
+            format!("before {first}\n{rest} after\n"),
+        ),
+    ] {
+        let server = Server::one(reply(body).header("Content-Type", content_type));
+        dir.write(
+            "api.http",
+            &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", server.addr),
+        );
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--stream",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[("one", secret), ("two", "x-unused-x")],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(first), "{rendered}");
+        assert!(!rendered.contains(rest), "{rendered}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let events = document["results"][0]["response"]["stream"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            !events[0]["data"].as_str().unwrap().contains(first),
+            "{events:?}"
+        );
+        assert!(
+            events[1]["data"].as_str().unwrap().contains("***"),
+            "{events:?}"
+        );
+        assert!(
+            events[1]["data"].as_str().unwrap().contains("after"),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
 fn truncated_stream_sensitive_array_is_hidden() {
     let body = r#"data: {"password":["required"]"#;
     let mut response = reply(body);
@@ -3869,7 +3928,6 @@ fn documented_limits_are_accurate() {
     let twice = STANDARD.encode(STANDARD.encode(secret));
     let (upper, lower) = (secret.to_uppercase(), secret.to_lowercase());
     let start = &secret[..12];
-    let shown = [&reversed, &twice, &upper, &lower, start];
     let server = Server::one(reply(format!(
         "{reversed} {twice} {upper} {lower} {start}..."
     )));
@@ -3885,7 +3943,11 @@ fn documented_limits_are_accurate() {
     )
     .output()
     .unwrap();
-    for form in shown {
-        assert!(text(&out).contains(form), "{form} is hidden now");
+    assert!(
+        text(&out).contains(&reversed),
+        "reversed value is hidden now"
+    );
+    for hidden in [twice.as_str(), upper.as_str(), lower.as_str(), start] {
+        assert!(!text(&out).contains(hidden), "value spelling leaked");
     }
 }

@@ -439,6 +439,7 @@ pub(super) fn run_live_resolved(
                 known_values: &mut *known_values,
                 cookie_jar,
                 is_cancelled,
+                held_tail: String::new(),
             });
             send_target_request(
                 request,

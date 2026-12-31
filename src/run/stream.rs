@@ -26,6 +26,7 @@ pub(super) struct StreamRead<'a> {
     pub(super) known_values: &'a mut Findings,
     pub(super) cookie_jar: &'a crate::session::SessionCookieJar,
     pub(super) is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    pub(super) held_tail: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,13 +126,25 @@ fn push_stream_event(
     if (stream.is_cancelled)() {
         return Err(TargetSendError::Cancelled);
     }
+    let data = if stream.held_tail.is_empty() {
+        data
+    } else {
+        let mut combined = std::mem::take(&mut stream.held_tail);
+        combined.push_str(&data);
+        combined
+    };
     let empty_headers = BTreeMap::new();
     let mut local = Findings::new();
     collect_response_credentials(&data, &empty_headers, &mut local);
     let contextual = local.contextual().to_vec();
     stream.known_values.merge(&local);
-    let data = redact_contextual_text(&data, &contextual);
     let redactor = Redactor::new(stream.known_values.iter().cloned());
+    let hold_len = redactor.split_tail_len(&data);
+    let split = data.len() - hold_len;
+    if hold_len > 0 {
+        stream.held_tail = data[split..].to_string();
+    }
+    let data = redact_contextual_text(&data[..split], &contextual);
     let index = events.len() + 1;
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let redacted = redactor.redact(&data);
@@ -154,6 +167,39 @@ fn push_stream_event(
     if let Some((sink, event)) = emitted {
         sink.emit(&event);
     }
+    if (stream.is_cancelled)() {
+        return Err(TargetSendError::Cancelled);
+    }
+    Ok(())
+}
+
+fn flush_held_tail(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+    start: Instant,
+) -> Result<(), TargetSendError> {
+    if stream.held_tail.is_empty() {
+        return Ok(());
+    }
+    let held = std::mem::take(&mut stream.held_tail);
+    let redactor = Redactor::new(stream.known_values.iter().cloned());
+    let data = redactor.redact_cut_tail(&held);
+    let index = events.len() + 1;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    if let Some(sink) = stream.sink {
+        sink.emit(&EmittedStreamEvent {
+            request: redactor.redact(request_name),
+            index,
+            elapsed_ms,
+            data: data.clone(),
+        });
+    }
+    events.push(StreamEvent {
+        index,
+        elapsed_ms,
+        data,
+    });
     if (stream.is_cancelled)() {
         return Err(TargetSendError::Cancelled);
     }
@@ -502,6 +548,7 @@ pub(super) fn read_stream_body(
             }
         }
     }
+    flush_held_tail(stream, &mut events, request_name, start)?;
     Ok((
         bytes,
         StreamResult {

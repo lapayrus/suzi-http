@@ -9304,7 +9304,7 @@ fn assert_scan_entropy_body(body: &str) {
         "\"uuid\": \"123e4567-e89b-12d3-a456-426614174000\"",
         "\"hash\": \"deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"",
         "\"prose\": \"ordinary response text with spaces and 1234567890\"",
-        "\"short\": \"aB3dE5fG7hI9jK1lM2nO4p\"",
+        "\"short\": \"***\"",
         "\"low\": \"zzzzzzzzzzzzzzzzzzzzzzz1\"",
     ] {
         assert!(body.contains(kept), "missing `{kept}` in {body}");
