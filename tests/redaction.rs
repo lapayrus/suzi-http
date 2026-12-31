@@ -985,7 +985,10 @@ fn discovered() -> Vec<(&'static str, String, String)> {
         let value = parts.concat();
         cases.push((label, format!("<p>key: {value} end</p>"), value));
     };
-    vendor("github", &["gh", "p_", take(36)]);
+    vendor(
+        "github",
+        &["gh", "p_", "FAKEFakeFake0123456789abcdefgh", "3zmABh"],
+    );
     vendor("aws id", &["AK", "IA", "ABCDEFGHIJKLMNOP"]);
     vendor("slack bot", &["xo", "xb-", digits, "-", take(20)]);
     vendor("slack app", &["xa", "pp-1-A", digits, "-", take(20)]);
@@ -998,7 +1001,10 @@ fn discovered() -> Vec<(&'static str, String, String)> {
     vendor("google oauth secret", &["GOC", "SPX-", take(28)]);
     vendor("google access token", &["ya", "29.", take(40)]);
     vendor("gitlab", &["gl", "pat-", take(20)]);
-    vendor("npm", &["np", "m_", take(36)]);
+    vendor(
+        "npm",
+        &["np", "m_", "FAKEFakeFake0123456789abcdefgh", "3zmABh"],
+    );
     vendor("pypi", &["py", "pi-AgEI", take(60)]);
     vendor("sendgrid", &["S", "G.", take(22), ".", take(43)]);
     vendor(
@@ -2198,7 +2204,9 @@ fn truncated_stream_sensitive_array_is_hidden() {
 
 #[test]
 fn buffered_streaming_bodies_scan_events_and_sse_lines() {
-    let token = "ghp_abcdefgh12345678";
+    let token = concat!(
+        "ghp_FA", "KEFake", "Fake01", "234567", "89abcd", "efgh3z", "mABh"
+    );
     let sse = format!(
         ": {token}\n\ndata: {{\"token\":\"active\",\"apikey\":\"{token}\",\"status\":\"active\"}}\n\n"
     );
@@ -2257,7 +2265,9 @@ fn buffered_streaming_bodies_scan_events_and_sse_lines() {
 
 #[test]
 fn raw_stream_fixture_replay_hides_tokens_and_contextual_fields() {
-    let token = "ghp_abcdefgh12345678";
+    let token = concat!(
+        "ghp_FA", "KEFake", "Fake01", "234567", "89abcd", "efgh3z", "mABh"
+    );
     let body = format!(
         ": {token}\n\nevent: ping\ndata: {{\"token\":\"active\",\"apikey\":\"{token}\",\"status\":\"active\"}}\n\n"
     );

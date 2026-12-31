@@ -24,12 +24,12 @@ After each response, suzi looks for credentials it was not told about and redact
 - **Contextual** (short, common, or numeric values under a sensitive JSON key or non-cookie response header, such as `"password": "required"` or `"password": 4930`) are hidden only in that field. Assertions reading a contextual field show `***` for `actual`. Quoted pairs, form/URL pairs, and `Set-Cookie` stay global.
 
 - Sensitive headers: `authorization`, `proxy-authorization`, `set-cookie`, `x-api-key`, `x-amz-security-token`, and `x-auth-`, `x-access-`, `x-refresh-`, `x-session-`, `x-csrf-`, and `x-xsrf-token`.
-- Token patterns: `Bearer <token>` of 8 or more characters, `Basic` tokens, JWTs, private key blocks, URL passwords and signatures, and tokens with a known issuer prefix (GitHub, GitLab, AWS, Slack, Stripe, OpenAI, Anthropic, Google, npm, PyPI, and others).
+- Token patterns from the issuer table: `Bearer <token>` of 8 or more characters, `Basic` tokens, JWTs, private key blocks, URL passwords and signatures, GitHub, GitLab, AWS, Slack, Discord webhook URLs, Stripe, OpenAI, Google, npm, and other issuer tokens. Classic GitHub and npm tokens verify a base62 CRC32 checksum; tokens with a bad checksum are left alone.
 - JSON strings, headers, form fields, URL parameters, and XML elements under sensitive names. Names split into words (`db_password`, `dbPassword`, `DB-PASSWORD`): secret words include `password`, `pwd`, `secret`, `token`, `credential`, `apikey`, `otp`, `pin`, and `signature`.
 - Formats: JSON, NDJSON lines, forms, XML, HTML inputs/meta tags, YAML, `.env`/INI, connection strings, and `name: value` lines become fields scored the same way. Content-Type comes first, then content; malformed input falls back to line patterns.
 - Cancel words such as `type`, `count`, `expires`, `public`, `policy`, `next`, `page`, `endpoint`, and `url` keep `token_type`, `next_page_token`, `public_key`, and `token_endpoint` ordinary. Concatenated forms such as `newpassword` and `csrfmiddlewaretoken` are sensitive.
 - `key` alone is ordinary unless qualified (`api_key`) or inside a sensitive parent (`credentials.key`); in `{"name": "DB_PASSWORD", "value": ...}` the name marks the value sensitive.
-- Any JSON string of 24 to 512 characters from `[A-Za-z0-9+/=_-]` with a letter, a digit, and entropy of at least 4.0 bits per character.
+- Any JSON string of 24 to 512 characters from `[A-Za-z0-9+/=_-]` with a letter, a digit, and entropy of at least 4.0 bits per character. Ordinary UUIDs, hashes, integrity values, dates, and word-like ids (letter-pair score) are skipped; under a sensitive key they are still hidden.
 - Such strings are also Base64-decoded; if the text matches a rule above, both forms are redacted.
 - For `@stream`, each event and the whole body are scanned. For `@download`, only the first 4 MiB.
 
@@ -37,7 +37,7 @@ After each response, suzi looks for credentials it was not told about and redact
 
 These are **not scanned** or not detected:
 
-- Unknown low-entropy tokens, pure hex hashes, UUIDs, ULIDs, prose, and Base64 of non-sensitive data.
+- Unknown low-entropy tokens, pure hex hashes, UUIDs, ULIDs, prose, readable ids, and Base64 of non-sensitive data.
 - Generic values outside sensitive names that are shorter than 6 characters or have no ASCII letters or digits. Short or numeric values under sensitive JSON keys and non-cookie response headers are still hidden in that field. Resolved secrets and captures have no minimum.
 - Entropy and Base64 in bodies that are not valid JSON or NDJSON lines, and long random tokens in plain text outside a sensitive key or token pattern.
 - A known value in another letter case (such as uppercased) or reversed.
