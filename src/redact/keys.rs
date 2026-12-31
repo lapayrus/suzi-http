@@ -62,6 +62,7 @@ const SECRET_PAIRS: &[(&str, &str)] = &[
     ("encryption", "key"),
     ("master", "key"),
     ("session", "id"),
+    ("account", "key"),
 ];
 
 fn split_words(key: &str) -> Vec<String> {

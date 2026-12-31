@@ -1302,6 +1302,59 @@ fn xml_response_sensitive_elements_and_parent_attributes_hide() {
 }
 
 #[test]
+fn response_content_types_and_formats_are_scanned() {
+    for (content_type, body, secret, ordinary) in [
+        (
+            "application/yaml",
+            "database:\n  password: yaml-resp-secret-123\n  token_type: bearer\n",
+            "yaml-resp-secret-123",
+            "token_type: bearer",
+        ),
+        (
+            "text/html",
+            "<form><input type=\"password\" name=\"password\" value=\"html-resp-secret-123\"><input name=\"username\" value=\"fake-user\"></form><meta name=\"csrf-token\" content=\"meta-resp-secret-123\">",
+            "html-resp-secret-123",
+            "value=\"fake-user\"",
+        ),
+        (
+            "text/plain",
+            "Server=db.example.invalid;Password=conn-resp-secret-123;Database=app;",
+            "conn-resp-secret-123",
+            "Database=app",
+        ),
+        (
+            "application/x-ndjson",
+            "{\"id\":1}\n{\"db_password\":\"ndjson-resp-secret-123\"}\n",
+            "ndjson-resp-secret-123",
+            "\"id\":1",
+        ),
+        (
+            "text/ini",
+            "[database]\npassword = ini-resp-secret-123\n",
+            "ini-resp-secret-123",
+            "[database]",
+        ),
+    ] {
+        let server = Server::one(reply(body).header("Content-Type", content_type));
+        let dir = TestDir::new("response-formats");
+        dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+        let out = command(
+            &dir.0,
+            &["run", "api.http", "--json", "--body-limit", "full"],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let response_body = document["results"][0]["response"]["body"].as_str().unwrap();
+        assert!(!response_body.contains(secret), "{response_body}");
+        assert!(response_body.contains(ordinary), "{response_body}");
+        assert!(response_body.contains("***"), "{response_body}");
+    }
+}
+
+#[test]
 fn key_name_scoring_applies_to_form_url_and_xml() {
     let mut findings = suzi_http::redact::Findings::new();
     let headers = BTreeMap::from([("X-Acme-Secret".to_string(), "header-secret-123".to_string())]);
