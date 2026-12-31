@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::results::{
@@ -26,6 +27,28 @@ pub(super) struct StreamRead<'a> {
     pub(super) known_values: &'a mut Findings,
     pub(super) cookie_jar: &'a crate::session::SessionCookieJar,
     pub(super) is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    pub(super) pending: Option<PendingStreamEvent>,
+    pub(super) next_index: usize,
+    pub(super) cached_redactor: Option<(usize, Arc<Redactor>)>,
+}
+
+pub(super) struct PendingStreamEvent {
+    index: usize,
+    elapsed_ms: u64,
+    raw: String,
+    contextual: Vec<ContextualFinding>,
+}
+
+fn stream_redactor(stream: &mut StreamRead<'_>) -> Arc<Redactor> {
+    let count = stream.known_values.len();
+    if let Some((cached_count, redactor)) = &stream.cached_redactor
+        && *cached_count == count
+    {
+        return Arc::clone(redactor);
+    }
+    let redactor = Arc::new(Redactor::new(stream.known_values.iter().cloned()));
+    stream.cached_redactor = Some((count, Arc::clone(&redactor)));
+    redactor
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +138,88 @@ impl StreamDecoder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_stream_event(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+    index: usize,
+    elapsed_ms: u64,
+    raw: &str,
+    contextual: &[ContextualFinding],
+    hidden_tail: Option<&str>,
+) -> Result<(), TargetSendError> {
+    let redactor = stream_redactor(stream);
+    let data = redact_contextual_text(raw, contextual);
+    let mut redacted = redactor.redact(&data);
+    if let Some(hidden) = hidden_tail {
+        redacted.push_str(hidden);
+    }
+    let emitted = stream.sink.map(|sink| {
+        (
+            sink,
+            EmittedStreamEvent {
+                request: redactor.redact(request_name),
+                index,
+                elapsed_ms,
+                data: redacted.clone(),
+            },
+        )
+    });
+    events.push(StreamEvent {
+        index,
+        elapsed_ms,
+        data: redacted,
+    });
+    if let Some((sink, event)) = emitted {
+        sink.emit(&event);
+    }
+    if (stream.is_cancelled)() {
+        return Err(TargetSendError::Cancelled);
+    }
+    Ok(())
+}
+
+fn scan_stream_event_data(stream: &mut StreamRead<'_>, data: &str) -> Vec<ContextualFinding> {
+    let empty_headers = BTreeMap::new();
+    let mut local = Findings::new();
+    collect_response_credentials(data, &empty_headers, &mut local);
+    let contextual = local.contextual().to_vec();
+    stream.known_values.merge(&local);
+    contextual
+}
+
+fn queue_or_emit_event(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+    index: usize,
+    elapsed_ms: u64,
+    raw: String,
+    contextual: Vec<ContextualFinding>,
+) -> Result<(), TargetSendError> {
+    let redactor = stream_redactor(stream);
+    if redactor.split_tail_len(&raw) > 0 {
+        stream.pending = Some(PendingStreamEvent {
+            index,
+            elapsed_ms,
+            raw,
+            contextual,
+        });
+        return Ok(());
+    }
+    emit_stream_event(
+        stream,
+        events,
+        request_name,
+        index,
+        elapsed_ms,
+        &raw,
+        &contextual,
+        None,
+    )
+}
+
 fn push_stream_event(
     stream: &mut StreamRead<'_>,
     events: &mut Vec<StreamEvent>,
@@ -125,39 +230,201 @@ fn push_stream_event(
     if (stream.is_cancelled)() {
         return Err(TargetSendError::Cancelled);
     }
-    let empty_headers = BTreeMap::new();
-    let mut local = Findings::new();
-    collect_response_credentials(&data, &empty_headers, &mut local);
-    let contextual = local.contextual().to_vec();
-    stream.known_values.merge(&local);
-    let data = redact_contextual_text(&data, &contextual);
-    let redactor = Redactor::new(stream.known_values.iter().cloned());
-    let index = events.len() + 1;
+    let index = stream.next_index;
+    stream.next_index += 1;
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let redacted = redactor.redact(&data);
-    let emitted = stream.sink.map(|sink| {
-        (
-            sink,
-            EmittedStreamEvent {
-                request: redactor.redact(request_name),
+    if let Some(pending) = stream.pending.take() {
+        let redactor_before = stream_redactor(stream);
+        let carry_len = redactor_before.extending_tail_len(&pending.raw, &data);
+        if carry_len == 0 {
+            emit_stream_event(
+                stream,
+                events,
+                request_name,
+                pending.index,
+                pending.elapsed_ms,
+                &pending.raw,
+                &pending.contextual,
+                None,
+            )?;
+            let contextual = scan_stream_event_data(stream, &data);
+            queue_or_emit_event(
+                stream,
+                events,
+                request_name,
                 index,
                 elapsed_ms,
-                data: redacted,
-            },
-        )
-    });
-    events.push(StreamEvent {
-        index,
-        elapsed_ms,
-        data,
-    });
-    if let Some((sink, event)) = emitted {
-        sink.emit(&event);
-    }
-    if (stream.is_cancelled)() {
-        return Err(TargetSendError::Cancelled);
+                data,
+                contextual,
+            )?;
+        } else {
+            let tail_start = pending.raw.len() - carry_len;
+            let carried = pending.raw[tail_start..].to_string();
+            let safe_raw = pending.raw[..tail_start].to_string();
+            let mut combined = carried;
+            combined.push_str(&data);
+            let contextual = scan_stream_event_data(stream, &combined);
+            emit_stream_event(
+                stream,
+                events,
+                request_name,
+                pending.index,
+                pending.elapsed_ms,
+                &safe_raw,
+                &pending.contextual,
+                None,
+            )?;
+            queue_or_emit_event(
+                stream,
+                events,
+                request_name,
+                index,
+                elapsed_ms,
+                combined,
+                contextual,
+            )?;
+        }
+    } else {
+        let contextual = scan_stream_event_data(stream, &data);
+        queue_or_emit_event(
+            stream,
+            events,
+            request_name,
+            index,
+            elapsed_ms,
+            data,
+            contextual,
+        )?;
     }
     Ok(())
+}
+
+fn flush_pending_tail(
+    stream: &mut StreamRead<'_>,
+    events: &mut Vec<StreamEvent>,
+    request_name: &str,
+) -> Result<(), TargetSendError> {
+    if let Some(pending) = stream.pending.take() {
+        let redactor = stream_redactor(stream);
+        let tail_len = redactor.split_tail_len(&pending.raw);
+        let split = pending.raw.len() - tail_len;
+        let hidden = (tail_len > 0).then_some("***");
+        emit_stream_event(
+            stream,
+            events,
+            request_name,
+            pending.index,
+            pending.elapsed_ms,
+            &pending.raw[..split],
+            &pending.contextual,
+            hidden,
+        )?;
+    }
+    Ok(())
+}
+
+/// Rewrite streamed event data in the aggregated raw body to match the redacted events, hiding
+/// secrets that were split across event boundaries in the rendered body too.
+pub(super) fn sanitize_stream_split_body(
+    text: &str,
+    content_type: &str,
+    events: &[StreamEvent],
+) -> String {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    if events.is_empty() {
+        return text.to_string();
+    }
+    match media.as_str() {
+        "text/event-stream" => sanitize_sse_body(text, events),
+        "application/x-ndjson" => sanitize_ndjson_body(text, events),
+        _ => text.to_string(),
+    }
+}
+
+fn apply_event_data_to_lines(
+    lines: &mut [(String, String)],
+    data_lines: &[(usize, String)],
+    data: &str,
+) {
+    if data_lines.is_empty() {
+        return;
+    }
+    let replacements: Vec<&str> = data.split('\n').collect();
+    if replacements.len() == data_lines.len() {
+        for ((index, prefix), replacement) in data_lines.iter().zip(replacements) {
+            lines[*index].0 = format!("{prefix}{replacement}");
+        }
+    } else {
+        for (position, (index, prefix)) in data_lines.iter().enumerate() {
+            let replacement = if position == 0 {
+                data.replace('\n', " ")
+            } else {
+                String::new()
+            };
+            lines[*index].0 = format!("{prefix}{replacement}");
+        }
+    }
+}
+
+fn sanitize_sse_body(text: &str, events: &[StreamEvent]) -> String {
+    let mut lines = split_lines(text);
+    let mut event_index = 0usize;
+    let mut index = 0usize;
+    while index < lines.len() {
+        if lines[index].0.is_empty() {
+            index += 1;
+            continue;
+        }
+        let mut data_lines = Vec::new();
+        while index < lines.len() && !lines[index].0.is_empty() {
+            let (field, value) = sse_field_value(&lines[index].0);
+            if field == "data" {
+                let raw_prefix = &lines[index].0[..lines[index].0.len() - value.len()];
+                let prefix = if raw_prefix.contains(':') {
+                    raw_prefix.to_string()
+                } else {
+                    format!("{raw_prefix}: ")
+                };
+                data_lines.push((index, prefix));
+            }
+            index += 1;
+        }
+        let terminated = index < lines.len();
+        if terminated && !data_lines.is_empty() && event_index < events.len() {
+            apply_event_data_to_lines(&mut lines, &data_lines, &events[event_index].data);
+            event_index += 1;
+        }
+    }
+    join_lines(&lines)
+}
+
+fn sanitize_ndjson_body(text: &str, events: &[StreamEvent]) -> String {
+    let mut lines = split_lines(text);
+    let mut event_index = 0usize;
+    for (line_number, line) in lines.iter_mut().enumerate() {
+        let (bom, content) = if line_number == 0
+            && let Some(rest) = line.0.strip_prefix('\u{feff}')
+        {
+            ("\u{feff}", rest)
+        } else {
+            ("", line.0.as_str())
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        if event_index < events.len() {
+            let trimmed = content.trim_end();
+            let trailing = &content[trimmed.len()..];
+            line.0 = format!("{bom}{}{trailing}", events[event_index].data);
+            event_index += 1;
+        }
+    }
+    join_lines(&lines)
 }
 
 /// Hide contextual JSON findings inside an aggregated SSE or NDJSON stream body.
@@ -260,6 +527,13 @@ fn sse_field_value(content: &str) -> (&str, &str) {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
         {
             (field, rest.strip_prefix(' ').unwrap_or(rest))
+        }
+        None if !line.is_empty()
+            && line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
+        {
+            (line, "")
         }
         _ => ("", content),
     }
@@ -502,6 +776,7 @@ pub(super) fn read_stream_body(
             }
         }
     }
+    flush_pending_tail(stream, &mut events, request_name)?;
     Ok((
         bytes,
         StreamResult {

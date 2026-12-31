@@ -2166,6 +2166,430 @@ fn stream_short_sensitive_value_keeps_ordinary_word_readable() {
 }
 
 #[test]
+fn stream_holds_secret_split_across_events() {
+    let secret = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+    let (first, rest) = secret.split_at(16);
+    let dir = TestDir::new("stream-split-secret");
+    for (content_type, body) in [
+        (
+            "text/event-stream",
+            format!("data: before {first}\n\ndata: {rest} after\n\n"),
+        ),
+        (
+            "application/x-ndjson",
+            format!("before {first}\n{rest} after\n"),
+        ),
+    ] {
+        let server = Server::one(reply(body).header("Content-Type", content_type));
+        dir.write(
+            "api.http",
+            &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", server.addr),
+        );
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--stream",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[("one", secret), ("two", "x-unused-x")],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(first), "{rendered}");
+        assert!(!rendered.contains(rest), "{rendered}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let body = document["results"][0]["response"]["body"].as_str().unwrap();
+        assert!(!body.contains(secret), "{body}");
+        assert!(!body.contains(first), "{body}");
+        assert!(!body.contains(rest), "{body}");
+        let events = document["results"][0]["response"]["stream"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            !events[0]["data"].as_str().unwrap().contains(first),
+            "{events:?}"
+        );
+        assert!(
+            events[1]["data"].as_str().unwrap().contains("***"),
+            "{events:?}"
+        );
+        assert!(
+            events[1]["data"].as_str().unwrap().contains("after"),
+            "{events:?}"
+        );
+    }
+
+    let base64 = STANDARD.encode(secret);
+    let (b64_first, b64_rest) = base64.split_at(22);
+    let server = Server::one(
+        reply(format!(
+            "data: before {b64_first}\n\ndata: {b64_rest} after\n\n"
+        ))
+        .header("Content-Type", "text/event-stream"),
+    );
+    dir.write(
+        "api.http",
+        &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", secret), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains(base64.as_str()), "{body}");
+    assert!(!body.contains(b64_first), "{body}");
+    assert!(!body.contains(b64_rest), "{body}");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    for event in events {
+        let data = event["data"].as_str().unwrap();
+        assert!(!data.contains(base64.as_str()), "{data}");
+        assert!(!data.contains(b64_first), "{data}");
+        assert!(!data.contains(b64_rest), "{data}");
+    }
+
+    let short_server =
+        Server::one(reply("data: ab\n\ndata: cd\n\n").header("Content-Type", "text/event-stream"));
+    dir.write(
+        "api.http",
+        &format!(
+            "POST http://{}/x\n\n{{{{secret:one}}}}\n",
+            short_server.addr
+        ),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", "abcd"), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains("abcd"), "{body}");
+    assert!(!body.contains("ab"), "{body}");
+    assert!(!body.contains("cd"), "{body}");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["data"].as_str().unwrap().contains("abcd") })
+    );
+
+    let unicode_secret = "ééééé";
+    let unicode_server =
+        Server::one(reply("data: pre éé\n\n").header("Content-Type", "text/event-stream"));
+    dir.write(
+        "api.http",
+        &format!(
+            "POST http://{}/x\n\n{{{{secret:one}}}}\n",
+            unicode_server.addr
+        ),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", unicode_secret), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["index"], 1);
+    let data = events[0]["data"].as_str().unwrap();
+    assert!(data.contains("***"), "{data}");
+    assert!(!data.contains("éé"), "{data}");
+
+    let eof_secret = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+    let eof_first = &eof_secret[..20];
+    let eof_server = Server::one(
+        reply(format!("data: pre {eof_first}\n\n")).header("Content-Type", "text/event-stream"),
+    );
+    dir.write(
+        "api.http",
+        &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", eof_server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", eof_secret), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["index"], 1);
+    let data = events[0]["data"].as_str().unwrap();
+    assert!(data.starts_with("pre "), "{data}");
+    assert!(data.ends_with("***"), "{data}");
+    assert!(!data.contains(eof_first), "{data}");
+}
+
+#[test]
+fn stream_releases_non_continuing_tail_and_handles_double_percent_splits() {
+    let secret = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+    let dir = TestDir::new("stream-tail-release");
+    let ordinary = Server::one(
+        reply("data: endZ\n\ndata: hello\n\n").header("Content-Type", "text/event-stream"),
+    );
+    dir.write(
+        "api.http",
+        &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", ordinary.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", secret), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(body.contains("endZ"), "{body}");
+    assert!(body.contains("hello"), "{body}");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["data"], "endZ");
+    assert_eq!(events[1]["data"], "hello");
+
+    let special = "Zx9/Kq2+Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+    let encoded = special.replace('/', "%252F").replace('+', "%252B");
+    let (first, rest) = encoded.split_at(encoded.len() / 2);
+    let server = Server::one(
+        reply(format!("data: pre {first}\n\ndata: {rest} post\n\n"))
+            .header("Content-Type", "text/event-stream"),
+    );
+    dir.write(
+        "api.http",
+        &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", special), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(first), "{rendered}");
+    assert!(!rendered.contains(rest), "{rendered}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert!(!body.contains(first), "{body}");
+    assert!(!body.contains(rest), "{body}");
+
+    let long = "Ab3dE5fG7hI9jK1lM2nO4pQ6".repeat(200);
+    let (long_first, long_rest) = long.split_at(long.len() / 2);
+    let long_server = Server::one(
+        reply(format!(
+            "data: pre {long_first}\n\ndata: {long_rest} post\n\n"
+        ))
+        .header("Content-Type", "text/event-stream"),
+    );
+    dir.write(
+        "api.http",
+        &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", long_server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[("one", &long), ("two", "x-unused-x")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(!rendered.contains(long_first), "{rendered}");
+    assert!(!rendered.contains(long_rest), "{rendered}");
+}
+
+#[test]
+fn stream_holds_unicode_capped_lowercase_percent_and_colonless_sse_splits() {
+    let dir = TestDir::new("stream-split-round3");
+    let run_stream = |body: String, secret: &str| -> (String, Value) {
+        let server = Server::one(reply(body).header("Content-Type", "text/event-stream"));
+        dir.write(
+            "api.http",
+            &format!("POST http://{}/x\n\n{{{{secret:one}}}}\n", server.addr),
+        );
+        let out = command(
+            &dir.0,
+            &[
+                "run",
+                "api.http",
+                "--stream",
+                "--json",
+                "--body-limit",
+                "full",
+            ],
+            &[("one", secret), ("two", "x-unused-x")],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let rendered = text(&out);
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (rendered, document)
+    };
+
+    let (rendered, document) = run_stream(
+        "data: pre caf\\u00\n\ndata: e9 x post\n\n".to_string(),
+        "café",
+    );
+    assert!(!rendered.contains("caf"), "unicode escape secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: *** x post\n\n");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["data"], "pre ");
+    assert_eq!(events[1]["data"], "*** x post");
+
+    let (rendered, document) = run_stream(
+        "data: pre \\u0073e\n\ndata: cret x post\n\n".to_string(),
+        "secret",
+    );
+    assert!(!rendered.contains("secret"), "ascii unicode escape leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: *** x post\n\n");
+
+    let (rendered, document) =
+        run_stream("data: pre a%2\n\ndata: bb x post\n\n".to_string(), "a+b");
+    assert!(
+        !rendered.contains("a%2bb"),
+        "lowercase percent secret leaked"
+    );
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: *** x post\n\n");
+
+    let long = "Ab3dE5fG7hI9jK1lM2nO4pQ6".repeat(200);
+    let (rendered, document) = run_stream(format!("data: pre {}\n\n", &long[..4096]), &long);
+    assert!(!rendered.contains(&long[..4096]), "capped secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre ***\n\n");
+
+    let (first, rest) = long.split_at(3000);
+    let (middle, remaining) = rest.split_at(1096);
+    let (rendered, document) =
+        run_stream(format!("data: pre {first}\n\ndata: {middle}\n\n"), &long);
+    assert!(!rendered.contains(first), "capped split secret leaked");
+    assert!(!rendered.contains(middle), "capped split secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: ***\n\n");
+
+    let (rendered, document) = run_stream(
+        format!("data: pre {first}\n\ndata: {middle}\n\ndata: {remaining} post\n\n"),
+        &long,
+    );
+    assert!(!rendered.contains(first), "capped complete secret leaked");
+    assert!(!rendered.contains(middle), "capped complete secret leaked");
+    assert!(
+        !rendered.contains(remaining),
+        "capped complete secret leaked"
+    );
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: pre \n\ndata: \n\ndata: *** post\n\n");
+
+    let secret = "Zx9Kq2Lm7Rt4Vw8Yb3Nc6Hd1Pf5Jg0";
+    let (first, rest) = secret.split_at(16);
+    let (rendered, document) = run_stream(
+        format!("data\n\ndata: pre {first}\n\ndata: {rest} post\n\n"),
+        secret,
+    );
+    assert!(!rendered.contains(secret), "colonless sse secret leaked");
+    let body = document["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(body, "data: \n\ndata: pre \n\ndata: *** post\n\n");
+    let events = document["results"][0]["response"]["stream"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["data"], "");
+    assert_eq!(events[1]["data"], "pre ");
+    assert_eq!(events[2]["data"], "*** post");
+}
+
+#[test]
 fn truncated_stream_sensitive_array_is_hidden() {
     let body = r#"data: {"password":["required"]"#;
     let mut response = reply(body);
@@ -3869,7 +4293,6 @@ fn documented_limits_are_accurate() {
     let twice = STANDARD.encode(STANDARD.encode(secret));
     let (upper, lower) = (secret.to_uppercase(), secret.to_lowercase());
     let start = &secret[..12];
-    let shown = [&reversed, &twice, &upper, &lower, start];
     let server = Server::one(reply(format!(
         "{reversed} {twice} {upper} {lower} {start}..."
     )));
@@ -3885,7 +4308,12 @@ fn documented_limits_are_accurate() {
     )
     .output()
     .unwrap();
-    for form in shown {
-        assert!(text(&out).contains(form), "{form} is hidden now");
+    assert!(
+        text(&out).contains(&reversed),
+        "reversed value is hidden now"
+    );
+    assert!(text(&out).contains(start), "word-like piece was hidden now");
+    for hidden in [twice.as_str(), upper.as_str(), lower.as_str()] {
+        assert!(!text(&out).contains(hidden), "value spelling leaked");
     }
 }
