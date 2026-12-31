@@ -23,8 +23,8 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 
 `suzi redact [PATH|-] [--explain] [--config <path>] [--discover-config] [--env <name>]` applies the redaction engine to arbitrary text or JSON (stdin default, no HTTP). It uses `[redact]` rules, `SUZI_SECRET_*` env values, and configured `[redact] variables` from the selected environment/process env; it never reads `.suzi/` or the keyring.
 
-- Plain output prints the input with matches and contextual fields replaced by `***`.
-- `--explain` prints JSON `[{where, rule, count}]` grouped by location/rule, never values: JSON paths such as `$.data.pin`, `$` for other text, `header:<name>` for headers. Use it to test a new rule.
+- Plain output prints the input with matches and contextual fields replaced by `***`; sensitive header-like `Name: value` lines are scrubbed per line with configured `headers`/built-in header rules.
+- `--explain` prints JSON `[{where, rule, count}]` grouped by location/rule, never values: JSON paths such as `$.data.pin`, `$` for other text, `header:<name>` for header lines. Use it to test a new rule.
 - Config/read errors exit `2` with `context.command = "redact"`.
 
 ## list

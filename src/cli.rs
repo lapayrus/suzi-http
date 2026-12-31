@@ -1201,17 +1201,9 @@ fn redact_command(
         match crate::config::load_with_discovery(config, &root, env, discover_config, false) {
             Ok(settings) => settings,
             Err(err) => {
-                let hint = crate::config::environment_hint(
-                    &err,
-                    config,
-                    &root,
-                    env,
-                    discover_config,
-                    false,
-                );
-                let error = SuziError::classify(err)
-                    .with_hint(hint)
-                    .with_command("redact");
+                // Deliberately no environment hint here: that helper reads the secret store to
+                // redact its suggestions, while `redact` promises not to touch it.
+                let error = SuziError::classify(err).with_command("redact");
                 return report_error(error_json, error, 2);
             }
         };
@@ -1235,7 +1227,8 @@ fn redact_command(
             }
         }
     };
-    let mut findings = crate::redact::Findings::with_rules(std::sync::Arc::new(settings.redaction));
+    let rules = settings.redaction;
+    let mut findings = crate::redact::Findings::with_rules(std::sync::Arc::new(rules.clone()));
     let mut variables = std::collections::BTreeMap::new();
     for (name, value) in &settings.env_vars {
         if findings.rules().redacts_variable(name) {
@@ -1259,22 +1252,121 @@ fn redact_command(
             findings.add_certain(value, format!("variable:{name}"));
         }
     }
+    for (name, value) in sensitive_header_lines(&input, &rules) {
+        if !value.is_empty() {
+            let header = std::collections::BTreeMap::from([(name, value)]);
+            crate::redact::collect_response_credentials("", &header, &mut findings);
+        }
+    }
     crate::redact::collect_response_credentials(
         &input,
         &std::collections::BTreeMap::new(),
         &mut findings,
     );
     let redactor = crate::redact::Redactor::from_findings(&findings);
+    let report_redactor = crate::redact::Redactor::for_report(&findings);
     let output = if explain {
         let mut log = crate::redact::RedactionLog::default();
         log.add_contextual(&findings);
-        log.add_text(&input, &redactor);
-        format!("{}\n", log.to_json(&redactor))
+        if serde_json::from_str::<serde_json::Value>(&input).is_ok() {
+            log.add_text(&input, &redactor);
+        } else {
+            let header_redactor = crate::redact::Redactor::for_header_names(&findings);
+            let mut rest = String::with_capacity(input.len());
+            for chunk in input.split_inclusive('\n') {
+                let (content, ending) = split_line_ending(chunk);
+                if let Some((name, value)) = sensitive_header_line(content, &rules) {
+                    let lower = name.to_ascii_lowercase();
+                    let location = format!("header:{lower}");
+                    log.add_matches(&lower, &location, &header_redactor);
+                    log.add_matches(value, &location, &redactor);
+                    rest.push_str(ending);
+                } else {
+                    rest.push_str(content);
+                    rest.push_str(ending);
+                }
+            }
+            log.add_text(&rest, &redactor);
+        }
+        format!("{}\n", log.to_json(&report_redactor))
     } else {
         let redacted = crate::redact::redact_contextual_text(&input, findings.contextual());
+        let redacted = redact_header_lines(&redacted, &rules, findings.contextual());
         redactor.redact(&redacted)
     };
     write_stdout_or_exit(&output, error_json, "redact").unwrap_or(0)
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn sensitive_header_line<'a>(
+    content: &'a str,
+    rules: &crate::redact::RedactionRules,
+) -> Option<(&'a str, &'a str)> {
+    let (prefix, value) = content.split_once(':')?;
+    let name = prefix.trim();
+    (valid_header_name(name) && rules.is_sensitive_header(name)).then_some((name, value.trim()))
+}
+
+fn sensitive_header_lines(
+    input: &str,
+    rules: &crate::redact::RedactionRules,
+) -> Vec<(String, String)> {
+    input
+        .lines()
+        .filter_map(|line| sensitive_header_line(line, rules))
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+fn split_line_ending(chunk: &str) -> (&str, &str) {
+    for ending in ["\r\n", "\n", "\r"] {
+        if let Some(content) = chunk.strip_suffix(ending) {
+            return (content, ending);
+        }
+    }
+    (chunk, "")
+}
+
+fn redact_header_lines(
+    text: &str,
+    rules: &crate::redact::RedactionRules,
+    contextual: &[crate::redact::ContextualFinding],
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (content, ending) = split_line_ending(chunk);
+        let (prefix, value) = match content.split_once(':') {
+            Some((prefix, value)) if valid_header_name(prefix.trim()) => (prefix, value),
+            _ => {
+                out.push_str(chunk);
+                continue;
+            }
+        };
+        let name = prefix.trim();
+        let trimmed = value.trim();
+        if rules.is_sensitive_header(name)
+            && !trimmed.is_empty()
+            && crate::redact::redact_contextual_header(name, trimmed, contextual) == "***"
+        {
+            let start = value.find(trimmed).unwrap_or(0);
+            out.push_str(prefix);
+            out.push(':');
+            out.push_str(&value[..start]);
+            out.push_str("***");
+            out.push_str(&value[start + trimmed.len()..]);
+            out.push_str(ending);
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
 }
 
 fn coverage_command(args: &crate::coverage::CoverageArgs, error_json: bool) -> i32 {

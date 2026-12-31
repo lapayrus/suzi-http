@@ -121,7 +121,7 @@ kubectl logs api | suzi redact             # hide detected secrets in any text
 suzi redact --explain response.json        # list where/rule/count; never values
 ```
 
-Without `--explain`, it prints the input with matches and contextual JSON fields replaced by `***`, preserving other bytes and newlines. `--explain` is the quick way to test a new `[redact]` rule: it prints a JSON array of `{where, rule, count}` grouped by location and rule and never includes a hidden value. JSON input uses paths such as `$.data.pin`, non-JSON text uses `$`, and headers use `header:<name>`.
+Without `--explain`, it prints the input with matches and contextual JSON fields replaced by `***`, preserving other bytes and newlines; sensitive header-like `Name: value` lines use configured `headers` globs and built-in sensitive header names. `--explain` is the quick way to test a new `[redact]` rule: it prints a JSON array of `{where, rule, count}` grouped by location and rule and never includes a hidden value. JSON input uses paths such as `$.data.pin`, non-JSON text uses `$`, and header lines use `header:<lowercase-name>`.
 
 Project and user `[redact]` rules, `SUZI_SECRET_*` process environment values, and configured `[redact] variables` from the selected environment or process environment apply. The command reads the config from `./suzi.toml` by default (`--config`, `--discover-config`, `--env` work as for `run`), never opens `.suzi/` or the keyring, and exits `2` for malformed config or unreadable input (`context.command = "redact"`).
 
@@ -135,7 +135,7 @@ After every HTTP response, suzi scans the response body and sensitive response h
 
 Assertions and captures still evaluate the raw response; captured values are sent raw on later requests and are redacted in output. For `@download` responses, the body streams to disk and only the first 4 MiB is buffered, so body scanning (and assertions/captures) sees at most that prefix; sensitive response headers are always scanned.
 
-JSON output always includes top-level `redactions`: an array of `{where, rule, count}` entries grouped by location and rule, with no hidden values. Contextual findings use their JSON path or header location; global matches are located in each rendered result field. Path keys and rule names are redacted before output. `suzi redact --explain` prints the same shape for arbitrary text, which makes it easy to test a new rule.
+JSON output always includes top-level `redactions`: an array of `{where, rule, count}` entries grouped by location and rule, with no hidden values. Contextual findings use their JSON path or header location; global matches are located in stored result fields before body-limit truncation or compact omission, and a cut-off body tail may have no separate entry. Header names, dry-run step names/conditions, and WebSocket names/direction groups are included. Path keys and rule names are redacted with a reporting redactor that also includes contextual values. `suzi redact --explain` prints the same shape for arbitrary text, which makes it easy to test a new rule.
 
 Sensitive headers (case-insensitive):
 

@@ -105,7 +105,7 @@ suzi redact --explain response.json        # JSON list of where/rule/count; neve
 ```
 
 - Normal output preserves the input (including newlines) with detected credentials, rule matches, and contextual JSON fields replaced by `***`.
-- `--explain` prints one JSON array `[{where, rule, count}]`, grouped by location and rule, never values. JSON input uses paths such as `$.data.pin`; non-JSON text uses `$`; headers use `header:<name>`. Use it to test a new key/header/PII/regex/JSONPath rule before running requests.
+- `--explain` prints one JSON array `[{where, rule, count}]`, grouped by location and rule, never values. JSON input uses paths such as `$.data.pin`; non-JSON text uses `$`; sensitive header-like `Name: value` lines use `header:<lowercase-name>` and are scrubbed per line (configured `headers` globs and built-in sensitive header names apply). Use it to test a new key/header/PII/regex/JSONPath rule before running requests.
 - Config is loaded from `./suzi.toml` by default; `--config`, `--discover-config`, `--env`, and user-config `[[redact.allow]]` follow the `run` rules. Malformed config or unreadable input exits `2` with `context.command = "redact"`.
 
 ## suzi list

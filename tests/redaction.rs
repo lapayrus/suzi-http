@@ -4565,3 +4565,140 @@ pattern = "ticket-[0-9]{8}"
         assert!(!rendered.contains(value), "{rendered}");
     }
 }
+
+#[test]
+fn json_output_reports_key_redactions_and_hides_contextual_locations() {
+    let dir = TestDir::new("json-key-redactions");
+    dir.write(
+        "suzi.toml",
+        r#"
+[[redact.rules]]
+name = "ticket"
+pattern = "ticket-[0-9]{8}"
+"#,
+    );
+    let server = Server::one(
+        reply(r#"{"ticket-12345678":{"pin":"4930"}}"#).header("Content-Type", "application/json"),
+    );
+    dir.write("api.http", &format!("GET http://{}/x\n", server.addr));
+    let out = command(
+        &dir.0,
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["results"][0]["response"]["body"],
+        r#"{"***":{"pin":"***"}}"#
+    );
+    assert_eq!(
+        document["redactions"],
+        json!([
+            {"where": "$['***']", "rule": "ticket", "count": 1},
+            {"where": "$['***'].pin", "rule": "key:pin", "count": 1},
+        ])
+    );
+    let rendered = text(&out);
+    for value in ["ticket-12345678", "4930"] {
+        assert!(!rendered.contains(value), "{rendered}");
+    }
+}
+
+#[test]
+fn standalone_redact_uses_configured_variables_and_headers() {
+    let dir = TestDir::new("redact-variables-headers");
+    dir.write(
+        "suzi.toml",
+        r#"
+[redact]
+variables = ["LOGS_TOKEN"]
+headers = ["X-Custom-*"]
+
+[[redact.rules]]
+name = "ticket"
+pattern = "ticket-[0-9]{8}"
+
+[environments.dev]
+LOGS_TOKEN = "config-variable-value-111"
+"#,
+    );
+    dir.write(
+        "log.txt",
+        "X-Custom-Foo: header-value-123\nplain config-variable-value-111\n",
+    );
+    let out = command(&dir.0, &["redact", "--env", "dev", "log.txt"], &[])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(rendered.contains("X-Custom-Foo: ***"), "{rendered}");
+    assert!(rendered.contains("plain ***"), "{rendered}");
+    for value in ["header-value-123", "config-variable-value-111"] {
+        assert!(!rendered.contains(value), "{rendered}");
+    }
+
+    let explain = command(
+        &dir.0,
+        &["redact", "--explain", "--env", "dev", "log.txt"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(explain.status.code(), Some(0), "{}", text(&explain));
+    let entries: Value = serde_json::from_slice(&explain.stdout).unwrap();
+    assert_eq!(
+        entries,
+        json!([
+            {"where": "$", "rule": "variable:LOGS_TOKEN", "count": 1},
+            {"where": "header:x-custom-foo", "rule": "header:x-custom-foo", "count": 1},
+        ])
+    );
+    let explained = text(&explain);
+    for value in ["header-value-123", "config-variable-value-111"] {
+        assert!(!explained.contains(value), "{explained}");
+    }
+
+    dir.write("key.json", r#"{"ticket-12345678":{"pin":"4930"}}"#);
+    let explain = command(
+        &dir.0,
+        &["redact", "--explain", "--env", "dev", "key.json"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(explain.status.code(), Some(0), "{}", text(&explain));
+    let entries: Value = serde_json::from_slice(&explain.stdout).unwrap();
+    assert_eq!(
+        entries,
+        json!([
+            {"where": "$['***']", "rule": "ticket", "count": 1},
+            {"where": "$['***'].pin", "rule": "key:pin", "count": 1},
+        ])
+    );
+    let explained = text(&explain);
+    for value in ["ticket-12345678", "4930"] {
+        assert!(!explained.contains(value), "{explained}");
+    }
+
+    dir.write(
+        "override.txt",
+        "plain process-variable-value-222 and config-variable-value-111\n",
+    );
+    let out = command(&dir.0, &["redact", "--env", "dev", "override.txt"], &[])
+        .env("LOGS_TOKEN", "process-variable-value-222")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let rendered = text(&out);
+    assert!(
+        !rendered.contains("process-variable-value-222"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("config-variable-value-111"),
+        "process environment must override the configured variable: {rendered}"
+    );
+}

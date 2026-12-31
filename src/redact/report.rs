@@ -62,6 +62,8 @@ impl RedactionLog {
             Value::Object(map) => {
                 for (key, nested) in map {
                     path.push(PathStep::Key(key.clone()));
+                    let location = Location::Json(path.clone()).to_string();
+                    self.add_matches(key, &location, redactor);
                     self.walk_json(nested, path, redactor);
                     path.pop();
                 }
@@ -96,14 +98,14 @@ impl RedactionLog {
         }
     }
 
-    pub(crate) fn to_json(&self, redactor: &Redactor) -> Value {
+    pub(crate) fn to_json(&self, report_redactor: &Redactor) -> Value {
         Value::Array(
             self.entries
                 .iter()
                 .map(|((location, rule), count)| {
                     json!({
-                        "where": redactor.redact(location),
-                        "rule": redactor.redact(rule),
+                        "where": report_redactor.redact(location),
+                        "rule": report_redactor.redact(rule),
                         "count": count,
                     })
                 })
@@ -130,6 +132,7 @@ mod tests {
             ]),
         );
         let redactor = Redactor::from_findings(&findings);
+        let report = Redactor::for_report(&findings);
         let mut log = RedactionLog::default();
         log.add_contextual(&findings);
         log.add_text(
@@ -137,25 +140,59 @@ mod tests {
             &redactor,
         );
         assert_eq!(
-            log.to_json(&redactor),
+            log.to_json(&report),
             json!([
-                {"where": "$.data.keys.***", "rule": "acme-key", "count": 1},
+                {"where": "$.data.keys.***", "rule": "acme-key", "count": 2},
                 {"where": "$.data.pin", "rule": "key:pin", "count": 1},
-                {"where": "$.data['***']", "rule": "known", "count": 1},
+                {"where": "$.data['***']", "rule": "known", "count": 2},
             ])
         );
+    }
+
+    #[test]
+    fn json_keys_are_scanned_and_contextual_values_do_not_leak() {
+        let mut findings = Findings::new();
+        findings.add_certain("ticket-12345678", "ticket");
+        let redactor = Redactor::from_findings(&findings);
+        let report = Redactor::for_report(&findings);
+        let mut log = RedactionLog::default();
+        log.add_text(r#"{"ticket-12345678":"ok"}"#, &redactor);
+        assert_eq!(
+            log.to_json(&report),
+            json!([{"where": "$['***']", "rule": "ticket", "count": 1}])
+        );
+
+        let mut findings = Findings::new();
+        findings.add_contextual(
+            "4930",
+            "key:pin",
+            Location::Json(vec![
+                PathStep::Key("4930".into()),
+                PathStep::Key("pin".into()),
+            ]),
+        );
+        let report = Redactor::for_report(&findings);
+        let mut log = RedactionLog::default();
+        log.add_contextual(&findings);
+        let rendered = log.to_json(&report);
+        assert_eq!(
+            rendered,
+            json!([{"where": "$['***'].pin", "rule": "key:pin", "count": 1}])
+        );
+        assert!(!rendered.to_string().contains("4930"));
     }
 
     #[test]
     fn plain_text_uses_root_and_repeated_matches_count() {
         let findings = Findings::from_values(["secret-one".to_string()]);
         let redactor = Redactor::from_findings(&findings);
+        let report = Redactor::for_report(&findings);
         let mut log = RedactionLog::default();
         log.add_text("secret-one and secret-one", &redactor);
         assert_eq!(
-            log.to_json(&redactor),
+            log.to_json(&report),
             json!([{"where": "$", "rule": "known", "count": 2}])
         );
-        assert!(!log.to_json(&redactor).to_string().contains("secret-one"));
+        assert!(!log.to_json(&report).to_string().contains("secret-one"));
     }
 }

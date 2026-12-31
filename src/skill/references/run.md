@@ -84,7 +84,7 @@
 - `timing` covers the last send; unmeasured phases are `null`. `dns_ms` and `connect_ms` (TCP and TLS) are `null` on a reused connection. `headers_ms` is the time to first byte, including both and any redirects. `timing` is omitted without a live response.
 - Response headers are lowercased; duplicates are joined by `, `.
 - Bodies are redacted, then cut on a UTF-8 character boundary. `truncated` is `true` only if bytes were removed. Redaction stops once the output limit is exceeded.
-- Top-level `redactions` is always present, grouped by location and rule, never values. Locations are JSON paths (`$.data.pin`), `$` for non-JSON text, `header:<name>`, or `file`/`name`/`method`/`url`/`error`/`assertion`/`request`/`stream`/`websocket`/`download`/`warning`; counts are replacements at that location. Path keys and rule names are redacted.
+- Top-level `redactions` is always present, grouped by location and rule, never values. Locations are JSON paths (`$.data.pin`), `$` for non-JSON text, `header:<name>`, or `file`/`name`/`method`/`url`/`error`/`assertion`/`request`/`stream`/`websocket`/`download`/`warning`; counts are detections in stored fields before truncation/compact, including header names and step/WebSocket names. Path keys and rule names redact contextual values too.
 - Streams add `response.stream`; downloads add `"download":{"path","bytes"}`.
 - A non-download body over 4 MiB (`4194304` bytes) fails that request instead of being buffered.
 

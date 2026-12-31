@@ -444,6 +444,7 @@ pub fn to_compact_json_value(output: &RunOutput) -> Value {
 fn json_document(output: &RunOutput, compact: bool) -> Value {
     let redactor = Redactor::from_findings(&output.findings);
     let header_redactor = header_name_redactor(&output.findings);
+    let report_redactor = Redactor::for_report(&output.findings);
     let redactions = collect_redactions(output, &redactor);
     let results: Vec<Value> = output
         .results
@@ -596,7 +597,7 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
             "passed": output.summary.passed,
             "failed": output.summary.failed,
         },
-        "redactions": redactions.to_json(&redactor),
+        "redactions": redactions.to_json(&report_redactor),
     });
     if compact {
         document["compact"] = json!(true);
@@ -620,6 +621,7 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
 
 fn collect_redactions(output: &RunOutput, redactor: &Redactor) -> crate::redact::RedactionLog {
     let mut log = crate::redact::RedactionLog::default();
+    let header_redactor = Redactor::for_header_names(&output.findings);
     log.add_contextual(&output.findings);
     for result in &output.results {
         log.add_matches(&result.file, "file", redactor);
@@ -638,28 +640,33 @@ fn collect_redactions(output: &RunOutput, redactor: &Redactor) -> crate::redact:
         }
         if let Some(request) = &result.dry_run_request {
             for (name, value) in &request.headers {
-                log.add_matches(
-                    value,
-                    &format!("header:{}", name.to_ascii_lowercase()),
-                    redactor,
-                );
+                let lower = name.to_ascii_lowercase();
+                let location = format!("header:{lower}");
+                log.add_matches(&lower, &location, &header_redactor);
+                log.add_matches(value, &location, redactor);
             }
             if let Some(body) = &request.body {
                 log.add_text(body, redactor);
             }
             for step in request.steps.iter().flatten() {
-                if let Some(data) = &step.data {
-                    log.add_matches(data, "request", redactor);
+                for text in [
+                    step.name.as_deref(),
+                    step.condition.as_deref(),
+                    step.data.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    log.add_matches(text, "request", redactor);
                 }
             }
         }
         if let Some(response) = &result.response {
             for (name, value) in &response.headers {
-                log.add_matches(
-                    value,
-                    &format!("header:{}", name.to_ascii_lowercase()),
-                    redactor,
-                );
+                let lower = name.to_ascii_lowercase();
+                let location = format!("header:{lower}");
+                log.add_matches(&lower, &location, &header_redactor);
+                log.add_matches(value, &location, redactor);
             }
             log.add_text(&response.body, redactor);
             if let Some(download) = &response.download {
@@ -673,8 +680,28 @@ fn collect_redactions(output: &RunOutput, redactor: &Redactor) -> crate::redact:
             }
             if let Some(websocket) = &response.websocket {
                 for message in &websocket.messages {
-                    if let MessageData::Text(text) = &message.data {
-                        log.add_text(text, redactor);
+                    if let Some(name) = &message.name {
+                        log.add_matches(name, "websocket", redactor);
+                    }
+                }
+                for direction in [Direction::Sent, Direction::Received] {
+                    let texts: Vec<&str> = websocket
+                        .messages
+                        .iter()
+                        .filter(|message| message.direction == direction)
+                        .filter_map(|message| match &message.data {
+                            MessageData::Text(text) => Some(text.as_str()),
+                            MessageData::Binary(_) => None,
+                        })
+                        .collect();
+                    let separate: String = texts.iter().map(|text| redactor.redact(text)).collect();
+                    let joined = texts.concat();
+                    if redactor.redact(&joined) != separate {
+                        log.add_matches(&joined, "websocket", redactor);
+                    } else {
+                        for text in texts {
+                            log.add_text(text, redactor);
+                        }
                     }
                 }
                 if let Some(close) = &websocket.close {
