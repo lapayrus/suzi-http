@@ -184,16 +184,9 @@ fn secret_in_key_position(input: &str) -> bool {
                     break;
                 }
                 '"' | '\'' => {
-                    let mut next = None;
-                    for ch in input[pos + ch.len_utf8()..].chars() {
-                        if ch == '\n' || ch == '\r' {
-                            break;
-                        }
-                        if !ch.is_whitespace() {
-                            next = Some(ch);
-                            break;
-                        }
-                    }
+                    let next = input[pos + ch.len_utf8()..]
+                        .chars()
+                        .find(|ch| !ch.is_whitespace());
                     result = matches!(next, Some(':') | Some('='));
                     break;
                 }

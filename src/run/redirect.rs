@@ -126,7 +126,7 @@ pub(super) fn redact_blocked_error_message(
         return error.to_string();
     };
     let origin_start = start + PREFIX.len();
-    let Some(relative_end) = error[origin_start..].find('`') else {
+    let Some(relative_end) = error[origin_start..].find("` because ") else {
         return error.to_string();
     };
     let origin_end = origin_start + relative_end;
@@ -169,7 +169,7 @@ pub(super) fn redact_refused_error_message(
 ) -> String {
     if let Some(marker) = error.find(" to `") {
         let origin_start = marker + 5;
-        if let Some(relative_end) = error[origin_start..].find('`') {
+        if let Some(relative_end) = error[origin_start..].find("`: ") {
             let origin_end = origin_start + relative_end;
             let redacted =
                 redact_blocked_origin(&error[origin_start..origin_end], known_values, literals);
@@ -310,5 +310,25 @@ mod tests {
             Url::parse("https://user:pass@attacker.example:9443/collect?token=hidden#fragment")
                 .unwrap();
         assert_eq!(origin_label(&url), "https://attacker.example:9443");
+    }
+
+    #[test]
+    fn refused_and_blocked_errors_redact_origins_containing_backticks() {
+        let known = BTreeSet::from(["AbC".to_string()]);
+        let literals = BTreeSet::new();
+        let blocked = blocked_redirect_message("http://x`AbC.attacker.invalid:9999");
+        let redacted = redact_blocked_error_message(&blocked, &known, &literals);
+        assert!(!redacted.to_ascii_lowercase().contains("abc"), "{redacted}");
+        assert!(
+            redacted.contains("x`***.attacker.invalid:9999"),
+            "{redacted}"
+        );
+        let refused = "refused POST to `http://x`AbC.attacker.invalid:9999`: secret `api` is not bound to this host; add it under [secrets.hosts] api in suzi.toml";
+        let redacted = redact_refused_error_message(refused, &known, &literals);
+        assert!(!redacted.to_ascii_lowercase().contains("abc"), "{redacted}");
+        assert!(
+            redacted.contains("x`***.attacker.invalid:9999"),
+            "{redacted}"
+        );
     }
 }

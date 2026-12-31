@@ -400,6 +400,7 @@ fn execute_request_inner(
                 request,
                 &vars,
                 &mut state.known_values,
+                &mut state.sensitive_literals,
                 ctx.secret_hosts,
             );
             (result, vars.fatal_error())
@@ -1417,6 +1418,7 @@ fn run_dry(
     request: &Request,
     vars: &Vars<'_>,
     known: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_hosts: &BTreeMap<String, Vec<String>>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
@@ -1435,9 +1437,18 @@ fn run_dry(
                     }
                 }
             }
+            literals.extend(resolved.sensitive_literals.iter().cloned());
+            let mut scratch = known.same_rules();
             for step in request.steps.iter().flatten() {
                 if let Step::Send(text) = step {
                     crate::redact::collect_request_credentials("", &[], Some(text), known);
+                    let _ = crate::redact::request_has_credentials(
+                        "",
+                        &[],
+                        Some(text),
+                        &mut scratch,
+                        literals,
+                    );
                 }
             }
             crate::redact::collect_request_credentials(
@@ -1445,6 +1456,13 @@ fn run_dry(
                 &resolved.headers,
                 resolved.dry_body.as_deref(),
                 known,
+            );
+            let _ = crate::redact::request_has_credentials(
+                &resolved.url,
+                &resolved.headers,
+                resolved.dry_body.as_deref(),
+                &mut scratch,
+                literals,
             );
             if let Err(err) = crate::policy::check(
                 &resolved.url,
@@ -1458,7 +1476,7 @@ fn run_dry(
                 && request.directives.auth.is_none()
                 && let Some(oauth) = &request.directives.oauth
                 && let Err(err) =
-                    super::oauth::check_directive_hosts(oauth, vars, known, secret_hosts)
+                    super::oauth::check_directive_hosts(oauth, vars, known, literals, secret_hosts)
             {
                 return failure_result(&file.path, &request, resolved.url, err);
             }

@@ -241,6 +241,14 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-backtick-literal-host" => Response {
+            status: 307,
+            headers: vec![(
+                "Location".into(),
+                "http://x`AbC.attacker.invalid:9999/oauth/token".into(),
+            )],
+            body: Vec::new(),
+        },
         "/oauth/token/redirect-mtls" => Response {
             status: 307,
             headers: vec![(
@@ -25035,6 +25043,41 @@ fn bound_secret_json_key_in_header_and_form_blocks_redirect() {
     assert!(error.contains("blocked redirect"), "{error}");
     assert!(!stdout(&out).contains("literal-form-password-124"));
     assert_eq!(target.request_count(), 0);
+
+    for (file, content_type, body, literal) in [
+        (
+            "json-multiline.http",
+            "application/json",
+            "{\n  \"{{secret:api}}\"\n  : \"literal-json-multiline-password-125\"\n}",
+            "literal-json-multiline-password-125",
+        ),
+        (
+            "yaml-multiline.http",
+            "application/yaml",
+            "\"{{secret:api}}\"\n: literal-yaml-multiline-password-126",
+            "literal-yaml-multiline-password-126",
+        ),
+    ] {
+        dir.write(
+            file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: {content_type}\n\n{body}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", "password")],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(!stdout(&out).contains(literal));
+        assert_eq!(target.request_count(), 0);
+    }
 }
 
 #[test]
@@ -25092,6 +25135,12 @@ fn refused_redirect_redacts_literal_credential_embedded_in_origin() {
             "xliteral-redirecturi-password-123",
         ),
         ("short.http", "redirect-short-literal-host", "AbC", "abc"),
+        (
+            "backtick.http",
+            "redirect-backtick-literal-host",
+            "AbC",
+            "abc",
+        ),
     ] {
         dir.write(
             file,

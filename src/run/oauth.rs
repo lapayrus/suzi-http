@@ -971,12 +971,37 @@ fn oauth_has_literal_transform(oauth: &OAuthDirective) -> bool {
     }
 }
 
+fn collect_oauth_field_credentials(
+    name: &str,
+    raw: &str,
+    sensitive: bool,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) {
+    let Ok(ResolvedValue { value, .. }) = vars.resolve_inner(raw, known) else {
+        return;
+    };
+    if sensitive && !value.is_empty() {
+        known.insert(value.clone());
+        literals.insert(value.clone());
+    }
+    let _ = crate::redact::request_has_credentials(
+        &value,
+        &[],
+        Some(&format!("{name}={value}")),
+        known,
+        literals,
+    );
+}
+
 /// Check the `@oauth` token and authorize URLs for host-bound secrets during `--dry-run`,
-/// without resolving secret values or sending anything.
+/// without sending anything.
 pub(super) fn check_directive_hosts(
     oauth: &OAuthDirective,
     vars: &Vars<'_>,
     known: &mut Findings,
+    literals: &mut BTreeSet<String>,
     secret_hosts: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
     let mut token_names = BTreeSet::new();
@@ -994,6 +1019,18 @@ pub(super) fn check_directive_hosts(
             if let Some(scope) = scope {
                 collect_template_secrets(scope, &mut token_names);
             }
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            collect_oauth_field_credentials(
+                "client_secret",
+                client_secret,
+                true,
+                vars,
+                known,
+                literals,
+            );
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
         }
         OAuthGrant::RefreshToken {
             client_id,
@@ -1008,6 +1045,28 @@ pub(super) fn check_directive_hosts(
             collect_template_secrets(refresh_token, &mut token_names);
             if let Some(scope) = scope {
                 collect_template_secrets(scope, &mut token_names);
+            }
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            if let Some(secret) = client_secret {
+                collect_oauth_field_credentials(
+                    "client_secret",
+                    secret,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            collect_oauth_field_credentials(
+                "refresh_token",
+                refresh_token,
+                true,
+                vars,
+                known,
+                literals,
+            );
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
             }
         }
         OAuthGrant::AuthorizationCode {
@@ -1030,6 +1089,39 @@ pub(super) fn check_directive_hosts(
             if let Some(scope) = scope {
                 collect_template_secrets(scope, &mut token_names);
             }
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            if let Some(secret) = client_secret {
+                collect_oauth_field_credentials(
+                    "client_secret",
+                    secret,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            collect_oauth_field_credentials("code", code, true, vars, known, literals);
+            collect_oauth_field_credentials(
+                "redirect_uri",
+                redirect_uri,
+                false,
+                vars,
+                known,
+                literals,
+            );
+            if let Some(verifier) = code_verifier {
+                collect_oauth_field_credentials(
+                    "code_verifier",
+                    verifier,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
         }
         OAuthGrant::Browser {
             authorize_url,
@@ -1048,6 +1140,20 @@ pub(super) fn check_directive_hosts(
                 collect_template_secrets(scope, &mut token_names);
                 collect_template_secrets(scope, &mut authorize_names);
             }
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            if let Some(secret) = client_secret {
+                collect_oauth_field_credentials(
+                    "client_secret",
+                    secret,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
         }
     }
     if let Ok(ResolvedValue {
@@ -1057,6 +1163,7 @@ pub(super) fn check_directive_hosts(
     }) = vars.resolve_inner(&oauth.token_url, known)
     {
         token_names.extend(secrets);
+        let _ = crate::redact::request_has_credentials(&token_url, &[], None, known, literals);
         crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;
     }
     if let Some(authorize_url) = browser_authorize
@@ -1067,6 +1174,7 @@ pub(super) fn check_directive_hosts(
         }) = vars.resolve_inner(authorize_url, known)
     {
         authorize_names.extend(secrets);
+        let _ = crate::redact::request_has_credentials(&authorize_url, &[], None, known, literals);
         crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
     }
     Ok(())
