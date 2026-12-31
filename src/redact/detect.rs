@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
+
+use super::rules::RedactionRules;
 
 /// Nesting limit for recursive JSON scanners, matching serde_json's recursion limit.
 const MAX_SCAN_DEPTH: usize = 128;
@@ -102,7 +105,7 @@ pub struct ContextualFinding {
 }
 
 /// Response findings collected during a run.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Findings {
     /// Global values hidden everywhere.
     values: BTreeSet<String>,
@@ -111,11 +114,45 @@ pub struct Findings {
     contextual: Vec<ContextualFinding>,
     contextual_set: BTreeSet<ContextualFinding>,
     contextual_values: BTreeSet<String>,
+    /// Redaction rules active for the current request.
+    rules: Arc<RedactionRules>,
 }
+
+impl PartialEq for Findings {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+            && self.global == other.global
+            && self.contextual == other.contextual
+            && self.contextual_set == other.contextual_set
+            && self.contextual_values == other.contextual_values
+    }
+}
+
+impl Eq for Findings {}
 
 impl Findings {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_rules(rules: Arc<RedactionRules>) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
+    /// An empty findings set sharing this set's rules, for a nested scan.
+    pub fn same_rules(&self) -> Self {
+        Self::with_rules(Arc::clone(&self.rules))
+    }
+
+    pub fn rules(&self) -> &Arc<RedactionRules> {
+        &self.rules
+    }
+
+    pub fn set_rules(&mut self, rules: Arc<RedactionRules>) {
+        self.rules = rules;
     }
 
     pub fn from_values(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -804,12 +841,25 @@ impl JsonScanner<'_> {
 }
 
 /// Find completed sensitive fields in truncated JSON text.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn partial_json_contextual(text: &str) -> Vec<ContextualFinding> {
+    let rules = RedactionRules::default();
+    let allowed = BTreeSet::new();
+    partial_json_contextual_with(text, &rules, &allowed)
+}
+
+pub(crate) fn partial_json_contextual_with(
+    text: &str,
+    rules: &RedactionRules,
+    allowed: &BTreeSet<Vec<PathStep>>,
+) -> Vec<ContextualFinding> {
     let mut scanner = PartialScanner {
         text,
         bytes: text.as_bytes(),
         pos: 0,
         findings: Vec::new(),
+        rules,
+        allowed,
     };
     let mut path = Vec::new();
     loop {
@@ -834,6 +884,8 @@ struct PartialScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
     findings: Vec<ContextualFinding>,
+    rules: &'a RedactionRules,
+    allowed: &'a BTreeSet<Vec<PathStep>>,
 }
 
 impl PartialScanner<'_> {
@@ -925,7 +977,7 @@ impl PartialScanner<'_> {
                     skip_comments_and_space(self.bytes, &mut self.pos);
                     let parent_sensitive = path
                         .iter()
-                        .any(|step| matches!(step, PathStep::Key(key) if super::keys::is_sensitive_key(key)));
+                        .any(|step| matches!(step, PathStep::Key(key) if self.rules.is_sensitive_key(key, false)));
                     if key.eq_ignore_ascii_case("name") {
                         if self.bytes.get(self.pos) == Some(&b'"') {
                             pending_name = self.parse_string();
@@ -938,10 +990,10 @@ impl PartialScanner<'_> {
                     } else {
                         let pair_sensitive = key.eq_ignore_ascii_case("value")
                             && pending_name.as_deref().is_some_and(|name| {
-                                super::keys::is_sensitive_key_under(name, parent_sensitive)
+                                self.rules.is_sensitive_key(name, parent_sensitive)
                             });
-                        let sensitive = super::keys::is_sensitive_key_under(&key, parent_sensitive)
-                            || pair_sensitive;
+                        let sensitive =
+                            self.rules.is_sensitive_key(&key, parent_sensitive) || pair_sensitive;
                         let rule_key = if pair_sensitive {
                             pending_name.as_deref().unwrap_or(&key).to_string()
                         } else {
@@ -1057,6 +1109,10 @@ impl PartialScanner<'_> {
     }
 
     fn record(&mut self, value: String, key: &str, path: &[PathStep], is_string: bool) {
+        if !self.allowed.is_empty() && self.allowed.iter().any(|allowed| path.starts_with(allowed))
+        {
+            return;
+        }
         let trimmed = value.trim();
         if trimmed.is_empty()
             || trimmed == "***"

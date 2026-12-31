@@ -32,7 +32,7 @@ impl TestDir {
 
     /// Run and return stdout and stderr together.
     fn run(&self, args: &[&str], code: i32) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_suzi"))
+        let out = suzi_bin()
             .args(args)
             .current_dir(&self.0)
             .env("SUZI_SECRET_IT_WORD", SECRET)
@@ -484,4 +484,11 @@ fn check_reports_undefined_variables_on_the_assertion_line() {
         "{out}"
     );
     assert!(!out.contains("never_used"), "{out}");
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

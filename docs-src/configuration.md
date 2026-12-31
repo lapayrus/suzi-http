@@ -21,6 +21,20 @@ client_key = "client.key"
 [secrets]
 backend = "keyring"
 
+[redact]
+keys = ["pin", "iban", "*_passcode"]
+headers = ["X-Acme-*"]
+variables = ["customer_email"]
+packs = ["pii"]
+
+[[redact.rules]]
+name = "acme-key"
+pattern = "acme_[a-z0-9]{32}"
+
+[[redact.rules]]
+name = "national-id"
+jsonpath = "$.customer.national_id"
+
 [environments.dev]
 env_file = ".env.dev"
 base_url = "http://localhost:3000"
@@ -36,7 +50,8 @@ base_url = "https://api.example.com"
 | --- | --- | --- |
 | `[defaults]` | `timeout_secs`, `body_limit`, `session`, `env_file`, `cacert`, `client_cert`, `client_key` | `body_limit` is a non-negative integer or `"full"`. `session` must match `[A-Za-z0-9_.-]+`. `client_cert` and `client_key` must be set together; setting only one is a config error. |
 | `[secrets]` | `backend` | `"file"` (default) or `"keyring"`. Non-strings, other values, and unknown keys are config errors naming the config path. |
-| `[environments.<name>]` | `env_file` plus arbitrary plain string variables | Variables must be valid identifiers such as `base_url`. They are plain `{{name}}` values, never secrets and never redacted. Never put secret values in `suzi.toml`. |
+| `[redact]` | `keys`, `headers`, `variables`, `packs`, `rules` | Strings and glob patterns (max 128 patterns of at most 128 bytes each); `packs` supports `"pii"`; `[[redact.rules]]` needs `name` and exactly one of `pattern` (linear-time regex, 1..=512 bytes, must not match empty text) or `jsonpath` (1..=256 bytes), max 64 rules total with directives. `[[redact.allow]] jsonpath = "..."` is accepted only in the user config outside the repo. |
+| `[environments.<name>]` | `env_file` plus arbitrary plain string variables | Variables must be valid identifiers such as `base_url`. They are plain `{{name}}` values, never secrets and never redacted unless listed in `[redact] variables`. Never put secret values in `suzi.toml`. |
 
 ### Precedence and paths
 
@@ -57,6 +72,20 @@ suzi run service.http --discover-config  # closest parent suzi.toml, e.g. repo r
 suzi env list --json
 suzi config show --json --env dev        # env_vars values are always ***
 ```
+
+## Redaction rules
+
+`[redact]` in `suzi.toml` lets a team describe its own secrets and sensitive fields without changing suzi's built-in rules:
+
+- `keys` adds JSON/form key names or `*` globs treated as sensitive (for example `pin`, `iban`, `*_passcode`); `headers` adds request/response header names or globs (case-insensitive).
+- `variables` names plain variables whose resolved values are treated as secrets everywhere.
+- `packs = ["pii"]` enables email, Luhn-valid card number, and mod-97-valid IBAN detection; order numbers and invalid check digits stay readable.
+- `[[redact.rules]]` adds named custom rules: `pattern` is a linear-time regular expression, and `jsonpath` hides the value at a JSONPath (for example `$.customer.national_id`).
+- `.http` files can add rules for one request with `# @redact jsonpath <expr>`, `# @redact header <name>`, and `# @redact regex <pattern>`.
+
+Adding protection works from project config, `.http` directives, and MCP `run_requests` (`redact` object). Removing protection works only in the user's own config outside the repo: `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml` with `[[redact.allow]] jsonpath = "$.page.cursor"` (a `[[redact.allow]]` table in project `suzi.toml` is a config error). An allow exception skips automatic findings at that path, never resolved secrets, captures, or cookies, which stay hidden everywhere. MCP can add rules for a call but has no allow argument.
+
+Limits: at most 64 regex/JSONPath rules combined (including per-request directives), regex patterns are 1..=512 bytes with a bounded compiled size and rejected if they match empty text, JSONPaths are 1..=256 bytes, and `suzi config show --json` includes a `redaction` summary.
 
 ## Env files
 
@@ -83,7 +112,7 @@ PLAIN_NOTE="hello\nworld"
 EMPTY=
 ```
 
-`SUZI_SECRET_*` entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted.
+`SUZI_SECRET_*` entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted unless listed in `[redact] variables`.
 
 ## Variable precedence
 

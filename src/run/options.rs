@@ -54,6 +54,8 @@ pub struct RunOptions {
     pub spec: Option<PathBuf>,
     /// Explicit project config path from `--config`; None loads `<root>/suzi.toml` if present.
     pub config: Option<PathBuf>,
+    /// Extra per-call redaction rules from MCP (never allow entries).
+    pub extra_redaction: Option<crate::redact::RawRedaction>,
     /// Search parent directories for `suzi.toml` when no explicit config is set (opt-in).
     pub discover_config: bool,
     /// Selected `[environments.<NAME>]` from `--env`.
@@ -122,6 +124,7 @@ impl RunOptions {
             update_snapshots: false,
             spec: None,
             config: None,
+            extra_redaction: None,
             discover_config: false,
             env: None,
             timeout_override: None,

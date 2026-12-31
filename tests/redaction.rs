@@ -171,8 +171,13 @@ fn serve(stream: TcpStream, routes: &BTreeMap<String, Reply>) -> std::io::Result
 }
 
 fn command(dir: &Path, args: &[&str], secrets: &[(&str, &str)]) -> Command {
+    let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
+    let _ = fs::create_dir_all(&home);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
-    cmd.current_dir(dir).args(args);
+    cmd.current_dir(dir)
+        .args(args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home);
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"] {
         cmd.env_remove(key).env_remove(key.to_ascii_lowercase());
     }
@@ -4316,4 +4321,49 @@ fn documented_limits_are_accurate() {
     for hidden in [twice.as_str(), upper.as_str(), lower.as_str()] {
         assert!(!text(&out).contains(hidden), "value spelling leaked");
     }
+}
+
+#[test]
+fn recorded_stream_fixtures_use_configured_redaction_rules() {
+    let dir = TestDir::new("stream-record-rules");
+    let server = Server::one(
+        reply("data: {\"vault_code\":\"432100\",\"pin\":\"1001\",\"status\":\"ok\"}\n\n")
+            .header("Content-Type", "text/event-stream"),
+    );
+    dir.write("suzi.toml", "[redact]\nkeys = [\"vault_code\"]\n");
+    dir.write(
+        "api.http",
+        &format!("# @name stream\nGET http://{}/x\n", server.addr),
+    );
+    let out = command(
+        &dir.0,
+        &[
+            "run",
+            "api.http",
+            "--stream",
+            "--record",
+            "fixtures",
+            "--json",
+            "--body-limit",
+            "full",
+        ],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let mut fixtures = 0;
+    for entry in fs::read_dir(dir.0.join("fixtures")).unwrap() {
+        fixtures += 1;
+        let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(
+            !content.contains("432100"),
+            "configured key leaked into fixture"
+        );
+        assert!(
+            !content.contains("\"pin\":\"1001\""),
+            "pin leaked into fixture"
+        );
+    }
+    assert_eq!(fixtures, 1);
 }

@@ -254,7 +254,7 @@ impl Exchange {
         captures: &mut BTreeMap<String, String>,
         known_values: &mut Findings,
     ) -> (Self, Vec<ContextualFinding>) {
-        let mut header_findings = Findings::new();
+        let mut header_findings = known_values.same_rules();
         collect_response_credentials("", headers, &mut header_findings);
         let header_contextual = header_findings.contextual().to_vec();
         known_values.merge(&header_findings);
@@ -265,7 +265,7 @@ impl Exchange {
             };
             match message.direction {
                 Direction::Received => {
-                    let mut local = Findings::new();
+                    let mut local = known_values.same_rules();
                     collect_response_credentials(text, &BTreeMap::new(), &mut local);
                     let contextual = local.contextual().to_vec();
                     known_values.merge(&local);
@@ -280,7 +280,7 @@ impl Exchange {
         }
         let mut close_contextual = Vec::new();
         if let Some(close) = &self.result.close {
-            let mut local = Findings::new();
+            let mut local = known_values.same_rules();
             collect_response_credentials(&close.reason, &BTreeMap::new(), &mut local);
             close_contextual = local.contextual().to_vec();
             known_values.merge(&local);
@@ -588,7 +588,7 @@ pub(super) fn run_live(
         };
         let mut body = decode_body(&bytes, &headers, &*known_values);
         let contextual = if read_error.is_some() || !steps.is_empty() {
-            let mut local = Findings::new();
+            let mut local = known_values.same_rules();
             collect_response_credentials(&body, &headers, &mut local);
             let contextual = local.contextual().to_vec();
             known_values.merge(&local);

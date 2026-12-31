@@ -31,7 +31,7 @@ impl TestDir {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        let mut command = suzi_bin();
         command
             .current_dir(&self.0)
             .args(args)
@@ -306,4 +306,11 @@ fn size_limit_counts_received_bytes() {
         let (code, out) = dir.suzi(&base, &[]);
         assert_eq!(code, expected, "{out}");
     }
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

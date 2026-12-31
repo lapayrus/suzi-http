@@ -305,8 +305,30 @@ fn mark_unasserted(result: &mut RequestResult, request: &Request, options: &RunO
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_request(
+    ctx: &ExecutionContext<'_>,
+    file: &RequestFile,
+    request: &Request,
+    row: Option<&Row>,
+    state: &mut RequestState,
+) -> Result<ExecutedRequest, RunFailure> {
+    let base = state.known_values.rules().clone();
+    if !request.directives.redactions.is_empty() {
+        let active = Arc::new(
+            base.with_directives(&request.directives.redactions)
+                .map_err(|problem| {
+                    RunFailure::Config(format!("request `{}`: {problem}", request.name))
+                })?,
+        );
+        state.known_values.set_rules(active);
+    }
+    let result = execute_request_inner(ctx, file, request, row, state);
+    state.known_values.set_rules(base);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_request_inner(
     ctx: &ExecutionContext<'_>,
     file: &RequestFile,
     request: &Request,
@@ -599,6 +621,12 @@ pub fn run_file_groups_with_cancel(
         None => None,
     };
     let secret_backend = config.secret_backend;
+    let mut redaction_rules = config.redaction.clone();
+    if let Some(extra) = options.extra_redaction.as_ref() {
+        redaction_rules = redaction_rules
+            .with_raw(extra, false)
+            .map_err(|problem| RunFailure::Config(format!("invalid redact rules: {problem}")))?;
+    }
     let body_limit = options
         .body_limit_override
         .or(config.body_limit)
@@ -962,7 +990,7 @@ pub fn run_file_groups_with_cancel(
     }
 
     let captures: BTreeMap<String, String> = BTreeMap::new();
-    let mut known_values = Findings::new();
+    let mut known_values = Findings::with_rules(Arc::new(redaction_rules.clone()));
     let mut token_cache: BTreeMap<String, CachedOAuthToken> = BTreeMap::new();
     if let Some(state) = &loaded_session {
         cookie_jar.add_known_values(&mut known_values);
@@ -1015,7 +1043,7 @@ pub fn run_file_groups_with_cancel(
         .then_some(options.stream_sink.as_ref())
         .flatten();
     let scrub_record = record.is_some() && !options.record_raw;
-    let mut secret_values = Findings::new();
+    let mut secret_values = Findings::with_rules(Arc::new(redaction_rules.clone()));
     if (scrub_record
         || options.stream
         || parsed_files
@@ -1047,7 +1075,9 @@ pub fn run_file_groups_with_cancel(
                     for (start, end) in crate::parser::template_ranges(input) {
                         let expr = &input[start..end];
                         let refs = crate::vars::template_refs(expr);
-                        if !refs.iter().any(|(_, secret)| *secret) {
+                        if !refs.iter().any(|(name, secret)| {
+                            *secret || (!*secret && redaction_rules.redacts_variable(name))
+                        }) {
                             continue;
                         }
                         let _ = vars.resolve(expr, &mut secret_values);

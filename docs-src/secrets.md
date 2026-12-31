@@ -38,6 +38,7 @@ Known values are replaced with `***` in every string suzi renders: URLs, request
 - Cookie values received via `Set-Cookie`, loaded from a session, or sent in explicit `Cookie` request headers.
 - OAuth sensitive inputs (`client_secret`, `refresh_token`, authorization `code`, PKCE `code_verifier`, generated verifier/state), acquired and refreshed access tokens, and returned or rotated refresh tokens.
 - Credentials discovered by response scanning.
+- Plain variables named in `[redact] variables`, and values found by configured `keys`/`headers` patterns, named `pattern`/`jsonpath` rules, `packs`, and `# @redact` directives.
 
 - Credentials written literally in a request: `Authorization`, `Proxy-Authorization`, `X-Api-Key` and similar headers, sensitive keys in the body, recognizable tokens, and sensitive-named URL query parameters in live requests. Literal credentials shorter than 6 characters are used for redirect protection but not added to global output redaction (resolved secrets, captures, and cookies have no minimum). Dry runs and echoed responses hide literal header and body credentials; dry runs keep named URL query parameters readable unless they match a token pattern.
 
@@ -65,6 +66,51 @@ DRY-RUN  login
   {"user": "me", "api_key": "***"}
 Summary: 1 passed, 0 failed, 1 total
 ```
+
+## Custom redaction rules
+
+Add protection for your own secrets without waiting for a built-in rule:
+
+```toml
+# suzi.toml (team-shared)
+[redact]
+keys = ["pin", "iban", "*_passcode"]
+headers = ["X-Acme-*"]
+variables = ["customer_email"]
+packs = ["pii"]
+
+[[redact.rules]]
+name = "acme-key"
+pattern = "acme_[a-z0-9]{32}"
+
+[[redact.rules]]
+name = "national-id"
+jsonpath = "$.customer.national_id"
+```
+
+```http
+# One request only:
+# @redact jsonpath $.data.recovery_code
+# @redact header X-Acme-Session
+# @redact regex ticket-[0-9]{8}
+GET {{base}}/account
+```
+
+- `keys` and `headers` match names or `*` globs (`?` matches one character), case-insensitively; a configured key follows the same location rules as built-in sensitive keys (short or numeric JSON values hidden in that field, longer values hidden everywhere).
+- `variables` marks named plain `{{name}}` values as secrets wherever they appear.
+- `packs = ["pii"]` hides emails, card numbers that pass the Luhn check, and IBANs whose mod-97 check digits pass; ordinary order numbers, invalid cards, and invalid IBANs stay readable.
+- `[[redact.rules]]` requires `name` and exactly one of `pattern` (Rust `regex`, linear time) or `jsonpath`. Regex matches and JSONPath values are hidden with that rule name.
+- `# @redact` accepts `jsonpath <expr>`, `header <name|glob>`, or `regex <pattern>` and applies only to that request (values it finds are redacted in the rest of the run's output). These directives are validated at parse time.
+- Limits: at most 64 regex/JSONPath rules combined, pattern length 1..=512 bytes with a bounded compiled size, JSONPath 1..=256 bytes, glob length 1..=128 bytes, at most 128 key/header/variable entries; a regex that matches empty text is rejected. Invalid patterns, unknown packs, and invalid JSONPaths are config/parse errors (exit `2`).
+
+**Exceptions are user-only.** To stop hiding a value that was hidden by mistake, add to the user config outside the repository (`$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`):
+
+```toml
+[[redact.allow]]
+jsonpath = "$.page.cursor"
+```
+
+A project `suzi.toml` or `.http` file cannot add `[[redact.allow]]`; that is a config error. An exception only skips automatic findings at that JSON path: a resolved secret, capture, or cookie is still hidden everywhere, including at an allowed path. MCP `run_requests` can add rules with its `redact` object for that call but never accepts exceptions.
 
 ## Response credential scanning
 
@@ -123,8 +169,8 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - Other transformations of a known value: other hashes (not SHA-256 or MD5), encryption, compression, hex with separators, three or more levels of escaping.
 - A short piece of a value (under 12 bytes), a piece preceded by an ASCII alphanumeric character, or a piece of a word-like or over-512-byte value, such as a server that prints only the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
 - A stream split after the first 4096 bytes of a known spelling (or a continuation longer than 4096 bytes), or a value split across two JSON fields. Stream events handle supported whole-value spellings as described above, and splits between network chunks are joined first.
-- Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
-- Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
+- Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data (unless `packs = ["pii"]` is enabled or a configured key/rule covers it).
+- Plain variables (unless listed in `[redact] variables`), `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.
 

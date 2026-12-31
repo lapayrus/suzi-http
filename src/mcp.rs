@@ -294,6 +294,8 @@ struct RunRequestsArgs {
     update_snapshots: Option<bool>,
     /// OpenAPI file to check against
     spec: Option<String>,
+    /// Extra rules; no allow
+    redact: Option<serde_json::Map<String, Value>>,
     /// false allows browser OAuth
     no_browser: Option<bool>,
     oauth_login_timeout: Option<u64>,
@@ -665,7 +667,7 @@ impl SuziServer {
 
     #[tool(
         name = "run_requests",
-        description = "Run .http files, or .http text as source. Secrets are never returned, nor are captured values: capture only what later requests need. Call validate, then dry_run (sends nothing), then run with fail_on_status. compact omits passing responses: leave it off if you may need a value, instead of re-sending. Live non-GET, @download, OAuth token requests, and update_snapshots need allow_mutating. Conflicts: source with pattern; replay with record; dry_run with replay or update_snapshots.",
+        description = "Run .http files or source. Secrets are never returned: capture only what later requests need. Call validate, then dry_run, then run with fail_on_status. compact omits passing responses: leave it off if you may need a value. Live non-GET, @download, update_snapshots need allow_mutating. Conflicts: source with pattern; replay with record; dry_run with replay/update_snapshots.",
         output_schema = output_schema("run_requests"),
         annotations(
             read_only_hint = false,
@@ -985,6 +987,23 @@ fn run_requests_impl_with_cancel(
     options.replay = args.replay.as_ref().map(PathBuf::from);
     options.update_snapshots = args.update_snapshots.unwrap_or(false);
     options.spec = args.spec.as_ref().map(PathBuf::from);
+    if let Some(redact) = &args.redact {
+        let raw: crate::redact::RawRedaction =
+            serde_json::from_value(Value::Object(redact.clone())).map_err(|_| {
+                SuziError::usage(
+                    "invalid redact rules: expected keys, headers, variables, packs, and rules; exceptions are not accepted",
+                )
+                .with_argument("redact")
+            })?;
+        if let Some(problem) = crate::redact::validate_raw(&raw, false).into_iter().next() {
+            return Err(SuziError::usage(format!(
+                "invalid redact rules: {}",
+                replace_quoted_values(&problem)
+            ))
+            .with_argument("redact"));
+        }
+        options.extra_redaction = Some(raw);
+    }
     options.no_browser = no_browser;
     options.allow_interactive_oauth = !no_browser;
     options.oauth_login_timeout_secs = oauth_login_timeout;

@@ -34,7 +34,7 @@ impl TestDir {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        let mut command = suzi_bin();
         command
             .args(args)
             .current_dir(self.0.join("project"))
@@ -557,4 +557,11 @@ fn mcp_checks_responses_and_keeps_the_spec_inside_the_root() {
         result.to_string().contains("is outside the server root"),
         "{result}"
     );
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

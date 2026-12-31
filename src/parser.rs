@@ -89,10 +89,19 @@ pub struct Directives {
     pub download: Option<String>,
     /// Stream SSE/NDJSON responses live (`# @stream`).
     pub stream: bool,
+    /// Per-request redaction rules (`# @redact`).
+    pub redactions: Vec<RedactDirective>,
     /// Where the messages of a `GRPC` request are defined (`# @proto`).
     pub proto: Option<ProtoDirective>,
     /// Compare the response with a saved copy (`# @snapshot`).
     pub snapshot: Option<SnapshotDirective>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedactDirective {
+    JsonPath(String),
+    Header(String),
+    Regex(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1402,6 +1411,70 @@ fn parse_directive(
                 ));
             }
             directives.stream = true;
+        }
+        "redact" => {
+            if directives.redactions.len() >= crate::redact::MAX_REDACTION_RULES {
+                return Err((
+                    line_no,
+                    format!(
+                        "at most {} @redact directives are allowed",
+                        crate::redact::MAX_REDACTION_RULES
+                    ),
+                ));
+            }
+            let (kind, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let value = value.trim();
+            match kind {
+                "jsonpath" => {
+                    if value.is_empty() {
+                        return Err((
+                            line_no,
+                            "malformed @redact jsonpath directive: expected a JSONPath".to_string(),
+                        ));
+                    }
+                    crate::redact::validate_jsonpath(value).map_err(|problem| {
+                        (line_no, format!("invalid @redact jsonpath: {problem}"))
+                    })?;
+                    directives
+                        .redactions
+                        .push(RedactDirective::JsonPath(value.to_string()));
+                }
+                "header" => {
+                    if value.is_empty() {
+                        return Err((
+                            line_no,
+                            "malformed @redact header directive: expected a header name"
+                                .to_string(),
+                        ));
+                    }
+                    crate::redact::validate_header_pattern(value).map_err(|problem| {
+                        (line_no, format!("invalid @redact header: {problem}"))
+                    })?;
+                    directives
+                        .redactions
+                        .push(RedactDirective::Header(value.to_string()));
+                }
+                "regex" => {
+                    if value.is_empty() {
+                        return Err((
+                            line_no,
+                            "malformed @redact regex directive: expected a pattern".to_string(),
+                        ));
+                    }
+                    crate::redact::validate_regex_pattern(value).map_err(|problem| {
+                        (line_no, format!("invalid @redact regex: {problem}"))
+                    })?;
+                    directives
+                        .redactions
+                        .push(RedactDirective::Regex(value.to_string()));
+                }
+                _ => {
+                    return Err((
+                        line_no,
+                        "malformed @redact directive: expected `jsonpath <expr>`, `header <name>`, or `regex <pattern>`".to_string(),
+                    ));
+                }
+            }
         }
         "snapshot" => {
             if directives.snapshot.is_some() {

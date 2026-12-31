@@ -32,9 +32,13 @@ impl TestDir {
     }
 
     fn command(&self, program: &str, args: &[&str], envs: &[(&str, &str)], input: &str) -> Output {
+        let empty_home =
+            std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
         let mut child = Command::new(program)
             .current_dir(&self.0)
             .args(args)
+            .env("HOME", &empty_home)
+            .env("XDG_CONFIG_HOME", &empty_home)
             .envs(envs.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -602,6 +606,40 @@ mod wire {
         assert!(parts[4].parse::<u64>().unwrap() > 1_700_000_000, "{line}");
         assert!(parts[5].ends_with('Z') && parts[5].len() == 20, "{line}");
         assert_ne!(send(), line);
+    }
+}
+
+#[test]
+fn configured_rules_and_directives_keep_values_out_of_export() {
+    let source = "# @name r\n# @redact header X-Secret\n# @redact regex ticket-[0-9]{8}\nPOST http://h.test/?customer_email={{customer_email}}&vault_code=vault-123&q=ticket-12345678\nX-Secret: x-secret-value\nX-Custom-Header: custom-456\nContent-Type: application/json\n\n{\"customer_email\":\"{{customer_email}}\",\"vault_code\":\"vault-json-789\",\"other\":\"ops@example.test\",\"iban\":\"GB82 WEST 1234 5698 7654 32\",\"note\":\"acme_dummy123\"}\n";
+    let toml = r#"[redact]
+variables = ["customer_email"]
+packs = ["pii"]
+keys = ["vault_code"]
+headers = ["X-Custom-*"]
+
+[[redact.rules]]
+name = "acme"
+pattern = "acme_[a-z0-9]+"
+
+[environments.dev]
+customer_email = "customer-export-secret"
+"#;
+    let dir = TestDir::new(&[("api.http", source), ("suzi.toml", toml)]);
+    let (out, err) = dir.export(&["--env", "dev"], &[]);
+    let combined = format!("{out}{err}");
+    for secret in [
+        "customer-export-secret",
+        "vault-123",
+        "vault-json-789",
+        "ticket-12345678",
+        "x-secret-value",
+        "custom-456",
+        "ops@example.test",
+        "GB82 WEST 1234 5698 7654 32",
+        "acme_dummy123",
+    ] {
+        assert!(!combined.contains(secret), "export leaked configured value");
     }
 }
 

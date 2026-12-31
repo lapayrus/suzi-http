@@ -447,6 +447,31 @@ fn doctor_reports_broken_config() {
 }
 
 #[test]
+fn doctor_reports_broken_user_config() {
+    let project = Project::git(&[("a.http", OK_REQUEST), (".gitignore", ".suzi/\n")]);
+    fs::create_dir_all(project.base.join("home/suzi")).unwrap();
+    fs::write(
+        project.base.join("home/suzi/config.toml"),
+        "[[redact.allow]]\njsonpath = \"$.x[\"\n",
+    )
+    .unwrap();
+    let (code, document) = project.json("doctor");
+    assert_eq!(code, 2);
+    assert_eq!(document["ok"], false);
+    let findings = document["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|finding| {
+            finding["code"] == "invalid_config"
+                && finding["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid JSONPath")
+        }),
+        "{document}"
+    );
+}
+
+#[test]
 fn doctor_does_not_open_the_keyring() {
     let project = Project::git(&[
         ("suzi.toml", "[secrets]\nbackend = \"keyring\"\n"),

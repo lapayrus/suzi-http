@@ -39,7 +39,7 @@ impl Drop for TestDir {
 }
 
 fn suzi(dir: &Path, args: &[&str], envs: &[(&str, &str)], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+    let mut child = suzi_bin()
         .current_dir(dir)
         .args(args)
         .envs(envs.iter().copied())
@@ -532,4 +532,11 @@ fn mcp_validate_matches_check_and_stays_in_the_root() {
         assert_eq!(result["isError"], true, "{result}");
     }
     assert!(results[3].to_string().contains("no_match"));
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

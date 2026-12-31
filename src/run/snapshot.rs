@@ -844,9 +844,11 @@ impl<'a> Hider<'a> {
     fn hide_text(&self, text: &str) -> String {
         let mut findings = self.known_values.contextual().to_vec();
         findings.extend(partial_json_contextual(text));
-        let (text, stream_findings) = sanitize_stream_body(text, "text/event-stream");
+        let (text, stream_findings) =
+            sanitize_stream_body(text, "text/event-stream", self.known_values.rules());
         findings.extend(stream_findings);
-        let (text, stream_findings) = sanitize_stream_body(&text, "application/x-ndjson");
+        let (text, stream_findings) =
+            sanitize_stream_body(&text, "application/x-ndjson", self.known_values.rules());
         findings.extend(stream_findings);
         let text = redact_contextual_text(&text, &findings);
         self.redactor.redact(&text)

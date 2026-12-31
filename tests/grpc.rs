@@ -70,7 +70,7 @@ impl Project {
     }
 
     fn suzi(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_suzi"))
+        suzi_bin()
             .args(args)
             .current_dir(&self.0)
             .env("SUZI_SECRET_GRPC_TOKEN", SECRET)
@@ -613,7 +613,7 @@ fn mcp_blocks_calls_unless_allowed() {
         call(2, json!({})),
         call(3, json!({"allow_mutating": true})),
     ];
-    let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
+    let mut child = suzi_bin()
         .arg("mcp")
         .current_dir(&project.0)
         .env_remove("HTTP_PROXY")
@@ -636,4 +636,11 @@ fn mcp_blocks_calls_unless_allowed() {
     assert!(answers[1].contains("is blocked"), "{}", answers[1]);
     assert!(!answers[2].contains("is blocked"), "{}", answers[2]);
     assert!(answers[2].contains("GRPC"), "{}", answers[2]);
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

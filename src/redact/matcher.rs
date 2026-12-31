@@ -12,14 +12,14 @@ use sha2::{Digest, Sha256};
 
 use super::detect::{
     Finding, Findings, Location, PathStep, Strength, field_strength, is_json_number_token,
-    partial_json_contextual, skip_comments_and_space,
+    partial_json_contextual_with, skip_comments_and_space,
 };
 use super::formats::{
     Field, Format, decode_entities as decode_xml_entities, detect_format,
     find_tag_end as find_xml_tag_end, parse_fields, parse_line_fields,
 };
 use super::issuers::token_matches;
-use super::keys::{is_sensitive_key, is_sensitive_key_under};
+use super::rules::{RedactionRules, json_path_allowed};
 
 const SPARSE_POPCOUNT: usize = 64;
 const ANCHOR_MIN_RAW_LEN: usize = 64;
@@ -1831,6 +1831,7 @@ pub fn collect_response_credentials(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.as_str());
+    let rules = known.rules().clone();
     let mut matched = scan_body_credentials(body, content_type, known);
     for (name, value) in headers {
         let name = name.to_ascii_lowercase();
@@ -1859,7 +1860,7 @@ pub fn collect_response_credentials(
             }
             // Challenges name schemes and parameters, not credentials.
             "www-authenticate" | "proxy-authenticate" | "cookie" => continue,
-            _ if is_sensitive_key(&name) => {
+            _ if rules.is_sensitive_header(&name) => {
                 matched |= insert_header_field(&name, value, value, known);
             }
             _ => {}
@@ -1917,11 +1918,13 @@ fn collect_request_credentials_into(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
+    let rules = known.rules().clone();
     let mut matched = scan_token_patterns(url, known);
+    matched |= rules.scan_named_text(url, known);
     for (name, value) in headers {
         let header = BTreeMap::from([(name.clone(), value.clone())]);
         matched |= collect_response_credentials("", &header, known);
-        if is_sensitive_key(name) {
+        if rules.is_sensitive_header(name) {
             matched |= insert_header_credential(name, value, known);
             record_header_literals(name, value, literals);
         }
@@ -1948,7 +1951,7 @@ pub fn register_sensitive_form_field(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
-    if is_sensitive_key(name) {
+    if known.rules().is_sensitive_key(name, false) {
         if value.is_empty() {
             return false;
         }
@@ -2003,8 +2006,11 @@ pub fn request_has_credentials(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
+    let rules = known.rules().clone();
     let matched = collect_request_credentials_into(url, headers, body, known, literals);
-    let sensitive_header = headers.iter().any(|(name, _)| is_sensitive_key(name));
+    let sensitive_header = headers
+        .iter()
+        .any(|(name, _)| rules.is_sensitive_header(name));
     let sensitive_url = url_has_sensitive_parts(url, known, literals);
     matched || sensitive_header || sensitive_url
 }
@@ -2063,6 +2069,7 @@ fn url_has_sensitive_parts(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
+    let rules = known.rules().clone();
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
@@ -2089,7 +2096,7 @@ fn url_has_sensitive_parts(
         let raw_key = raw_key.trim();
         let raw_key = raw_key.split_whitespace().last().unwrap_or(raw_key);
         let decoded_key = percent_decode(raw_key).unwrap_or_else(|| raw_key.to_string());
-        if is_sensitive_key(&decoded_key) {
+        if rules.is_sensitive_key(&decoded_key, false) {
             matched = true;
             if !raw_value.is_empty() {
                 insert_url_credential(raw_value, known);
@@ -2124,6 +2131,7 @@ fn text_has_credential_shape_at(
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
+    let rules = known.rules().clone();
     let mut matched = scan_existing_body_patterns(text, known);
     matched |= collect_body_url_password_literals(text, known, literals);
     if let Some(json_matched) = scan_request_json(text, known, literals, depth, false) {
@@ -2146,7 +2154,8 @@ fn text_has_credential_shape_at(
         let key = key.trim();
         let key = key.split_whitespace().last().unwrap_or(key);
         let decoded_key = percent_decode(key);
-        if is_sensitive_key(decoded_key.as_deref().unwrap_or(key)) {
+        let decoded_or_key = decoded_key.as_deref().unwrap_or(key);
+        if rules.is_sensitive_key(decoded_or_key, false) {
             matched = true;
             let raw = extract_pair_value(value);
             insert_credential(&raw, known);
@@ -2182,7 +2191,7 @@ fn text_has_credential_shape_at(
         &mut unclosed,
     );
     let xml = collect_sensitive_xml_elements(text, known, literals, depth.saturating_sub(1));
-    let form_pattern = has_sensitive_form_pair(text);
+    let form_pattern = has_sensitive_form_pair(text, &rules);
     let format = format.unwrap_or_else(|| detect_format(text, None));
     let mut fields = parse_fields(format, text);
     fields.extend(parse_line_fields(text));
@@ -2191,7 +2200,7 @@ fn text_has_credential_shape_at(
     } else {
         "key"
     };
-    let fields = insert_field_values(&fields, known, literals, prefix);
+    let fields = insert_field_values(&fields, known, literals, prefix, &rules);
     matched || quoted || unquoted || xml || form_pattern || fields
 }
 
@@ -2214,8 +2223,8 @@ fn content_disposition_field_name(line: &str) -> Option<String> {
     })
 }
 
-fn content_disposition_sensitivity(line: &str) -> Option<bool> {
-    content_disposition_field_name(line).map(|name| is_sensitive_key(&name))
+fn content_disposition_sensitivity(line: &str, rules: &RedactionRules) -> Option<bool> {
+    content_disposition_field_name(line).map(|name| rules.is_sensitive_key(&name, false))
 }
 
 fn register_multipart_value(
@@ -2254,6 +2263,7 @@ fn collect_multipart_field_values(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
+    let rules = known.rules().clone();
     let delimiter = format!("--{boundary}");
     let mut matched = false;
     for chunk in text.split(&delimiter).skip(1) {
@@ -2274,7 +2284,7 @@ fn collect_multipart_field_values(
         else {
             continue;
         };
-        if !is_sensitive_key(&name) {
+        if !rules.is_sensitive_key(&name, false) {
             continue;
         }
         matched |= register_multipart_value(&chunk[content_start..], known, literals);
@@ -2309,6 +2319,7 @@ fn collect_content_disposition_fields(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
+    let rules = known.rules().clone();
     let delimiter = boundary.map(|boundary| format!("--{boundary}"));
     let closing_delimiter = delimiter.as_ref().map(|delimiter| format!("{delimiter}--"));
     let mut matched = false;
@@ -2332,7 +2343,7 @@ fn collect_content_disposition_fields(
             }
         }
         if value_start.is_some() {
-            if content_disposition_sensitivity(line).is_some() {
+            if content_disposition_sensitivity(line, &rules).is_some() {
                 let start = value_start.take().unwrap();
                 matched |= register_multipart_value(&text[start..line_start], known, literals);
             } else {
@@ -2343,7 +2354,7 @@ fn collect_content_disposition_fields(
             if line.trim().is_empty() {
                 pending_sensitive = false;
                 value_start = Some(offset);
-            } else if let Some(sensitive) = content_disposition_sensitivity(line) {
+            } else if let Some(sensitive) = content_disposition_sensitivity(line, &rules) {
                 pending_sensitive = sensitive;
             } else if is_mime_header_line(line) {
                 // Keep waiting for the blank line between MIME headers and content.
@@ -2353,7 +2364,7 @@ fn collect_content_disposition_fields(
             }
             continue;
         }
-        if let Some(sensitive) = content_disposition_sensitivity(line) {
+        if let Some(sensitive) = content_disposition_sensitivity(line, &rules) {
             pending_sensitive = sensitive;
         }
     }
@@ -2364,9 +2375,26 @@ fn collect_content_disposition_fields(
 }
 
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
+fn insert_request_sensitive(
+    text: &str,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    rule: Option<&String>,
+) {
+    record_literal(text, literals);
+    if let Some(rule) = rule {
+        if text.trim().len() >= MIN_GENERIC_SECRET_LEN {
+            known.add_certain(text.to_string(), rule.clone());
+        }
+    } else {
+        insert_credential(text, known);
+    }
+}
+
 fn scan_request_json_raw(
     raw: &str,
     sensitive: bool,
+    rule: Option<String>,
     depth: usize,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
@@ -2374,6 +2402,7 @@ fn scan_request_json_raw(
     let mut source = serde_json::Deserializer::from_str(raw);
     let scan = RequestJsonScan {
         sensitive,
+        rule,
         depth,
         known,
         literals,
@@ -2388,11 +2417,12 @@ fn scan_request_json(
     depth: usize,
     initial_sensitive: bool,
 ) -> Option<bool> {
-    let mut found = Findings::new();
+    let mut found = known.same_rules();
     let mut found_literals = BTreeSet::new();
     let mut source = serde_json::Deserializer::from_str(text);
     let scan = RequestJsonScan {
         sensitive: initial_sensitive,
+        rule: None,
         depth,
         known: &mut found,
         literals: &mut found_literals,
@@ -2408,6 +2438,8 @@ fn scan_request_json(
 
 struct RequestJsonScan<'a> {
     sensitive: bool,
+    /// Set when a user-configured key matched, so even short values are hidden.
+    rule: Option<String>,
     depth: usize,
     known: &'a mut Findings,
     literals: &'a mut BTreeSet<String>,
@@ -2435,8 +2467,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
         if self.sensitive {
             let text = if value { "true" } else { "false" };
-            record_literal(text, self.literals);
-            insert_credential(text, self.known);
+            insert_request_sensitive(text, self.known, self.literals, self.rule.as_ref());
         }
         Ok(self.sensitive)
     }
@@ -2444,8 +2475,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     fn visit_i64<E>(self, value: i64) -> Result<bool, E> {
         if self.sensitive {
             let text = value.to_string();
-            record_literal(&text, self.literals);
-            insert_credential(&text, self.known);
+            insert_request_sensitive(&text, self.known, self.literals, self.rule.as_ref());
         }
         Ok(self.sensitive)
     }
@@ -2453,8 +2483,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     fn visit_u64<E>(self, value: u64) -> Result<bool, E> {
         if self.sensitive {
             let text = value.to_string();
-            record_literal(&text, self.literals);
-            insert_credential(&text, self.known);
+            insert_request_sensitive(&text, self.known, self.literals, self.rule.as_ref());
         }
         Ok(self.sensitive)
     }
@@ -2462,8 +2491,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     fn visit_f64<E>(self, value: f64) -> Result<bool, E> {
         if self.sensitive {
             let text = value.to_string();
-            record_literal(&text, self.literals);
-            insert_credential(&text, self.known);
+            insert_request_sensitive(&text, self.known, self.literals, self.rule.as_ref());
         }
         Ok(self.sensitive)
     }
@@ -2472,8 +2500,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
         let mut matched = false;
         if self.sensitive && !text.is_empty() {
             matched = true;
-            record_literal(text, self.literals);
-            insert_credential(text, self.known);
+            insert_request_sensitive(text, self.known, self.literals, self.rule.as_ref());
         }
         if self.depth > 0 && !text.is_empty() {
             matched |=
@@ -2488,6 +2515,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
         let mut matched = false;
         while let Some(item) = items.next_element_seed(RequestJsonScan {
             sensitive: self.sensitive,
+            rule: self.rule.clone(),
             depth: self.depth,
             known: &mut *known,
             literals: &mut *literals,
@@ -2502,6 +2530,8 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
         let literals = self.literals;
         let depth = self.depth;
         let base_sensitive = self.sensitive;
+        let base_rule = self.rule;
+        let rules = known.rules().clone();
         let mut matched = false;
         let mut pending_name: Option<String> = None;
         let mut deferred: Vec<Box<RawValue>> = Vec::new();
@@ -2509,9 +2539,20 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
             if key.eq_ignore_ascii_case("name") {
                 let raw = entries.next_value_seed(RawValueSeed)?;
                 let raw_text = raw.get();
-                let sensitive = base_sensitive || is_sensitive_key_under("name", base_sensitive);
-                matched |=
-                    scan_request_json_raw(raw_text, sensitive, depth, &mut *known, &mut *literals);
+                let sensitive = base_sensitive || rules.is_sensitive_key("name", base_sensitive);
+                let rule = if rules.key_matches("name") {
+                    Some("key:name".to_string())
+                } else {
+                    base_rule.clone()
+                };
+                matched |= scan_request_json_raw(
+                    raw_text,
+                    sensitive,
+                    rule,
+                    depth,
+                    &mut *known,
+                    &mut *literals,
+                );
                 pending_name = raw_text
                     .trim_start()
                     .starts_with('"')
@@ -2520,15 +2561,31 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
                 continue;
             }
             let pair_sensitive = key.eq_ignore_ascii_case("value")
-                && pending_name.as_deref().is_some_and(is_sensitive_key);
-            let sensitive =
-                base_sensitive || is_sensitive_key_under(&key, base_sensitive) || pair_sensitive;
+                && pending_name
+                    .as_deref()
+                    .is_some_and(|name| rules.is_sensitive_key(name, false));
+            let key_sensitive = rules.is_sensitive_key(&key, base_sensitive);
+            let sensitive = base_sensitive || key_sensitive || pair_sensitive;
             if key.eq_ignore_ascii_case("value") && !sensitive {
                 deferred.push(entries.next_value_seed(RawValueSeed)?);
                 continue;
             }
+            let rule = if rules.key_matches(&key) {
+                Some(format!("key:{}", key.to_ascii_lowercase()))
+            } else if pair_sensitive
+                && pending_name
+                    .as_deref()
+                    .is_some_and(|name| rules.key_matches(name))
+            {
+                pending_name
+                    .as_deref()
+                    .map(|name| format!("key:{}", name.to_ascii_lowercase()))
+            } else {
+                base_rule.clone()
+            };
             let value = entries.next_value_seed(RequestJsonScan {
                 sensitive,
+                rule,
                 depth,
                 known: &mut *known,
                 literals: &mut *literals,
@@ -2536,10 +2593,23 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
             matched |= value;
         }
         for raw in deferred {
-            let pair_sensitive = pending_name.as_deref().is_some_and(is_sensitive_key);
+            let pair_sensitive = pending_name
+                .as_deref()
+                .is_some_and(|name| rules.is_sensitive_key(name, false));
             let sensitive =
-                base_sensitive || is_sensitive_key_under("value", base_sensitive) || pair_sensitive;
-            matched |= scan_request_json_raw(raw.get(), sensitive, depth, known, literals);
+                base_sensitive || rules.is_sensitive_key("value", base_sensitive) || pair_sensitive;
+            let rule = if pair_sensitive
+                && pending_name
+                    .as_deref()
+                    .is_some_and(|name| rules.key_matches(name))
+            {
+                pending_name
+                    .as_deref()
+                    .map(|name| format!("key:{}", name.to_ascii_lowercase()))
+            } else {
+                base_rule.clone()
+            };
+            matched |= scan_request_json_raw(raw.get(), sensitive, rule, depth, known, literals);
         }
         Ok(matched)
     }
@@ -2553,6 +2623,7 @@ fn collect_xml_attribute_values(
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
+    let rules = known.rules().clone();
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut matched = false;
@@ -2613,7 +2684,7 @@ fn collect_xml_attribute_values(
                 .unwrap_or(bytes.len());
             (&text[value_start..end], end)
         };
-        if tag_sensitive || is_sensitive_key_under(name, parent_sensitive) {
+        if tag_sensitive || rules.is_sensitive_key(name, parent_sensitive) {
             matched |= register_xml_value(raw, known, literals, depth);
         }
         index = next;
@@ -2733,6 +2804,7 @@ fn collect_sensitive_xml_elements(
     literals: &mut BTreeSet<String>,
     depth: usize,
 ) -> bool {
+    let rules = known.rules().clone();
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut matched = false;
@@ -2764,7 +2836,7 @@ fn collect_sensitive_xml_elements(
         let name = &text[name_start..cursor];
         let local = name.rsplit(':').next().unwrap_or(name);
         let parent_sensitive = active_sensitive_end.is_some();
-        let tag_sensitive = is_sensitive_key_under(local, parent_sensitive);
+        let tag_sensitive = rules.is_sensitive_key(local, parent_sensitive);
         let Some(tag_end) = find_xml_tag_end(text, cursor) else {
             if cursor < text.len() {
                 matched |= collect_xml_attribute_values(
@@ -2839,6 +2911,7 @@ fn collect_sensitive_quoted_pairs(
     braces: &BraceIndex,
     unclosed: &mut UnclosedScan,
 ) -> bool {
+    let rules = known.rules().clone();
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut matched = false;
@@ -2878,7 +2951,7 @@ fn collect_sensitive_quoted_pairs(
             after += 1;
         }
         if after < bytes.len() && bytes[after] == b':' {
-            let sensitive = is_sensitive_key(&key);
+            let sensitive = rules.is_sensitive_key(&key, false);
             matched |= collect_quoted_value(
                 text,
                 after + 1,
@@ -3060,6 +3133,7 @@ fn collect_unquoted_sensitive_pairs(
     braces: &BraceIndex,
     unclosed: &mut UnclosedScan,
 ) -> bool {
+    let rules = known.rules().clone();
     let bytes = text.as_bytes();
     let mut matched = false;
     let mut index = 0;
@@ -3081,7 +3155,7 @@ fn collect_unquoted_sensitive_pairs(
                 break;
             }
         }
-        if start < end && is_sensitive_key(&text[start..end]) {
+        if start < end && rules.is_sensitive_key(&text[start..end], false) {
             matched |= collect_quoted_value(
                 text,
                 index + 1,
@@ -3344,16 +3418,143 @@ const MIN_ENTROPY_TOKEN_LEN: usize = 24;
 const MAX_ENTROPY_TOKEN_LEN: usize = 512;
 const MIN_ENTROPY_BITS_PER_CHAR: f64 = 4.0;
 
+fn scan_text_rules(
+    text: &str,
+    rules: &RedactionRules,
+    known: &mut Findings,
+    include_named: bool,
+) -> bool {
+    let mut matched = scan_token_patterns(text, known);
+    matched |= scan_form_pairs(text, known);
+    if include_named {
+        matched |= rules.scan_named_text(text, known);
+    }
+    matched
+}
+
+fn scan_json_value_rules(
+    value: &Value,
+    path: &mut Vec<PathStep>,
+    allowed: &BTreeSet<Vec<PathStep>>,
+    rules: &RedactionRules,
+    known: &mut Findings,
+) -> bool {
+    if json_path_allowed(allowed, path) {
+        return false;
+    }
+    let mut matched = false;
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                matched |= scan_text_rules(key, rules, known, true);
+                path.push(PathStep::Key(key.clone()));
+                matched |= scan_json_value_rules(nested, path, allowed, rules, known);
+                path.pop();
+            }
+        }
+        Value::Array(items) => {
+            for (index, nested) in items.iter().enumerate() {
+                path.push(PathStep::Index(index));
+                matched |= scan_json_value_rules(nested, path, allowed, rules, known);
+                path.pop();
+            }
+        }
+        Value::String(text) => matched |= scan_text_rules(text, rules, known, true),
+        Value::Number(number) => {
+            matched |= scan_text_rules(&number.to_string(), rules, known, true);
+        }
+        Value::Bool(value) => matched |= scan_text_rules(&value.to_string(), rules, known, true),
+        Value::Null => {}
+    }
+    matched
+}
+
+fn scan_json_text_rules(
+    body: &str,
+    rules: &RedactionRules,
+    parsed: Option<&Value>,
+    known: &mut Findings,
+) -> bool {
+    if let Some(value) = parsed {
+        let allowed = rules.allowed_paths_in(value);
+        if allowed.is_empty() {
+            return scan_existing_body_patterns(body, known);
+        }
+        return scan_json_value_rules(value, &mut Vec::new(), &allowed, rules, known);
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let mut any_json = false;
+    let mut matched = false;
+    for line in &lines {
+        if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+            any_json = true;
+            let allowed = rules.allowed_paths_in(&value);
+            if allowed.is_empty() {
+                matched |= scan_existing_body_patterns(line.trim(), known);
+            } else {
+                matched |= scan_json_value_rules(&value, &mut Vec::new(), &allowed, rules, known);
+            }
+        }
+    }
+    if any_json {
+        for line in lines {
+            if serde_json::from_str::<Value>(line.trim()).is_err() {
+                matched |= scan_existing_body_patterns(line, known);
+            }
+        }
+    } else {
+        matched |= scan_existing_body_patterns(body, known);
+    }
+    matched
+}
+
+fn json_redaction_context(
+    text: &str,
+    rules: &RedactionRules,
+) -> (BTreeSet<Vec<PathStep>>, Option<Value>) {
+    if !rules.has_allow_paths() && !rules.has_jsonpath_rules() {
+        return (BTreeSet::new(), None);
+    }
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let allowed = if rules.has_allow_paths() {
+        parsed
+            .as_ref()
+            .map(|value| rules.allowed_paths_in(value))
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    (allowed, parsed)
+}
+
 fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Findings) -> bool {
     if body.is_empty() {
         return false;
     }
-    let mut matched = scan_existing_body_patterns(body, known);
+    let rules = known.rules().clone();
     let bytes = body.as_bytes();
     let mut pos = 0;
     skip_comments_and_space(bytes, &mut pos);
     let json_like = matches!(bytes.get(pos), Some(b'{' | b'['));
-    let is_json = json_like && scan_json_text(body, MAX_NESTED_JSON, known);
+    let (allowed, parsed_json) = if json_like {
+        json_redaction_context(body, &rules)
+    } else {
+        (BTreeSet::new(), None)
+    };
+    let mut matched = if json_like && rules.has_allow_paths() {
+        scan_json_text_rules(body, &rules, parsed_json.as_ref(), known)
+    } else {
+        scan_existing_body_patterns(body, known)
+    };
+    let is_json = json_like
+        && scan_json_text_with_allowed(
+            body,
+            MAX_NESTED_JSON,
+            known,
+            true,
+            &allowed,
+            parsed_json.as_ref(),
+        );
     if is_json {
         return matched;
     }
@@ -3366,7 +3567,7 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
     }
     let mut covered: BTreeMap<(String, String), usize> = BTreeMap::new();
     if json_like {
-        for finding in partial_json_contextual(body) {
+        for finding in partial_json_contextual_with(body, &rules, &allowed) {
             *covered
                 .entry((finding.value.trim().to_string(), finding.rule))
                 .or_default() += 1;
@@ -3384,7 +3585,7 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
     } else {
         "key"
     };
-    matched |= insert_field_values(&fields, known, &mut literals, prefix);
+    matched |= insert_field_values(&fields, known, &mut literals, prefix, &rules);
     matched
 }
 
@@ -3401,7 +3602,8 @@ fn looks_like_mixed_ndjson(text: &str) -> bool {
 }
 
 fn scan_ndjson_response(body: &str, known: &mut Findings) -> bool {
-    let mut valid_found = Findings::new();
+    let rules = known.rules().clone();
+    let mut valid_found = Findings::with_rules(rules.clone());
     let mut invalid_lines: Vec<&str> = Vec::new();
     let mut any = false;
     let mut found_anything = false;
@@ -3416,8 +3618,26 @@ fn scan_ndjson_response(body: &str, known: &mut Findings) -> bool {
             continue;
         }
         any = true;
-        let mut line_found = Findings::new();
-        let valid = scan_json_text_with(line, MAX_NESTED_JSON, &mut line_found, true);
+        let mut line_found = Findings::with_rules(rules.clone());
+        let mut allowed = BTreeSet::new();
+        let mut parsed = None;
+        if json_like(line)
+            && (rules.has_allow_paths() || rules.has_jsonpath_rules())
+            && let Ok(value) = serde_json::from_str::<Value>(line)
+        {
+            if rules.has_allow_paths() {
+                allowed = rules.allowed_paths_in(&value);
+            }
+            parsed = Some(value);
+        }
+        let valid = scan_json_text_with_allowed(
+            line,
+            MAX_NESTED_JSON,
+            &mut line_found,
+            true,
+            &allowed,
+            parsed.as_ref(),
+        );
         found_anything |= !line_found.is_empty() || !line_found.contextual().is_empty();
         valid_found.merge(&line_found);
         if !valid {
@@ -3434,9 +3654,15 @@ fn scan_ndjson_response(body: &str, known: &mut Findings) -> bool {
         let mut covered = BTreeMap::new();
         matched |= scan_quoted_pairs(line, known, &mut covered);
         let fields = parse_line_fields(line);
-        matched |= insert_field_values(&fields, known, &mut literals, "key");
+        matched |= insert_field_values(&fields, known, &mut literals, "key", &rules);
     }
     matched
+}
+
+fn json_like(text: &str) -> bool {
+    let mut pos = 0;
+    skip_comments_and_space(text.as_bytes(), &mut pos);
+    matches!(text.as_bytes().get(pos), Some(b'{' | b'['))
 }
 
 fn insert_field_values(
@@ -3444,11 +3670,12 @@ fn insert_field_values(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
     prefix: &str,
+    rules: &RedactionRules,
 ) -> bool {
     let mut matched = false;
     for field in fields {
         let value = field.value.trim();
-        if value.is_empty() || !field.is_sensitive() {
+        if value.is_empty() || !field.is_sensitive_with(rules) {
             continue;
         }
         matched = true;
@@ -3480,10 +3707,11 @@ fn scan_quoted_pairs(
     known: &mut Findings,
     covered: &mut BTreeMap<(String, String), usize>,
 ) -> bool {
+    let rules = known.rules().clone();
     let mut matched = false;
     for captures in QUOTED_PAIR.captures_iter(text) {
         let key = captures[1].trim();
-        if !is_sensitive_key(key) {
+        if !rules.is_sensitive_key(key, false) {
             continue;
         }
         let rule = format!("key:{}", key.to_ascii_lowercase());
@@ -3521,25 +3749,26 @@ fn take_covered(covered: &mut BTreeMap<(String, String), usize>, value: &str, ru
 }
 
 fn scan_existing_body_patterns(text: &str, known: &mut Findings) -> bool {
-    let matched = scan_token_patterns(text, known);
-    scan_form_pairs(text, known) || matched
+    let rules = known.rules().clone();
+    scan_text_rules(text, &rules, known, true)
 }
 
-fn form_pair_key(raw: &str) -> Option<String> {
+fn form_pair_key(raw: &str, rules: &RedactionRules) -> Option<String> {
     let decoded = percent_decode(raw).unwrap_or_else(|| raw.to_string());
-    is_sensitive_key(&decoded).then_some(decoded)
+    rules.is_sensitive_key(&decoded, false).then_some(decoded)
 }
 
-fn has_sensitive_form_pair(text: &str) -> bool {
+fn has_sensitive_form_pair(text: &str, rules: &RedactionRules) -> bool {
     FORM_PAIR
         .captures_iter(text)
-        .any(|captures| form_pair_key(&captures[1]).is_some())
+        .any(|captures| form_pair_key(&captures[1], rules).is_some())
 }
 
 fn scan_form_pairs(text: &str, known: &mut Findings) -> bool {
+    let rules = known.rules().clone();
     let mut matched = false;
     for captures in FORM_PAIR.captures_iter(text) {
-        let Some(key) = form_pair_key(&captures[1]) else {
+        let Some(key) = form_pair_key(&captures[1], &rules) else {
             continue;
         };
         let raw = clean_pair_value(&captures[2]);
@@ -3692,12 +3921,22 @@ fn insert_sensitive_value(value: &Value, known: &mut Findings, key: &str) -> boo
 }
 
 /// Scan JSON text without building it in memory. `false`, with nothing learned, if it is not JSON.
+#[cfg(test)]
 fn scan_json_text(text: &str, depth: usize, known: &mut Findings) -> bool {
-    scan_json_text_with(text, depth, known, true)
+    let empty = BTreeSet::new();
+    scan_json_text_with_allowed(text, depth, known, true, &empty, None)
 }
 
-fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextual: bool) -> bool {
-    let mut found = Findings::new();
+fn scan_json_text_with_allowed(
+    text: &str,
+    depth: usize,
+    known: &mut Findings,
+    contextual: bool,
+    allowed: &BTreeSet<Vec<PathStep>>,
+    parsed: Option<&Value>,
+) -> bool {
+    let rules = known.rules().clone();
+    let mut found = Findings::with_rules(rules.clone());
     let mut source = serde_json::Deserializer::from_str(text);
     let scan = JsonScan {
         place: Place::Ordinary,
@@ -3706,13 +3945,14 @@ fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextua
         depth,
         contextual,
         escapes: text.contains('\\'),
+        allowed,
         known: &mut found,
     };
     let valid = scan.deserialize(&mut source).is_ok() && source.end().is_ok();
     if valid {
         known.merge(&found);
         if contextual {
-            for finding in partial_json_contextual(text) {
+            for finding in partial_json_contextual_with(text, &rules, allowed) {
                 if !finding.is_string && is_json_number_token(&finding.value) {
                     known.add_contextual_typed(
                         finding.value,
@@ -3723,10 +3963,24 @@ fn scan_json_text_with(text: &str, depth: usize, known: &mut Findings, contextua
                 }
             }
         }
+        if rules.has_jsonpath_rules() {
+            let owned;
+            let value = match parsed {
+                Some(value) => value,
+                None => {
+                    owned = serde_json::from_str::<Value>(text).ok();
+                    match &owned {
+                        Some(value) => value,
+                        None => return true,
+                    }
+                }
+            };
+            rules.scan_json_rules(value, allowed, contextual, known);
+        }
         return true;
     }
     if contextual {
-        for finding in partial_json_contextual(text) {
+        for finding in partial_json_contextual_with(text, &rules, allowed) {
             let trimmed = finding.value.trim();
             if trimmed.is_empty()
                 || trimmed == "***"
@@ -3781,14 +4035,16 @@ impl<'de> DeserializeSeed<'de> for RawValueSeed {
     }
 }
 
-fn scan_json_raw(
+#[allow(clippy::too_many_arguments)]
+fn scan_json_raw<'a>(
     raw: &str,
     place: Place,
     key: Option<String>,
     path: Vec<PathStep>,
     depth: usize,
     contextual: bool,
-    known: &mut Findings,
+    allowed: &'a BTreeSet<Vec<PathStep>>,
+    known: &'a mut Findings,
 ) {
     let mut source = serde_json::Deserializer::from_str(raw);
     let scan = JsonScan {
@@ -3798,6 +4054,7 @@ fn scan_json_raw(
         depth,
         contextual,
         escapes: raw.contains('\\'),
+        allowed,
         known,
     };
     let _ = scan.deserialize(&mut source);
@@ -3813,6 +4070,8 @@ struct JsonScan<'a> {
     contextual: bool,
     /// The JSON source had string escapes, so decoded values may differ from raw text.
     escapes: bool,
+    /// User-config JSONPaths whose values must remain readable.
+    allowed: &'a BTreeSet<Vec<PathStep>>,
     known: &'a mut Findings,
 }
 
@@ -3864,13 +4123,13 @@ fn add_json_number(
     key: Option<&str>,
     path: &[PathStep],
 ) {
-    if !contextual || !place.is_sensitive() {
-        return;
-    }
     let Some(key) = key else {
         return;
     };
     let rule = format!("key:{}", key.to_ascii_lowercase());
+    if !contextual || !place.is_sensitive() {
+        return;
+    }
     known.add_contextual_typed(value, rule, Location::Json(path.to_vec()), false);
 }
 
@@ -3898,42 +4157,51 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
     }
 
     fn visit_i64<E>(self, value: i64) -> Result<(), E> {
-        add_json_number(
-            value.to_string(),
-            self.known,
-            self.contextual,
-            self.place,
-            self.key.as_deref(),
-            &self.path,
-        );
+        if !json_path_allowed(self.allowed, &self.path) {
+            add_json_number(
+                value.to_string(),
+                self.known,
+                self.contextual,
+                self.place,
+                self.key.as_deref(),
+                &self.path,
+            );
+        }
         Ok(())
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<(), E> {
-        add_json_number(
-            value.to_string(),
-            self.known,
-            self.contextual,
-            self.place,
-            self.key.as_deref(),
-            &self.path,
-        );
+        if !json_path_allowed(self.allowed, &self.path) {
+            add_json_number(
+                value.to_string(),
+                self.known,
+                self.contextual,
+                self.place,
+                self.key.as_deref(),
+                &self.path,
+            );
+        }
         Ok(())
     }
 
     fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        add_json_number(
-            value.to_string(),
-            self.known,
-            self.contextual,
-            self.place,
-            self.key.as_deref(),
-            &self.path,
-        );
+        if !json_path_allowed(self.allowed, &self.path) {
+            add_json_number(
+                value.to_string(),
+                self.known,
+                self.contextual,
+                self.place,
+                self.key.as_deref(),
+                &self.path,
+            );
+        }
         Ok(())
     }
 
     fn visit_str<E>(self, text: &str) -> Result<(), E> {
+        if json_path_allowed(self.allowed, &self.path) {
+            return Ok(());
+        }
         if self.place.is_sensitive()
             && let Some(key) = self.key.as_deref()
         {
@@ -3955,7 +4223,8 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
             }
         }
         if self.depth > 0 && text.starts_with(['{', '[']) {
-            scan_json_text_with(text, self.depth - 1, self.known, false);
+            let empty = BTreeSet::new();
+            scan_json_text_with_allowed(text, self.depth - 1, self.known, false, &empty, None);
         }
         Ok(())
     }
@@ -3983,6 +4252,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                     depth,
                     contextual,
                     escapes: scan.escapes,
+                    allowed: scan.allowed,
                     known,
                 })?
                 .is_none()
@@ -3997,18 +4267,18 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
         let mut scan = self;
         let escapes = scan.escapes;
+        let rules = scan.known.rules().clone();
         let mut pending_name: Option<String> = None;
         let mut deferred: Vec<(Box<RawValue>, Vec<PathStep>)> = Vec::new();
         while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
             let key_text = key.into_owned();
-            let parent_sensitive = scan
-                .path
-                .iter()
-                .any(|step| matches!(step, PathStep::Key(key) if is_sensitive_key(key)));
+            let parent_sensitive = scan.path.iter().any(
+                |step| matches!(step, PathStep::Key(key) if rules.is_sensitive_key(key, false)),
+            );
             if key_text.eq_ignore_ascii_case("name") {
                 let raw = entries.next_value_seed(RawValueSeed)?;
                 let raw_text = raw.get();
-                let sensitive = is_sensitive_key_under(&key_text, parent_sensitive);
+                let sensitive = rules.is_sensitive_key(&key_text, parent_sensitive);
                 scan.path.push(PathStep::Key(key_text.clone()));
                 let path = scan.path.clone();
                 scan.path.pop();
@@ -4026,6 +4296,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                     path,
                     depth,
                     contextual,
+                    scan.allowed,
                     known,
                 );
                 pending_name = raw_text
@@ -4037,9 +4308,9 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
             }
             let pair_name = pending_name
                 .as_deref()
-                .filter(|name| is_sensitive_key_under(name, parent_sensitive));
+                .filter(|name| rules.is_sensitive_key(name, parent_sensitive));
             let pair_sensitive = key_text.eq_ignore_ascii_case("value") && pair_name.is_some();
-            let sensitive = is_sensitive_key_under(&key_text, parent_sensitive) || pair_sensitive;
+            let sensitive = rules.is_sensitive_key(&key_text, parent_sensitive) || pair_sensitive;
             let rule_key = if pair_sensitive {
                 pair_name.unwrap_or(&key_text).to_string()
             } else {
@@ -4067,18 +4338,19 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                 depth,
                 contextual,
                 escapes,
+                allowed: scan.allowed,
                 known,
             })?;
         }
         let parent_sensitive = scan
             .path
             .iter()
-            .any(|step| matches!(step, PathStep::Key(key) if is_sensitive_key(key)));
+            .any(|step| matches!(step, PathStep::Key(key) if rules.is_sensitive_key(key, false)));
         for (raw, path) in deferred {
             let pair_sensitive = pending_name
                 .as_deref()
-                .is_some_and(|name| is_sensitive_key_under(name, parent_sensitive));
-            let sensitive = is_sensitive_key_under("value", parent_sensitive) || pair_sensitive;
+                .is_some_and(|name| rules.is_sensitive_key(name, parent_sensitive));
+            let sensitive = rules.is_sensitive_key("value", parent_sensitive) || pair_sensitive;
             let rule_key = if pair_sensitive {
                 pending_name.clone().unwrap_or_else(|| "value".to_string())
             } else {
@@ -4098,6 +4370,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
                 path,
                 depth,
                 contextual,
+                scan.allowed,
                 known,
             );
         }
@@ -4106,20 +4379,26 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
 }
 
 fn scan_json_sensitive(value: &Value, known: &mut Findings) -> bool {
-    scan_json_sensitive_under(value, known, false)
+    let rules = known.rules().clone();
+    scan_json_sensitive_under(value, known, false, &rules)
 }
 
-fn scan_json_sensitive_under(value: &Value, known: &mut Findings, parent_sensitive: bool) -> bool {
+fn scan_json_sensitive_under(
+    value: &Value,
+    known: &mut Findings,
+    parent_sensitive: bool,
+    rules: &RedactionRules,
+) -> bool {
     let mut matched = false;
     match value {
         Value::Object(map) => {
             let pair_name = map
                 .get("name")
                 .and_then(Value::as_str)
-                .filter(|name| is_sensitive_key_under(name, parent_sensitive))
+                .filter(|name| rules.is_sensitive_key(name, parent_sensitive))
                 .map(str::to_string);
             for (key, nested) in map {
-                let sensitive = is_sensitive_key_under(key, parent_sensitive)
+                let sensitive = rules.is_sensitive_key(key, parent_sensitive)
                     || (key.eq_ignore_ascii_case("value") && pair_name.is_some());
                 if sensitive {
                     let rule_key = if key.eq_ignore_ascii_case("value") {
@@ -4129,12 +4408,13 @@ fn scan_json_sensitive_under(value: &Value, known: &mut Findings, parent_sensiti
                     };
                     matched |= insert_sensitive_value(nested, known, rule_key);
                 }
-                matched |= scan_json_sensitive_under(nested, known, parent_sensitive || sensitive);
+                matched |=
+                    scan_json_sensitive_under(nested, known, parent_sensitive || sensitive, rules);
             }
         }
         Value::Array(items) => {
             for item in items {
-                matched |= scan_json_sensitive_under(item, known, parent_sensitive);
+                matched |= scan_json_sensitive_under(item, known, parent_sensitive, rules);
             }
         }
         _ => {}

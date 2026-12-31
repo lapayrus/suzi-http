@@ -28,7 +28,7 @@ impl Project {
     }
 
     fn suzi(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_suzi"))
+        suzi_bin()
             .args(args)
             .current_dir(&self.0)
             .env("SUZI_SECRET_WS_TOKEN", SECRET)
@@ -715,7 +715,7 @@ mod tls {
         assert_eq!(code, 0, "{json:#}");
 
         let (proxy, used) = serve_proxy();
-        let out = Command::new(env!("CARGO_BIN_EXE_suzi"))
+        let out = suzi_bin()
             .args([&["run", "a.http"], &all[..]].concat())
             .current_dir(&project.0)
             .env("HTTPS_PROXY", proxy)
@@ -752,4 +752,11 @@ fn mcp_needs_allow_mutating() {
     let files = vec![("a.http".to_string(), project.0.join("a.http"))];
     let error = suzi_http::run::run_file_groups(files, &options).unwrap_err();
     assert!(error.to_string().contains("allow_mutating=true"), "{error}");
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

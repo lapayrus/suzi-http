@@ -3,6 +3,7 @@ mod formats;
 mod issuers;
 mod keys;
 mod matcher;
+mod rules;
 
 pub use detect::{
     ContextualFinding, Finding, Findings, Location, PathStep, Strength, field_strength,
@@ -19,3 +20,7 @@ pub use matcher::{
     register_sensitive_form_field, request_has_credentials,
 };
 pub(crate) use matcher::{is_canonical_uuid, percent_decode};
+pub use rules::{
+    MAX_REDACTION_RULES, RawRedaction, RawRule, RedactionRules, validate_header_pattern,
+    validate_jsonpath, validate_raw, validate_regex_pattern,
+};

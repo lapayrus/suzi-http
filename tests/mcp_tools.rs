@@ -36,9 +36,13 @@ impl Mcp {
         for (name, content) in files {
             fs::write(dir.join(name), content).unwrap();
         }
+        let home = std::env::temp_dir().join(format!("suzi-it-empty-home-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_suzi"))
             .arg("mcp")
             .current_dir(&dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
             .env("SUZI_SECRET_IT_TOOLS", SECRET)
             .env("NO_PROXY", "127.0.0.1")
             .stdin(Stdio::piped())
@@ -203,6 +207,54 @@ fn tool_definitions_stay_small_and_keep_what_agents_need() {
 }
 
 #[test]
+fn run_requests_redact_adds_rules_for_a_call_and_rejects_exceptions() {
+    let mut mcp = Mcp::new(&[]);
+    let source = "POST https://x.invalid/\nContent-Type: application/json\n\n        {\"vault_code\":\"432100\",\"ticket\":\"ticket-12345678\",\"email\":\"ops@example.test\"}\n";
+    let result = mcp.call(
+        "run_requests",
+        json!({
+            "source": source,
+            "dry_run": true,
+            "redact": {
+                "keys": ["vault_code"],
+                "packs": ["pii"],
+                "rules": [{"name": "ticket", "pattern": "ticket-[0-9]{8}"}]
+            }
+        }),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    let rendered = result.to_string();
+    for secret in ["432100", "ticket-12345678", "ops@example.test"] {
+        assert!(!rendered.contains(secret), "redact rule leaked");
+    }
+    let result = mcp.call("run_requests", json!({"source": source, "dry_run": true}));
+    assert_eq!(result["isError"], false, "{result}");
+    let rendered = result.to_string();
+    assert!(
+        rendered.contains("432100"),
+        "call rules leaked to another call"
+    );
+    assert!(rendered.contains("ticket-12345678"));
+    assert!(rendered.contains("ops@example.test"));
+
+    for redact in [
+        json!({"allow": [{"jsonpath": "$.x"}]}),
+        json!({"rules": [{"name": "empty", "pattern": "a*"}]}),
+        json!({"packs": ["unknown-pack"]}),
+    ] {
+        let error = mcp.error(
+            "run_requests",
+            json!({"source": "GET https://x.invalid/\n", "dry_run": true, "redact": redact}),
+        );
+        let message = error["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("invalid redact rules") || message.contains("invalid arguments"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn input_schemas_accept_the_same_arguments_as_the_server() {
     let mut mcp = Mcp::new(&[("a.http", "# @name a\nGET https://x.invalid/\n")]);
     let tools = mcp.tools();
@@ -247,7 +299,8 @@ fn input_schemas_accept_the_same_arguments_as_the_server() {
     )
     .collect();
     let vars = json!({"k": "v"});
-    let run = [run, vec![("vars", &vars)]].concat();
+    let redact = json!({"keys": ["pin"], "rules": [{"name": "r", "pattern": "acme_[a-z]+"}]});
+    let run = [run, vec![("vars", &vars), ("redact", &redact)]].concat();
     let filters = vec![("pattern", &string), ("tags", &list), ("request", &list)];
     let check = vec![("pattern", &string), ("source", &string), ("data", &string)];
     for (tool, arguments) in [

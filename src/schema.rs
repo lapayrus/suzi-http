@@ -83,6 +83,12 @@ pub fn schema_value() -> Value {
                     "description": "Capture a response value into a run-scoped variable for later requests.",
                 },
                 {
+                    "name": "redact",
+                    "syntax": "# @redact jsonpath <expr> | header <name> | regex <pattern>",
+                    "repeatable": true,
+                    "description": "Per-request redaction rule: hide the JSON value at a JSONPath, a response header matching a name or glob, or text matching a linear-time regular expression. Patterns are limited to 512 bytes, JSONPaths to 256 bytes, 64 directives per request, and a pattern must not match empty text; rules are active only for that request (and values they find are redacted thereafter).",
+                },
+                {
                     "name": "timeout",
                     "syntax": "# @timeout <secs>",
                     "repeatable": false,
@@ -232,6 +238,47 @@ pub fn schema_value() -> Value {
                             "type": "\"file\" | \"keyring\"",
                             "default": "file",
                             "description": "Secret storage backend: local .suzi/secrets.local.toml or the project-scoped OS keyring.",
+                        },
+                    ],
+                },
+                {
+                    "name": "redact",
+                    "settings": [
+                        {
+                            "name": "keys",
+                            "type": "array of strings (globs)",
+                            "default": "[]",
+                            "description": "Extra JSON/form key names or globs treated as sensitive.",
+                        },
+                        {
+                            "name": "headers",
+                            "type": "array of strings (globs)",
+                            "default": "[]",
+                            "description": "Extra response and request header names or globs treated as sensitive.",
+                        },
+                        {
+                            "name": "variables",
+                            "type": "array of variable names",
+                            "default": "[]",
+                            "description": "Plain variables whose resolved values are treated as secrets.",
+                        },
+                        {
+                            "name": "packs",
+                            "type": "array of \"pii\" | ...",
+                            "default": "[]",
+                            "description": "Built-in detectors; pii hides emails, Luhn-valid card numbers, and mod-97-valid IBANs.",
+                        },
+                        {
+                            "name": "rules",
+                            "type": "array of tables { name, pattern | jsonpath }",
+                            "default": "[]",
+                            "description": "Named custom rules; at most 64, regex patterns 1..=512 bytes and not matching empty text, JSONPaths 1..=256 bytes.",
+                        },
+                        {
+                            "name": "allow",
+                            "type": "array of tables { jsonpath } (user config only)",
+                            "default": "[]",
+                            "description": "User-config-only exceptions: JSON values at these paths are not hidden by automatic rules; resolved secrets, captures, and cookies stay hidden.",
                         },
                     ],
                 },

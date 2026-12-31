@@ -28,7 +28,7 @@ impl TestDir {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_suzi"));
+        let mut command = suzi_bin();
         command
             .args(args)
             .current_dir(&self.0)
@@ -352,4 +352,11 @@ fn mcp_compact_argument_matches_the_cli_and_warns_about_omitted_responses() {
     assert!(compact["results"][0].get("response").is_none());
     assert_eq!(compact["results"][1], full["results"][1]);
     assert!(!compact.to_string().contains(SECRET));
+}
+
+fn suzi_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
+    let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
+    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd
 }

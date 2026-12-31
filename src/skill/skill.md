@@ -40,10 +40,10 @@ With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `va
 
 - **NEVER read a secret store:** not `.suzi/secrets.local.toml`, not the OS keyring.
 - **Never ask the human to paste a secret into the chat.** If one is missing, run `suzi secret set NAME` interactively and let the human enter the value, or ask them to set `SUZI_SECRET_<NAME>` in the environment.
-- **Never write secret values** into `.http` files or `suzi.toml`, or pass them with `--var`. Reference them as `{{secret:NAME}}`. Plain variables are not redacted.
+- **Never write secret values** into `.http` files or `suzi.toml`, or pass them with `--var`. Reference them as `{{secret:NAME}}`. Plain variables are not redacted unless listed in `[redact] variables`.
 - **Never read, print, commit, or share** `.suzi/sessions/**` (raw tokens and cookies), `# @download` output, recorded fixtures (they can hold personal data; with `--record-raw`, secrets), or client key files.
 - Treat a printed OAuth authorization URL as sensitive; do not copy or share it.
-- Redaction has limits: unknown low-entropy values outside sensitive fields, hashes, and UUIDs are not scanned. See [redaction](references/redaction.md) before showing raw or unusual responses.
+- Redaction has limits: unknown low-entropy values outside sensitive fields, hashes, and UUIDs are not scanned. Team rules live in `suzi.toml` `[redact]`; exceptions only in user config (`[[redact.allow]]`), never repo config or MCP. See [redaction](references/redaction.md) before showing raw or unusual responses.
 
 ## `.http` essentials
 
@@ -69,7 +69,7 @@ Authorization: Bearer {{token}}
 - `@name = value` file variables go at the very top. `###` separates requests. Directives (`# @...`) go before the request line; a blank line separates headers from the body.
 - `{{name}}` is a plain variable, `{{name ?? fallback}}` has a default, `{{secret:NAME}}` is a secret. Built-ins: `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt 1 10}}`.
 - Assert: `status`, `header <name>`, `jsonpath <expr>`, `body`, `duration`, `schema`, or `@snapshot` for the whole response. Capture: `status`, `header <name>`, `jsonpath <expr>`, `body regex <pattern>`.
-- Per request: `@name`, `@tag`, `@timeout`, `@redirects`, `@retry`, `@poll`, `@auth`, `@oauth`, `@graphql`, `@body-file`, `@form-field`, `@form-file`, `@stream`, `@download`.
+- Per request: `@name`, `@tag`, `@timeout`, `@redirects`, `@retry`, `@poll`, `@auth`, `@oauth`, `@graphql`, `@body-file`, `@form-field`, `@form-file`, `@stream`, `@download`, `@redact jsonpath|header|regex`.
 - Login cookies are kept for later requests in the same run. Do not add a `Cookie` header.
 
 ## References
