@@ -29,7 +29,7 @@ After each response, suzi looks for credentials it was not told about and redact
 - Formats: JSON, NDJSON lines, forms, XML, HTML inputs/meta tags, YAML, `.env`/INI, connection strings, and `name: value` lines become fields scored the same way. Content-Type comes first, then content; malformed input falls back to line patterns.
 - Cancel words such as `type`, `count`, `expires`, `public`, `policy`, `next`, `page`, `endpoint`, and `url` keep `token_type`, `next_page_token`, `public_key`, and `token_endpoint` ordinary. Concatenated forms such as `newpassword` and `csrfmiddlewaretoken` are sensitive.
 - `key` alone is ordinary unless qualified (`api_key`) or inside a sensitive parent (`credentials.key`); in `{"name": "DB_PASSWORD", "value": ...}` the name marks the value sensitive.
-- Any JSON string of 24 to 512 characters from `[A-Za-z0-9+/=_-]` with a letter, a digit, and entropy of at least 4.0 bits per character. Ordinary UUIDs, hashes, integrity values, dates, and word-like ids are skipped by a letter-pair score; under a sensitive key they are still hidden.
+- Any JSON string of 24 to 512 characters from `[A-Za-z0-9+/=_-]` with a letter, a digit, and entropy of at least 4.0 bits per character. Ordinary UUIDs, hashes, integrity values, dates, and word-like ids (letter-pair score) are skipped; under a sensitive key they are still hidden.
 - Such strings are also Base64-decoded; if the text matches a rule above, both forms are redacted.
 - For `@stream`, each event and the whole body are scanned. For `@download`, only the first 4 MiB.
 

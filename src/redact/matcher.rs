@@ -3364,6 +3364,7 @@ impl<'de> Visitor<'de> for JsonScan<'_> {
             add_json_field(text, self.known, key, &self.path, self.contextual);
         }
         scan_json_string_candidate(text, self.known);
+        let _ = scan_token_patterns(text, self.known);
         if self.depth > 0 && text.starts_with(['{', '[']) {
             scan_json_text_with(text, self.depth - 1, self.known, false);
         }
@@ -5134,6 +5135,26 @@ mod tests {
         let mut known = Findings::new();
         collect_response_credentials(valid, &BTreeMap::new(), &mut known);
         assert!(known.contains(valid), "{known:?}");
+    }
+
+    #[test]
+    fn escaped_json_webhook_urls_are_scanned_and_redacted() {
+        for id in ["slack_webhook", "discord_webhook"] {
+            let example = crate::redact::issuers::example_for(id).expect("webhook example");
+            let secret = token_matches(example)
+                .into_iter()
+                .next()
+                .expect("webhook secret")
+                .0;
+            for escaped in [example.replace('/', r"\/"), example.replace('/', r"\u002f")] {
+                let body = format!(r#"{{"url":"{escaped}"}}"#);
+                let mut known = Findings::new();
+                collect_response_credentials(&body, &BTreeMap::new(), &mut known);
+                assert!(known.contains(&secret), "escaped webhook secret missing");
+                let redacted = Redactor::new(known.iter().cloned()).redact(&body);
+                assert!(!redacted.contains(&secret), "escaped webhook secret leaked");
+            }
+        }
     }
 
     #[test]
