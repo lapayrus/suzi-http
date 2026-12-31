@@ -84,12 +84,18 @@ fn secret_in_key_position(input: &str) -> bool {
             if !secret {
                 return false;
             }
-            let after = input[end..].trim_start();
-            if let Some(rest) = after.strip_prefix('"') {
-                rest.trim_start().starts_with(':')
-            } else {
-                after.starts_with('=') || after.starts_with('>')
+            let mut key = false;
+            for ch in input[end..].chars() {
+                match ch {
+                    ':' | '=' | '>' => {
+                        key = true;
+                        break;
+                    }
+                    ',' | '}' | ']' | '<' | '{' | '[' | '\n' | '\r' | '&' | ';' => break,
+                    _ => {}
+                }
             }
+            key
         })
 }
 
@@ -657,6 +663,7 @@ fn resolve_message(
                     .resolve_inner(raw, known)
                     .map_err(|err| (err, url.clone()))?;
                 secrets.extend(value_secrets);
+                other_sensitive |= value_other;
                 body_other_sensitive |= value_other;
                 let value: Value = serde_json::from_str(&resolved).map_err(|err| {
                     (
@@ -681,6 +688,7 @@ fn resolve_message(
                     .resolve_inner(raw, known)
                     .map_err(|err| (err, url.clone()))?;
                 secrets.extend(value_secrets);
+                other_sensitive |= value_other;
                 body_other_sensitive |= value_other;
                 Some(resolved)
             }

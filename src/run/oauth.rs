@@ -153,7 +153,12 @@ fn resolve_tracked(
     let has_secret = !secrets.is_empty();
     secret_names.extend(secrets);
     *other_sensitive |= other;
-    if credential && !has_secret && !other {
+    if has_secret {
+        let masked = vars.resolve_without_secrets(raw, known_values)?;
+        if !masked.trim().is_empty() {
+            *other_sensitive = true;
+        }
+    } else if credential {
         *other_sensitive = true;
     }
     Ok(value)

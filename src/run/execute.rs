@@ -1436,6 +1436,7 @@ fn run_dry(
                 return failure_result(&file.path, &request, resolved.url, err);
             }
             if !explicit_auth
+                && request.directives.auth.is_none()
                 && let Some(oauth) = &request.directives.oauth
                 && let Err(err) =
                     super::oauth::check_directive_hosts(oauth, vars, known, secret_hosts)

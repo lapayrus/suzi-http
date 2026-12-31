@@ -346,19 +346,44 @@ fn dry_run_checks_auth_and_oauth_directive_hosts() {
     );
     let doc = json(&out);
     let results = doc["results"].as_array().unwrap();
-    let auth = results[0]["error"].as_str().unwrap_or("");
-    assert!(auth.contains("refused GET"), "{auth}");
-    assert!(auth.contains("policy_api"), "{auth}");
-    assert!(auth.contains("evil.example.test"), "{auth}");
-    let oauth = results[1]["error"].as_str().unwrap_or("");
-    assert!(oauth.contains("refused POST"), "{oauth}");
-    assert!(oauth.contains("policy_api"), "{oauth}");
-    assert!(oauth.contains("evil.example.test"), "{oauth}");
-    let browser = results[2]["error"].as_str().unwrap_or("");
-    assert!(browser.contains("refused GET"), "{browser}");
-    assert!(browser.contains("policy_api"), "{browser}");
-    assert!(browser.contains("evil.example.test"), "{browser}");
+    let auth_error = results[0]["error"].as_str().unwrap_or("");
+    assert!(auth_error.contains("refused GET"));
+    assert!(auth_error.contains("policy_api"));
+    assert!(auth_error.contains("evil.example.test"));
+    let token_refusal = results[1]["error"].as_str().unwrap_or("");
+    assert!(token_refusal.contains("refused POST"));
+    assert!(token_refusal.contains("policy_api"));
+    assert!(token_refusal.contains("evil.example.test"));
+    let browser_error = results[2]["error"].as_str().unwrap_or("");
+    assert!(browser_error.contains("refused GET"));
+    assert!(browser_error.contains("policy_api"));
+    assert!(browser_error.contains("evil.example.test"));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("policy-secret-value-71"));
+}
+
+#[test]
+fn dry_run_skips_oauth_when_auth_adds_authorization_header() {
+    let dir = TestDir::new("dry-run-auth-skips-oauth");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\npolicy_api = [\"api.example.test\"]\n",
+    );
+    dir.write(
+        "both.http",
+        "# @auth basic user=me password={{secret:policy_api}}\n\
+         # @oauth client_credentials https://evil.example.test/token client_id=c client_secret={{secret:policy_api}}\n\
+         GET https://api.example.test/me\n",
+    );
+    let out = dir.suzi(&["run", "both.http", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    assert!(doc["results"][0]["error"].is_null(), "{doc}");
 }
 
 #[test]
