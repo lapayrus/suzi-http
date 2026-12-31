@@ -39,7 +39,7 @@ These are **not scanned** or not detected:
 
 - Unknown low-entropy tokens, pure hex hashes, UUIDs, ULIDs, prose, and Base64 of non-sensitive data.
 - Generic values outside sensitive names that are shorter than 6 characters or have no ASCII letters or digits. Short or numeric values under sensitive JSON keys and non-cookie response headers are still hidden in that field. Resolved secrets and captures have no minimum.
-- Entropy and Base64 in bodies that are not valid JSON or NDJSON lines.
+- Entropy and Base64 in bodies that are not valid JSON or NDJSON lines, and long random tokens in plain text outside a sensitive key or token pattern.
 - A known value in another letter case (such as uppercased) or reversed.
 - Hashes, compression, Base64 of Base64, or part of a known value.
 - A secret split across two stream events.

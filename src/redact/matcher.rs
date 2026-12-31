@@ -1258,8 +1258,10 @@ static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// `"key": "value"` in text that is not one JSON document: NDJSON, cut-off JSON, or scripts.
 static QUOTED_PAIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"["']([A-Za-z_-]{5,20})["']\s*:\s*(?:("(?:[^"\\]|\\.)*)|'((?:[^'\\]|\\.)*))"#)
-        .unwrap()
+    Regex::new(
+        r#"["']([A-Za-z0-9_. -]{1,128})["']\s*:\s*(?:("(?:[^"\\]|\\.)*)|'((?:[^'\\]|\\.)*))"#,
+    )
+    .unwrap()
 });
 static SET_COOKIE_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|,\s*)[^=;,\s]+=([^;,\r\n]*)").unwrap());
@@ -1557,19 +1559,13 @@ fn text_has_credential_shape_with_hint(
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> bool {
-    let matched = text_has_credential_shape_at(text, known, literals, text.len().max(1));
     let format = detect_format(text, content_type);
-    let fields = parse_fields(format, text);
-    let prefix = if format == Format::Form {
-        "form"
-    } else {
-        "key"
-    };
-    matched || insert_field_values(&fields, known, literals, prefix)
+    text_has_credential_shape_at(text, Some(format), known, literals, text.len().max(1))
 }
 
 fn text_has_credential_shape_at(
     text: &str,
+    format: Option<Format>,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
     depth: usize,
@@ -1633,7 +1629,7 @@ fn text_has_credential_shape_at(
     );
     let xml = collect_sensitive_xml_elements(text, known, literals, depth.saturating_sub(1));
     let form_pattern = has_sensitive_form_pair(text);
-    let format = detect_format(text, None);
+    let format = format.unwrap_or_else(|| detect_format(text, None));
     let mut fields = parse_fields(format, text);
     fields.extend(parse_line_fields(text));
     let prefix = if format == Format::Form {
@@ -1694,7 +1690,7 @@ fn register_multipart_value(
             }
         }
     }
-    matched |= text_has_credential_shape_at(value, known, literals, value.len().max(1));
+    matched |= text_has_credential_shape_at(value, None, known, literals, value.len().max(1));
     matched
 }
 
@@ -1927,7 +1923,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
         }
         if self.depth > 0 && !text.is_empty() {
             matched |=
-                text_has_credential_shape_at(text, self.known, self.literals, self.depth - 1);
+                text_has_credential_shape_at(text, None, self.known, self.literals, self.depth - 1);
         }
         Ok(matched)
     }
@@ -2088,7 +2084,7 @@ fn register_xml_value(
         record_literal(candidate, literals);
     }
     if depth > 0 && !decoded.trim().is_empty() {
-        matched |= text_has_credential_shape_at(decoded.trim(), known, literals, depth - 1);
+        matched |= text_has_credential_shape_at(decoded.trim(), None, known, literals, depth - 1);
     }
     matched
 }
@@ -2272,7 +2268,8 @@ fn collect_sensitive_xml_elements(
             }
         }
         if depth > 0 && !decoded.trim().is_empty() {
-            matched |= text_has_credential_shape_at(decoded.trim(), known, literals, depth - 1);
+            matched |=
+                text_has_credential_shape_at(decoded.trim(), None, known, literals, depth - 1);
         }
         active_sensitive_end = Some(content_end);
         index = tag_end + 1;
@@ -2414,7 +2411,7 @@ fn collect_quoted_value(
             record_literal(value, literals);
         }
         if depth > 0 && !value.is_empty() {
-            matched |= text_has_credential_shape_at(value, known, literals, depth - 1);
+            matched |= text_has_credential_shape_at(value, None, known, literals, depth - 1);
         }
         return matched;
     }
@@ -2447,6 +2444,7 @@ fn collect_quoted_value(
                     .replace("\\\\", "\\");
                 return text_has_credential_shape_at(
                     &unescaped,
+                    None,
                     known,
                     literals,
                     depth.saturating_sub(1),
@@ -2463,7 +2461,7 @@ fn collect_quoted_value(
                 record_literal(&value, literals);
             }
             if depth > 0 && !value.is_empty() {
-                matched |= text_has_credential_shape_at(&value, known, literals, depth - 1);
+                matched |= text_has_credential_shape_at(&value, None, known, literals, depth - 1);
             }
             matched
         }
@@ -2690,7 +2688,8 @@ fn scan_sensitive_fragment(
                     record_literal(&value, literals);
                     matched = true;
                     if depth > 0 {
-                        matched |= text_has_credential_shape_at(&value, known, literals, depth - 1);
+                        matched |=
+                            text_has_credential_shape_at(&value, None, known, literals, depth - 1);
                     }
                 }
                 index = end + 1;
@@ -2805,7 +2804,8 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
         return matched;
     }
     let format = detect_format(body, content_type);
-    if format == Format::Ndjson && scan_ndjson_response(body, known) {
+    if format == Format::Ndjson {
+        matched |= scan_ndjson_response(body, known);
         return matched;
     }
     let mut covered: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -2833,8 +2833,10 @@ fn scan_body_credentials(body: &str, content_type: Option<&str>, known: &mut Fin
 }
 
 fn scan_ndjson_response(body: &str, known: &mut Findings) -> bool {
-    let mut found = Findings::new();
+    let mut valid_found = Findings::new();
+    let mut invalid_lines: Vec<&str> = Vec::new();
     let mut any = false;
+    let mut found_anything = false;
     for (index, line) in body.lines().enumerate() {
         let line = if index == 0 {
             line.trim_start_matches('\u{feff}')
@@ -2846,15 +2848,27 @@ fn scan_ndjson_response(body: &str, known: &mut Findings) -> bool {
             continue;
         }
         any = true;
-        if !scan_json_text_with(line, MAX_NESTED_JSON, &mut found, true) {
-            return false;
+        let mut line_found = Findings::new();
+        let valid = scan_json_text_with(line, MAX_NESTED_JSON, &mut line_found, true);
+        found_anything |= !line_found.is_empty() || !line_found.contextual().is_empty();
+        valid_found.merge(&line_found);
+        if !valid {
+            invalid_lines.push(line);
         }
     }
     if !any {
         return false;
     }
-    known.merge(&found);
-    true
+    known.merge(&valid_found);
+    let mut literals = BTreeSet::new();
+    let mut matched = found_anything;
+    for line in invalid_lines {
+        let mut covered = BTreeMap::new();
+        matched |= scan_quoted_pairs(line, known, &mut covered);
+        let fields = parse_line_fields(line);
+        matched |= insert_field_values(&fields, known, &mut literals, "key");
+    }
+    matched
 }
 
 fn insert_field_values(
@@ -2900,10 +2914,11 @@ fn scan_quoted_pairs(
 ) -> bool {
     let mut matched = false;
     for captures in QUOTED_PAIR.captures_iter(text) {
-        if !is_sensitive_key(&captures[1]) {
+        let key = captures[1].trim();
+        if !is_sensitive_key(key) {
             continue;
         }
-        let rule = format!("key:{}", captures[1].to_ascii_lowercase());
+        let rule = format!("key:{}", key.to_ascii_lowercase());
         if let Some(quoted) = captures.get(2) {
             let quoted = quoted.as_str();
             let value = match serde_json::from_str::<String>(&format!("{quoted}\"")) {
@@ -4079,6 +4094,24 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
                 &["Database=app"],
             ),
             (
+                "Server=db.example.invalid;ACCOUNTKEY=account-resp-secret-123;",
+                None,
+                &["account-resp-secret-123"],
+                &["Server=db.example.invalid"],
+            ),
+            (
+                "password: |2-\n  longsecret123456\n",
+                Some("application/yaml"),
+                &["longsecret123456"],
+                &["password:"],
+            ),
+            (
+                "password: >2-\n  foldedsecret123456\n",
+                Some("application/yaml"),
+                &["foldedsecret123456"],
+                &["password:"],
+            ),
+            (
                 "Password: plain-resp-secret-123\nName: fake-user\n",
                 None,
                 &["plain-resp-secret-123"],
@@ -4120,6 +4153,17 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
             }
         }
 
+        let body = "token: |\n  abc\n  def\n";
+        let headers =
+            BTreeMap::from([("content-type".to_string(), "application/yaml".to_string())]);
+        let mut known = Findings::new();
+        collect_response_credentials(body, &headers, &mut known);
+        let redacted = Redactor::new(known.iter().cloned()).redact(body);
+        assert!(
+            !redacted.contains("abc") && !redacted.contains("def"),
+            "short block lines leaked: {known:?} / {redacted}"
+        );
+
         for (content_type, body, secret) in [
             (
                 "application/yaml",
@@ -4135,6 +4179,16 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
                 "text/plain",
                 "Server=db.example.invalid;AccountKey=request-conn-secret-123;",
                 "request-conn-secret-123",
+            ),
+            (
+                "text/plain",
+                "Server=db.example.invalid;ACCOUNTKEY=request-upper-account-secret-123;",
+                "request-upper-account-secret-123",
+            ),
+            (
+                "text/plain",
+                "accountkey=request-lower-account-secret-123",
+                "request-lower-account-secret-123",
             ),
             (
                 "text/plain",
@@ -4159,22 +4213,80 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature12345";
 
     #[test]
     fn malformed_format_falls_back_to_line_patterns_and_never_skips_scanning() {
-        for body in [
-            "not: [valid yaml\npassword: fallback-yaml-secret-123\n",
-            "<form><input name=password value=broken-html\npassword: fallback-html-secret-123",
-            "{broken json password: fallback-json-secret-123",
+        for (content_type, body, expected) in [
+            (
+                Some("application/yaml"),
+                "not: [valid yaml\nPassword:fallback-yaml-secret-123\n",
+                "fallback-yaml-secret-123",
+            ),
+            (
+                Some("text/html"),
+                "broken markup with no tags\nPassword: fallback-html-secret-123",
+                "fallback-html-secret-123",
+            ),
+            (
+                Some("application/json"),
+                "{broken json password: fallback-json-secret-123",
+                "fallback-json-secret-123",
+            ),
         ] {
+            let headers = content_type
+                .map(|value| BTreeMap::from([("content-type".to_string(), value.to_string())]))
+                .unwrap_or_default();
             let mut known = Findings::new();
-            collect_response_credentials(body, &BTreeMap::new(), &mut known);
+            collect_response_credentials(body, &headers, &mut known);
             let redactor = Redactor::new(known.iter().cloned());
             let redacted = redactor.redact(body);
-            let expected = if body.contains("fallback-yaml-secret-123") {
-                "fallback-yaml-secret-123"
-            } else if body.contains("broken-html") {
-                "broken-html"
-            } else {
-                "fallback-json-secret-123"
-            };
+            assert!(
+                !redacted.contains(expected),
+                "body: {body} known: {known:?} redacted: {redacted}"
+            );
+        }
+
+        for (content_type, body, expected) in [
+            (
+                Some("application/x-ndjson"),
+                "not json\n{\"x_very_long_sensitive_password\":\"ndjson-mixed-secret-123\"}\n",
+                "ndjson-mixed-secret-123",
+            ),
+            (
+                None,
+                "not json\n{\"x_very_long_sensitive_password\":\"sniffed-ndjson-secret-123\"}\n",
+                "sniffed-ndjson-secret-123",
+            ),
+        ] {
+            let headers = content_type
+                .map(|value| BTreeMap::from([("content-type".to_string(), value.to_string())]))
+                .unwrap_or_default();
+            let mut known = Findings::new();
+            collect_response_credentials(body, &headers, &mut known);
+            let redactor = Redactor::new(known.iter().cloned());
+            let redacted = redactor.redact(body);
+            assert!(
+                !redacted.contains(expected),
+                "body: {body} known: {known:?} redacted: {redacted}"
+            );
+        }
+
+        for (content_type, body, expected) in [
+            (
+                Some("application/yaml"),
+                "password: parsed-yaml-secret-123\n",
+                "parsed-yaml-secret-123",
+            ),
+            (
+                Some("text/html"),
+                "<input name=\"password\" value=\"parsed-html-secret-123\">",
+                "parsed-html-secret-123",
+            ),
+        ] {
+            let headers = content_type
+                .map(|value| BTreeMap::from([("content-type".to_string(), value.to_string())]))
+                .unwrap_or_default();
+            let mut known = Findings::new();
+            collect_response_credentials(body, &headers, &mut known);
+            let redactor = Redactor::new(known.iter().cloned());
+            let redacted = redactor.redact(body);
             assert!(
                 !redacted.contains(expected),
                 "body: {body} known: {known:?} redacted: {redacted}"

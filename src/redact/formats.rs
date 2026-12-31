@@ -143,12 +143,6 @@ fn sniff_format(text: &str) -> Format {
         return Format::Xml;
     }
     let lines: Vec<&str> = trimmed.lines().collect();
-    if lines
-        .first()
-        .is_some_and(|line| is_ini_section(line.trim()))
-    {
-        return Format::Ini;
-    }
     if looks_like_connection_string(trimmed) {
         return Format::ConnectionString;
     }
@@ -600,6 +594,26 @@ fn parse_connection_string(text: &str) -> Vec<Field> {
     fields
 }
 
+fn is_block_scalar_header(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, '|' | '>') {
+        return false;
+    }
+    let mut saw_chomping = false;
+    let mut saw_indent = false;
+    for ch in chars {
+        match ch {
+            '+' | '-' if !saw_chomping => saw_chomping = true,
+            '1'..='9' if !saw_indent => saw_indent = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn parse_yaml(text: &str) -> Vec<Field> {
     let mut fields = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -615,6 +629,7 @@ fn parse_yaml(text: &str) -> Vec<Field> {
         }
         if trimmed == "---" || trimmed == "..." {
             stack.clear();
+            pending_name = None;
             continue;
         }
         if trimmed.starts_with('%') {
@@ -667,23 +682,16 @@ fn parse_yaml(text: &str) -> Vec<Field> {
         };
         let value_text = strip_inline_comment(raw_value.trim()).trim();
         if value_text.is_empty() {
+            pending_name = None;
             stack.push((content_indent, key));
             continue;
         }
-        let value = if value_text == "|"
-            || value_text == ">"
-            || value_text == "|-"
-            || value_text == ">-"
-            || value_text == "|+"
-            || value_text == ">+"
-        {
-            let mut block = String::new();
+        let value = if is_block_scalar_header(value_text) {
+            let mut block_lines: Vec<&str> = Vec::new();
             while index < lines.len() {
                 let next = lines[index].trim_end_matches('\r');
                 if next.trim().is_empty() {
-                    if !block.is_empty() {
-                        block.push('\n');
-                    }
+                    block_lines.push("");
                     index += 1;
                     continue;
                 }
@@ -691,17 +699,10 @@ fn parse_yaml(text: &str) -> Vec<Field> {
                 if next_indent <= content_indent {
                     break;
                 }
-                if !block.is_empty() && !block.ends_with('\n') {
-                    block.push(if value_text.starts_with('|') {
-                        '\n'
-                    } else {
-                        ' '
-                    });
-                }
-                block.push_str(next.trim());
+                block_lines.push(next);
                 index += 1;
             }
-            block.trim().to_string()
+            block_lines.join("\n").trim().to_string()
         } else {
             unquote_value(value_text)
         };
@@ -1005,6 +1006,41 @@ mod tests {
         let pair_fields = fields(Format::Yaml, pairs);
         assert!(pair_fields.contains(&("db_password".to_string(), "pair-yaml-secret".to_string())));
         assert!(!pair_fields.iter().any(|(_, value)| value == "fake-app"));
+
+        for body in [
+            "password: |2-\n  longsecret123456\n",
+            "password: >2-\n  longsecret123456\n",
+            "password: |-2\n  longsecret123456\n",
+            "password: |+\n  longsecret123456\n",
+        ] {
+            let parsed = fields(Format::Yaml, body);
+            assert!(
+                parsed
+                    .iter()
+                    .any(|(name, value)| name == "password" && value.contains("longsecret123456")),
+                "{body}: {parsed:?}"
+            );
+        }
+        let short_block = "password: |\n  abc\n  def\n";
+        let short_fields = parse_fields(Format::Yaml, short_block)
+            .into_iter()
+            .filter(Field::is_sensitive)
+            .collect::<Vec<_>>();
+        assert!(
+            short_fields
+                .iter()
+                .any(|field| field.value.contains("abc") && field.value.contains("def")),
+            "{short_fields:?}"
+        );
+        let nested =
+            "items:\n  - name: DB_PASSWORD\n    other:\n      value: ShouldNotBeSecret123\n";
+        let nested_fields = fields(Format::Yaml, nested);
+        assert!(
+            !nested_fields
+                .iter()
+                .any(|(_, value)| value == "ShouldNotBeSecret123"),
+            "{nested_fields:?}"
+        );
     }
 
     #[test]

@@ -121,7 +121,7 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - Other transformations of a known value: hashes, encryption, compression, Base64 of Base64, hex with separators, three or more levels of escaping.
 - Part of a value, such as a server that prints the first few characters. Only a value cut off by a failed stream is recognized, from 4 characters on.
 - A value split across two stream events, or across two JSON fields. Splits between network chunks are joined first.
-- Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
+- Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data.
 - Plain variables, `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.
