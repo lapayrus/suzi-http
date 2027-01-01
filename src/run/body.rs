@@ -63,6 +63,39 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
         .any(|(header, _)| header.eq_ignore_ascii_case(name))
 }
 
+fn detects_url_userinfo(
+    known: &mut Findings,
+    value: &str,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let mut matched = false;
+    for token in value.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';'
+            )
+    }) {
+        let token = token.trim_end_matches(['.', ':']);
+        let Some(scheme_end) = token.find("://") else {
+            continue;
+        };
+        let mut start = scheme_end;
+        for (index, ch) in token[..scheme_end].char_indices().rev() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
+                start = index;
+            } else {
+                break;
+            }
+        }
+        if start < scheme_end {
+            matched |=
+                crate::redact::request_has_credentials(&token[start..], &[], None, known, literals);
+        }
+    }
+    matched
+}
+
 fn detects_credentials(
     known: &Findings,
     url: &str,
@@ -1040,40 +1073,42 @@ fn resolve_message(
                 {
                     other_sensitive = true;
                 }
+                let mut secret_header_detected = false;
                 if has_secret {
                     let _ =
                         record_masked_literal(name, value, vars, known, &mut sensitive_literals)
                             .map_err(|err| (err, url.clone()))?;
+                    let masked = vars
+                        .resolve_without_secrets(value, known)
+                        .map_err(|err| (err, url.clone()))?;
+                    let trimmed = masked.trim();
+                    let only_scheme = trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("Bearer")
+                        || trimmed.eq_ignore_ascii_case("Basic");
+                    if !only_scheme {
+                        let structured = crate::redact::request_has_credentials(
+                            "",
+                            &[],
+                            Some(&masked),
+                            known,
+                            &mut sensitive_literals,
+                        );
+                        let url_userinfo =
+                            detects_url_userinfo(known, &masked, &mut sensitive_literals);
+                        let header = sensitive_header
+                            || detects_credentials(
+                                known,
+                                "",
+                                std::slice::from_ref(&(name.clone(), masked)),
+                                None,
+                                &mut sensitive_literals,
+                            );
+                        secret_header_detected = header || structured || url_userinfo;
+                    }
                 }
                 if !value_other {
                     let detected = if has_secret {
-                        let masked = vars
-                            .resolve_without_secrets(value, known)
-                            .map_err(|err| (err, url.clone()))?;
-                        let trimmed = masked.trim();
-                        let only_scheme = trimmed.is_empty()
-                            || trimmed.eq_ignore_ascii_case("Bearer")
-                            || trimmed.eq_ignore_ascii_case("Basic");
-                        if only_scheme {
-                            false
-                        } else {
-                            let structured = crate::redact::request_has_credentials(
-                                "",
-                                &[],
-                                Some(&masked),
-                                known,
-                                &mut sensitive_literals,
-                            );
-                            let header = sensitive_header
-                                || detects_credentials(
-                                    known,
-                                    "",
-                                    std::slice::from_ref(&(name.clone(), masked)),
-                                    None,
-                                    &mut sensitive_literals,
-                                );
-                            header || structured
-                        }
+                        secret_header_detected
                     } else {
                         sensitive_header
                             || detects_credentials(
@@ -1453,6 +1488,11 @@ fn resolve_message(
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .cloned()
         .collect();
+    if let Some(body) = detection_body.as_deref()
+        && detects_url_userinfo(known, body, &mut sensitive_literals)
+    {
+        other_sensitive = true;
+    }
     if !body_other_sensitive
         && let Some(body) = detection_body.as_deref()
         && detects_credentials(

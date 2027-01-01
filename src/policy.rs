@@ -1,6 +1,7 @@
 //! Request policy: which hosts may receive bound secrets.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 
 use url::{Host, Url};
 
@@ -45,6 +46,11 @@ pub fn check(
                 "refused {method} to `{origin}`: secret `{name}` is not bound to this host; add it under [secrets.hosts] {name} in suzi.toml"
             ));
         }
+        if !secure && loopback && http_proxy_applies(&parsed) {
+            return Err(format!(
+                "refused {method} to `{origin}`: secret `{name}` over HTTP on loopback cannot be sent through a proxy; add this host to NO_PROXY or use HTTPS"
+            ));
+        }
         if !secure && !loopback {
             return Err(format!(
                 "refused {method} to `{origin}`: secret `{name}` requires HTTPS outside loopback; use https or wss"
@@ -52,6 +58,71 @@ pub fn check(
         }
     }
     Ok(())
+}
+
+fn http_proxy_applies(url: &Url) -> bool {
+    let proxy_set = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| env::var(key).is_ok_and(|value| !value.trim().is_empty()));
+    if !proxy_set {
+        return false;
+    }
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let port = url.port_or_known_default();
+    for key in ["NO_PROXY", "no_proxy"] {
+        let Ok(no_proxy) = env::var(key) else {
+            continue;
+        };
+        for pattern in no_proxy.split(',') {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            if pattern == "*" {
+                return false;
+            }
+            let (pattern_host, pattern_port) = split_no_proxy_pattern(pattern);
+            if let Some(pattern_port) = pattern_port
+                && Some(pattern_port) != port
+            {
+                continue;
+            }
+            let pattern_host = pattern_host
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
+            if pattern_host.is_empty() {
+                continue;
+            }
+            if host == pattern_host || host.ends_with(&format!(".{pattern_host}")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn split_no_proxy_pattern(pattern: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = pattern.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|value| value.parse::<u16>().ok());
+        return (host, port);
+    }
+    if pattern.matches(':').count() == 1
+        && let Some((host, port)) = pattern.split_once(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (host, Some(port));
+    }
+    (pattern, None)
 }
 
 /// True when `name` matches a `[secrets.hosts]` key, ignoring case.

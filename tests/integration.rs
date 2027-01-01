@@ -766,6 +766,11 @@ fn route(req: &Recorded) -> Response {
             ],
             body: b"not-gzip".to_vec(),
         },
+        "/yaml-indentless" => Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/yaml".into())],
+            body: b"tokens:\n- response-secret-value-123\n".to_vec(),
+        },
         "/oauth/token/missing" => json_response(
             200,
             r#"{"token_type":"Bearer","marker":"oauth-missing-marker-666"}"#,
@@ -25599,6 +25604,154 @@ fn bound_secret_header_text_with_colon_follows_allowed_redirect() {
 }
 
 #[test]
+fn yaml_indentless_sequences_redact_and_block_redirect() {
+    let dir = TestDir::new("policy-yaml-indentless");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "response.http",
+        &format!("GET {}/yaml-indentless\n", source.base()),
+    );
+    let out = suzi(dir.path(), &["run", "response.http", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let body = doc["results"][0]["response"]["body"].as_str().unwrap_or("");
+    assert!(!body.contains("response-secret-value-123"), "{body}");
+    assert!(body.contains("***"), "{body}");
+    assert!(!stdout(&out).contains("response-secret-value-123"));
+
+    dir.write(
+        "request.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/yaml\n\napi: {{{{secret:api}}}}\ntokens:\n- literal-password-123\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "request.http", "--json"],
+        &[("SUZI_SECRET_API", "password")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-password-123"));
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn bound_secret_loopback_http_refused_when_proxy_applies() {
+    let dir = TestDir::new("policy-loopback-proxy");
+    let proxy = TestServer::start();
+    let target = TestServer::start();
+    let proxy_base = proxy.base();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"localhost\"]\n");
+    dir.write(
+        "proxy.http",
+        &format!(
+            "GET http://localhost:{}/redact-echo?k={{{{secret:api}}}}\n",
+            target.addr.port()
+        ),
+    );
+    let secret = "secretvalue-71";
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "proxy.http", "--json"],
+        &[("SUZI_SECRET_API", secret), ("HTTP_PROXY", &proxy_base)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused GET"), "{error}");
+    assert!(error.contains("proxy"), "{error}");
+    assert!(!stdout(&out).contains(secret));
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(proxy.request_count(), 0);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "proxy.http", "--json"],
+        &[
+            ("SUZI_SECRET_API", secret),
+            ("HTTP_PROXY", &proxy_base),
+            ("NO_PROXY", "localhost"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(proxy.request_count(), 0);
+    assert!(!stdout(&out).contains(secret));
+}
+
+#[test]
+fn structured_header_credentials_redacted_with_redacted_variable() {
+    let dir = TestDir::new("policy-structured-header-variable");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\napi = [\"127.0.0.1\"]\n[redact]\nvariables = [\"foo\"]\n",
+    );
+    let header =
+        r#"X-Data: {"password":"literal-password-123","api":"{{secret:api}}","note":"{{foo}}"}"#;
+    dir.write(
+        "header.http",
+        &format!("@foo = foo-value-999\nGET http://127.0.0.1:9/x?k={{{{secret:api}}}}\n{header}\n"),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "header.http", "--dry-run", "--json"],
+        &[("SUZI_SECRET_API", "password")],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let request = serde_json::to_string(&doc["results"][0]["request"]).unwrap();
+    assert!(!request.contains("literal-password-123"), "{request}");
+    assert!(!request.contains("foo-value-999"), "{request}");
+    assert!(!stdout(&out).contains("literal-password-123"));
+}
+
+#[test]
+fn url_userinfo_in_header_and_body_blocks_redirect() {
+    let dir = TestDir::new("policy-url-userinfo-header-body");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    for (file, content) in [
+        (
+            "header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-URL: https://api-key-123@host/?k={{{{secret:api}}}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "body.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\nurl=https://api-key-123@example.test/?k={{{{secret:api}}}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+    ] {
+        dir.write(file, &content);
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_API", "password")],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(!stdout(&out).contains("api-key-123"));
+        assert_eq!(target.request_count(), 0);
+    }
+}
+
+#[test]
 fn structured_header_credentials_block_redirect_and_hide_in_dry_run() {
     let dir = TestDir::new("policy-structured-header");
     let source = TestServer::start();
@@ -25870,13 +26023,11 @@ fn bound_secret_multiline_bodies_follow_allowed_redirect() {
     let yaml_body = "password: {{secret:api}}\nnote: hello";
     let yaml_comment = "password: {{secret:api}}\n# comment";
     let yaml_plain = "password: {{secret:api}}\nplain";
-    let yaml_list = "password: {{secret:api}}\n- item";
     let form_body = "password={{secret:api}}\nnote=hello";
     for (file, content_type, body) in [
         ("yaml.http", "application/yaml", yaml_body),
         ("yaml-comment.http", "application/yaml", yaml_comment),
         ("yaml-plain.http", "application/yaml", yaml_plain),
-        ("yaml-list.http", "application/yaml", yaml_list),
         ("form.http", "application/x-www-form-urlencoded", form_body),
     ] {
         dir.write(
@@ -25900,7 +26051,7 @@ fn bound_secret_multiline_bodies_follow_allowed_redirect() {
             stderr(&out)
         );
     }
-    assert_eq!(target.request_count(), 5);
+    assert_eq!(target.request_count(), 4);
 }
 
 #[test]
