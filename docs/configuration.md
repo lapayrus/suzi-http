@@ -68,7 +68,7 @@ base_url = "https://api.example.com"
 
 Policy checks run in the shared run path for the CLI, MCP, and UI. `allow_hosts` applies to HTTP, WebSocket, gRPC, OAuth authorize/token URLs, and every redirect hop, even for requests with no secrets; `--dry-run` shows refusals. An empty `allow_hosts` list allows no hosts. `read_only` blocks live mutations before sending and cannot be overridden by MCP `allow_mutating: true`; GET requests and `--dry-run` still work. Project `suzi.toml` can never loosen a user policy: a host must satisfy both allow lists, and `read_only = true` in the user config wins over project `false`.
 
-Project configs that define `[secrets.commands]` or `[[redact.allow]]` entries are not trusted by default: run `suzi trust` to approve the exact entries, or set `SUZI_TRUST=1` in CI. The approval hash is stored outside the repo in the user config directory and changes to those entries require new approval. MCP and the UI cannot approve. See [Project approval](secrets.md#project-approval).
+Project configs that define `[secrets.commands]` or `[[redact.allow]]` entries are not trusted by default: run `suzi trust` to approve the exact backend and entries, or set `SUZI_TRUST=1` in CI. The approval hash is stored outside the repo in the user config directory and changes to those entries require new approval. MCP and the UI cannot approve. See [Project approval](secrets.md#project-approval).
 
 ### Precedence and paths
 

@@ -58,10 +58,15 @@ fn project_key(config_path: &Path) -> String {
     hex(&hasher.finalize())
 }
 
-/// SHA-256 over the canonical command definitions and project allow paths.
-pub fn config_digest(commands: &BTreeMap<String, Vec<String>>, allow: &[String]) -> String {
+/// SHA-256 over the selected backend, command definitions, and project allow paths.
+pub fn config_digest(
+    backend: &str,
+    commands: &BTreeMap<String, Vec<String>>,
+    allow: &[String],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"suzi-trust-config-v1\0");
+    update_len(&mut hasher, backend.as_bytes());
     hasher.update((commands.len() as u64).to_le_bytes());
     for (name, args) in commands {
         update_len(&mut hasher, name.as_bytes());
@@ -191,6 +196,7 @@ fn lock_trust_file(path: &Path) -> Result<fs::File, String> {
 pub fn check(
     config_path: &Path,
     display: &str,
+    backend: &str,
     commands: &BTreeMap<String, Vec<String>>,
     allow: &[String],
 ) -> Result<(), String> {
@@ -201,7 +207,7 @@ pub fn check(
     let doc = load_doc(&path)?;
     let key = project_key(config_path);
     match doc.approved.get(&key) {
-        Some(approved) if *approved == config_digest(commands, allow) => Ok(()),
+        Some(approved) if *approved == config_digest(backend, commands, allow) => Ok(()),
         Some(_) => Err(format!(
             "config `{display}` changed since it was trusted; run `suzi trust --config {display}` again or set {TRUST_ENV}=1 for CI"
         )),
@@ -215,6 +221,7 @@ pub fn check(
 pub fn approve(
     config_path: &Path,
     display: &str,
+    backend: &str,
     commands: &BTreeMap<String, Vec<String>>,
     allow: &[String],
 ) -> Result<(), String> {
@@ -226,8 +233,10 @@ pub fn approve(
     let path = trust_path()?;
     let _lock = lock_trust_file(&path)?;
     let mut doc = load_doc(&path)?;
-    doc.approved
-        .insert(project_key(config_path), config_digest(commands, allow));
+    doc.approved.insert(
+        project_key(config_path),
+        config_digest(backend, commands, allow),
+    );
     save_doc(&path, &doc)
 }
 
@@ -250,19 +259,29 @@ mod tests {
     #[test]
     fn digest_changes_with_commands_and_allow_paths() {
         let base = commands(&[("api", &["op", "read", "op://team/api"])]);
-        let original = config_digest(&base, &["$.cursor".to_string()]);
+        let original = config_digest("file", &base, &["$.cursor".to_string()]);
         let reordered = commands(&[("api", &["op", "read", "op://team/api-v2"])]);
         assert_ne!(
             original,
-            config_digest(&reordered, &["$.cursor".to_string()])
+            config_digest("file", &reordered, &["$.cursor".to_string()])
         );
-        assert_ne!(original, config_digest(&base, &[]));
-        assert_ne!(original, config_digest(&base, &["$.next".to_string()]));
-        assert_eq!(original, config_digest(&base, &["$.cursor".to_string()]));
+        assert_ne!(original, config_digest("file", &base, &[]));
+        assert_ne!(
+            original,
+            config_digest("file", &base, &["$.next".to_string()])
+        );
+        assert_ne!(
+            original,
+            config_digest("command", &base, &["$.cursor".to_string()])
+        );
+        assert_eq!(
+            original,
+            config_digest("file", &base, &["$.cursor".to_string()])
+        );
         assert!(needs_approval(&base, &[]));
         assert!(!needs_approval(&BTreeMap::new(), &[]));
         assert!(
-            config_digest(&base, &["$.cursor".to_string()])
+            config_digest("file", &base, &["$.cursor".to_string()])
                 .chars()
                 .all(|ch| ch.is_ascii_hexdigit())
         );

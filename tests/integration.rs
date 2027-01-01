@@ -4475,6 +4475,54 @@ fn command_secret_relative_program_resolves_from_config_directory_with_discovery
 }
 
 #[test]
+fn trust_digest_covers_selected_secret_backend() {
+    let dir = TestDir::new("trust-backend-change");
+    let xdg = dir.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    dir.write(
+        "suzi.toml",
+        "[secrets]\nbackend = \"file\"\n\n[secrets.commands]\napi_token = [\"suzi-missing-command-for-test\"]\n",
+    );
+    dir.write(
+        "api.http",
+        "GET https://example.invalid/?t={{secret:api_token}}\n",
+    );
+    let out = suzi_with_env(dir.path(), &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    dir.write(
+        "suzi.toml",
+        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"suzi-missing-command-for-test\"]\n",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--dry-run", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("changed since it was trusted"),
+        "backend change reused approval: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+
+    let out = suzi_with_env(dir.path(), &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--dry-run", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("failed to run command"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
 fn project_redact_allow_requires_trust_and_works_once_approved() {
     let dir = TestDir::new("project-redact-allow-trust");
     let server = TestServer::start();

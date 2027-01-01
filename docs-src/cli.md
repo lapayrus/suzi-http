@@ -227,9 +227,9 @@ suzi config show --discover-config     # opt in to closest parent suzi.toml
 
 ## suzi trust
 
-`suzi trust [--config <path>] [--discover-config]` approves the current project config's `[secrets.commands]` programs and project `[[redact.allow]]` entries. It prints `trusted <config>` and stores a SHA-256 hash outside the repository in `$XDG_CONFIG_HOME/suzi/trust.toml` or `~/.config/suzi/trust.toml`, keyed by the configured absolute config path (without resolving symlinks).
+`suzi trust [--config <path>] [--discover-config]` approves the current project config's `[secrets] backend`, `[secrets.commands]` programs, and project `[[redact.allow]]` entries. It prints `trusted <config>` and stores a SHA-256 hash outside the repository in `$XDG_CONFIG_HOME/suzi/trust.toml` or `~/.config/suzi/trust.toml`, keyed by the configured absolute config path (without resolving symlinks).
 
-- Any change to those command definitions or exception paths changes the hash and requires `suzi trust` again. `SUZI_TRUST=1` opts in for CI without stored approval.
+- Any change to the selected backend, command definitions, or exception paths changes the hash and requires `suzi trust` again. `SUZI_TRUST=1` opts in for CI without stored approval.
 - MCP and the UI cannot approve. Without approval, a project config that uses those entries is a config error before any command runs; the error says to run `suzi trust` or set `SUZI_TRUST=1`.
 - It exits `2` when no config exists, the config is invalid, there is nothing to trust, or the trust file is malformed.
 

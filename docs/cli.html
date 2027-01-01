@@ -262,9 +262,9 @@ suzi config show <span class="t-name">--discover-config</span>     <span class="
 <li><code>--config</code>/<code>--discover-config</code> follow the same rules as <code>run</code>: explicit <code>--config</code> wins; discovery is opt-in, picks the closest <code>suzi.toml</code>, and stops at the nearest <code>.git</code> directory boundary. Malformed configs exit <code>2</code> with an actionable error naming the config path.</li>
 </ul>
 <h2 id="suzi-trust">suzi trust</h2>
-<p><code>suzi trust [--config &lt;path&gt;] [--discover-config]</code> approves the current project config&#39;s <code>[secrets.commands]</code> programs and project <code>[[redact.allow]]</code> entries. It prints <code>trusted &lt;config&gt;</code> and stores a SHA-256 hash outside the repository in <code>$XDG_CONFIG_HOME/suzi/trust.toml</code> or <code>~/.config/suzi/trust.toml</code>, keyed by the configured absolute config path (without resolving symlinks).</p>
+<p><code>suzi trust [--config &lt;path&gt;] [--discover-config]</code> approves the current project config&#39;s <code>[secrets] backend</code>, <code>[secrets.commands]</code> programs, and project <code>[[redact.allow]]</code> entries. It prints <code>trusted &lt;config&gt;</code> and stores a SHA-256 hash outside the repository in <code>$XDG_CONFIG_HOME/suzi/trust.toml</code> or <code>~/.config/suzi/trust.toml</code>, keyed by the configured absolute config path (without resolving symlinks).</p>
 <ul>
-<li>Any change to those command definitions or exception paths changes the hash and requires <code>suzi trust</code> again. <code>SUZI_TRUST=1</code> opts in for CI without stored approval.</li>
+<li>Any change to the selected backend, command definitions, or exception paths changes the hash and requires <code>suzi trust</code> again. <code>SUZI_TRUST=1</code> opts in for CI without stored approval.</li>
 <li>MCP and the UI cannot approve. Without approval, a project config that uses those entries is a config error before any command runs; the error says to run <code>suzi trust</code> or set <code>SUZI_TRUST=1</code>.</li>
 <li>It exits <code>2</code> when no config exists, the config is invalid, there is nothing to trust, or the trust file is malformed.</li>
 </ul>

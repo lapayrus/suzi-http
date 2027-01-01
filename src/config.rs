@@ -32,6 +32,21 @@ impl SecretBackend {
     }
 }
 
+fn secret_backend_name(backend: SecretBackend) -> &'static str {
+    match backend {
+        SecretBackend::File => "file",
+        SecretBackend::Keyring => "keyring",
+        SecretBackend::Command => "command",
+    }
+}
+
+fn raw_secret_backend(raw: &RawConfig, display: &str) -> Result<SecretBackend, String> {
+    match raw.secrets.backend.as_ref() {
+        Some(value) => SecretBackend::parse(value, display),
+        None => Ok(SecretBackend::default()),
+    }
+}
+
 /// Effective settings resolved from a project config and `--env` selection.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSettings {
@@ -612,13 +627,21 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
 fn trust_problem(location: &ConfigLocation, raw: &RawConfig) -> Option<String> {
     let path = location.path.as_deref()?;
     let commands = parse_secret_commands(&raw.secrets.commands, &location.display).ok()?;
+    let backend = raw_secret_backend(raw, &location.display).ok()?;
     let allow: Vec<String> = raw
         .redact
         .allow
         .iter()
         .map(|entry| entry.jsonpath.clone())
         .collect();
-    crate::trust::check(path, &location.display, &commands, &allow).err()
+    crate::trust::check(
+        path,
+        &location.display,
+        secret_backend_name(backend),
+        &commands,
+        &allow,
+    )
+    .err()
 }
 
 /// Every problem in the implicit project config and the user config; `load` stops at the first one.
@@ -708,6 +731,7 @@ fn load_with_options(
 ) -> Result<(ConfigSettings, ConfigLocation), String> {
     let (raw, location) = read_raw_with_options(explicit, root, discover, confine_to_root)?;
     let display = &location.display;
+    let secret_backend = raw_secret_backend(&raw, display)?;
 
     let mut environments = BTreeMap::new();
     for (name, env) in raw.environments {
@@ -726,10 +750,6 @@ fn load_with_options(
         .and_then(Path::parent)
         .unwrap_or(root);
     let body_limit = parse_raw_body_limit(raw.defaults.body_limit.as_ref(), display)?;
-    let secret_backend = match raw.secrets.backend.as_ref() {
-        Some(value) => SecretBackend::parse(value, display)?,
-        None => SecretBackend::default(),
-    };
     let mut secret_commands = parse_secret_commands(&raw.secrets.commands, display)?;
     for argv in secret_commands.values_mut() {
         let Some(program) = argv.first_mut() else {
@@ -965,13 +985,20 @@ pub fn trust_project(
         ));
     };
     let commands = parse_secret_commands(&raw.secrets.commands, &location.display)?;
+    let backend = raw_secret_backend(&raw, &location.display)?;
     let allow: Vec<String> = raw
         .redact
         .allow
         .iter()
         .map(|entry| entry.jsonpath.clone())
         .collect();
-    crate::trust::approve(path, &location.display, &commands, &allow)?;
+    crate::trust::approve(
+        path,
+        &location.display,
+        secret_backend_name(backend),
+        &commands,
+        &allow,
+    )?;
     Ok(location.display)
 }
 
@@ -992,11 +1019,7 @@ pub fn show_value(
         BodyLimit::Bytes(bytes) => serde_json::json!(bytes),
         BodyLimit::Full => serde_json::json!("full"),
     };
-    let secret_backend = match settings.secret_backend {
-        SecretBackend::File => "file",
-        SecretBackend::Keyring => "keyring",
-        SecretBackend::Command => "command",
-    };
+    let secret_backend = secret_backend_name(settings.secret_backend);
     let env_vars: BTreeMap<&str, &str> = settings
         .env_vars
         .keys()
