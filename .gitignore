@@ -3,3 +3,4 @@
 /docs-src/node_modules/
 /evals/results/
 __pycache__/
+.commandcode/
