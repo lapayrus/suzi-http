@@ -6023,6 +6023,32 @@ fn https_proxy_sends_connect_to_proxy() {
 }
 
 #[test]
+fn https_proxy_takes_precedence_over_all_proxy() {
+    let dir = TestDir::new("httpsproxy-precedence");
+    let target = TestServer::start();
+    let proxy_all = TestServer::start();
+    let proxy_https = TestServer::start();
+    let all_base = proxy_all.base();
+    let https_base = proxy_https.base();
+    dir.write(
+        "https.http",
+        &format!("GET https://{}/secure\n", target.addr),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "https.http", "--json"],
+        &[("ALL_PROXY", &all_base), ("HTTPS_PROXY", &https_base)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(proxy_all.request_count(), 0);
+    assert_eq!(proxy_https.request_count(), 1);
+    let proxied = proxy_https.requests();
+    assert_eq!(proxied[0].method, "CONNECT");
+    assert_eq!(proxied[0].target, target.addr.to_string());
+}
+
+#[test]
 fn custom_cacert_trust_works_and_bad_cacert_exits_2() {
     let dir = TestDir::new("cacert");
     let tls = TlsServer::start();
@@ -25788,6 +25814,23 @@ fn url_userinfo_in_header_and_body_blocks_redirect() {
                 target.addr.port()
             ),
         ),
+        (
+            "bracket-url-header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:api}}}}\nX-URL: [https://api-key-123@host]\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "escaped-json-body.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:api}}}}\nContent-Type: application/json\n\n{}\n",
+                source.base(),
+                target.addr.port(),
+                r#"{"callback":"https:\/\/api-key-123@host"}"#
+            ),
+        ),
     ] {
         dir.write(file, &content);
         let out = suzi_with_env(
@@ -25802,6 +25845,76 @@ fn url_userinfo_in_header_and_body_blocks_redirect() {
         assert!(!stdout(&out).contains("api-key-123"));
         assert_eq!(target.request_count(), 0);
     }
+}
+
+#[test]
+fn literal_url_username_with_secret_host_blocks_redirect_and_is_redacted() {
+    let dir = TestDir::new("policy-secret-host-url-username");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\nhost = [\"127.0.0.1\"]\n");
+    dir.write(
+        "request.http",
+        &format!(
+            "POST http://api-key-123@{{{{secret:host}}}}:{}/redirect-to-port-307?port={}\n",
+            source.addr.port(),
+            target.addr.port()
+        ),
+    );
+    let envs = [("SUZI_SECRET_HOST", "127.0.0.1")];
+    let out = suzi_with_env(dir.path(), &["run", "request.http", "--json"], &envs);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("api-key-123"));
+    assert_eq!(target.request_count(), 0);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "request.http", "--dry-run", "--json"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let url = doc["results"][0]["url"].as_str().unwrap_or("");
+    assert!(url.contains("***"), "{url}");
+    assert!(!url.contains("api-key-123"), "{url}");
+    assert!(!stdout(&out).contains("api-key-123"));
+}
+
+#[test]
+fn browser_oauth_authorize_url_redacts_short_url_literal() {
+    let dir = TestDir::new("oauth-browser-short-literal");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "login.http",
+        &format!(
+            "# @name browser-login\n# @oauth browser {base}/oauth/browser/token authorize_url={base}/authorize?x=abc{{{{secret:api}}}} client_id=c client_secret={{{{secret:api}}}}\nGET {base}/oauth/browser/protected\n"
+        ),
+    );
+    let proc = OAuthProcess::start(
+        dir.path(),
+        &[
+            "run",
+            "login.http",
+            "--no-browser",
+            "--json",
+            "--oauth-login-timeout",
+            "1",
+        ],
+        &[("SUZI_SECRET_API", "secretvalue-71")],
+    );
+    let authorize_url = proc.read_authorize_url();
+    let params = inspect_authorize_url(&authorize_url).params;
+    let x = params.get("x").map(String::as_str).unwrap_or("");
+    assert!(x.contains("***"), "{authorize_url}");
+    assert!(!x.contains("abc"), "{authorize_url}");
+    assert!(!authorize_url.contains("secretvalue-71"), "{authorize_url}");
+    let (_exit, _out, err) = proc.finish();
+    assert!(!err.contains("secretvalue-71"), "{err}");
 }
 
 #[test]

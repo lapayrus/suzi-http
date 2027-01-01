@@ -170,17 +170,22 @@ fn env_proxies() -> EnvProxies {
     let all_url = proxy_url(first_env(&["ALL_PROXY", "all_proxy"]));
     let http_url = proxy_url(first_env(&["HTTP_PROXY", "http_proxy"]));
     let https_url = proxy_url(first_env(&["HTTPS_PROXY", "https_proxy"]));
-    let all = all_url
-        .as_deref()
-        .and_then(|value| reqwest::Proxy::all(value).ok());
     let http = http_url
         .as_deref()
         .and_then(|value| reqwest::Proxy::http(value).ok())
-        .or_else(|| all.clone());
+        .or_else(|| {
+            all_url
+                .as_deref()
+                .and_then(|value| reqwest::Proxy::http(value).ok())
+        });
     let https = https_url
         .as_deref()
         .and_then(|value| reqwest::Proxy::https(value).ok())
-        .or(all);
+        .or_else(|| {
+            all_url
+                .as_deref()
+                .and_then(|value| reqwest::Proxy::https(value).ok())
+        });
     EnvProxies {
         http,
         https,

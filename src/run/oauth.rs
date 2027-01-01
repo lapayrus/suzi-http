@@ -397,7 +397,10 @@ fn acquire_browser_oauth_token(
     let authorization_url = authorize_url.as_str().to_string();
     {
         let redactor = Redactor::new(known_values.iter().cloned());
-        eprintln!("{}", redactor.redact(&authorization_url));
+        let printed = redactor.redact(&authorization_url);
+        let printed =
+            crate::run::redact_url_literals(&printed, known_values, known_values.url_literals());
+        eprintln!("{printed}");
         let _ = std::io::stderr().flush();
     }
     known_values.insert(state.clone());

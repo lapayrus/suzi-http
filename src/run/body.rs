@@ -68,8 +68,9 @@ fn detects_url_userinfo(
     value: &str,
     literals: &mut BTreeSet<String>,
 ) -> bool {
+    let normalized = value.replace("\\/", "/");
     let mut matched = false;
-    for token in value.split(|ch: char| {
+    for token in normalized.split(|ch: char| {
         ch.is_whitespace()
             || matches!(
                 ch,
@@ -77,6 +78,10 @@ fn detects_url_userinfo(
             )
     }) {
         let token = token.trim_end_matches(['.', ':']);
+        let token = token
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(token);
         let Some(scheme_end) = token.find("://") else {
             continue;
         };
@@ -91,6 +96,47 @@ fn detects_url_userinfo(
         if start < scheme_end {
             matched |=
                 crate::redact::request_has_credentials(&token[start..], &[], None, known, literals);
+        }
+    }
+    matched
+}
+
+fn mark_literal_url_userinfo(
+    raw_url: &str,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let Some((_, after_scheme)) = raw_url.split_once("://") else {
+        return false;
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some((userinfo, _)) = authority.split_once('@') else {
+        return false;
+    };
+    if userinfo.is_empty() {
+        return false;
+    }
+    let ranges = crate::parser::template_ranges(userinfo);
+    let mut last = 0;
+    let mut matched = false;
+    for (start, end) in ranges {
+        matched |= mark_userinfo_chunk(&userinfo[last..start], known, literals);
+        last = end;
+    }
+    matched |= mark_userinfo_chunk(&userinfo[last..], known, literals);
+    matched
+}
+
+fn mark_userinfo_chunk(chunk: &str, known: &mut Findings, literals: &mut BTreeSet<String>) -> bool {
+    let mut matched = false;
+    for part in chunk.split(':') {
+        let part = part.trim();
+        if !part.is_empty() && part.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+            record_url_piece(part.to_string(), known, literals);
+            matched = true;
         }
     }
     matched
@@ -1037,6 +1083,9 @@ fn resolve_message(
     let url_had_secrets = !secrets.is_empty();
     if url_had_secrets {
         record_mixed_url_literal_pieces(&request.url_template, known, &mut sensitive_literals);
+        if mark_literal_url_userinfo(&request.url_template, known, &mut sensitive_literals) {
+            other_sensitive = true;
+        }
     }
     if !other_sensitive {
         let detection_url = if url_had_secrets {
