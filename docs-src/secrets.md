@@ -90,7 +90,7 @@ suzi trust                 # approve ./suzi.toml for this user
 suzi trust --discover-config
 ```
 
-`suzi trust` stores a SHA-256 hash of the command definitions and project `[[redact.allow]]` JSONPaths in the user config directory outside the repository (`$XDG_CONFIG_HOME/suzi/trust.toml` or `~/.config/suzi/trust.toml`), keyed by the canonical config path. Any change to those entries changes the hash and requires `suzi trust` again. Set `SUZI_TRUST=1` to opt in for CI without stored approvals. The CLI, MCP, UI, `check`, `doctor`, `redact`, and `config show` all enforce the same check; MCP has no approval tool and cannot approve. A malformed or unreadable trust file is a config error.
+`suzi trust` stores a SHA-256 hash of the command definitions and project `[[redact.allow]]` JSONPaths in the user config directory outside the repository (`$XDG_CONFIG_HOME/suzi/trust.toml` or `~/.config/suzi/trust.toml`), keyed by the configured absolute config path (without resolving symlinks). Any change to those entries changes the hash and requires `suzi trust` again. Set `SUZI_TRUST=1` to opt in for CI without stored approvals. The CLI, MCP, UI, `check`, `doctor`, `redact`, and `config show` all enforce the same check; MCP has no approval tool and cannot approve. A malformed or unreadable trust file is a config error.
 
 ## What gets redacted
 

@@ -362,10 +362,27 @@ fn check_config_confined(path: &Path, root: &Path, display: &str) -> Result<(), 
             display_path(root, root)
         )
     })?;
+    let outside = || format!("config `{display}` is outside the server root");
     match fs::canonicalize(path) {
         Ok(canonical) if canonical.starts_with(&canonical_root) => Ok(()),
-        Ok(_) => Err(format!("config `{display}` is outside the server root")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(outside()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut existing = path.to_path_buf();
+            loop {
+                match fs::canonicalize(&existing) {
+                    Ok(canonical) if canonical.starts_with(&canonical_root) => return Ok(()),
+                    Ok(_) => return Err(outside()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if !existing.pop() {
+                            return Err(outside());
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!("failed to resolve config `{display}`: {err}"));
+                    }
+                }
+            }
+        }
         Err(err) => Err(format!("failed to resolve config `{display}`: {err}")),
     }
 }

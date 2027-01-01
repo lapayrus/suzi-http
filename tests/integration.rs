@@ -4316,6 +4316,93 @@ fn symlinked_project_config_cannot_reuse_another_projects_approval() {
     assert!(!stdout(&out).contains("symlink-secret"), "{}", stdout(&out));
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_confined_config_cannot_reuse_another_projects_approval_through_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = TestDir::new("mcp-trust-symlink-config");
+    let root = workspace.path();
+    let xdg = root.join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    let approved = root.join("approved");
+    let clone = root.join("clone");
+    fs::create_dir_all(&approved).unwrap();
+    fs::create_dir_all(&clone).unwrap();
+    let script = approved.join("fetch.sh");
+    let log = approved.join("calls.log");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'x' >> \"$1\"\nprintf 'mcp-symlink-secret-773\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = format!(
+        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"{}\", \"{}\"]\n",
+        script.display(),
+        log.display()
+    );
+    fs::write(approved.join("suzi.toml"), &config).unwrap();
+    symlink(approved.join("suzi.toml"), clone.join("suzi.toml")).unwrap();
+    fs::write(
+        clone.join("api.http"),
+        "GET https://example.invalid/?t={{secret:api_token}}\n",
+    )
+    .unwrap();
+
+    let out = suzi_with_env(&approved, &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let input = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "0.1.0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_requests", "arguments": {"pattern": "clone/api.http", "config": "clone/suzi.toml", "dry_run": true}}}),
+    );
+    let (status, stdout_text, stderr_text) = run_mcp_session(
+        &workspace,
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+        &input,
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    let call = &responses[&2]["result"];
+    assert_eq!(call["isError"], true, "{call}");
+    let envelope = &call["structuredContent"]["error"];
+    assert_eq!(envelope["code"], "config", "{call}");
+    let message = envelope["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("not trusted") && message.contains("suzi trust"),
+        "{call}"
+    );
+    assert!(
+        !log.exists(),
+        "cloned symlinked config ran the approved command"
+    );
+
+    let out = suzi_with_env(
+        root,
+        &["trust", "--config", "clone/suzi.toml"],
+        &[("XDG_CONFIG_HOME", xdg_str)],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let (status, stdout_text, stderr_text) = run_mcp_session(
+        &workspace,
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+        &input,
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr_text}");
+    let responses = parse_mcp_responses(&stdout_text, &stderr_text);
+    let call = &responses[&2]["result"];
+    assert_eq!(call["isError"], false, "{call}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+    assert!(
+        !stdout_text.contains("mcp-symlink-secret-773"),
+        "resolved command value leaked: {stdout_text}"
+    );
+}
+
 #[test]
 fn project_redact_allow_requires_trust_and_works_once_approved() {
     let dir = TestDir::new("project-redact-allow-trust");

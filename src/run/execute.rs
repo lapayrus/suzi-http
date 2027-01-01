@@ -637,12 +637,8 @@ pub fn run_file_groups_with_cancel(
             Ok(path.to_path_buf())
         }
     };
-    let config_path = match options.config.as_deref() {
-        Some(path) => Some(confine_option(path, "--config")?),
-        None => None,
-    };
     let config = crate::config::load_with_discovery(
-        config_path.as_deref(),
+        options.config.as_deref(),
         &options.root,
         options.env.as_deref(),
         options.discover_config,
@@ -651,7 +647,7 @@ pub fn run_file_groups_with_cancel(
     .map_err(|message| {
         let hint = crate::config::environment_hint(
             &message,
-            config_path.as_deref(),
+            options.config.as_deref(),
             &options.root,
             options.env.as_deref(),
             options.discover_config,
