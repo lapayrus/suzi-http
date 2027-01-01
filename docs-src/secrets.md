@@ -24,6 +24,24 @@ api_token = ["api.example.com", "*.staging.example.com"]
 - Unbound secrets keep working in 2.x, and `suzi check` and `suzi doctor` warn about them. 3.0 will require binding.
 - Invalid entries (a non-array value, invalid secret name, non-ASCII host name, URL, port, or misplaced wildcard) are config errors (exit `2`).
 
+## Policy
+
+`[policy]` limits where requests may go and can make an environment read-only:
+
+```toml
+[policy]
+allow_hosts = ["*.example.com", "localhost"]
+
+[policy.environments.prod]
+read_only = true
+```
+
+- `allow_hosts` uses the same exact ASCII host names and leading `*.` wildcard rules as `[secrets.hosts]`. Every request URL must match, even with no secrets, across HTTP, WebSocket, gRPC, OAuth authorize/token URLs, and every redirect hop; `--dry-run` shows refusals. An empty list allows no hosts.
+- `[policy.environments.<name>] read_only = true` blocks live mutating actions for the selected environment: non-GET requests, GET with `@download`, OAuth token exchange, and `--update-snapshots`. GET requests and `--dry-run` still work. Put `read_only` here, not under `[environments.<name>]`, whose keys are plain variables.
+- Suzi also reads `[policy]` from `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`. The stricter rule wins: when both configs set `allow_hosts`, a host must match both lists, and `read_only = true` in either config applies. Nothing in the project `suzi.toml` can loosen the user policy.
+- The CLI, MCP, and UI all use this check. `read_only` wins over MCP `allow_mutating: true`.
+- Invalid types or host patterns are config errors (exit `2`) naming the config path.
+
 ## File backend
 
 `[secrets] backend = "file"` (the default) stores secrets in `.suzi/secrets.local.toml` relative to the working directory. Writes are atomic with mode `0600`, and `.suzi/.gitignore` is created to ignore the store. The root `.suzi/` remains the working directory even with `--config` elsewhere.
@@ -202,7 +220,7 @@ The [threat model](#threat-model) lists what redaction does not cover.
 - A stream split after the first 4096 bytes of a known spelling (or a continuation longer than 4096 bytes), or a value split across two JSON fields. Stream events handle supported whole-value spellings as described above, and splits between network chunks are joined first.
 - Unknown credentials that match no rule above: short or low-entropy tokens under an ordinary key, long random tokens in plain text outside a sensitive key, hex strings and UUIDs under an ordinary key, one-time codes, and personal data (unless `packs = ["pii"]` is enabled or a configured key/rule covers it).
 - Plain variables (unless listed in `[redact] variables`), `--var` values, `--data` cells, and named URL parameters such as `?token=...` that you write yourself, unless the value matches a token pattern. Live requests still register sensitive-named URL query parameters (such as `session_id`, `key`, `token`, or `credentials`) for redirect protection and output redaction when they are at least 6 characters; shorter literal credentials are protected from cross-origin redirects but not globally redacted. Dry runs keep named URL parameters readable. Use `{{secret:NAME}}`.
-- In 2.x, a secret with no `[secrets.hosts]` binding can still be sent to any host a request names (with HTTPS not required); `suzi check` and `suzi doctor` warn about it, and 3.0 will require binding. Host binding does not stop a process that can edit `suzi.toml` or the `.http` file from choosing an allowed host.
+- In 2.x, a secret with no `[secrets.hosts]` binding can still be sent to any host a request names (with HTTPS not required); `suzi check` and `suzi doctor` warn about it, and 3.0 will require binding. Host binding does not stop a process that can edit `suzi.toml` or the `.http` file from choosing an allowed host. `[policy]` is stricter: a repo cannot loosen user policy, but a full shell can still edit the user config and run requests directly.
 - Side channels: the length of a body, whether an assertion passed, and timing.
 - The raw artifacts listed above.
 

@@ -37,7 +37,8 @@ X-CSRF-Token: {{csrf}}
 - **Request line:** `METHOD URL`, with an uppercase RFC token method such as `GET`, `POST`, or `M-SEARCH`. It is required.
 - **Headers:** `Name: value` lines follow the request line until a blank line. Header names must be valid RFC tokens; values accept visible ASCII and tab.
 - **Body:** runs from the line after the blank line until the next `###` or EOF. Leading and trailing blank body lines are trimmed. A method-looking line inside a body is body text.
-- **Comments:** other `#` lines are ignored, except `# @...` directives before the request line.
+- **Rejected JetBrains syntax:** a first body line starting with `< path` or `<@ path` is a parse error with a hint to use `# @body-file <path>`. Body lines starting `> {%`, `> file.js`, `>> file`, or `< {%` are parse errors with a hint to use `# @assert` or `# @capture`. XML (`<tag>`) and Markdown quotes (`> text`) stay valid body text.
+- **Comments:** other `#` lines and lines starting with `//` are ignored, except `# @...` directives before the request line.
 - **Parse errors** report `file:line` and exit `2` before any request is sent.
 
 ## Request directives
@@ -49,12 +50,28 @@ Directives go before a request line. The directive list and allowed syntax are a
 | `# @name <name>` | Display name. Default is `<file-stem>#<n>`. |
 | `# @tag <name>` | Repeatable tag. Names match `[A-Za-z0-9_.-]+`; duplicates are deduplicated; empty/invalid tags are parse errors. |
 | `# @timeout <secs>` | Positive integer seconds, overriding `--timeout`/config for this request, its `@oauth` token acquisition, and refreshes. Duplicate directives are parse errors. |
-| `# @redirects <N>` | Integer `0..=100`, overriding the default limit of `10`. `0` disables redirect following and returns the redirect response; `N > 0` follows up to `N` redirects. OAuth token acquisition always uses `10`. |
+| `# @redirects <N>` | Integer `0..=100`, overriding the default limit of `10`. `0` disables redirect following and returns the redirect response. For `N > 0`, suzi follows redirects itself and checks `[policy] allow_hosts` and `[secrets.hosts]` at every hop; bound secrets may follow a cross-origin hop only to an allowed host. Requests carrying unbound secrets/captures, recognizable literal credentials, file bodies (`@body-file`/`@form-file`), stored cookies matching the request or redirect target, or a configured client certificate identity may follow same-origin redirects but stop before a cross-origin request. Cookies newly set by a response are included in this check before its redirect is followed. Ordinary and allowed bound-secret requests follow up to `N` redirects. OAuth token acquisition always uses `10` and applies the same host and credential protection. |
 | `# @retry <attempts> [delay=<duration>] [backoff=<factor>]` | Retries transient failures. Attempts `2..=10` total including the first; duration is positive integer plus `ms` or `s` (default `250ms`); backoff factor is integer `1..=10` (default `1`). |
 | `# @poll <attempts> [interval=<duration>]` | Re-sends until every `# @assert` passes. Attempts `2..=100` total; interval default `1s`, max `60s`. See [Polling](#polling). |
 | `# @auth basic user=<template> password=<template>` | Adds `Authorization: Basic <base64(user:password)>` unless an explicit `Authorization` header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors. |
 | `# @snapshot [ignore <jsonpath>...]` | Compares status and body with a saved, redacted copy. See [Snapshots](assertions.md#snapshots). |
 | `# @stream` | Require a live streaming response (`text/event-stream` or `application/x-ndjson`) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with `@download`. |
+| `# @redact jsonpath <expr>` / `# @redact header <name>` / `# @redact regex <pattern>` | Repeatable per-request redaction rule; see [Redaction directives](#redaction-directives). Validated at parse time (JSONPath 1..=256 bytes, header globs 1..=128 bytes, regex 1..=512 bytes and never matching empty text, at most 64 directives). |
+
+### Redaction directives
+
+Add protection for one request without changing `suzi.toml`:
+
+```http
+# @redact jsonpath $.data.recovery_code
+# @redact header X-Acme-Session
+# @redact regex ticket-[0-9]{8}
+GET {{base}}/account
+```
+
+- `jsonpath` hides the JSON value at that path in the response; `header` hides a response or request header matching the name or glob (case-insensitive); `regex` hides every linear-time regex match (the `regex` crate, bounded compiled size, rejected if it matches empty text).
+- Directives are repeatable and apply only to that request; values found there are redacted in later output as well. Invalid patterns, paths, headers, or unknown forms are parse errors (`file:line`, exit `2`).
+- Team-wide rules (`[redact]` in `suzi.toml`), user-only exceptions (`[[redact.allow]]`), and MCP per-call rules are described in [Configuration](configuration.md#redaction-rules) and [Secrets and redaction](secrets.md#custom-redaction-rules).
 
 ### Retries
 

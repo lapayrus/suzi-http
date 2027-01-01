@@ -89,6 +89,9 @@ fn rule_hint(message: &str) -> Option<&'static str> {
             "pass a pattern such as `api/**/*.http`",
         ),
     ];
+    if message.contains("is read-only ([policy.environments.") {
+        return Some("select another environment, or change its read-only policy");
+    }
     if message.ends_with("is outside the server root") {
         return Some("use a path inside the directory where `suzi mcp` was started");
     }

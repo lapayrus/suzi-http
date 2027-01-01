@@ -140,6 +140,109 @@ fn find<'a>(tools: &'a [Value], name: &str) -> &'a Value {
 /// Agents carry `tools/list` in context for a whole session. Before raising a budget, move the detail
 /// into an error hint or the skill's references/mcp.md.
 #[test]
+fn read_only_and_allow_hosts_policy_apply_to_mcp_and_override_allow_mutating() {
+    let base = serve();
+    let config = format!(
+        "[environments.prod]\nbase_url = \"{base}\"\n\n[policy]\nallow_hosts = [\"127.0.0.1\"]\n\n[policy.environments.prod]\nread_only = true\n"
+    );
+    let http = "# @name read\n# @assert status == 200\nGET {{base_url}}/ok\n\n###\n# @name write\nPOST {{base_url}}/write\n";
+    let browser = format!(
+        "# @oauth browser {base}/token authorize_url={base}/authorize client_id=c\nGET {base}/browser\n"
+    );
+    let mut mcp = Mcp::new(&[
+        ("suzi.toml", config.as_str()),
+        ("api.http", http),
+        ("blocked.http", "GET https://evil.example.test/private\n"),
+        ("browser.http", browser.as_str()),
+    ]);
+    let read = mcp.call(
+        "run_requests",
+        json!({"pattern": "api.http", "request": ["read"], "env": "prod"}),
+    );
+    assert_eq!(read["isError"], false, "{read}");
+
+    let error = mcp.error(
+        "run_requests",
+        json!({"pattern": "api.http", "request": ["write"], "env": "prod", "allow_mutating": true}),
+    );
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("read-only") && message.contains("prod"),
+        "{error}"
+    );
+    assert_eq!(error["code"], "config", "{error}");
+    let hint = error["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("another environment") && hint.contains("read-only policy"),
+        "{error}"
+    );
+    assert!(!hint.contains("allow_mutating"), "{error}");
+
+    let snap = mcp.error(
+        "run_requests",
+        json!({"pattern": "api.http", "request": ["read"], "env": "prod", "update_snapshots": true, "allow_mutating": true}),
+    );
+    assert_eq!(snap["code"], "config", "{snap}");
+    let hint = snap["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("another environment") && hint.contains("read-only policy"),
+        "{snap}"
+    );
+    assert!(!snap.to_string().contains("--dry-run"), "{snap}");
+    assert!(!hint.contains("allow_mutating"), "{snap}");
+
+    let dry = mcp.call(
+        "run_requests",
+        json!({"pattern": "api.http", "request": ["write"], "env": "prod", "dry_run": true, "allow_mutating": true}),
+    );
+    assert_eq!(dry["isError"], false, "{dry}");
+
+    let blocked = mcp.call(
+        "run_requests",
+        json!({"pattern": "blocked.http", "dry_run": true}),
+    );
+    assert_eq!(blocked["isError"], false, "{blocked}");
+    let rendered = blocked.to_string();
+    assert!(rendered.contains("[policy] allow_hosts"), "{rendered}");
+    assert!(rendered.contains("evil.example.test"), "{rendered}");
+
+    let browser_error = mcp.error(
+        "run_requests",
+        json!({"pattern": "browser.http", "env": "prod", "allow_mutating": true}),
+    );
+    let message = browser_error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("read-only") && message.contains("prod"),
+        "{browser_error}"
+    );
+    assert_eq!(browser_error["code"], "config", "{browser_error}");
+    let hint = browser_error["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("another environment") && hint.contains("read-only policy"),
+        "{browser_error}"
+    );
+    assert!(
+        !browser_error.to_string().contains("no_browser=false"),
+        "{browser_error}"
+    );
+}
+
+#[test]
+fn mcp_get_with_auth_and_oauth_skips_token_exchange_guard() {
+    let base = serve();
+    let http = format!(
+        "# @auth basic user=me password=pw\n# @oauth client_credentials {base}/token client_id=c client_secret=oauth-client-secret\n# @assert status == 200\nGET {base}/me\n"
+    );
+    let mut mcp = Mcp::new(&[("api.http", http.as_str())]);
+    let result = mcp.call("run_requests", json!({"pattern": "api.http"}));
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        result["structuredContent"]["summary"]["passed"], 1,
+        "{result}"
+    );
+}
+
+#[test]
 fn validate_reports_jetbrains_body_syntax() {
     let mut mcp = Mcp::new(&[(
         "bad.http",

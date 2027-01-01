@@ -6,7 +6,7 @@
 
 `suzi schema --json` prints the deterministic schema for `suzi.toml` tables/settings and `.http` directives; this page and the [reference](reference.html#project-config) describe the same rules in prose. `suzi run` loads `suzi.toml` from the working directory by default. `--config <path>` always overrides it, `--discover-config` opts into searching parent directories for the closest `suzi.toml` (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing `.git` or the filesystem root), and `--env <name>` selects a `[environments.<name>]` table. `suzi env list [--json]` and `suzi config show [--json]` use the same config selection rules; `config show` always redacts every `env_vars` value as `***`. In MCP `run_requests`, `discover_config`/`--discover-config` is confined to the server root, so it never reads a parent outside the workspace. The config also applies to `--dry-run`, `--replay`, `--record`, JSON/human/JUnit output, MCP `run_requests`, and UI runs.
 
-A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit `2`) before any request or network call.
+A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown `--env` is a config error (exit `2`) before any request or network call. Suzi also reads the user config at `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml` for `[policy]` and redaction exceptions; malformed user config is also an error, and user policy can only make rules stricter.
 
 ```toml
 [defaults]
@@ -23,6 +23,12 @@ backend = "keyring"
 
 [secrets.hosts]
 api_token = ["api.example.com", "*.staging.example.com"]
+
+[policy]
+allow_hosts = ["*.example.com", "localhost"]
+
+[policy.environments.prod]
+read_only = true
 
 [redact]
 keys = ["pin", "iban", "*_passcode"]
@@ -54,8 +60,12 @@ base_url = "https://api.example.com"
 | `[defaults]` | `timeout_secs`, `body_limit`, `session`, `env_file`, `cacert`, `client_cert`, `client_key` | `body_limit` is a non-negative integer or `"full"`. `session` must match `[A-Za-z0-9_.-]+`. `client_cert` and `client_key` must be set together; setting only one is a config error. |
 | `[secrets]` | `backend` | `"file"` (default) or `"keyring"`. Non-strings, other values, and unknown keys are config errors naming the config path. |
 | `[secrets.hosts]` | `<secret>` | Array of exact ASCII host names or leading `*.` wildcard patterns; use punycode (`xn--`) for internationalized domains. Keys must be valid secret names. Bound secrets require HTTPS except on loopback (and plain loopback HTTP is refused when a proxy applies without a `NO_PROXY` exclusion); invalid values are config errors naming the config path. |
+| `[policy]` | `allow_hosts` | Array of exact ASCII host names or leading `*.` wildcard patterns (no scheme, path, or port). Every request URL, OAuth endpoint, and redirect hop must match. Project and user config both apply when either sets it, so a host must match both lists; invalid values are config errors naming the config path. |
+| `[policy.environments.<name>]` | `read_only` | Boolean (default `false`). Blocks live mutating actions when that environment is selected: non-GET requests, GET with `@download`, OAuth token exchange, and `--update-snapshots`; `true` in either project or user config wins. `--dry-run` still works. `read_only` belongs here, not under `[environments.<name>]`. |
 | `[redact]` | `keys`, `headers`, `variables`, `packs`, `rules` | Strings and glob patterns (max 128 patterns of at most 128 bytes each); `packs` supports `"pii"`; `[[redact.rules]]` needs `name` and exactly one of `pattern` (linear-time regex, 1..=512 bytes, must not match empty text) or `jsonpath` (1..=256 bytes), max 64 rules total with directives. `[[redact.allow]] jsonpath = "..."` is accepted only in the user config outside the repo. |
 | `[environments.<name>]` | `env_file` plus arbitrary plain string variables | Variables must be valid identifiers such as `base_url`. They are plain `{{name}}` values, never secrets and never redacted unless listed in `[redact] variables`. Never put secret values in `suzi.toml`. |
+
+Policy checks run in the shared run path for the CLI, MCP, and UI. `allow_hosts` applies to HTTP, WebSocket, gRPC, OAuth authorize/token URLs, and every redirect hop, even for requests with no secrets; `--dry-run` shows refusals. An empty `allow_hosts` list allows no hosts. `read_only` blocks live mutations before sending and cannot be overridden by MCP `allow_mutating: true`; GET requests and `--dry-run` still work. Project `suzi.toml` can never loosen a user policy: a host must satisfy both allow lists, and `read_only = true` in the user config wins over project `false`.
 
 ### Precedence and paths
 
@@ -127,6 +137,7 @@ The same name can be defined in several places. The order is listed once, for [p
 Choose where secrets are stored with `[secrets] backend` and bind them to hosts with `[secrets.hosts]`. See [Secrets and redaction](secrets.html):
 
 - [Host-bound secrets](secrets.html#host-bound-secrets)
+- [Policy](secrets.html#policy)
 - [File backend](secrets.html#file-backend) and [keyring backend](secrets.html#keyring-backend)
 - [What gets redacted](secrets.html#what-gets-redacted)
 - [Response credential scanning](secrets.html#response-credential-scanning)
@@ -148,7 +159,7 @@ Choose where secrets are stored with `[secrets] backend` and bind them to hosts 
 - **Compression:** `Content-Encoding: gzip`, `deflate`, and `brotli` responses are decoded automatically.
 - **Proxies:** standard `HTTP_PROXY`, `HTTPS_PROXY` (via HTTP `CONNECT`), and `NO_PROXY` environment variables are honored; `ALL_PROXY` is also supported by reqwest's system proxy support.
 - **Bodies:** decoded to text with the `Content-Type` charset (for example ISO-8859-1, Shift_JIS, or UTF-16), and a byte-order mark overrides it and is removed. A missing, unknown, or clearly wrong charset means lossy UTF-8. SSE and NDJSON are always UTF-8. Assertions, captures, redaction, and output all use the decoded text; the 4 MiB cap counts received bytes.
-- **Redirects:** default limit `10`; override per request with `# @redirects <N>` (`0..=100`). Requests carrying unbound secrets, captures, literal credentials, file bodies (`@body-file`/`@form-file`), cookies matching the request or redirect target, or a client-certificate identity stop at cross-origin redirects and follow only same-origin redirects. Bound secrets follow a cross-origin hop only to an allowed host; the policy is checked at every hop. See the `# @redirects` row in [`.http` files](http-files.html). OAuth token acquisition/refresh always uses the default limit of `10` and applies the same host and protected redirect policy.
+- **Redirects:** default limit `10`; override per request with `# @redirects <N>` (`0..=100`). Requests carrying unbound secrets, captures, literal credentials, file bodies (`@body-file`/`@form-file`), cookies matching the request or redirect target, or a client-certificate identity stop at cross-origin redirects and follow only same-origin redirects. `[policy] allow_hosts` and bound-secret hosts are checked at every hop; bound secrets follow a cross-origin hop only to an allowed host. See the `# @redirects` row in [`.http` files](http-files.html). OAuth token acquisition/refresh always uses the default limit of `10` and applies the same host and protected redirect policy.
 - **Timeouts:** default `30` seconds, configurable via `--timeout <secs>` or `[defaults] timeout_secs`; a per-request `# @timeout <secs>` overrides both for that request (and its OAuth acquisition/refresh).
 - **Retries:** per-request `# @retry`; semantics and retryable statuses are in [`.http` files](http-files.html#retries).
 

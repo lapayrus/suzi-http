@@ -321,6 +321,52 @@ fn fail_on_status_poll_details_and_hints_reach_the_page() {
     );
 }
 
+#[test]
+fn policy_allow_hosts_and_read_only_apply_to_ui_runs() {
+    let dir = TestDir::new("policy");
+    let (base, hits) = start_server();
+    let local = base.replace("127.0.0.1", "localhost");
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[environments.prod]\nbase_url = \"{base}\"\n\n[policy]\nallow_hosts = [\"127.0.0.1\"]\n\n[policy.environments.prod]\nread_only = true\n"
+        ),
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            "# @name read\n# @assert status == 200\nGET {{{{base_url}}}}/read\n\n###\n# @name write\nPOST {{{{base_url}}}}/write\n\n###\n# @name blocked\nGET {local}/blocked\n"
+        ),
+    );
+    let ui = Ui::start(&dir.0);
+
+    let (status, document, text) = ui.run(&json!({"env": "prod", "request": ["read"]}));
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(document["summary"]["passed"], 1, "{text}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let (status, document, text) = ui.run(&json!({"env": "prod", "request": ["write"]}));
+    assert_eq!(status, 400, "{text}");
+    let error = document["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("read-only") && error.contains("prod"),
+        "{text}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let (status, document, text) =
+        ui.run(&json!({"env": "prod", "request": ["write"], "dry_run": true}));
+    assert_eq!(status, 200, "{text}");
+    assert!(document["results"][0]["error"].is_null(), "{text}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let (status, document, text) = ui.run(&json!({"env": "prod", "request": ["blocked"]}));
+    assert_eq!(status, 200, "{text}");
+    let error = document["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("[policy] allow_hosts"), "{text}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
 fn suzi_bin() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
     let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));

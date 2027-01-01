@@ -111,7 +111,7 @@ cargo run -- <span class="t-name">--help</span>
 <tr><td><code>src/parser.rs</code></td><td><code>.http</code> parsing, directives, request model</td></tr>
 <tr><td><code>src/vars.rs</code></td><td>Template scanning and variable resolution</td></tr>
 <tr><td><code>src/secrets.rs</code></td><td>File/keyring secret backends and precedence</td></tr>
-<tr><td><code>src/redact.rs</code></td><td>Known-value redaction and response credential scanning</td></tr>
+<tr><td><code>src/redact/mod.rs</code>, <code>src/redact/matcher.rs</code></td><td>Redaction API and known-value redaction/response credential scanning</td></tr>
 <tr><td><code>src/run/mod.rs</code></td><td>Module list and public <code>run::</code> re-exports</td></tr>
 <tr><td><code>src/run/execute.rs</code>, <code>src/run/queue.rs</code></td><td>Run entry points, per-request execution, dry runs, parallel queue</td></tr>
 <tr><td><code>src/run/options.rs</code>, <code>src/run/results.rs</code></td><td>Run options, result and failure types</td></tr>

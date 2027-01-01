@@ -34,6 +34,7 @@
 
 - By default (`allow_mutating: false`) these live requests are blocked, including ones added by `with_deps`: non-GET, GET with `@download`, and any that acquire an OAuth token. `update_snapshots: true` is blocked too.
 - Use `dry_run: true` to inspect them. Pass `allow_mutating: true` only when the mutation is intended.
+- `[policy.environments.<env>] read_only = true` blocks those live mutations even with `allow_mutating: true`; `[policy] allow_hosts` restricts every request host from project and user config (stricter wins). `dry_run: true` still works unless `allow_hosts` refuses the host.
 - Browser OAuth is non-interactive (`no_browser: true`) and fails instead of blocking. To allow it, pass both `no_browser: false` and `allow_mutating: true`.
 
 ## Path confinement

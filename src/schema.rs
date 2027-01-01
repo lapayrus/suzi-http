@@ -253,6 +253,28 @@ pub fn schema_value() -> Value {
                     ],
                 },
                 {
+                    "name": "policy",
+                    "settings": [
+                        {
+                            "name": "allow_hosts",
+                            "type": "array of host names or *.domain patterns",
+                            "default": null,
+                            "description": "Hosts requests may contact. Project and user config both apply, and a host must match both lists when both set it. Checked for HTTP, WebSocket, gRPC, OAuth, and every redirect hop; --dry-run shows refusals.",
+                        },
+                    ],
+                },
+                {
+                    "name": "policy.environments.<name>",
+                    "settings": [
+                        {
+                            "name": "read_only",
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Block live mutating requests (non-GET, @download, OAuth token exchange, --update-snapshots) and override MCP allow_mutating in this environment; true in project or user config wins. --dry-run still works.",
+                        },
+                    ],
+                },
+                {
                     "name": "redact",
                     "settings": [
                         {

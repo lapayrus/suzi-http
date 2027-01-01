@@ -39,9 +39,10 @@ printf '# @assert status == 200\nGET http://localhost:3000/health\n' | suzi run 
 - `--tag smoke` runs a group. `--with-deps` also runs the earlier requests whose captures the selected ones need.
 - A request with no `# @assert` passes on any status, even `500`, and is marked `"unasserted": true`. `--fail-on-status` makes it fail on 4xx and 5xx.
 - `--compact` leaves out passing responses. Use it when pass or fail is enough; getting a value later means sending the request again.
-- Over MCP, live requests other than `GET`, `@download`, and OAuth token requests are refused unless `allow_mutating: true`. Files must be inside the server's working directory.
+- Over MCP, live requests other than `GET`, `@download`, and OAuth token requests are refused unless `allow_mutating: true`. `[policy.environments.<env>] read_only` wins over `allow_mutating`; `[policy] allow_hosts` restricts hosts for both live and dry runs. Files must be inside the server's working directory.
 - For work that finishes later, use `# @poll`. `--watch` does not exit.
 - `[secrets.hosts]` in `suzi.toml` binds secrets to approved hosts (exact names or `*.` wildcards); bound secrets require HTTPS except loopback and are checked for HTTP, WebSocket, gRPC, OAuth, and every redirect hop. `--dry-run` shows refusals; unbound secrets keep working in 2.x and warn as `unbound_secret` from `suzi check` and `suzi doctor`.
+- `[policy] allow_hosts` restricts every request host, and `[policy.environments.<env>] read_only` blocks live mutations for the selected environment. Project and user config both apply and the stricter rule wins; nothing in the repo can loosen the user policy.
 - Cross-origin redirects are protected when a request carries unbound secrets/captures, recognizable literal credentials, a file body (`@body-file`/`@form-file`), stored cookies matching the request or redirect target, or a client-certificate identity. Same-origin redirects remain allowed; bound secrets may follow a cross-origin hop only to an allowed host, and a fresh cookie set by a response is checked before following its redirect. If suzi reports a refused or blocked redirect, review the request's credentials and host bindings and use a direct trusted URL when appropriate. Do not bypass the protection just to force a redirect.
 
 ## A `.http` file

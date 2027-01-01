@@ -101,9 +101,9 @@ suzi ui api/ <span class="t-name">--port</span> 8080
 <li><strong>Fixtures</strong> records responses to a folder in the project, or replays them without sending anything. Recording overwrites earlier recordings of the same requests, and the files have <a href="fixtures.html#what-fixtures-hide">placeholders for known secrets</a> but can hold personal data, so review them before you share them. While it is on, the Run buttons read <strong>Record</strong> or <strong>Replay</strong>. Dry-run is off while replaying.</li>
 <li>Requests with <code># @poll</code> show their attempts and interval.</li>
 <li>Environment selector populated from the working directory&#39;s <code>suzi.toml</code> via <code>/api/environments</code>.</li>
-<li>A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as <code>suzi run --json</code>.</li>
+<li>A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as <code>suzi run --json</code>, including top-level <code>redactions</code> entries (<code>{where, rule, count}</code>, never values).</li>
 <li>Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.</li>
-<li>Runs use the normal parser, runner, config, secrets, assertions, captures, and redaction pipeline. <code>--dry-run</code> behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server.</li>
+<li>Runs use the normal parser, runner, config, secrets, policy, assertions, captures, and redaction pipeline. <code>--dry-run</code> behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server, subject to <code>[policy]</code> host allowlists and read-only environments from project and user config.</li>
 </ul>
 <h2 id="local-json-api">Local JSON API</h2>
 <p>All API routes — and <code>GET /</code> — require the per-start token from the startup URL. Send the token in an <code>X-Suzi-Token</code> header or as a <code>token</code> query parameter. A missing token returns <code>401</code> JSON with <code>{&quot;error&quot;:&quot;missing token&quot;}</code>; an incorrect token returns <code>401</code> JSON with <code>{&quot;error&quot;:&quot;invalid token&quot;}</code>. The path served by <code>suzi ui</code> is fixed at startup; query parameters cannot change it.</p>
@@ -127,7 +127,7 @@ suzi ui api/ <span class="t-name">--port</span> 8080
 </code></pre>
 <p>A missing config returns an empty array. Config errors return <code>400</code> JSON.</p>
 <h3 id="post-apirun"><code>POST /api/run</code></h3>
-<p>Runs selected requests through the normal run pipeline and returns the same JSON document as <code>suzi run --json</code>, including known-value redaction.</p>
+<p>Runs selected requests through the normal run pipeline and returns the same JSON document as <code>suzi run --json</code>, including known-value redaction and top-level <code>redactions</code> entries with no values.</p>
 <p>The request <strong>must</strong> have an <code>X-Suzi-Token</code> header or <code>token</code> query parameter and <code>Content-Type: application/json</code> (media type matched case-insensitively; parameters are ignored). A missing or different media type returns <code>415</code> JSON.</p>
 <p>The optional JSON body accepts:</p>
 <div class="table-wrap"><table>
@@ -148,7 +148,7 @@ suzi ui api/ <span class="t-name">--port</span> 8080
 <p><code>record</code> and <code>replay</code> take a path relative to the working directory. Absolute paths, <code>..</code>, symlinks, and a replay folder containing symlinks are refused with <code>400</code>.</p>
 <p>When multiple selection fields (<code>tags</code>, <code>request</code>, <code>targets</code>) are present, a request must match every present group. An empty body or omitted/empty fields keep the default behavior. Unknown JSON fields are ignored.</p>
 <p>Malformed JSON, non-object bodies, wrong field types, an invalid target (<code>file</code> missing/empty or <code>index</code> missing/non-positive), an unknown environment, a selection matching no requests, or unresolved dependencies with <code>with_deps: true</code> return <code>400</code> JSON without starting a run. A completed run returns <code>200</code> even when requests or assertions fail; the <code>summary</code> reports <code>passed</code> and <code>failed</code>, and optional top-level <code>warnings</code> lists redacted dependency-expansion warnings when expansion added a potentially mutating request.</p>
-<p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active. Every UI run includes <code>with_deps</code> from the checkbox state (default <code>false</code>); the UI has no mutation guard and surfaces warnings from the result document.</p>
+<p>The UI&#39;s individual row buttons send <code>targets</code> for that row; filtered selections send <code>targets</code> for the visible rows when a text filter is active. Every UI run includes <code>with_deps</code> from the checkbox state (default <code>false</code>); the UI has no mutation guard other than <code>[policy.environments.&lt;env&gt;] read_only</code>, and surfaces warnings from the result document.</p>
 <pre><code class="language-bash">TOKEN=&lt;token-from-startup-url&gt;
 curl <span class="t-name">-sS</span> \
   -H <span class="t-str">&quot;X-Suzi-Token: $TOKEN&quot;</span> \

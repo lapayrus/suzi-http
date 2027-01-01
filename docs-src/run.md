@@ -47,7 +47,7 @@ suzi run api.http --tag smoke --request get-users
 
 ## Flags
 
-Precedence for effective settings: CLI flags > selected environment (`env_file`) > `[defaults]` > built-in defaults. Relative paths in `suzi.toml` resolve from the config file's directory; CLI paths and the secret store root resolve from the working directory.
+Precedence for effective settings: CLI flags > selected environment (`env_file`) > `[defaults]` > built-in defaults. Relative paths in `suzi.toml` resolve from the config file's directory; CLI paths and the secret store root resolve from the working directory. `[policy]` from project and user config limits request hosts and can mark the selected environment read-only; the stricter rule wins.
 
 ### Choose requests
 

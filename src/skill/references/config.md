@@ -18,6 +18,12 @@ backend = "file"           # or "keyring"
 [secrets.hosts]
 api_token = ["api.example.com", "*.staging.example.com"]
 
+[policy]
+allow_hosts = ["*.example.com", "localhost"]
+
+[policy.environments.prod]
+read_only = true
+
 [redact]
 keys = ["pin", "*_passcode"]
 headers = ["X-Acme-*"]
@@ -50,6 +56,8 @@ base_url = "http://localhost:3000"
   `NO_PROXY` exclusion) and are refused before sending to any other host, across
   HTTP/WebSocket/gRPC/OAuth token URLs and every redirect hop; `--dry-run` shows refusals. Unbound
   secrets warn in `check`/`doctor` in 2.x; 3.0 will require binding.
+- `[policy]` `allow_hosts` limits request hosts (exact ASCII hosts or leading `*.`; no scheme or port). Both project `suzi.toml` and the user config at `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml` apply; stricter wins and project config cannot loosen user policy.
+- `[policy.environments.<name>] read_only = true` blocks live mutations (non-GET, `@download`, OAuth token exchange, `--update-snapshots`) for the selected environment; `--dry-run` still works. `read_only` belongs here, not `[environments.<name>]`.
 - `[redact]` adds key/header globs, secret variables, `pii` pack, and named `pattern`/`jsonpath` rules. Limits: 128 glob/variable entries, globs <=128 bytes, 64 rules total, regex <=512 bytes (linear, bounded size, no empty match), JSONPath <=256 bytes.
 - Exceptions removing protection work only in the user config `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`: `[[redact.allow]] jsonpath = "$.page.cursor"`. Project config `[[redact.allow]]` is an error; an allow path never reveals a resolved secret, capture, or cookie.
 - `suzi env list` prints environment names. `suzi config show` prints effective settings with values masked.

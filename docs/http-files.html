@@ -117,7 +117,8 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <li><strong>Request line:</strong> <code>METHOD URL</code>, with an uppercase RFC token method such as <code>GET</code>, <code>POST</code>, or <code>M-SEARCH</code>. It is required.</li>
 <li><strong>Headers:</strong> <code>Name: value</code> lines follow the request line until a blank line. Header names must be valid RFC tokens; values accept visible ASCII and tab.</li>
 <li><strong>Body:</strong> runs from the line after the blank line until the next <code>###</code> or EOF. Leading and trailing blank body lines are trimmed. A method-looking line inside a body is body text.</li>
-<li><strong>Comments:</strong> other <code>#</code> lines are ignored, except <code># @...</code> directives before the request line.</li>
+<li><strong>Rejected JetBrains syntax:</strong> a first body line starting with <code>&lt; path</code> or <code>&lt;@ path</code> is a parse error with a hint to use <code># @body-file &lt;path&gt;</code>. Body lines starting <code>&gt; {%</code>, <code>&gt; file.js</code>, <code>&gt;&gt; file</code>, or <code>&lt; {%</code> are parse errors with a hint to use <code># @assert</code> or <code># @capture</code>. XML (<code>&lt;tag&gt;</code>) and Markdown quotes (<code>&gt; text</code>) stay valid body text.</li>
+<li><strong>Comments:</strong> other <code>#</code> lines and lines starting with <code>//</code> are ignored, except <code># @...</code> directives before the request line.</li>
 <li><strong>Parse errors</strong> report <code>file:line</code> and exit <code>2</code> before any request is sent.</li>
 </ul>
 <h2 id="request-directives">Request directives</h2>
@@ -128,14 +129,27 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <tr><td><code># @name &lt;name&gt;</code></td><td>Display name. Default is <code>&lt;file-stem&gt;#&lt;n&gt;</code>.</td></tr>
 <tr><td><code># @tag &lt;name&gt;</code></td><td>Repeatable tag. Names match <code>[A-Za-z0-9_.-]+</code>; duplicates are deduplicated; empty/invalid tags are parse errors.</td></tr>
 <tr><td><code># @timeout &lt;secs&gt;</code></td><td>Positive integer seconds, overriding <code>--timeout</code>/config for this request, its <code>@oauth</code> token acquisition, and refreshes. Duplicate directives are parse errors.</td></tr>
-<tr><td><code># @redirects &lt;N&gt;</code></td><td>Integer <code>0..=100</code>, overriding the default limit of <code>10</code>. <code>0</code> disables redirect following and returns the redirect response; <code>N &gt; 0</code> follows up to <code>N</code> redirects. OAuth token acquisition always uses <code>10</code>.</td></tr>
+<tr><td><code># @redirects &lt;N&gt;</code></td><td>Integer <code>0..=100</code>, overriding the default limit of <code>10</code>. <code>0</code> disables redirect following and returns the redirect response. For <code>N &gt; 0</code>, suzi follows redirects itself and checks <code>[policy] allow_hosts</code> and <code>[secrets.hosts]</code> at every hop; bound secrets may follow a cross-origin hop only to an allowed host. Requests carrying unbound secrets/captures, recognizable literal credentials, file bodies (<code>@body-file</code>/<code>@form-file</code>), stored cookies matching the request or redirect target, or a configured client certificate identity may follow same-origin redirects but stop before a cross-origin request. Cookies newly set by a response are included in this check before its redirect is followed. Ordinary and allowed bound-secret requests follow up to <code>N</code> redirects. OAuth token acquisition always uses <code>10</code> and applies the same host and credential protection.</td></tr>
 <tr><td><code># @retry &lt;attempts&gt; [delay=&lt;duration&gt;] [backoff=&lt;factor&gt;]</code></td><td>Retries transient failures. Attempts <code>2..=10</code> total including the first; duration is positive integer plus <code>ms</code> or <code>s</code> (default <code>250ms</code>); backoff factor is integer <code>1..=10</code> (default <code>1</code>).</td></tr>
 <tr><td><code># @poll &lt;attempts&gt; [interval=&lt;duration&gt;]</code></td><td>Re-sends until every <code># @assert</code> passes. Attempts <code>2..=100</code> total; interval default <code>1s</code>, max <code>60s</code>. See <a href="#polling">Polling</a>.</td></tr>
 <tr><td><code># @auth basic user=&lt;template&gt; password=&lt;template&gt;</code></td><td>Adds <code>Authorization: Basic &lt;base64(user:password)&gt;</code> unless an explicit <code>Authorization</code> header is present. Duplicate/malformed directives and unknown/duplicate/missing/empty fields are parse errors.</td></tr>
 <tr><td><code># @snapshot [ignore &lt;jsonpath&gt;...]</code></td><td>Compares status and body with a saved, redacted copy. See <a id="snapshots" data-moved href="assertions.html#snapshots">Snapshots</a>.</td></tr>
 <tr><td><code># @stream</code></td><td>Require a live streaming response (<code>text/event-stream</code> or <code>application/x-ndjson</code>) and emit redacted events incrementally. Takes no arguments; duplicate or malformed forms are parse errors. Cannot combine with <code>@download</code>.</td></tr>
+<tr><td><code># @redact jsonpath &lt;expr&gt;</code> / <code># @redact header &lt;name&gt;</code> / <code># @redact regex &lt;pattern&gt;</code></td><td>Repeatable per-request redaction rule; see <a href="#redaction-directives">Redaction directives</a>. Validated at parse time (JSONPath 1..=256 bytes, header globs 1..=128 bytes, regex 1..=512 bytes and never matching empty text, at most 64 directives).</td></tr>
 </tbody>
 </table></div>
+<h3 id="redaction-directives">Redaction directives</h3>
+<p>Add protection for one request without changing <code>suzi.toml</code>:</p>
+<pre><code class="language-http"><span class="t-key"># @redact</span> jsonpath $.data.recovery_code
+<span class="t-key"># @redact</span> header X-Acme-Session
+<span class="t-key"># @redact</span> regex ticket-[0-9]{8}
+<span class="t-key">GET</span> <span class="t-var">{{base}}</span>/account
+</code></pre>
+<ul>
+<li><code>jsonpath</code> hides the JSON value at that path in the response; <code>header</code> hides a response or request header matching the name or glob (case-insensitive); <code>regex</code> hides every linear-time regex match (the <code>regex</code> crate, bounded compiled size, rejected if it matches empty text).</li>
+<li>Directives are repeatable and apply only to that request; values found there are redacted in later output as well. Invalid patterns, paths, headers, or unknown forms are parse errors (<code>file:line</code>, exit <code>2</code>).</li>
+<li>Team-wide rules (<code>[redact]</code> in <code>suzi.toml</code>), user-only exceptions (<code>[[redact.allow]]</code>), and MCP per-call rules are described in <a href="configuration.html#redaction-rules">Configuration</a> and <a href="secrets.html#custom-redaction-rules">Secrets and redaction</a>.</li>
+</ul>
 <h3 id="retries">Retries</h3>
 <p>For a retryable response with a valid <code>Retry-After</code> header (delta-seconds or HTTP-date), the delay before the next attempt is the header value capped at 60 seconds (no jitter). Otherwise the delay before attempt N is <code>delay * backoff^(N-2)</code> plus bounded jitter up to 20%, capped at 60 seconds. Invalid <code>Retry-After</code> values fall back to the backoff delay:</p>
 <pre><code class="language-http"><span class="t-key"># @retry</span> 3 delay=250ms backoff=2

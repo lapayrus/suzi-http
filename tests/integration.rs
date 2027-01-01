@@ -21884,6 +21884,10 @@ plain_note = "plain-env-marker-91"
                 "client_key": "client.key",
                 "secret_backend": "file",
                 "secret_hosts": {},
+                "policy": {
+                    "allow_hosts": null,
+                    "read_only": false
+                },
                 "env_vars": {"base_url": "***", "plain_note": "***"},
                 "redaction": {
                     "keys": [],

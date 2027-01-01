@@ -119,8 +119,11 @@ suzi update <span class="t-name">--check</span> <span class="t-name">--json</spa
 <li><code>--tag smoke</code> runs a group. <code>--with-deps</code> also runs the earlier requests whose captures the selected ones need.</li>
 <li>A request with no <code># @assert</code> passes on any status, even <code>500</code>, and is marked <code>&quot;unasserted&quot;: true</code>. <code>--fail-on-status</code> makes it fail on 4xx and 5xx.</li>
 <li><code>--compact</code> leaves out passing responses. Use it when pass or fail is enough; getting a value later means sending the request again.</li>
-<li>Over MCP, live requests other than <code>GET</code>, <code>@download</code>, and OAuth token requests are refused unless <code>allow_mutating: true</code>. Files must be inside the server&#39;s working directory.</li>
+<li>Over MCP, live requests other than <code>GET</code>, <code>@download</code>, and OAuth token requests are refused unless <code>allow_mutating: true</code>. <code>[policy.environments.&lt;env&gt;] read_only</code> wins over <code>allow_mutating</code>; <code>[policy] allow_hosts</code> restricts hosts for both live and dry runs. Files must be inside the server&#39;s working directory.</li>
 <li>For work that finishes later, use <code># @poll</code>. <code>--watch</code> does not exit.</li>
+<li><code>[secrets.hosts]</code> in <code>suzi.toml</code> binds secrets to approved hosts (exact names or <code>*.</code> wildcards); bound secrets require HTTPS except loopback and are checked for HTTP, WebSocket, gRPC, OAuth, and every redirect hop. <code>--dry-run</code> shows refusals; unbound secrets keep working in 2.x and warn as <code>unbound_secret</code> from <code>suzi check</code> and <code>suzi doctor</code>.</li>
+<li><code>[policy] allow_hosts</code> restricts every request host, and <code>[policy.environments.&lt;env&gt;] read_only</code> blocks live mutations for the selected environment. Project and user config both apply and the stricter rule wins; nothing in the repo can loosen the user policy.</li>
+<li>Cross-origin redirects are protected when a request carries unbound secrets/captures, recognizable literal credentials, a file body (<code>@body-file</code>/<code>@form-file</code>), stored cookies matching the request or redirect target, or a client-certificate identity. Same-origin redirects remain allowed; bound secrets may follow a cross-origin hop only to an allowed host, and a fresh cookie set by a response is checked before following its redirect. If suzi reports a refused or blocked redirect, review the request&#39;s credentials and host bindings and use a direct trusted URL when appropriate. Do not bypass the protection just to force a redirect.</li>
 </ul>
 <h2 id="a-http-file">A <code>.http</code> file</h2>
 <pre><code class="language-http"><span class="t-name">@base</span> = http://localhost:3000
@@ -144,6 +147,7 @@ suzi update <span class="t-name">--check</span> <span class="t-name">--json</spa
 <li><code>@name = value</code> lines go at the top. <code>###</code> separates requests. Directives (<code># @...</code>) go before the request line, and a blank line separates headers from the body.</li>
 <li><code>{{name}}</code> is a variable, <code>{{name ?? fallback}}</code> has a default, and <code>{{secret:NAME}}</code> is a secret.</li>
 <li>A captured value shows as <code>***</code> everywhere in the output, including the response it came from. To report a value, read it from the response instead of capturing it.</li>
+<li>Teams can add redaction rules in <code>suzi.toml</code> <code>[redact]</code> and per request with <code># @redact jsonpath|header|regex</code>; exceptions live only in the user&#39;s own config, never in the repo.</li>
 </ul>
 <h2 id="exit-codes">Exit codes</h2>
 <p>For <code>suzi run</code>:</p>
@@ -177,10 +181,11 @@ suzi update <span class="t-name">--check</span> <span class="t-name">--json</spa
       }
     }
   ],
-  <span class="t-name">&quot;summary&quot;</span>: {<span class="t-name">&quot;total&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;passed&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;failed&quot;</span>: <span class="t-num">0</span>}
+  <span class="t-name">&quot;summary&quot;</span>: {<span class="t-name">&quot;total&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;passed&quot;</span>: <span class="t-num">1</span>, <span class="t-name">&quot;failed&quot;</span>: <span class="t-num">0</span>},
+  <span class="t-name">&quot;redactions&quot;</span>: []
 }
 </code></pre>
-<p>Read <code>summary</code> first, then <code>error</code> and <code>assertions</code> of each failed result. <code>response</code> is absent when no response arrived. Bodies are cut at 4096 bytes unless <code>--body-limit</code> says otherwise. A dry run has <code>request</code> instead of <code>response</code>.</p>
+<p>Read <code>summary</code> first, then <code>error</code> and <code>assertions</code> of each failed result. <code>response</code> is absent when no response arrived. Bodies are cut at 4096 bytes unless <code>--body-limit</code> says otherwise. A dry run has <code>request</code> instead of <code>response</code>. Top-level <code>redactions</code> always lists <code>{where, rule, count}</code> (detections in stored fields before truncation/compact) without any values; use <code>suzi redact --explain &lt;file&gt;</code> on plain text or JSON to test a <code>[redact]</code> rule.</p>
 <p>With <code>--error-json</code>, each error is one line on stderr. MCP tool errors have the same shape:</p>
 <pre><code class="language-json">{<span class="t-name">&quot;error&quot;</span>:{<span class="t-name">&quot;code&quot;</span>:<span class="t-str">&quot;no_match&quot;</span>,<span class="t-name">&quot;context&quot;</span>:{<span class="t-name">&quot;command&quot;</span>:<span class="t-str">&quot;run&quot;</span>},<span class="t-name">&quot;hint&quot;</span>:<span class="t-str">&quot;available requests: `login`, `profile`&quot;</span>,<span class="t-name">&quot;message&quot;</span>:<span class="t-str">&quot;no requests match selection: --request `nope`&quot;</span>}}
 </code></pre>
@@ -189,9 +194,9 @@ suzi update <span class="t-name">--check</span> <span class="t-name">--json</spa
 <ul>
 <li>Do not read a secret store: <code>.suzi/secrets.local.toml</code> or the OS keyring. <code>suzi secret list</code> shows the names.</li>
 <li>Do not ask for a secret in chat. When one is missing, the person runs <code>suzi secret set NAME</code> or sets <code>SUZI_SECRET_&lt;NAME&gt;</code>.</li>
-<li>Do not write secret values into <code>.http</code> files or <code>suzi.toml</code>, or pass them with <code>--var</code>. Plain variables are not redacted.</li>
+<li>Do not write secret values into <code>.http</code> files or <code>suzi.toml</code>, or pass them with <code>--var</code>. Plain variables are not redacted unless listed in <code>[redact] variables</code>.</li>
 <li>Do not read, print, commit, or share <code>.suzi/sessions/</code>, <code># @download</code> files, or recorded fixtures. They can hold raw tokens or personal data.</li>
-<li>Dry-run before the first request that changes something. A dry run skips <code>@auth</code> and <code>@oauth</code>.</li>
+<li>Dry-run before the first request that changes something. A dry run does not add <code>@auth</code>/<code>@oauth</code> headers or token requests.</li>
 <li>Treat a printed OAuth login URL as sensitive.</li>
 <li>Redaction has limits: short unknown tokens, hashes, and UUIDs are not detected. See <a href="secrets.html#threat-model">Secrets and redaction</a>.</li>
 </ul>
