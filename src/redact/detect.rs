@@ -117,6 +117,8 @@ pub struct Findings {
     /// Rule matches recorded while redacting output that no longer contains the raw value
     /// (stream events are redacted before they are stored).
     recorded_redactions: BTreeMap<(String, String), usize>,
+    /// Literal fragments used only to redact rendered URLs with bounded matching.
+    url_literals: BTreeSet<String>,
     /// Redaction rules active for the current request.
     rules: Arc<RedactionRules>,
 }
@@ -129,6 +131,7 @@ impl PartialEq for Findings {
             && self.contextual_set == other.contextual_set
             && self.contextual_values == other.contextual_values
             && self.recorded_redactions == other.recorded_redactions
+            && self.url_literals == other.url_literals
     }
 }
 
@@ -250,6 +253,7 @@ impl Findings {
 
     /// Merge another set of findings into this one.
     pub fn merge(&mut self, other: &Findings) {
+        self.url_literals.extend(other.url_literals.iter().cloned());
         for (value, finding) in &other.global {
             self.add_global(value.clone(), finding.strength, finding.rule.clone());
         }
@@ -286,6 +290,14 @@ impl Findings {
 
     pub fn contextual(&self) -> &[ContextualFinding] {
         &self.contextual
+    }
+
+    pub(crate) fn add_url_literal(&mut self, value: String) {
+        self.url_literals.insert(value);
+    }
+
+    pub(crate) fn url_literals(&self) -> &BTreeSet<String> {
+        &self.url_literals
     }
 
     /// Every global finding, with a generic rule for values inserted as a plain set.

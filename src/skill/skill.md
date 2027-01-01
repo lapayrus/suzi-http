@@ -31,12 +31,13 @@ With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `va
 
 - **ALWAYS pass `--json` when parsing results.** It prints exactly one JSON document on stdout.
 - **ALWAYS pass `--fail-on-status`** (MCP `fail_on_status: true`). Without it, a request with no `# @assert` passes on any status, even `500`, and is marked `"unasserted": true`: nothing was checked. Requests with assertions are judged only by them.
-- **Prefer `--dry-run` before the first mutating (non-GET) request in a session.** It resolves variables and prints the request without sending; with `--json`, check `request.headers` and `request.body` in each result. Missing variables still fail. It skips `@auth` and `@oauth`.
+- **Prefer `--dry-run` before the first mutating (non-GET) request in a session.** It resolves variables and prints the request without sending; with `--json`, check `request.headers` and `request.body` in each result. Missing variables still fail. It does not add `@auth`/`@oauth` headers.
 - **Do not add features outside the `.http` grammar.** Requests, directives, variables, asserts, and captures are the whole model.
 - Wait for async work with `# @poll`, not sleeps or re-run loops. Never use `--watch`; it does not exit.
-- Cross-origin redirects are protected for secrets/captures, literal credentials, file bodies, applicable stored cookies, and client-certificate identities.
-- Same-origin redirects are allowed. Fresh response cookies are checked before following a redirect.
-- If blocked, review secrets, captures, sessions, and certificate settings; do not bypass the protection.
+- Bound secrets (`[secrets.hosts]` in `suzi.toml`) are sent only to listed hosts over HTTPS (except loopback), checked before sending for HTTP/WebSocket/gRPC/OAuth and at every redirect hop; `--dry-run` shows refusals. Unbound secrets still work in 2.x, and `suzi check`/`suzi doctor` warn.
+- Cross-origin redirects are protected for unbound secrets/captures, literal credentials, file bodies, applicable stored cookies, and client-certificate identities.
+- Same-origin redirects are allowed; bound secrets may follow an allowed cross-origin hop, and fresh response cookies are checked before following a redirect.
+- If refused or blocked, review secrets, host bindings, captures, sessions, and certificate settings; do not bypass the protection.
 
 ## Secret safety
 

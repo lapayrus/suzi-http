@@ -428,6 +428,12 @@ fn parse_timeout(value: &str) -> Result<u64, String> {
     if secs == 0 {
         return Err("timeout must be greater than 0 seconds".to_string());
     }
+    if std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(secs))
+        .is_none()
+    {
+        return Err("timeout is too large".to_string());
+    }
     Ok(secs)
 }
 
@@ -1545,6 +1551,7 @@ fn render_config_show_human(value: &serde_json::Value) -> String {
         "client_cert",
         "client_key",
         "secret_backend",
+        "secret_hosts",
     ] {
         lines.push(format!("{key}: {}", show_scalar(&settings[key])));
     }

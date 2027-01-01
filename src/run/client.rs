@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use super::discovery::normalize_display_path;
 use super::options::RunOptions;
-use super::redirect::{redirect_carries_cookies, same_origin};
 use super::results::RunFailure;
 use super::timing::HttpClient;
 
@@ -132,15 +131,105 @@ pub(super) fn load_client_identity(
     })
 }
 
+fn first_env(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn proxy_url(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+struct EnvProxies {
+    http: Option<reqwest::Proxy>,
+    https: Option<reqwest::Proxy>,
+    no_proxy: Option<reqwest::NoProxy>,
+}
+
+fn env_proxies() -> EnvProxies {
+    if std::env::var_os("REQUEST_METHOD").is_some() {
+        return EnvProxies {
+            http: None,
+            https: None,
+            no_proxy: None,
+        };
+    }
+    let all_url = proxy_url(first_env(&["ALL_PROXY", "all_proxy"]));
+    let http_url = proxy_url(first_env(&["HTTP_PROXY", "http_proxy"]));
+    let https_url = proxy_url(first_env(&["HTTPS_PROXY", "https_proxy"]));
+    let http = http_url
+        .as_deref()
+        .and_then(|value| reqwest::Proxy::http(value).ok())
+        .or_else(|| {
+            all_url
+                .as_deref()
+                .and_then(|value| reqwest::Proxy::http(value).ok())
+        });
+    let https = https_url
+        .as_deref()
+        .and_then(|value| reqwest::Proxy::https(value).ok())
+        .or_else(|| {
+            all_url
+                .as_deref()
+                .and_then(|value| reqwest::Proxy::https(value).ok())
+        });
+    EnvProxies {
+        http,
+        https,
+        no_proxy: reqwest::NoProxy::from_env(),
+    }
+}
+
+fn with_env_proxies(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let proxies = env_proxies();
+    let mut builder = builder.no_proxy();
+    if let Some(proxy) = proxies.http {
+        builder = builder.proxy(proxy.no_proxy(proxies.no_proxy.clone()));
+    }
+    if let Some(proxy) = proxies.https {
+        builder = builder.proxy(proxy.no_proxy(proxies.no_proxy));
+    }
+    builder
+}
+
+fn with_env_proxies_blocking(
+    builder: reqwest::blocking::ClientBuilder,
+) -> reqwest::blocking::ClientBuilder {
+    let proxies = env_proxies();
+    let mut builder = builder.no_proxy();
+    if let Some(proxy) = proxies.http {
+        builder = builder.proxy(proxy.no_proxy(proxies.no_proxy.clone()));
+    }
+    if let Some(proxy) = proxies.https {
+        builder = builder.proxy(proxy.no_proxy(proxies.no_proxy));
+    }
+    builder
+}
+
 /// The client for WebSocket handshakes. The blocking one cannot upgrade a connection.
 pub(super) fn async_client(
     cacerts: &[reqwest::Certificate],
     identity: Option<&ClientIdentity>,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<reqwest::Client, RunFailure> {
-    let builder = reqwest::Client::builder()
-        .http1_only()
-        .cookie_provider(Arc::clone(cookie_jar));
+    let builder = with_env_proxies(
+        reqwest::Client::builder()
+            .http1_only()
+            .cookie_provider(Arc::clone(cookie_jar)),
+    );
     finish_async_client(builder, cacerts, identity)
 }
 
@@ -150,11 +239,13 @@ pub(super) fn grpc_client(
     cacerts: &[reqwest::Certificate],
     identity: Option<&ClientIdentity>,
 ) -> Result<reqwest::Client, RunFailure> {
-    let builder = reqwest::Client::builder()
-        .http2_prior_knowledge()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate();
+    let builder = with_env_proxies(
+        reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate(),
+    );
     finish_async_client(builder, cacerts, identity)
 }
 
@@ -179,39 +270,20 @@ pub(super) fn build_client(
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
     identity: Option<&ClientIdentity>,
-    redirect_limit: u8,
-    sensitive: bool,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<HttpClient, RunFailure> {
-    let policy = if redirect_limit == 0 {
-        reqwest::redirect::Policy::none()
-    } else {
-        let limited = reqwest::redirect::Policy::limited(redirect_limit as usize);
-        let cookie_jar = Arc::clone(cookie_jar);
-        reqwest::redirect::Policy::custom(move |attempt| {
-            // Reqwest stores Set-Cookie headers before invoking the redirect policy. Check only
-            // cookies that match the immediate request or redirect target, not the whole jar.
-            if let Some(previous) = attempt.previous().last()
-                && !same_origin(previous, attempt.url())
-                && (sensitive || redirect_carries_cookies(&cookie_jar, previous, attempt.url()))
-            {
-                attempt.stop()
-            } else {
-                limited.redirect(attempt)
-            }
-        })
-    };
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .cookie_provider(Arc::clone(cookie_jar))
         .referer(false)
-        .redirect(policy);
+        .redirect(reqwest::redirect::Policy::none());
     for cert in cacerts {
         builder = builder.add_root_certificate(cert.clone());
     }
     if let Some(identity) = identity {
         builder = builder.identity(identity.identity.clone());
     }
+    let builder = with_env_proxies_blocking(builder);
     HttpClient::build(builder).map_err(|e| {
         if let Some(identity) = identity {
             RunFailure::Config(format!(

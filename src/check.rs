@@ -13,7 +13,7 @@ use crate::errors::ErrorCode;
 use crate::parser::{Assertion, ParseReport, Request, RequestSpan, parse_all};
 use crate::redact::Redactor;
 use crate::run::{INLINE_FILE_NAME, confine_path_to_root, for_each_request_template};
-use crate::vars::required_plain_refs;
+use crate::vars::{required_plain_refs, template_refs};
 
 const SECRET_ENV_PREFIX: &str = "SUZI_SECRET_";
 
@@ -37,6 +37,7 @@ pub enum WarningCode {
     UndefinedVariable,
     DuplicateName,
     UnreadableEnvFile,
+    UnboundSecret,
 }
 
 /// Something that runs but is probably a mistake.
@@ -110,6 +111,8 @@ struct Checker {
     sources_failed: bool,
     /// Secret values already at hand from the environment and env files, for redaction only.
     known_values: BTreeSet<String>,
+    /// Secret names bound under `[secrets.hosts]` in the project config, uppercased.
+    bound_secrets: BTreeSet<String>,
 }
 
 impl Checker {
@@ -126,6 +129,7 @@ impl Checker {
             unreadable: Vec::new(),
             sources_failed: false,
             known_values: crate::hints::process_secret_values().collect(),
+            bound_secrets: BTreeSet::new(),
         };
         let sources = match crate::config::variable_sources(root, confine) {
             Ok(sources) => sources,
@@ -150,6 +154,7 @@ impl Checker {
             }
         };
         checker.defined = sources.names;
+        checker.bound_secrets = sources.bound_secrets;
         for (path, display) in sources.env_files {
             match read_env_file(root, &path, &display, confine) {
                 Ok(vars) => {
@@ -303,9 +308,20 @@ impl Checker {
             .map(|capture| capture.name.as_str())
             .collect();
         let mut reported: BTreeSet<String> = BTreeSet::new();
+        let mut reported_secrets: BTreeSet<String> = BTreeSet::new();
         for (request, span) in file.requests.iter().zip(&parsed.spans) {
             let mut missing = BTreeSet::new();
+            let mut unbound: BTreeMap<String, String> = BTreeMap::new();
             for_each_request_template(request, |template| {
+                for (name, secret) in template_refs(template) {
+                    let canonical = name.to_ascii_uppercase();
+                    if secret
+                        && !self.bound_secrets.contains(&canonical)
+                        && !reported_secrets.contains(&canonical)
+                    {
+                        unbound.entry(canonical).or_insert(name);
+                    }
+                }
                 for name in required_plain_refs(template) {
                     if !(self.defined.contains(&name)
                         || file.file_vars.contains_key(&name)
@@ -317,8 +333,19 @@ impl Checker {
                     }
                 }
             });
-            if !missing.is_empty() && !self.sources_failed {
+            if (!missing.is_empty() || !unbound.is_empty()) && !self.sources_failed {
                 let used_on = reference_lines(lines, span, request);
+                for name in unbound.values() {
+                    self.report.warnings.push(CheckWarning {
+                        code: WarningCode::UnboundSecret,
+                        file: display.to_string(),
+                        line: Some(used_on.get(name).copied().unwrap_or(span.line)),
+                        request: Some(request.name.clone()),
+                        message: format!(
+                            "secret `{name}` is not bound to any host; add it under [secrets.hosts] in suzi.toml"
+                        ),
+                    });
+                }
                 for name in &missing {
                     let message = if captured_here.contains(name.as_str()) {
                         format!("variable `{name}` is used before a request captures it")
@@ -337,6 +364,7 @@ impl Checker {
                 }
             }
             reported.extend(missing);
+            reported_secrets.extend(unbound.into_keys());
             // Captures outlive their file, as they do in a run.
             self.defined.extend(
                 request
@@ -476,6 +504,11 @@ fn reference_lines(
         };
         for name in required_plain_refs(line) {
             found.entry(name).or_insert(number);
+        }
+        for (name, secret) in template_refs(line) {
+            if secret {
+                found.entry(name).or_insert(number);
+            }
         }
     }
     found

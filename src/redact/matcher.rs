@@ -16,7 +16,7 @@ use super::detect::{
 };
 use super::formats::{
     Field, Format, decode_entities as decode_xml_entities, detect_format,
-    find_tag_end as find_xml_tag_end, parse_fields, parse_line_fields,
+    find_tag_end as find_xml_tag_end, parse_fields, parse_line_fields, split_colon_pair,
 };
 use super::issuers::token_matches;
 use super::rules::{RedactionRules, json_path_allowed};
@@ -2134,11 +2134,7 @@ fn url_has_sensitive_parts(
         insert_url_credential(password, known);
         record_literal(password, literals);
     }
-    for pair in parsed
-        .query()
-        .unwrap_or("")
-        .split(['&', ';', ',', '\n', '\r'])
-    {
+    for pair in query_pairs(parsed.query().unwrap_or("")) {
         if pair.is_empty() {
             continue;
         }
@@ -2155,6 +2151,10 @@ fn url_has_sensitive_parts(
         }
     }
     matched
+}
+
+pub(crate) fn query_pairs(query: &str) -> impl Iterator<Item = &str> {
+    query.split(['&', ';', ',', '\n', '\r'])
 }
 
 fn insert_url_credential(value: &str, known: &mut Findings) {
@@ -3059,6 +3059,20 @@ fn collect_quoted_value(
     let mut index = start;
     while index < bytes.len() && bytes[index].is_ascii_whitespace() {
         index += 1;
+    }
+    if text[start..index].contains('\n') {
+        let indentation = text[start..index].rsplit(['\n', '\r']).next().unwrap_or("");
+        if !indentation.starts_with([' ', '\t']) {
+            return false;
+        }
+        let line_end = text[index..]
+            .find('\n')
+            .map(|offset| index + offset)
+            .unwrap_or(text.len());
+        let line = &text[index..line_end];
+        if line.starts_with('#') || split_colon_pair(line).is_some() {
+            return false;
+        }
     }
     let Some(&first) = bytes.get(index) else {
         return false;

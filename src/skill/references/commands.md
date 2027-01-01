@@ -45,12 +45,12 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 ## init and doctor
 
 - `suzi init [--json]` adds `suzi.toml`, `example.http`, a saved response, and a `.suzi/` gitignore entry. It never overwrites files or follows symlinks. Then `suzi run example.http --replay example-fixtures` passes offline.
-- `suzi doctor [--json]` lists every setup problem at once: config, env files, missing secret names (never values), gitignore, stale skill. It is read-only and sends nothing. Exit `2` with errors, else `0`.
+- `suzi doctor [--json]` lists every setup problem at once: config, env files, missing secret names (never values), unbound secrets (warning, `unbound_secret`), gitignore, stale skill. It is read-only and sends nothing. Exit `2` with errors, else `0`.
 - `doctor --json` prints `{ok, version, files, requests, environments, findings: [{code, severity, file, line, message, fix}]}`. `secrets_not_checked` means it could not tell, for example with the keyring backend. Leave setting secrets to the human.
 
 ## check
 
-`suzi check [PATH|-] [--data <FILE>] [--json] [--no-ignore]` reports every parse error in one pass, with file, line, message, and expected syntax. It sends nothing and never resolves secrets.
+`suzi check [PATH|-] [--data <FILE>] [--json] [--no-ignore]` reports every parse error in one pass, with file, line, message, and expected syntax. It sends nothing and never resolves secrets. Warnings include `unbound_secret` for a `{{secret:NAME}}` without a `[secrets.hosts]` binding.
 
 - Warnings cover requests without assertions, undefined variables, and duplicate names. A variable you only pass with `--var` or `--env-file` is reported too; ignore that one. Pass the file you use with `suzi run --data` as `--data` so its columns count as defined.
 - Exit `2` with errors, `0` with only warnings.

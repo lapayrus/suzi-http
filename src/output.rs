@@ -123,7 +123,7 @@ pub fn render_human_verbose(output: &RunOutput, verbose: bool) -> String {
             lines.push(format!(
                 "  {} {}",
                 redactor.redact(&result.method),
-                redactor.redact(&result.url)
+                redact_url(output, &redactor, &result.url)
             ));
             if let Some(request) = &result.dry_run_request {
                 for (name, value) in &request.headers {
@@ -443,6 +443,11 @@ pub fn to_compact_json_value(output: &RunOutput) -> Value {
     json_document(output, true)
 }
 
+fn redact_url(output: &RunOutput, redactor: &Redactor, url: &str) -> String {
+    let redacted = redactor.redact(url);
+    crate::run::redact_url_literals(&redacted, &output.findings, output.findings.url_literals())
+}
+
 fn json_document(output: &RunOutput, compact: bool) -> Value {
     let redactor = Redactor::from_findings(&output.findings);
     let header_redactor = header_name_redactor(&output.findings);
@@ -459,7 +464,10 @@ fn json_document(output: &RunOutput, compact: bool) -> Value {
                 obj.insert("row".into(), json!(row));
             }
             obj.insert("method".into(), json!(redactor.redact(&result.method)));
-            obj.insert("url".into(), json!(redactor.redact(&result.url)));
+            obj.insert(
+                "url".into(),
+                json!(redact_url(output, &redactor, &result.url)),
+            );
             obj.insert(
                 "status".into(),
                 match result.status {

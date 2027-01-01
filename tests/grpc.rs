@@ -400,6 +400,25 @@ fn broken_answers_are_errors() {
 }
 
 #[test]
+fn host_binding_refuses_secret_in_grpc_body_before_connecting() {
+    let project = Project::new(
+        "# @PROTO\nGRPC http://127.0.0.1:9/acme.users.Users/Get\n\n{\"userId\":\"{{secret:GRPC_TOKEN}}\"}\n",
+    );
+    fs::write(
+        project.0.join("suzi.toml"),
+        "[secrets.hosts]\ngrpc_token = [\"allowed.example.test\"]\n",
+    )
+    .unwrap();
+    let (code, json) = project.run(&[]);
+    assert_eq!(code, 1, "{json:#}");
+    let error = json["results"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("refused") && error.contains("not bound"),
+        "{error}"
+    );
+}
+
+#[test]
 fn secrets_and_captures_stay_hidden() {
     let wrapped = STANDARD.encode(format!("x{SECRET}yy"));
     let blob = wrapped.clone();

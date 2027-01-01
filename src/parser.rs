@@ -68,7 +68,7 @@ pub enum Step {
 pub struct Directives {
     pub assertions: Vec<Assertion>,
     pub captures: Vec<Capture>,
-    pub oauth: Option<OAuthDirective>,
+    pub token_directive: Option<OAuthDirective>,
     pub auth: Option<AuthDirective>,
     pub graphql: bool,
     pub graphql_variables: Option<String>,
@@ -1258,12 +1258,12 @@ fn parse_directive(
             directives.captures.push(capture);
         }
         "oauth" => {
-            if directives.oauth.is_some() {
+            if directives.token_directive.is_some() {
                 return Err((line_no, "duplicate @oauth directive".to_string()));
             }
-            let oauth = parse_oauth(rest)
+            let directive = parse_token_directive(rest)
                 .ok_or_else(|| (line_no, "malformed @oauth directive".to_string()))?;
-            directives.oauth = Some(oauth);
+            directives.token_directive = Some(directive);
         }
         "auth" => {
             if directives.auth.is_some() {
@@ -1579,7 +1579,11 @@ fn parse_timeout(rest: &str) -> Result<u64, String> {
         return Err(malformed());
     }
     let secs: u64 = tokens[0].parse().map_err(|_| malformed())?;
-    if secs == 0 {
+    if secs == 0
+        || std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(secs))
+            .is_none()
+    {
         return Err(malformed());
     }
     Ok(secs)
@@ -1719,7 +1723,7 @@ fn parse_auth(rest: &str) -> Option<AuthDirective> {
     })
 }
 
-fn parse_oauth(rest: &str) -> Option<OAuthDirective> {
+fn parse_token_directive(rest: &str) -> Option<OAuthDirective> {
     let mut tokens = split_template_aware(rest).into_iter();
     let flow = tokens.next()?;
     let token_url = tokens.next()?.to_string();
@@ -3302,7 +3306,7 @@ GET https://x
 GET https://x\n";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "{{base}}/oauth/token".into(),
                 grant: OAuthGrant::Browser {
@@ -3318,7 +3322,7 @@ GET https://x\n";
 GET https://x\n";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "https://{{host}}/oauth/token".into(),
                 grant: OAuthGrant::Browser {
@@ -3336,7 +3340,7 @@ GET https://x\n";
         assert_eq!(
             file.requests[0]
                 .directives
-                .oauth
+                .token_directive
                 .as_ref()
                 .map(|oauth| oauth.token_url.as_str()),
             Some("http://127.0.0.1:{{port}}/oauth/token")
@@ -3363,7 +3367,7 @@ POST https://a.example/protected
 ";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "{{base_url}}/oauth/token".into(),
                 grant: OAuthGrant::ClientCredentials {
@@ -3380,7 +3384,7 @@ GET https://a.example/x
 ";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "https://a.example/token".into(),
                 grant: OAuthGrant::ClientCredentials {
@@ -3397,7 +3401,7 @@ GET https://a.example/x
 ";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "https://a.example/token".into(),
                 grant: OAuthGrant::RefreshToken {
@@ -3415,7 +3419,7 @@ GET https://a.example/x
 ";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "https://a.example/token".into(),
                 grant: OAuthGrant::RefreshToken {
@@ -3433,7 +3437,7 @@ GET https://a.example/x
 ";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "https://a.example/token".into(),
                 grant: OAuthGrant::AuthorizationCode {
@@ -3453,7 +3457,7 @@ GET https://a.example/x
 ";
         let file = parse_str("oauth.http", src).unwrap();
         assert_eq!(
-            file.requests[0].directives.oauth,
+            file.requests[0].directives.token_directive,
             Some(OAuthDirective {
                 token_url: "https://a.example/token".into(),
                 grant: OAuthGrant::AuthorizationCode {
@@ -3782,7 +3786,11 @@ query Ping { ping }
             "# @oauth client_credentials https://x/oauth/{{$uuid}} client_id={{$randomInt 1 10}} client_secret=s\nPOST https://x\n",
         )
         .unwrap();
-        let oauth = file.requests[0].directives.oauth.as_ref().unwrap();
+        let oauth = file.requests[0]
+            .directives
+            .token_directive
+            .as_ref()
+            .unwrap();
         assert_eq!(oauth.token_url, "https://x/oauth/{{$uuid}}");
         match &oauth.grant {
             OAuthGrant::ClientCredentials {

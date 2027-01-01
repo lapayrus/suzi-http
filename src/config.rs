@@ -42,6 +42,7 @@ pub struct ConfigSettings {
     pub client_key: Option<PathBuf>,
     pub env_vars: BTreeMap<String, String>,
     pub secret_backend: SecretBackend,
+    pub secret_hosts: BTreeMap<String, Vec<String>>,
     pub redaction: RedactionRules,
 }
 
@@ -69,6 +70,8 @@ struct RawUserConfig {
 #[serde(deny_unknown_fields)]
 struct RawSecrets {
     backend: Option<toml::Value>,
+    #[serde(default)]
+    hosts: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -107,6 +110,36 @@ fn display_path(path: &Path, root: &Path) -> String {
     #[cfg(windows)]
     let s = s.replace('\\', "/");
     s
+}
+
+fn parse_secret_hosts(
+    key: &str,
+    value: &toml::Value,
+    display: &str,
+) -> Result<Vec<String>, String> {
+    if !crate::secrets::is_valid_name(key) {
+        return Err(format!(
+            "config `{display}`: [secrets.hosts] key `{key}` is not a valid secret name (must match [A-Za-z_][A-Za-z0-9_]*)"
+        ));
+    }
+    let toml::Value::Array(items) = value else {
+        return Err(format!(
+            "config `{display}`: [secrets.hosts] `{key}` must be an array of host names"
+        ));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            toml::Value::String(host) => crate::policy::validate_host_pattern(host)
+                .map(|()| host.clone())
+                .map_err(|problem| {
+                    format!("config `{display}`: [secrets.hosts] `{key}`: {problem}")
+                }),
+            _ => Err(format!(
+                "config `{display}`: [secrets.hosts] `{key}` must be an array of strings"
+            )),
+        })
+        .collect()
 }
 
 fn parse_raw_body_limit(
@@ -347,6 +380,11 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
     {
         problems.push(problem);
     }
+    for (key, value) in &raw.secrets.hosts {
+        if let Err(problem) = parse_secret_hosts(key, value, display) {
+            problems.push(problem);
+        }
+    }
     for problem in crate::redact::validate_raw(&raw.redact, false) {
         problems.push(format!("config `{display}`: {problem}"));
     }
@@ -464,6 +502,10 @@ fn load_with_options(
         Some(value) => SecretBackend::parse(value, display)?,
         None => SecretBackend::default(),
     };
+    let mut secret_hosts = BTreeMap::new();
+    for (key, value) in &raw.secrets.hosts {
+        secret_hosts.insert(key.clone(), parse_secret_hosts(key, value, display)?);
+    }
     let user_redaction = load_user_redaction()?;
     let mut redact_raw = raw.redact;
     redact_raw.merge(user_redaction);
@@ -496,6 +538,7 @@ fn load_with_options(
             .map(|value| resolve_relative(base_dir, value)),
         env_vars: BTreeMap::new(),
         secret_backend,
+        secret_hosts,
         redaction,
     };
     if let Some(name) = env_name {
@@ -585,6 +628,8 @@ pub(crate) struct VariableSources {
     pub names: std::collections::BTreeSet<String>,
     /// `(filesystem path, display path)` of each configured env file.
     pub env_files: Vec<(PathBuf, String)>,
+    /// Secret names bound to hosts under `[secrets.hosts]`.
+    pub bound_secrets: std::collections::BTreeSet<String>,
 }
 
 pub(crate) fn variable_sources(
@@ -598,7 +643,15 @@ pub(crate) fn variable_sources(
         .as_deref()
         .and_then(Path::parent)
         .unwrap_or(root);
-    let mut sources = VariableSources::default();
+    let mut sources = VariableSources {
+        bound_secrets: raw
+            .secrets
+            .hosts
+            .into_keys()
+            .map(|name| name.to_ascii_uppercase())
+            .collect(),
+        ..VariableSources::default()
+    };
     let mut env_files: Vec<String> = raw.defaults.env_file.into_iter().collect();
     for environment in raw.environments.into_values() {
         sources.names.extend(environment.vars.into_keys());
@@ -667,6 +720,7 @@ pub fn show_value(
             "client_cert": display_option(settings.client_cert.as_deref(), root),
             "client_key": display_option(settings.client_key.as_deref(), root),
             "secret_backend": secret_backend,
+            "secret_hosts": settings.secret_hosts,
             "env_vars": env_vars,
             "redaction": settings.redaction.describe(),
         },

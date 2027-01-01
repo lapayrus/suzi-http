@@ -1079,7 +1079,7 @@ impl Exporter<'_> {
             let name = self.resolve(&auth.user)?;
             let password = self.resolve(&auth.password)?;
             user = Some(self.basic_auth(name, password));
-        } else if directives.oauth.is_some() {
+        } else if directives.token_directive.is_some() {
             let token = self.reference(
                 Origin::Literal("ACCESS_TOKEN".to_string(), String::new()),
                 "ACCESS_TOKEN",

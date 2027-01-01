@@ -476,7 +476,7 @@ fn split_plain_pair(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Split a YAML-style `key: value` line. Returns an owned key after unquoting.
-fn split_colon_pair(line: &str) -> Option<(String, &str)> {
+pub(super) fn split_colon_pair(line: &str) -> Option<(String, &str)> {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     let mut escaped = false;
@@ -736,7 +736,9 @@ fn parse_yaml(text: &str) -> Vec<Field> {
         {
             let rest = rest.trim();
             if !rest.is_empty() && split_colon_pair(rest).is_none() {
-                if let Some((_, parent)) = stack.last() {
+                if let Some((parent_indent, parent)) = stack.last()
+                    && *parent_indent <= indent
+                {
                     let path: Vec<String> = stack[..stack.len() - 1]
                         .iter()
                         .map(|(_, key)| key.clone())

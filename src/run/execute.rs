@@ -11,8 +11,7 @@ use super::assertions::{evaluate_response, resolve_assertions};
 use super::body::{BodyMode, resolve_request};
 use super::charset::decode_body;
 use super::client::{
-    ClientIdentity, DEFAULT_REDIRECTS, build_client, load_cacerts, load_client_identity,
-    resolve_client_identity_paths,
+    ClientIdentity, build_client, load_cacerts, load_client_identity, resolve_client_identity_paths,
 };
 use super::data::{self, Row};
 use super::describe::{for_each_request_template, request_provides, request_requires};
@@ -72,10 +71,28 @@ pub fn run_path(path: &Path, options: &RunOptions) -> Result<RunOutput, RunFailu
     run_file_groups(files, options)
 }
 
+fn vars_for<'a>(
+    store: &'a BTreeMap<String, String>,
+    config_vars: &'a BTreeMap<String, String>,
+    env_file: &'a BTreeMap<String, String>,
+    keyring_root: Option<&'a Path>,
+    captures: &'a BTreeMap<String, String>,
+    file_vars: &'a BTreeMap<String, String>,
+) -> Vars<'a> {
+    let vars = Vars::new(captures, file_vars, store)
+        .with_config_vars(config_vars)
+        .with_env_file(env_file);
+    match keyring_root {
+        Some(root) => vars.with_keyring_root(root),
+        None => vars,
+    }
+}
+
 struct ExecutionContext<'a> {
     options: &'a RunOptions,
     store: &'a BTreeMap<String, String>,
     config_vars: &'a BTreeMap<String, String>,
+    secret_hosts: &'a BTreeMap<String, Vec<String>>,
     env_file: &'a BTreeMap<String, String>,
     keyring_root: Option<&'a Path>,
     timeout_secs: u64,
@@ -96,7 +113,7 @@ struct RequestState {
     sensitive_literals: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: BTreeMap<(u8, bool), HttpClient>,
+    client: Option<HttpClient>,
 }
 
 impl RequestState {
@@ -107,7 +124,7 @@ impl RequestState {
             sensitive_literals: BTreeSet::new(),
             token_cache: BTreeMap::new(),
             cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
-            clients: BTreeMap::new(),
+            client: None,
         }
     }
 
@@ -150,15 +167,17 @@ fn template_replay_warnings<'a>(
     let mut warnings = Vec::new();
     for (file, request, live, fixture) in replays {
         let resolved = {
-            let vars = Vars::new(&captures, &file.file_vars, ctx.store)
-                .with_config_vars(ctx.config_vars)
-                .with_env_file(ctx.env_file);
-            let vars = match ctx.keyring_root {
-                Some(root) => vars.with_keyring_root(root),
-                None => vars,
-            };
+            let vars = vars_for(
+                ctx.store,
+                ctx.config_vars,
+                ctx.env_file,
+                ctx.keyring_root,
+                &captures,
+                &file.file_vars,
+            );
             // Left unresolved, for example without a capture, they fail, as the request then does.
-            resolve_assertions(request, &vars, &mut Findings::new())
+            let mut sent_secrets = BTreeSet::new();
+            resolve_assertions(request, &vars, &mut Findings::new(), &mut sent_secrets)
                 .unwrap_or(Cow::Borrowed(request))
         };
         let replayed = if let Some(exchange) = &fixture.websocket {
@@ -252,32 +271,21 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)], rows: usize) -> Vec<
 }
 
 fn ensure_client(
-    clients: &mut BTreeMap<(u8, bool), HttpClient>,
-    redirect_limit: u8,
-    sensitive: bool,
+    client: &mut Option<HttpClient>,
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
     client_identity: Option<&ClientIdentity>,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<(), RunFailure> {
-    if let std::collections::btree_map::Entry::Vacant(entry) =
-        clients.entry((redirect_limit, sensitive))
-    {
-        let client = build_client(
+    if client.is_none() {
+        *client = Some(build_client(
             timeout_secs,
             cacerts,
             client_identity,
-            redirect_limit,
-            sensitive,
             cookie_jar,
-        )?;
-        entry.insert(client);
+        )?);
     }
     Ok(())
-}
-
-fn cached_client(clients: &BTreeMap<(u8, bool), HttpClient>, key: (u8, bool)) -> &HttpClient {
-    clients.get(&key).expect("redirect client built")
 }
 
 type ExecutedRequest = (RequestResult, Option<RecordedResponse>, Vec<String>);
@@ -343,13 +351,14 @@ fn execute_request_inner(
     let mut recorded_auth_values: Vec<String> = Vec::new();
     let (mut result, raw_body) = if let Some(replay_dir) = ctx.replay_dir {
         let (resolved, fatal) = {
-            let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
-                .with_config_vars(ctx.config_vars)
-                .with_env_file(ctx.env_file);
-            let vars = match ctx.keyring_root {
-                Some(root) => vars.with_keyring_root(root),
-                None => vars,
-            };
+            let vars = vars_for(
+                ctx.store,
+                ctx.config_vars,
+                ctx.env_file,
+                ctx.keyring_root,
+                &state.captures,
+                &file.file_vars,
+            );
             let resolved = resolve_request(
                 request,
                 &file.base_dir,
@@ -378,14 +387,22 @@ fn execute_request_inner(
         }
     } else if options.dry_run {
         let (result, fatal) = {
-            let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
-                .with_config_vars(ctx.config_vars)
-                .with_env_file(ctx.env_file);
-            let vars = match ctx.keyring_root {
-                Some(root) => vars.with_keyring_root(root),
-                None => vars,
-            };
-            let result = run_dry(file, request, &vars, &mut state.known_values);
+            let vars = vars_for(
+                ctx.store,
+                ctx.config_vars,
+                ctx.env_file,
+                ctx.keyring_root,
+                &state.captures,
+                &file.file_vars,
+            );
+            let result = run_dry(
+                file,
+                request,
+                &vars,
+                &mut state.known_values,
+                &mut state.sensitive_literals,
+                ctx.secret_hosts,
+            );
             (result, vars.fatal_error())
         };
         if let Some(message) = fatal {
@@ -394,13 +411,14 @@ fn execute_request_inner(
         (result, None)
     } else {
         let (prepared, fatal) = {
-            let vars = Vars::new(&state.captures, &file.file_vars, ctx.store)
-                .with_config_vars(ctx.config_vars)
-                .with_env_file(ctx.env_file);
-            let vars = match ctx.keyring_root {
-                Some(root) => vars.with_keyring_root(root),
-                None => vars,
-            };
+            let vars = vars_for(
+                ctx.store,
+                ctx.config_vars,
+                ctx.env_file,
+                ctx.keyring_root,
+                &state.captures,
+                &file.file_vars,
+            );
             let prepared = match resolve_request(
                 request,
                 &file.base_dir,
@@ -412,40 +430,63 @@ fn execute_request_inner(
                     state
                         .sensitive_literals
                         .extend(resolved.sensitive_literals.iter().cloned());
-                    let oauth_result = match request.directives.oauth.as_ref() {
-                        Some(oauth) => {
-                            ensure_client(
-                                &mut state.clients,
-                                DEFAULT_REDIRECTS,
-                                true,
-                                ctx.timeout_secs,
-                                ctx.cacerts,
-                                ctx.client_identity,
-                                &state.cookie_jar,
-                            )?;
-                            let oauth_client =
-                                cached_client(&state.clients, (DEFAULT_REDIRECTS, true));
-                            apply_oauth(
-                                oauth,
+                    if let Some(directive) = request.directives.token_directive.as_ref()
+                        && !resolved
+                            .headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    {
+                        super::oauth::collect_directive_credentials(
+                            directive,
+                            &vars,
+                            &mut state.known_values,
+                            &mut state.sensitive_literals,
+                        );
+                    }
+                    if let Err(err) = crate::policy::check(
+                        &resolved.url,
+                        &request.method,
+                        &resolved.secrets,
+                        ctx.secret_hosts,
+                    ) {
+                        Err((err, resolved.url))
+                    } else {
+                        ensure_client(
+                            &mut state.client,
+                            ctx.timeout_secs,
+                            ctx.cacerts,
+                            ctx.client_identity,
+                            &state.cookie_jar,
+                        )?;
+                        let oauth_client = state.client.as_ref().expect("client built");
+                        let session_result = match request.directives.token_directive.as_ref() {
+                            Some(directive) => apply_oauth(
+                                directive,
                                 &mut resolved,
                                 &vars,
                                 oauth_client,
                                 &state.cookie_jar,
-                                request.directives.timeout.map(Duration::from_secs),
+                                Duration::from_secs(
+                                    request.directives.timeout.unwrap_or(ctx.timeout_secs),
+                                ),
                                 &mut state.token_cache,
                                 &mut state.known_values,
+                                &mut state.sensitive_literals,
                                 options.no_browser,
                                 options.oauth_login_timeout_secs,
-                            )
+                                ctx.secret_hosts,
+                                ctx.client_identity.is_some(),
+                            ),
+                            None => Ok(None),
+                        };
+                        match session_result {
+                            Ok(session) => {
+                                resolved.sensitive |= session.is_some();
+                                resolved.other_sensitive |= session.is_some();
+                                Ok((resolved, session, request))
+                            }
+                            Err(err) => Err((err, resolved.url)),
                         }
-                        None => Ok(None),
-                    };
-                    match oauth_result {
-                        Ok(oauth) => {
-                            resolved.sensitive |= oauth.is_some();
-                            Ok((resolved, oauth, request))
-                        }
-                        Err(err) => Err((err, resolved.url)),
                     }
                 }
                 Err(err) => Err(err),
@@ -478,26 +519,24 @@ fn execute_request_inner(
                     (complete && ctx.record_fixtures).then_some(recorded),
                 )
             }
-            Ok((mut resolved, oauth, request)) => {
+            Ok((mut resolved, session, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
-                let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                 // Transport-level credentials are sensitive even when the request template has
                 // no explicit secret: reqwest may attach a client identity.
-                resolved.sensitive |= ctx.client_identity.is_some();
-                let oauth_sensitive = oauth.is_some();
+                if ctx.client_identity.is_some() {
+                    resolved.sensitive = true;
+                    resolved.other_sensitive = true;
+                }
+                let session_sensitive = session.is_some();
                 ensure_client(
-                    &mut state.clients,
-                    redirect_limit,
-                    resolved.sensitive,
+                    &mut state.client,
                     ctx.timeout_secs,
                     ctx.cacerts,
                     ctx.client_identity,
                     &state.cookie_jar,
                 )?;
-                let target_client =
-                    cached_client(&state.clients, (redirect_limit, resolved.sensitive));
-                let oauth_client = oauth_sensitive
-                    .then(|| cached_client(&state.clients, (DEFAULT_REDIRECTS, true)));
+                let target_client = state.client.as_ref().expect("client built");
+                let session_client = session_sensitive.then_some(&**target_client);
                 let stream_mode = if request.directives.download.is_some() {
                     StreamMode::Off
                 } else if request.directives.stream {
@@ -522,13 +561,15 @@ fn execute_request_inner(
                     &request,
                     resolved,
                     target_client,
-                    oauth_client.map(|client| &**client),
-                    oauth,
+                    session_client,
+                    session,
                     &state.cookie_jar,
                     &mut state.token_cache,
                     &mut state.captures,
                     &mut state.known_values,
                     &state.sensitive_literals,
+                    ctx.secret_hosts,
+                    ctx.timeout_secs,
                     &options.root,
                     ctx.record_fixtures,
                     ctx.confine,
@@ -640,6 +681,12 @@ pub fn run_file_groups_with_cancel(
             "timeout must be greater than 0 seconds".to_string(),
         ));
     }
+    if std::time::Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .is_none()
+    {
+        return Err(RunFailure::Config("timeout is too large".to_string()));
+    }
     let session_name = options.session_override.clone().or(config.session.clone());
     if let Some(name) = session_name.as_deref()
         && !crate::session::is_valid_name(name)
@@ -675,6 +722,7 @@ pub fn run_file_groups_with_cancel(
         )),
         None => None,
     };
+    let secret_hosts = config.secret_hosts;
     if record.is_some() && replay.is_some() {
         return Err(RunFailure::Config(
             "--record and --replay cannot be combined".to_string(),
@@ -810,7 +858,7 @@ pub fn run_file_groups_with_cancel(
         let mut file_reads: Vec<(PathBuf, &str, &str, &str)> = Vec::new();
         for file in &parsed_files {
             for request in &file.requests {
-                if request.directives.oauth.is_some() {
+                if request.directives.token_directive.is_some() {
                     return Err(RunFailure::Config(
                         "--jobs greater than 1 cannot run requests with `@oauth`; run sequentially"
                             .to_string(),
@@ -914,16 +962,21 @@ pub fn run_file_groups_with_cancel(
                     && !has_auth
                     && request
                         .directives
-                        .oauth
+                        .token_directive
                         .as_ref()
-                        .is_some_and(|oauth| matches!(&oauth.grant, OAuthGrant::Browser { .. }))
+                        .is_some_and(|directive| {
+                            matches!(&directive.grant, OAuthGrant::Browser { .. })
+                        })
                 {
                     return Err(RunFailure::Config(
                         "interactive browser OAuth is disabled; pass no_browser=false to allow it"
                             .to_string(),
                     ));
                 }
-                if options.mutation_guard && !has_auth && request.directives.oauth.is_some() {
+                if options.mutation_guard
+                    && !has_auth
+                    && request.directives.token_directive.is_some()
+                {
                     return Err(RunFailure::Config(format!(
                         "live request with OAuth token exchange `{}` is blocked; pass allow_mutating=true or use dry_run=true",
                         request.name
@@ -977,14 +1030,12 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let clients: BTreeMap<(u8, bool), HttpClient> = BTreeMap::new();
+    let client: Option<HttpClient> = None;
     if options.dry_run && client_identity.is_some() {
         build_client(
             timeout_secs,
             &cacerts,
             client_identity.as_ref(),
-            DEFAULT_REDIRECTS,
-            false,
             &cookie_jar,
         )?;
     }
@@ -1029,6 +1080,7 @@ pub fn run_file_groups_with_cancel(
                     access_token: entry.access_token.clone(),
                     expires_at: entry.expires_at,
                     refresh_token: entry.refresh_token.clone(),
+                    server_refresh_token: entry.refresh_token.is_some(),
                     token_url: entry.token_url.clone(),
                     grant,
                 },
@@ -1063,13 +1115,14 @@ pub fn run_file_groups_with_cancel(
         for (row, file) in passes {
             let scoped = row.map(|row| row.scope(file, &options.var_overrides));
             let file_vars = &scoped.as_ref().unwrap_or(file).file_vars;
-            let vars = Vars::new(&empty_captures, file_vars, store)
-                .with_config_vars(&config_vars)
-                .with_env_file(&env_file);
-            let vars = match keyring_root {
-                Some(root) => vars.with_keyring_root(root),
-                None => vars,
-            };
+            let vars = vars_for(
+                store,
+                &config_vars,
+                &env_file,
+                keyring_root,
+                &empty_captures,
+                file_vars,
+            );
             for request in &file.requests {
                 for_each_request_template(request, |input| {
                     for (start, end) in crate::parser::template_ranges(input) {
@@ -1104,12 +1157,13 @@ pub fn run_file_groups_with_cancel(
         sensitive_literals: BTreeSet::new(),
         token_cache,
         cookie_jar,
-        clients,
+        client,
     };
     let ctx = ExecutionContext {
         options,
         store,
         config_vars: &config_vars,
+        secret_hosts: &secret_hosts,
         env_file: &env_file,
         keyring_root,
         timeout_secs,
@@ -1249,16 +1303,24 @@ pub fn run_file_groups_with_cancel(
 
     for result in &mut results {
         if let Some(error) = &mut result.error {
-            *error = super::redirect::redact_blocked_error_message(
-                error,
-                &state.known_values,
-                &state.sensitive_literals,
-            );
+            if error.starts_with("blocked redirect to `") {
+                *error = super::redirect::redact_blocked_error_message(
+                    error,
+                    &state.known_values,
+                    &state.sensitive_literals,
+                );
+            } else if error.starts_with("refused ") {
+                *error = super::redirect::redact_refused_error_message(
+                    error,
+                    &state.known_values,
+                    &state.sensitive_literals,
+                );
+            }
         }
     }
 
     if let (Some(name), true) = (&session_name, live_session) {
-        let oauth = state
+        let token_sessions = state
             .token_cache
             .iter()
             .map(|(key, entry)| {
@@ -1275,7 +1337,7 @@ pub fn run_file_groups_with_cancel(
             })
             .collect();
         let session_state = crate::session::SessionState {
-            oauth,
+            oauth: token_sessions,
             cookies: state.cookie_jar.snapshot(),
         };
         crate::session::save(&options.root, name, &session_state).map_err(RunFailure::Config)?;
@@ -1375,12 +1437,37 @@ fn run_dry(
     request: &Request,
     vars: &Vars<'_>,
     known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
         Ok((resolved, request)) => {
+            let explicit_auth = resolved
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+            let mut policy_secrets = resolved.secrets.clone();
+            if !explicit_auth && let Some(auth) = &request.directives.auth {
+                for raw in [auth.user.as_str(), auth.password.as_str()] {
+                    for (name, secret) in crate::vars::template_refs(raw) {
+                        if secret {
+                            policy_secrets.insert(name);
+                        }
+                    }
+                }
+            }
+            literals.extend(resolved.sensitive_literals.iter().cloned());
+            let mut scratch = known.same_rules();
             for step in request.steps.iter().flatten() {
                 if let Step::Send(text) = step {
                     crate::redact::collect_request_credentials("", &[], Some(text), known);
+                    let _ = crate::redact::request_has_credentials(
+                        "",
+                        &[],
+                        Some(text),
+                        &mut scratch,
+                        literals,
+                    );
                 }
             }
             crate::redact::collect_request_credentials(
@@ -1389,6 +1476,43 @@ fn run_dry(
                 resolved.dry_body.as_deref(),
                 known,
             );
+            let _ = crate::redact::request_has_credentials(
+                &resolved.url,
+                &resolved.headers,
+                resolved.dry_body.as_deref(),
+                &mut scratch,
+                literals,
+            );
+            if !explicit_auth && let Some(auth) = &request.directives.auth {
+                super::body::scan_auth_credentials(auth, vars, known, literals);
+            }
+            if !explicit_auth
+                && request.directives.auth.is_none()
+                && let Some(directive) = &request.directives.token_directive
+            {
+                super::oauth::collect_directive_credentials(directive, vars, known, literals);
+            }
+            if let Err(err) = crate::policy::check(
+                &resolved.url,
+                &request.method,
+                &policy_secrets,
+                secret_hosts,
+            ) {
+                return failure_result(&file.path, &request, resolved.url, err);
+            }
+            if !explicit_auth
+                && request.directives.auth.is_none()
+                && let Some(directive) = &request.directives.token_directive
+                && let Err(err) = super::oauth::check_directive_hosts(
+                    directive,
+                    vars,
+                    known,
+                    literals,
+                    secret_hosts,
+                )
+            {
+                return failure_result(&file.path, &request, resolved.url, err);
+            }
             RequestResult {
                 file: file.path.clone(),
                 name: request.name.clone(),

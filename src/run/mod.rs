@@ -47,6 +47,13 @@ pub use select::{ListedRequest, RequestTarget, selection_matches};
 
 pub(crate) use assertions::INVALID_ASSERT_VALUE;
 pub(crate) use body::sanitize_form_filename;
+pub(crate) fn redact_url_literals(
+    text: &str,
+    known: &std::collections::BTreeSet<String>,
+    literals: &std::collections::BTreeSet<String>,
+) -> String {
+    redirect::redact_blocked_origin(text, known, literals)
+}
 pub(crate) use client::resolve_client_identity_paths;
 pub(crate) use describe::for_each_request_template;
 pub(crate) use discovery::confine_path_to_root;

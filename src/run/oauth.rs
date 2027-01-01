@@ -12,17 +12,21 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::body::ResolvedRequest;
+use super::client::DEFAULT_REDIRECTS;
 use super::redirect::{
-    blocked_redirect_message, blocked_redirect_origin, redact_blocked_origin,
-    redact_origin_with_literals,
+    apply_redirect, blocked_redirect_message, followed_redirect_status, redact_blocked_origin,
+    redact_origin_with_literals, redact_refused_error_message, redirect_carries_cookies,
+    redirect_target, same_origin,
 };
 use crate::parser::{OAuthDirective, OAuthGrant};
 use crate::redact::{Findings, Redactor, collect_lowercased_values};
-use crate::vars::Vars;
+use crate::vars::{ResolvedValue, Vars};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OAuthSession {
     pub(super) cache_key: String,
+    pub(super) secret_names: BTreeSet<String>,
+    pub(super) other_sensitive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +34,8 @@ pub(super) struct CachedOAuthToken {
     pub(super) access_token: String,
     pub(super) expires_at: Option<u64>,
     pub(super) refresh_token: Option<String>,
+    /// True when the refresh token came from a server response, not a configured secret.
+    pub(super) server_refresh_token: bool,
     pub(super) token_url: String,
     pub(super) grant: CachedOAuthGrant,
 }
@@ -134,18 +140,79 @@ impl CachedOAuthToken {
     }
 }
 
+fn record_url_credentials(known: &mut Findings, value: &str) {
+    if let Ok(url) = url::Url::parse(value) {
+        if !url.username().is_empty() {
+            known.insert(url.username().to_string());
+        }
+        if let Some(password) = url.password()
+            && !password.is_empty()
+        {
+            known.insert(password.to_string());
+        }
+    }
+}
+
+fn value_has_literal_credential(
+    known: &mut Findings,
+    value: &str,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    if let Ok(url) = url::Url::parse(value)
+        && (!url.username().is_empty() || url.password().is_some())
+    {
+        return true;
+    }
+    crate::redact::request_has_credentials("", &[], Some(value), known, literals)
+}
+
+fn resolve_tracked(
+    vars: &Vars<'_>,
+    raw: &str,
+    known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_names: &mut BTreeSet<String>,
+    other_sensitive: &mut bool,
+    credential: bool,
+) -> Result<String, String> {
+    let ResolvedValue {
+        value,
+        secrets,
+        other_sensitive: other,
+    } = vars.resolve_inner(raw, known_values)?;
+    let has_secret = !secrets.is_empty();
+    secret_names.extend(secrets);
+    *other_sensitive |= other;
+    record_url_credentials(known_values, &value);
+    let _ = crate::redact::request_has_credentials(&value, &[], None, known_values, literals);
+    if crate::vars::has_mixed_secret_transform(raw) {
+        *other_sensitive = true;
+    }
+    if has_secret {
+        if super::body::record_masked_literal("value", raw, vars, known_values, literals)? {
+            *other_sensitive = true;
+        }
+    } else if credential || value_has_literal_credential(known_values, &value, literals) {
+        *other_sensitive = true;
+    }
+    Ok(value)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_oauth(
-    oauth: &OAuthDirective,
+    directive: &OAuthDirective,
     resolved: &mut ResolvedRequest,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+    has_client_identity: bool,
 ) -> Result<Option<OAuthSession>, String> {
     if resolved
         .headers
@@ -154,30 +221,114 @@ pub(super) fn apply_oauth(
     {
         return Ok(None);
     }
-    let token_url = vars.resolve(&oauth.token_url, known_values)?;
-    let (token, cache_key) = match &oauth.grant {
+    collect_directive_credentials(directive, vars, known_values, literals);
+    let ResolvedValue {
+        value: token_url,
+        secrets: mut secret_names,
+        mut other_sensitive,
+    } = vars.resolve_inner(&directive.token_url, known_values)?;
+    record_url_credentials(known_values, &token_url);
+    if has_client_identity {
+        other_sensitive = true;
+    }
+    if super::body::url_secret_in_key_position(&directive.token_url) {
+        other_sensitive = true;
+    }
+    if !other_sensitive {
+        let detection_url = if secret_names.is_empty() {
+            token_url.clone()
+        } else {
+            let masked = vars.resolve_without_secrets(&directive.token_url, known_values)?;
+            super::body::strip_empty_sensitive_query(&masked, known_values)
+        };
+        if super::body::url_has_literal_credentials(known_values, &detection_url, literals) {
+            other_sensitive = true;
+        }
+    }
+    let (token, cache_key) = match &directive.grant {
         OAuthGrant::Browser {
             authorize_url,
             client_id,
             client_secret,
             scope,
-        } => acquire_browser_oauth_token(
-            &token_url,
-            authorize_url,
-            client_id,
-            client_secret,
-            scope,
-            vars,
-            client,
-            cookie_jar,
-            timeout,
-            token_cache,
-            known_values,
-            no_browser,
-            login_timeout_secs,
-        )?,
+        } => {
+            let ResolvedValue {
+                value: authorize_url,
+                secrets: authorize_secrets,
+                other_sensitive: authorize_other,
+            } = vars.resolve_inner(authorize_url, known_values)?;
+            record_url_credentials(known_values, &authorize_url);
+            let mut authorize_names = authorize_secrets;
+            other_sensitive |= authorize_other;
+            let ResolvedValue {
+                value: client_id,
+                secrets: client_id_secrets,
+                other_sensitive: client_id_other,
+            } = vars.resolve_inner(client_id, known_values)?;
+            record_url_credentials(known_values, &client_id);
+            authorize_names.extend(client_id_secrets.iter().cloned());
+            secret_names.extend(client_id_secrets);
+            other_sensitive |= client_id_other;
+            let client_secret = resolve_oauth_optional_sensitive(
+                client_secret,
+                vars,
+                known_values,
+                literals,
+                &mut secret_names,
+                &mut other_sensitive,
+            )?;
+            let scope = match scope {
+                Some(raw) => {
+                    let ResolvedValue {
+                        value: scope,
+                        secrets: scope_secrets,
+                        other_sensitive: _,
+                    } = vars.resolve_inner(raw, known_values)?;
+                    record_url_credentials(known_values, &scope);
+                    authorize_names.extend(scope_secrets.iter().cloned());
+                    secret_names.extend(scope_secrets);
+                    Some(scope)
+                }
+                None => None,
+            };
+            // Generated callback code and PKCE verifier are sent by this flow.
+            other_sensitive = true;
+            if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
+                other_sensitive = true;
+            }
+            crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
+            crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
+            acquire_browser_oauth_token(
+                &token_url,
+                &authorize_url,
+                &client_id,
+                client_secret,
+                scope,
+                client,
+                cookie_jar,
+                timeout,
+                token_cache,
+                known_values,
+                no_browser,
+                login_timeout_secs,
+                secret_hosts,
+                &secret_names,
+                other_sensitive,
+            )?
+        }
         grant => {
-            let grant = resolve_oauth_grant(grant, vars, known_values)?;
+            let grant = resolve_oauth_grant(
+                grant,
+                vars,
+                known_values,
+                literals,
+                &mut secret_names,
+                &mut other_sensitive,
+            )?;
+            if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
+                other_sensitive = true;
+            }
+            crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
             acquire_cached_oauth_token(
                 &token_url,
                 &grant,
@@ -186,13 +337,20 @@ pub(super) fn apply_oauth(
                 timeout,
                 token_cache,
                 known_values,
+                secret_hosts,
+                &secret_names,
+                other_sensitive,
             )?
         }
     };
     resolved
         .headers
         .push(("Authorization".to_string(), format!("Bearer {token}")));
-    Ok(Some(OAuthSession { cache_key }))
+    Ok(Some(OAuthSession {
+        cache_key,
+        secret_names,
+        other_sensitive,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -200,23 +358,21 @@ fn acquire_browser_oauth_token(
     token_url: &str,
     authorize_url: &str,
     client_id: &str,
-    client_secret: &Option<String>,
-    scope: &Option<String>,
-    vars: &Vars<'_>,
+    client_secret: Option<String>,
+    scope: Option<String>,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
     no_browser: bool,
     login_timeout_secs: u64,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+    secret_names: &BTreeSet<String>,
+    other_sensitive: bool,
 ) -> Result<(String, String), String> {
-    let authorize_url_raw = vars.resolve(authorize_url, known_values)?;
-    let client_id = vars.resolve(client_id, known_values)?;
-    let client_secret = resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
-    let scope = resolve_oauth_optional(scope, vars, known_values)?;
-    let token_url = validate_oauth_url(token_url, "token")?;
-    let mut authorize_url = validate_oauth_url(&authorize_url_raw, "authorization")?;
+    let token_url = validate_endpoint(token_url, "token")?;
+    let mut authorize_url = validate_endpoint(authorize_url, "authorization")?;
 
     let code_verifier = generate_oauth_random(32)?;
     let state = generate_oauth_random(24)?;
@@ -231,7 +387,7 @@ fn acquire_browser_oauth_token(
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     append_authorize_params(
         &mut authorize_url,
-        &client_id,
+        client_id,
         &redirect_uri,
         &code_challenge,
         &state,
@@ -241,7 +397,10 @@ fn acquire_browser_oauth_token(
     let authorization_url = authorize_url.as_str().to_string();
     {
         let redactor = Redactor::new(known_values.iter().cloned());
-        eprintln!("{}", redactor.redact(&authorization_url));
+        let printed = redactor.redact(&authorization_url);
+        let printed =
+            crate::run::redact_url_literals(&printed, known_values, known_values.url_literals());
+        eprintln!("{printed}");
         let _ = std::io::stderr().flush();
     }
     known_values.insert(state.clone());
@@ -254,7 +413,7 @@ fn acquire_browser_oauth_token(
     known_values.insert(code.clone());
 
     let grant = OAuthGrant::AuthorizationCode {
-        client_id,
+        client_id: client_id.to_string(),
         client_secret,
         code,
         redirect_uri,
@@ -269,10 +428,13 @@ fn acquire_browser_oauth_token(
         timeout,
         token_cache,
         known_values,
+        secret_hosts,
+        secret_names,
+        other_sensitive,
     )
 }
 
-fn validate_oauth_url(raw: &str, label: &str) -> Result<url::Url, String> {
+fn validate_endpoint(raw: &str, label: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(raw).map_err(|_| format!("invalid OAuth {label} URL"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
         return Err(format!("OAuth {label} URL must be an absolute http(s) URL"));
@@ -589,14 +751,18 @@ fn register_oauth_token_values(response: &OAuthTokenResponse, known_values: &mut
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_refreshed_oauth_token(
     token_url: &str,
     grant: &CachedOAuthGrant,
     refresh_token: Option<&str>,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     known_values: &mut Findings,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+    secret_names: &BTreeSet<String>,
+    other_sensitive: bool,
 ) -> Result<OAuthTokenResponse, String> {
     let form_grant = match grant {
         CachedOAuthGrant::ClientCredentials {
@@ -625,8 +791,17 @@ fn request_refreshed_oauth_token(
         }
     };
     let form = oauth_form_body(&form_grant);
-    let response =
-        acquire_oauth_token(token_url, &form, client, cookie_jar, timeout, known_values)?;
+    let response = acquire_oauth_token(
+        token_url,
+        &form,
+        client,
+        cookie_jar,
+        timeout,
+        known_values,
+        secret_hosts,
+        secret_names,
+        other_sensitive,
+    )?;
     register_oauth_token_values(&response, known_values);
     Ok(response)
 }
@@ -636,18 +811,23 @@ fn apply_refreshed_oauth_token(entry: &mut CachedOAuthToken, response: OAuthToke
     entry.expires_at = response.expires_at;
     if let Some(refresh_token) = response.refresh_token {
         entry.refresh_token = Some(refresh_token);
+        entry.server_refresh_token = true;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_cached_oauth_token(
     key: &str,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+    secret_names: &BTreeSet<String>,
+    other_sensitive: bool,
 ) -> Result<String, String> {
-    let (token_url, grant, refresh_token) = {
+    let (token_url, grant, refresh_token, server_refresh_token) = {
         let entry = token_cache
             .get(key)
             .ok_or_else(|| "OAuth token cache entry is missing".to_string())?;
@@ -655,6 +835,7 @@ pub(super) fn refresh_cached_oauth_token(
             entry.token_url.clone(),
             entry.grant.clone(),
             entry.refresh_token.clone(),
+            entry.server_refresh_token,
         )
     };
     let response = request_refreshed_oauth_token(
@@ -665,6 +846,9 @@ pub(super) fn refresh_cached_oauth_token(
         cookie_jar,
         timeout,
         known_values,
+        secret_hosts,
+        secret_names,
+        other_sensitive || server_refresh_token,
     )?;
     let entry = token_cache
         .get_mut(key)
@@ -673,14 +857,18 @@ pub(super) fn refresh_cached_oauth_token(
     Ok(entry.access_token.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquire_cached_oauth_token(
     token_url: &str,
     grant: &OAuthGrant,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+    secret_names: &BTreeSet<String>,
+    other_sensitive: bool,
 ) -> Result<(String, String), String> {
     let form = oauth_form_body(grant);
     let key = oauth_cache_key(token_url, &form);
@@ -698,6 +886,9 @@ fn acquire_cached_oauth_token(
             timeout,
             token_cache,
             known_values,
+            secret_hosts,
+            secret_names,
+            other_sensitive,
         )?;
         return Ok((token, key));
     }
@@ -706,10 +897,20 @@ fn acquire_cached_oauth_token(
         OAuthGrant::RefreshToken { refresh_token, .. } => Some(refresh_token.clone()),
         _ => None,
     };
-    let acquired =
-        acquire_oauth_token(token_url, &form, client, cookie_jar, timeout, known_values)?;
+    let acquired = acquire_oauth_token(
+        token_url,
+        &form,
+        client,
+        cookie_jar,
+        timeout,
+        known_values,
+        secret_hosts,
+        secret_names,
+        other_sensitive,
+    )?;
     register_oauth_token_values(&acquired, known_values);
     let access_token = acquired.access_token.clone();
+    let server_refresh_token = acquired.refresh_token.is_some();
     let refresh_token = acquired.refresh_token.or(initial_refresh_token);
     token_cache.insert(
         key.clone(),
@@ -717,6 +918,7 @@ fn acquire_cached_oauth_token(
             access_token: access_token.clone(),
             expires_at: acquired.expires_at,
             refresh_token,
+            server_refresh_token,
             token_url: token_url.to_string(),
             grant: cached_grant,
         },
@@ -724,13 +926,347 @@ fn acquire_cached_oauth_token(
     Ok((access_token, key))
 }
 
+fn collect_template_secrets(input: &str, names: &mut BTreeSet<String>) {
+    for (name, secret) in crate::vars::template_refs(input) {
+        if secret {
+            names.insert(name);
+        }
+    }
+}
+
+fn oauth_has_literal_transform(directive: &OAuthDirective) -> bool {
+    let check = crate::vars::has_literal_transform;
+    if check(&directive.token_url) {
+        return true;
+    }
+    match &directive.grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => check(client_id) || check(client_secret) || scope.as_deref().is_some_and(check),
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            check(client_id)
+                || client_secret.as_deref().is_some_and(check)
+                || check(refresh_token)
+                || scope.as_deref().is_some_and(check)
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            check(client_id)
+                || client_secret.as_deref().is_some_and(check)
+                || check(code)
+                || check(redirect_uri)
+                || code_verifier.as_deref().is_some_and(check)
+                || scope.as_deref().is_some_and(check)
+        }
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            check(authorize_url)
+                || check(client_id)
+                || client_secret.as_deref().is_some_and(check)
+                || scope.as_deref().is_some_and(check)
+        }
+    }
+}
+
+fn collect_oauth_field_credentials(
+    name: &str,
+    raw: &str,
+    sensitive: bool,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) {
+    let Ok(ResolvedValue { value, .. }) = vars.resolve_inner(raw, known) else {
+        return;
+    };
+    if sensitive && !value.is_empty() {
+        known.insert(value.clone());
+        literals.insert(value.clone());
+    }
+    let _ = crate::redact::request_has_credentials(
+        &value,
+        &[],
+        Some(&format!("{name}={value}")),
+        known,
+        literals,
+    );
+    let _ = super::body::record_masked_literal(name, raw, vars, known, literals);
+}
+
+pub(super) fn collect_directive_credentials(
+    directive: &OAuthDirective,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) {
+    collect_oauth_field_credentials(
+        "token_url",
+        &directive.token_url,
+        false,
+        vars,
+        known,
+        literals,
+    );
+    match &directive.grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            collect_oauth_field_credentials(
+                "client_secret",
+                client_secret,
+                true,
+                vars,
+                known,
+                literals,
+            );
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
+        }
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            if let Some(secret) = client_secret {
+                collect_oauth_field_credentials(
+                    "client_secret",
+                    secret,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            collect_oauth_field_credentials(
+                "refresh_token",
+                refresh_token,
+                true,
+                vars,
+                known,
+                literals,
+            );
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            if let Some(secret) = client_secret {
+                collect_oauth_field_credentials(
+                    "client_secret",
+                    secret,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            collect_oauth_field_credentials("code", code, true, vars, known, literals);
+            collect_oauth_field_credentials(
+                "redirect_uri",
+                redirect_uri,
+                false,
+                vars,
+                known,
+                literals,
+            );
+            if let Some(verifier) = code_verifier {
+                collect_oauth_field_credentials(
+                    "code_verifier",
+                    verifier,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
+        }
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            collect_oauth_field_credentials(
+                "authorize_url",
+                authorize_url,
+                false,
+                vars,
+                known,
+                literals,
+            );
+            collect_oauth_field_credentials("client_id", client_id, false, vars, known, literals);
+            if let Some(secret) = client_secret {
+                collect_oauth_field_credentials(
+                    "client_secret",
+                    secret,
+                    true,
+                    vars,
+                    known,
+                    literals,
+                );
+            }
+            if let Some(scope) = scope {
+                collect_oauth_field_credentials("scope", scope, false, vars, known, literals);
+            }
+        }
+    }
+}
+
+/// Check the `@oauth` token and authorize URLs for host-bound secrets during `--dry-run`,
+/// without sending anything.
+pub(super) fn check_directive_hosts(
+    directive: &OAuthDirective,
+    vars: &Vars<'_>,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    collect_directive_credentials(directive, vars, known, literals);
+    let mut token_names = BTreeSet::new();
+    collect_template_secrets(&directive.token_url, &mut token_names);
+    let mut authorize_names = BTreeSet::new();
+    let mut browser_authorize = None;
+    match &directive.grant {
+        OAuthGrant::ClientCredentials {
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            collect_template_secrets(client_secret, &mut token_names);
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::RefreshToken {
+            client_id,
+            client_secret,
+            refresh_token,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            collect_template_secrets(refresh_token, &mut token_names);
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            scope,
+        } => {
+            collect_template_secrets(client_id, &mut token_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            collect_template_secrets(code, &mut token_names);
+            collect_template_secrets(redirect_uri, &mut token_names);
+            if let Some(verifier) = code_verifier {
+                collect_template_secrets(verifier, &mut token_names);
+            }
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+            }
+        }
+        OAuthGrant::Browser {
+            authorize_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            browser_authorize = Some(authorize_url.as_str());
+            collect_template_secrets(authorize_url, &mut authorize_names);
+            collect_template_secrets(client_id, &mut token_names);
+            collect_template_secrets(client_id, &mut authorize_names);
+            if let Some(secret) = client_secret {
+                collect_template_secrets(secret, &mut token_names);
+            }
+            if let Some(scope) = scope {
+                collect_template_secrets(scope, &mut token_names);
+                collect_template_secrets(scope, &mut authorize_names);
+            }
+        }
+    }
+    if let Ok(ResolvedValue {
+        value: token_url,
+        secrets,
+        other_sensitive: _,
+    }) = vars.resolve_inner(&directive.token_url, known)
+    {
+        token_names.extend(secrets);
+        crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;
+    }
+    if let Some(authorize_url) = browser_authorize
+        && let Ok(ResolvedValue {
+            value: authorize_url,
+            secrets,
+            other_sensitive: _,
+        }) = vars.resolve_inner(authorize_url, known)
+    {
+        authorize_names.extend(secrets);
+        crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
+    }
+    Ok(())
+}
+
 fn resolve_oauth_optional(
     raw: &Option<String>,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_names: &mut BTreeSet<String>,
+    other_sensitive: &mut bool,
 ) -> Result<Option<String>, String> {
     match raw {
-        Some(raw) => Ok(Some(vars.resolve(raw, known_values)?)),
+        Some(raw) => Ok(Some(resolve_tracked(
+            vars,
+            raw,
+            known_values,
+            literals,
+            secret_names,
+            other_sensitive,
+            false,
+        )?)),
         None => Ok(None),
     }
 }
@@ -739,8 +1275,19 @@ fn resolve_oauth_sensitive(
     raw: &str,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_names: &mut BTreeSet<String>,
+    other_sensitive: &mut bool,
 ) -> Result<String, String> {
-    let value = vars.resolve(raw, known_values)?;
+    let value = resolve_tracked(
+        vars,
+        raw,
+        known_values,
+        literals,
+        secret_names,
+        other_sensitive,
+        true,
+    )?;
     if !value.is_empty() {
         known_values.insert(value.clone());
     }
@@ -751,9 +1298,19 @@ fn resolve_oauth_optional_sensitive(
     raw: &Option<String>,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_names: &mut BTreeSet<String>,
+    other_sensitive: &mut bool,
 ) -> Result<Option<String>, String> {
     match raw {
-        Some(raw) => Ok(Some(resolve_oauth_sensitive(raw, vars, known_values)?)),
+        Some(raw) => Ok(Some(resolve_oauth_sensitive(
+            raw,
+            vars,
+            known_values,
+            literals,
+            secret_names,
+            other_sensitive,
+        )?)),
         None => Ok(None),
     }
 }
@@ -762,6 +1319,9 @@ fn resolve_oauth_grant(
     grant: &OAuthGrant,
     vars: &Vars<'_>,
     known_values: &mut Findings,
+    literals: &mut BTreeSet<String>,
+    secret_names: &mut BTreeSet<String>,
+    other_sensitive: &mut bool,
 ) -> Result<OAuthGrant, String> {
     match grant {
         OAuthGrant::ClientCredentials {
@@ -769,9 +1329,31 @@ fn resolve_oauth_grant(
             client_secret,
             scope,
         } => {
-            let client_id = vars.resolve(client_id, known_values)?;
-            let client_secret = resolve_oauth_sensitive(client_secret, vars, known_values)?;
-            let scope = resolve_oauth_optional(scope, vars, known_values)?;
+            let client_id = resolve_tracked(
+                vars,
+                client_id,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+                false,
+            )?;
+            let client_secret = resolve_oauth_sensitive(
+                client_secret,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
+            let scope = resolve_oauth_optional(
+                scope,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             Ok(OAuthGrant::ClientCredentials {
                 client_id,
                 client_secret,
@@ -784,11 +1366,39 @@ fn resolve_oauth_grant(
             refresh_token,
             scope,
         } => {
-            let client_id = vars.resolve(client_id, known_values)?;
-            let client_secret =
-                resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
-            let refresh_token = resolve_oauth_sensitive(refresh_token, vars, known_values)?;
-            let scope = resolve_oauth_optional(scope, vars, known_values)?;
+            let client_id = resolve_tracked(
+                vars,
+                client_id,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+                false,
+            )?;
+            let client_secret = resolve_oauth_optional_sensitive(
+                client_secret,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
+            let refresh_token = resolve_oauth_sensitive(
+                refresh_token,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
+            let scope = resolve_oauth_optional(
+                scope,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             Ok(OAuthGrant::RefreshToken {
                 client_id,
                 client_secret,
@@ -804,14 +1414,56 @@ fn resolve_oauth_grant(
             code_verifier,
             scope,
         } => {
-            let client_id = vars.resolve(client_id, known_values)?;
-            let client_secret =
-                resolve_oauth_optional_sensitive(client_secret, vars, known_values)?;
-            let code = resolve_oauth_sensitive(code, vars, known_values)?;
-            let redirect_uri = vars.resolve(redirect_uri, known_values)?;
-            let code_verifier =
-                resolve_oauth_optional_sensitive(code_verifier, vars, known_values)?;
-            let scope = resolve_oauth_optional(scope, vars, known_values)?;
+            let client_id = resolve_tracked(
+                vars,
+                client_id,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+                false,
+            )?;
+            let client_secret = resolve_oauth_optional_sensitive(
+                client_secret,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
+            let code = resolve_oauth_sensitive(
+                code,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
+            let redirect_uri = resolve_tracked(
+                vars,
+                redirect_uri,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+                false,
+            )?;
+            let code_verifier = resolve_oauth_optional_sensitive(
+                code_verifier,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
+            let scope = resolve_oauth_optional(
+                scope,
+                vars,
+                known_values,
+                literals,
+                secret_names,
+                other_sensitive,
+            )?;
             Ok(OAuthGrant::AuthorizationCode {
                 client_id,
                 client_secret,
@@ -917,13 +1569,17 @@ fn oauth_expires_at(value: &Value) -> Option<u64> {
     Some(now.saturating_add(millis))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquire_oauth_token(
     token_url: &str,
     form_body: &str,
     client: &reqwest::blocking::Client,
     cookie_jar: &crate::session::SessionCookieJar,
-    timeout: Option<Duration>,
+    timeout: Duration,
     known_values: &mut Findings,
+    secret_hosts: &BTreeMap<String, Vec<String>>,
+    secret_names: &BTreeSet<String>,
+    other_sensitive: bool,
 ) -> Result<OAuthTokenResponse, String> {
     let mut literals = BTreeSet::new();
     let _ = crate::redact::request_has_credentials(
@@ -933,27 +1589,93 @@ fn acquire_oauth_token(
         known_values,
         &mut literals,
     );
-    let mut builder = client
-        .post(token_url)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form_body.to_string());
-    if let Some(timeout) = timeout {
-        builder = builder.timeout(timeout);
-    }
-    let response = builder.send().map_err(|err| {
-        let message = format!("OAuth token request failed: {err}");
-        redact_origin_with_literals(&message, known_values, &literals)
-    })?;
-    cookie_jar.add_known_values(known_values);
-    if let Some(origin) = blocked_redirect_origin(&response) {
-        let origin = redact_blocked_origin(&origin, known_values, &literals);
-        let message = blocked_redirect_message(&origin);
-        collect_lowercased_values(&message, known_values);
-        return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
-    }
+    literals.extend(known_values.url_literals().iter().cloned());
+    let mut method = "POST".to_string();
+    let mut url = token_url.to_string();
+    let mut headers = vec![(
+        "Content-Type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )];
+    let mut body = Some(form_body.as_bytes().to_vec());
+    let mut hops = 0usize;
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Err("OAuth token request failed: timeout is too large".to_string());
+    };
+    let response = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("OAuth token request failed: timed out".to_string());
+        }
+        if let Err(message) = crate::policy::check(&url, &method, secret_names, secret_hosts) {
+            let message = redact_refused_error_message(&message, known_values, &literals);
+            collect_lowercased_values(&message, known_values);
+            return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
+        }
+        let method_value = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|err| format!("OAuth token request failed: invalid method: {err}"))?;
+        // Bound OAuth secrets are refused over HTTP outside loopback by policy::check above.
+        let mut builder = client.request(method_value, &url);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        if let Some(body) = &body {
+            builder = builder.body(body.clone());
+        }
+        builder = builder.timeout(remaining);
+        let response = builder.send().map_err(|err| {
+            let message = format!("OAuth token request failed: {err}");
+            redact_origin_with_literals(&message, known_values, &literals)
+        })?;
+        cookie_jar.add_known_values(known_values);
+        let status = response.status().as_u16();
+        if followed_redirect_status(status)
+            && let Some(next) = redirect_target(&response)
+        {
+            if hops >= DEFAULT_REDIRECTS as usize {
+                return Err("OAuth token request failed: too many redirects".to_string());
+            }
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(
+                    "OAuth token request failed: redirected to an unsupported URL scheme"
+                        .to_string(),
+                );
+            }
+            let current = response.url().clone();
+            apply_redirect(
+                status,
+                &current,
+                &next,
+                &mut method,
+                &mut headers,
+                &mut body,
+            );
+            if let Err(message) =
+                crate::policy::check(next.as_str(), &method, secret_names, secret_hosts)
+            {
+                let message = redact_refused_error_message(&message, known_values, &literals);
+                collect_lowercased_values(&message, known_values);
+                return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
+            }
+            let policy_governed = !secret_names.is_empty()
+                && secret_names
+                    .iter()
+                    .all(|name| crate::policy::is_bound(name, secret_hosts))
+                && !other_sensitive;
+            if !same_origin(&current, &next)
+                && ((!policy_governed) || redirect_carries_cookies(cookie_jar, &current, &next))
+            {
+                let origin = crate::policy::origin_label(&next);
+                let origin = redact_blocked_origin(&origin, known_values, &literals);
+                let message = blocked_redirect_message(&origin);
+                collect_lowercased_values(&message, known_values);
+                return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
+            }
+            url = next.to_string();
+            hops += 1;
+            continue;
+        }
+        break response;
+    };
     let status = response.status();
     if !status.is_success() {
         return Err(format!(
@@ -961,9 +1683,10 @@ fn acquire_oauth_token(
             status.as_u16()
         ));
     }
-    let bytes = response
-        .bytes()
-        .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    let bytes = response.bytes().map_err(|err| {
+        let message = format!("OAuth token request failed: {err}");
+        redact_origin_with_literals(&message, known_values, &literals)
+    })?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "OAuth token response is not valid JSON".to_string())?;
     let token = value

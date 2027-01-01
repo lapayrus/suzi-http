@@ -526,7 +526,23 @@ pub(super) fn run_live(
         .map_err(|err| RunFailure::Config(format!("failed to start a runtime: {err}")))?;
     let started = Instant::now();
     let timeout = request.directives.timeout.unwrap_or(options.timeout_secs);
-    let deadline = started + Duration::from_secs(timeout);
+    let Some(deadline) = started.checked_add(Duration::from_secs(timeout)) else {
+        return Ok((
+            failure_result(
+                &file.path,
+                request,
+                resolved.url.clone(),
+                "timeout is too large".to_string(),
+            ),
+            false,
+            RecordedResponse {
+                raw_body: Vec::new(),
+                raw_headers: BTreeMap::new(),
+                contextual: Vec::new(),
+                raw_websocket: None,
+            },
+        ));
+    };
 
     let mut result = failure_result(&file.path, request, resolved.url.clone(), String::new());
     result.error = None;

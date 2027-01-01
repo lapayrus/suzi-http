@@ -4,17 +4,17 @@ use std::collections::BTreeSet;
 
 use crate::session::SessionCookieJar;
 use reqwest::blocking::Response;
-use url::{Host, Url};
+use url::Url;
 
 pub(super) fn same_origin(left: &Url, right: &Url) -> bool {
     left.origin() == right.origin()
 }
 
-fn followed_redirect_status(status: u16) -> bool {
+pub(super) fn followed_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-fn redirect_target(response: &Response) -> Option<Url> {
+pub(super) fn redirect_target(response: &Response) -> Option<Url> {
     let location = response
         .headers()
         .get(reqwest::header::LOCATION)?
@@ -23,17 +23,58 @@ fn redirect_target(response: &Response) -> Option<Url> {
     response.url().join(location).ok()
 }
 
-/// Return a safe origin label for a cross-origin redirect response. Never include its path,
-/// query, fragment, or userinfo: any of those may contain credentials.
-pub(super) fn blocked_redirect_origin(response: &Response) -> Option<String> {
-    if !followed_redirect_status(response.status().as_u16()) {
-        return None;
+fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
+    headers.retain(|(header, _)| !header.eq_ignore_ascii_case(name));
+}
+
+fn drop_payload_headers(headers: &mut Vec<(String, String)>) {
+    for header in [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+    ] {
+        remove_header(headers, header);
     }
-    let target = redirect_target(response)?;
-    if same_origin(response.url(), &target) {
-        return None;
+}
+
+/// Update `method`, `headers`, and `body` for a redirect from `previous` to `next`, as a browser
+/// and reqwest do: 301/302 turn POST into GET, 303 turns anything but HEAD into GET, and
+/// cross-origin redirects drop authentication and cookie headers.
+pub(super) fn apply_redirect(
+    status: u16,
+    previous: &Url,
+    next: &Url,
+    method: &mut String,
+    headers: &mut Vec<(String, String)>,
+    body: &mut Option<Vec<u8>>,
+) {
+    match status {
+        301 | 302 if method.eq_ignore_ascii_case("POST") => {
+            *method = "GET".to_string();
+            *body = None;
+            drop_payload_headers(headers);
+        }
+        303 => {
+            if !method.eq_ignore_ascii_case("HEAD") {
+                *method = "GET".to_string();
+            }
+            *body = None;
+            drop_payload_headers(headers);
+        }
+        _ => {}
     }
-    Some(origin_label(&target))
+    if !same_origin(previous, next) {
+        for header in [
+            "authorization",
+            "cookie",
+            "cookie2",
+            "proxy-authorization",
+            "www-authenticate",
+        ] {
+            remove_header(headers, header);
+        }
+    }
 }
 
 /// True when a stored cookie would be attached to the request or its redirect target.
@@ -45,40 +86,40 @@ pub(super) fn redirect_carries_cookies(
     cookie_jar.has_cookies_for(previous) || cookie_jar.has_cookies_for(next)
 }
 
-/// True when a response redirect would carry a stored or freshly set cookie.
-pub(super) fn response_redirect_carries_cookies(
-    cookie_jar: &SessionCookieJar,
-    response: &Response,
-) -> bool {
-    redirect_target(response)
-        .is_some_and(|next| redirect_carries_cookies(cookie_jar, response.url(), &next))
-}
-
+#[cfg(test)]
 fn origin_label(url: &Url) -> String {
-    let host = match url.host() {
-        Some(Host::Domain(host)) => host.to_string(),
-        Some(Host::Ipv4(host)) => host.to_string(),
-        Some(Host::Ipv6(host)) => format!("[{host}]"),
-        None => "unknown host".to_string(),
-    };
-    let authority = match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    };
-    format!("{}://{authority}", url.scheme())
+    crate::policy::origin_label(url)
 }
 
 const MIN_BOUNDED_LITERAL_LEN: usize = 6;
 
+fn push_needles_with_percent_decoding(needles: &mut Vec<String>, value: &str) {
+    if value.is_empty() || value.chars().all(|ch| ch == '*') {
+        return;
+    }
+    let mut current = value.to_string();
+    for _ in 0..3 {
+        let lower = current.to_ascii_lowercase();
+        if !lower.is_empty() {
+            needles.push(lower);
+        }
+        let Some(decoded) = crate::redact::percent_decode(&current) else {
+            break;
+        };
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+}
+
 /// Redact known values from rendered text, matching case-insensitively without adding short
 /// lowercase strings to the run's global known values. Host parsing lowercases hostnames.
 pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<String>) -> String {
-    let mut needles: Vec<String> = known_values
-        .iter()
-        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut needles = Vec::new();
+    for value in known_values {
+        push_needles_with_percent_decoding(&mut needles, value);
+    }
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     let mut redacted = text.to_string();
@@ -103,7 +144,7 @@ pub(super) fn redact_blocked_error_message(
         return error.to_string();
     };
     let origin_start = start + PREFIX.len();
-    let Some(relative_end) = error[origin_start..].find('`') else {
+    let Some(relative_end) = error[origin_start..].find("` because ") else {
         return error.to_string();
     };
     let origin_end = origin_start + relative_end;
@@ -122,13 +163,10 @@ pub(super) fn redact_blocked_origin(
     known_values: &BTreeSet<String>,
     literals: &BTreeSet<String>,
 ) -> String {
-    let mut needles: Vec<String> = known_values
-        .iter()
-        .chain(literals.iter())
-        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut needles = Vec::new();
+    for value in known_values.iter().chain(literals.iter()) {
+        push_needles_with_percent_decoding(&mut needles, value);
+    }
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     let mut result = text.to_string();
@@ -136,6 +174,28 @@ pub(super) fn redact_blocked_origin(
         result = replace_case_insensitive(&result, needle);
     }
     result
+}
+
+/// Redact a policy refusal by redacting only its quoted origin, like blocked redirects.
+pub(super) fn redact_refused_error_message(
+    error: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    if let Some(marker) = error.find(" to `") {
+        let origin_start = marker + 5;
+        if let Some(relative_end) = error[origin_start..].find("`: ") {
+            let origin_end = origin_start + relative_end;
+            let redacted =
+                redact_blocked_origin(&error[origin_start..origin_end], known_values, literals);
+            let mut out = String::with_capacity(error.len());
+            out.push_str(&error[..origin_start]);
+            out.push_str(&redacted);
+            out.push_str(&error[origin_end..]);
+            return out;
+        }
+    }
+    redact_origin_with_literals(error, known_values, literals)
 }
 
 /// Redact literal sensitive values from attacker-controlled origins or URLs, using boundaries for
@@ -146,12 +206,10 @@ pub(super) fn redact_origin_with_literals(
     literals: &BTreeSet<String>,
 ) -> String {
     let redacted = redact_known_case_insensitive(text, known_values);
-    let mut needles: Vec<String> = literals
-        .iter()
-        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut needles = Vec::new();
+    for value in literals {
+        push_needles_with_percent_decoding(&mut needles, value);
+    }
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     let mut result = redacted;
@@ -265,5 +323,39 @@ mod tests {
             Url::parse("https://user:pass@attacker.example:9443/collect?token=hidden#fragment")
                 .unwrap();
         assert_eq!(origin_label(&url), "https://attacker.example:9443");
+    }
+
+    #[test]
+    fn refused_and_blocked_errors_redact_percent_decoded_origins() {
+        let known = BTreeSet::from(["secret%2Dvalue-71".to_string()]);
+        let literals = BTreeSet::new();
+        let blocked = blocked_redirect_message("http://xsecret-value-71.evil.example:9999");
+        let redacted = redact_blocked_error_message(&blocked, &known, &literals);
+        assert!(!redacted.contains("secret-value-71"), "{redacted}");
+        assert!(redacted.contains("x***.evil.example:9999"), "{redacted}");
+        let refused = "refused GET to `https://xsecret-value-71.evil.example`: secret `api` is not bound to this host; add it under [secrets.hosts] api in suzi.toml";
+        let redacted = redact_refused_error_message(refused, &known, &literals);
+        assert!(!redacted.contains("secret-value-71"), "{redacted}");
+        assert!(redacted.contains("x***.evil.example"), "{redacted}");
+    }
+
+    #[test]
+    fn refused_and_blocked_errors_redact_origins_containing_backticks() {
+        let known = BTreeSet::from(["AbC".to_string()]);
+        let literals = BTreeSet::new();
+        let blocked = blocked_redirect_message("http://x`AbC.attacker.invalid:9999");
+        let redacted = redact_blocked_error_message(&blocked, &known, &literals);
+        assert!(!redacted.to_ascii_lowercase().contains("abc"), "{redacted}");
+        assert!(
+            redacted.contains("x`***.attacker.invalid:9999"),
+            "{redacted}"
+        );
+        let refused = "refused POST to `http://x`AbC.attacker.invalid:9999`: secret `api` is not bound to this host; add it under [secrets.hosts] api in suzi.toml";
+        let redacted = redact_refused_error_message(refused, &known, &literals);
+        assert!(!redacted.to_ascii_lowercase().contains("abc"), "{redacted}");
+        assert!(
+            redacted.contains("x`***.attacker.invalid:9999"),
+            "{redacted}"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Assertion and capture evaluation.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use jsonpath_rust::JsonPath;
 use serde_json::{Number, Value};
@@ -25,6 +25,7 @@ pub(super) fn resolve_assertions<'a>(
     request: &'a Request,
     vars: &Vars<'_>,
     known: &mut Findings,
+    sent_secrets: &mut BTreeSet<String>,
 ) -> Result<Cow<'a, Request>, String> {
     let mut request = Cow::Borrowed(request);
     for index in 0..request.directives.assertions.len() {
@@ -36,7 +37,11 @@ pub(super) fn resolve_assertions<'a>(
     }
     for index in 0..request.steps.as_ref().map_or(0, Vec::len) {
         let resolved = match &request.steps.as_ref().expect("has steps")[index] {
-            Step::Send(text) => Some(Step::Send(vars.resolve(text, known)?)),
+            Step::Send(text) => {
+                let resolved = vars.resolve_inner(text, known)?;
+                sent_secrets.extend(resolved.secrets);
+                Some(Step::Send(resolved.value))
+            }
             Step::Expect { name, condition } => {
                 resolve_assertion(condition, vars, known)?.map(|condition| Step::Expect {
                     name: name.clone(),
@@ -61,7 +66,9 @@ fn resolve_assertion(
     let AssertTarget::Template { subject, value } = &assertion.target else {
         return Ok(None);
     };
-    let (value, sensitive) = vars.resolve_inner(value, known)?;
+    let resolved = vars.resolve_inner(value, known)?;
+    let sensitive = resolved.is_sensitive();
+    let value = resolved.value;
     let target = match subject.needs() {
         None => subject.target(&value),
         Some(needs) => {
