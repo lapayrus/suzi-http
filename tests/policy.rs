@@ -292,6 +292,7 @@ fn host_pattern_validation_rejects_urls_ports_and_mid_wildcards() {
         "localhost",
         "127.0.0.1",
         "::1",
+        "xn--bcher-kva.example",
     ] {
         assert!(
             suzi_http::policy::validate_host_pattern(good).is_ok(),
@@ -307,6 +308,7 @@ fn host_pattern_validation_rejects_urls_ports_and_mid_wildcards() {
         "*",
         "*.",
         "api example.com",
+        "bücher.example",
     ] {
         assert!(
             suzi_http::policy::validate_host_pattern(bad).is_err(),

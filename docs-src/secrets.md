@@ -17,12 +17,12 @@ Bind a secret to the hosts that may receive it under `[secrets.hosts]` in `suzi.
 api_token = ["api.example.com", "*.staging.example.com"]
 ```
 
-- Entries are exact host names or a leading `*.` wildcard (`*.staging.example.com` matches subdomains, not the apex). Ports are not part of the pattern; matching is case-insensitive.
+- Entries are exact ASCII host names or a leading `*.` wildcard (`*.staging.example.com` matches subdomains, not the apex); use punycode (`xn--`) for internationalized domains. Ports are not part of the pattern; matching is case-insensitive.
 - Bound secrets require HTTPS (or `wss`) except on loopback (`localhost`, `127.0.0.0/8`, `::1`).
 - Before anything is sent, and at every redirect hop, suzi checks the request URL, method, and secret names against these bindings for HTTP, WebSocket, and gRPC requests, and separately for OAuth token URLs. A refusal fails the request before the offending send; `--dry-run` shows the refusal too.
 - Requests whose only sensitive content is bound secrets may follow a cross-origin redirect to another allowed host; other sensitive requests keep the same-origin redirect protection.
 - Unbound secrets keep working in 2.x, and `suzi check` and `suzi doctor` warn about them. 3.0 will require binding.
-- Invalid entries (a non-array value, invalid secret name, URL, port, or misplaced wildcard) are config errors (exit `2`).
+- Invalid entries (a non-array value, invalid secret name, non-ASCII host name, URL, port, or misplaced wildcard) are config errors (exit `2`).
 
 ## File backend
 

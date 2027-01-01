@@ -106,6 +106,7 @@ fn record_url_literal_pieces(value: &str, literals: &mut BTreeSet<String>) {
 /// Scan the non-secret remainder of a template as a credential field and record its literal values
 /// for refusal-origin redaction.
 const TEMPLATE_SENTINEL: &str = "zzsuzitemplatezz";
+const PLAIN_TEMPLATE_SENTINEL: &str = "zzsuziplainzz";
 
 fn record_url_piece(piece: String, known: &mut Findings, literals: &mut BTreeSet<String>) {
     if piece.len() < 2 || piece.chars().all(|ch| ch.is_ascii_digit()) {
@@ -122,7 +123,8 @@ fn record_mixed_segments(value: &str, known: &mut Findings, literals: &mut BTree
     if !value.contains(TEMPLATE_SENTINEL) {
         return;
     }
-    for piece in value.split(TEMPLATE_SENTINEL) {
+    let normalized = value.replace(PLAIN_TEMPLATE_SENTINEL, TEMPLATE_SENTINEL);
+    for piece in normalized.split(TEMPLATE_SENTINEL) {
         if !piece.is_empty() {
             record_url_piece(piece.to_string(), known, literals);
         }
@@ -209,7 +211,7 @@ fn record_raw_mixed_url_pieces(
             .chars()
             .next_back()
             .is_some_and(|previous| matches!(previous, '?' | '&' | ';' | ','));
-        if query_key_slot && let Some(value) = right.strip_prefix('=') {
+        if query_key_slot && let Some((_, value)) = right.split_once('=') {
             let value = value.split(['&', ';', ',', '#']).next().unwrap_or(value);
             if !value.is_empty() {
                 record_url_piece(value.to_string(), known, literals);
@@ -243,7 +245,7 @@ fn record_mixed_url_literal_pieces(
         if secret_ranges.contains(&(*start, *end)) {
             probe.push_str(TEMPLATE_SENTINEL);
         } else {
-            probe.push('x');
+            probe.push_str(PLAIN_TEMPLATE_SENTINEL);
         }
         last = *end;
     }
@@ -272,8 +274,12 @@ fn record_mixed_url_literal_pieces(
             let value_has_secret = value.contains(TEMPLATE_SENTINEL);
             if key_has_secret {
                 record_mixed_segments(key, known, literals);
-                if !value_has_secret && !value.is_empty() {
-                    record_url_piece(value.to_string(), known, literals);
+                if !value_has_secret {
+                    for piece in value.split(PLAIN_TEMPLATE_SENTINEL) {
+                        if !piece.is_empty() {
+                            record_url_piece(piece.to_string(), known, literals);
+                        }
+                    }
                 }
             }
             if value_has_secret {
@@ -465,13 +471,34 @@ fn header_secret_in_key_position(input: &str) -> bool {
     secret_in_key_position_scoped(input, false, false)
 }
 
+fn yaml_content_type(value: &str) -> bool {
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml"
+    )
+}
+
 fn body_is_yaml(body: &str, headers: &[(String, String)]) -> bool {
+    if headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("content-type") && yaml_content_type(value))
+    {
+        return true;
+    }
     let content_type = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.as_str());
-    crate::redact::detect_format(body, content_type) == crate::redact::Format::Yaml
-        || (content_type.is_none() && (body.contains("\":") || body.contains("':")))
+    let detected = crate::redact::detect_format(body, content_type);
+    detected == crate::redact::Format::Yaml
+        || (detected == crate::redact::Format::Text
+            && (body.contains("\":") || body.contains("':")))
 }
 
 fn secret_in_key_position_scoped(input: &str, allow_words: bool, allow_multiline: bool) -> bool {

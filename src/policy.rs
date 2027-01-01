@@ -84,6 +84,11 @@ pub fn validate_host_pattern(pattern: &str) -> Result<(), String> {
     if pattern.is_empty() {
         return Err("host pattern must not be empty".to_string());
     }
+    if !pattern.is_ascii() {
+        return Err(format!(
+            "invalid host pattern `{pattern}`: use an ASCII or punycode (`xn--`) host name for internationalized domains"
+        ));
+    }
     if pattern
         .chars()
         .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '?' | '#' | ','))
