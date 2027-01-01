@@ -363,6 +363,41 @@ impl TestDir {
     }
 }
 
+fn read_server_request(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head.lines() {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(start) = header_end
+                    && buf.len() >= start + content_length
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 struct LoopServer {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
@@ -386,9 +421,7 @@ impl LoopServer {
                     Ok((mut stream, _)) => {
                         hits_thread.fetch_add(1, Ordering::SeqCst);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
-                        let request = String::from_utf8_lossy(&buf);
+                        let request = read_server_request(&mut stream);
                         let response = if let Some(location) = &redirect {
                             format!(
                                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
