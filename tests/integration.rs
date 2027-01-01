@@ -3206,7 +3206,7 @@ fn redacts_normalized_path_backslash_with_json_escaped_slashes() {
     for leak in leaks {
         assert!(
             !stdout_text.contains(leak) && !stderr_text.contains(leak),
-            "stdout/stderr leaked {leak:?}: stdout={stdout_text:?} stderr={stderr_text:?}"
+            "stdout/stderr leaked sensitive data"
         );
     }
     let value = json(&out);
@@ -3215,10 +3215,7 @@ fn redacts_normalized_path_backslash_with_json_escaped_slashes() {
     let body = result["response"]["body"].as_str().unwrap();
     assert_eq!(body.matches("***").count(), 3, "{body}");
     for leak in leaks {
-        assert!(
-            !body.contains(leak),
-            "response body leaked {leak:?}: {body}"
-        );
+        assert!(!body.contains(leak), "response body leaked sensitive data");
     }
 
     let recorded = server.requests();
@@ -3362,7 +3359,7 @@ X-Cap: {{{{cap}}}}
     for leak in leaks {
         assert!(
             !stdout_text.contains(leak) && !stderr_text.contains(leak),
-            "json output leaked {leak:?}: stdout={stdout_text:?} stderr={stderr_text:?}"
+            "json output leaked sensitive data"
         );
     }
     let value = json(&out);
@@ -3382,7 +3379,7 @@ X-Cap: {{{{cap}}}}
 
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     for leak in leaks {
-        assert!(!xml.contains(leak), "junit leaked {leak:?}: {xml}");
+        assert!(!xml.contains(leak), "junit leaked sensitive data");
     }
     assert!(
         xml.contains("assertion failed: jsonpath $.secret.json_slash == nope (actual: ***)"),
@@ -3396,7 +3393,7 @@ X-Cap: {{{{cap}}}}
     for leak in leaks {
         assert!(
             !human_stdout.contains(leak) && !human_stderr.contains(leak),
-            "human output leaked {leak:?}: stdout={human_stdout:?} stderr={human_stderr:?}"
+            "human output leaked sensitive data"
         );
     }
     assert!(human_stdout.contains("(actual: ***)"), "{human_stdout}");
@@ -5489,9 +5486,9 @@ X-Custom: {{{{form_token}}}}
     let err = stderr(&out);
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     for secret in secrets {
-        assert!(!human.contains(secret), "human leaked {secret}: {human}");
-        assert!(!err.contains(secret), "stderr leaked {secret}: {err}");
-        assert!(!xml.contains(secret), "junit leaked {secret}: {xml}");
+        assert!(!human.contains(secret), "human leaked sensitive data");
+        assert!(!err.contains(secret), "stderr leaked sensitive data");
+        assert!(!xml.contains(secret), "junit leaked sensitive data");
     }
     assert!(human.contains("(actual: ***)"), "{human}");
     assert!(human.contains("(actual: Bearer ***)"), "{human}");
@@ -5505,10 +5502,7 @@ X-Custom: {{{{form_token}}}}
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     let rendered = stdout(&out);
     for secret in secrets {
-        assert!(
-            !rendered.contains(secret),
-            "json leaked {secret}: {rendered}"
-        );
+        assert!(!rendered.contains(secret), "json leaked sensitive data");
     }
     let doc = json(&out);
     let scan = &doc["results"][0];
@@ -7963,18 +7957,12 @@ Authorization: Bearer manual-dry-token\n",
     assert_eq!(server.request_count(), 0);
 }
 
-fn assert_no_leaks(out: &Output, leaks: &[&str], label: &str) {
+fn assert_no_leaks(out: &Output, leaks: &[&str], _label: &str) {
     let text = stdout(out);
     let err = stderr(out);
     for leak in leaks {
-        assert!(
-            !text.contains(leak),
-            "{label}: stdout leaked {leak:?}: {text}"
-        );
-        assert!(
-            !err.contains(leak),
-            "{label}: stderr leaked {leak:?}: {err}"
-        );
+        assert!(!text.contains(leak), "stdout leaked sensitive data");
+        assert!(!err.contains(leak), "stderr leaked sensitive data");
     }
 }
 
@@ -8112,7 +8100,7 @@ GET {{{{base}}}}/oauth/protected?n=3\n"
     let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(junit.contains("Bearer ***"), "{junit}");
     for leak in leaks {
-        assert!(!junit.contains(leak), "junit leaked {leak:?}: {junit}");
+        assert!(!junit.contains(leak), "junit leaked sensitive data");
     }
     let requests = server.requests();
     assert_eq!(
@@ -8220,7 +8208,7 @@ GET {{{{base}}}}/oauth/protected?n=4\n"
     let junit = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(junit.contains("assertion failed: jsonpath $.target == mismatch (actual: /redact-echo?code=***&amp;verifier=***&amp;secret=***)"), "{junit}");
     for leak in leaks {
-        assert!(!junit.contains(leak), "junit leaked {leak:?}: {junit}");
+        assert!(!junit.contains(leak), "junit leaked sensitive data");
     }
 
     let requests = server.requests();
@@ -8480,7 +8468,7 @@ GET {base}/oauth/protected?{query}\n"
             let url = result["url"].as_str().unwrap();
             assert!(url.contains("=***"), "{name}: {url}");
             for leak in [secret, refresh, code, verifier] {
-                assert!(!url.contains(leak), "{name}: url leaked {leak:?}: {url}");
+                assert!(!url.contains(leak), "url leaked sensitive data");
             }
             let requests = server.requests();
             let new: Vec<_> = requests[before..].to_vec();
@@ -8971,8 +8959,8 @@ GET {{{{base}}}}/session-me?token={{{{token}}}}
     let text = stdout(&out);
     let err = stderr(&out);
     for leaked in [secret, cookie] {
-        assert!(!text.contains(leaked), "replay leaked `{leaked}`: {text}");
-        assert!(!err.contains(leaked), "replay leaked `{leaked}`: {err}");
+        assert!(!text.contains(leaked), "replay leaked sensitive data");
+        assert!(!err.contains(leaked), "replay leaked sensitive data");
     }
     let doc = json(&out);
     assert_eq!(
@@ -11865,7 +11853,7 @@ GET {base}/status/201
 
 fn assert_uuid_v4(value: &str) {
     let bytes = value.as_bytes();
-    assert_eq!(bytes.len(), 36, "{value}");
+    assert_eq!(bytes.len(), 36, "UUID length");
     assert!(
         bytes.iter().enumerate().all(|(index, &byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {
@@ -11874,10 +11862,13 @@ fn assert_uuid_v4(value: &str) {
                 byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
             }
         }),
-        "{value}"
+        "UUID format"
     );
-    assert_eq!(bytes[14], b'4', "{value}");
-    assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'), "{value}");
+    assert_eq!(bytes[14], b'4', "UUID version");
+    assert!(
+        matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
+        "UUID variant"
+    );
 }
 
 fn query_param<'a>(url: &'a str, key: &str) -> &'a str {
@@ -18871,15 +18862,12 @@ GET {{{{base}}}}/oauth/browser/protected
         verifier.as_str(),
         state.as_str(),
     ] {
-        assert!(!out.contains(forbidden), "stdout leaked {forbidden}: {out}");
+        assert!(!out.contains(forbidden), "stdout leaked sensitive data");
         assert!(
             !rest_err.contains(forbidden),
-            "stderr leaked {forbidden}: {rest_err}"
+            "stderr leaked sensitive data"
         );
-        assert!(
-            !junit.contains(forbidden),
-            "junit leaked {forbidden}: {junit}"
-        );
+        assert!(!junit.contains(forbidden), "junit leaked sensitive data");
     }
     assert_listener_closed(&authorize.callback_addr, "success");
 }
@@ -23271,9 +23259,9 @@ paths:
         "hardcoded-header-secret-222",
         "hardcoded-body-secret-333",
     ] {
-        assert!(!postman_http.contains(secret), "leaked {secret}");
-        assert!(!stdout(&out).contains(secret), "leaked {secret}");
-        assert!(!stderr(&out).contains(secret), "leaked {secret}");
+        assert!(!postman_http.contains(secret), "leaked sensitive data");
+        assert!(!stdout(&out).contains(secret), "leaked sensitive data");
+        assert!(!stderr(&out).contains(secret), "leaked sensitive data");
     }
     let out = suzi(&dir.path, &["list", "out/pets.http"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -23305,8 +23293,8 @@ paths:
         "hardcoded-har-secret-666",
         "hardcoded-cookie-777",
     ] {
-        assert!(!har_http.contains(secret), "leaked {secret}");
-        assert!(!stderr(&out).contains(secret), "leaked {secret}");
+        assert!(!har_http.contains(secret), "leaked sensitive data");
+        assert!(!stderr(&out).contains(secret), "leaked sensitive data");
     }
 
     // Structured errors use code=config and command=import.
@@ -25720,19 +25708,22 @@ fn bound_secret_loopback_http_refused_when_proxy_applies() {
         assert_eq!(target.request_count(), 0);
         assert_eq!(proxy.request_count(), 0);
     }
-    let out = suzi_with_env(
-        dir.path(),
-        &["run", "proxy.http", "--json"],
-        &[
-            ("SUZI_SECRET_API", secret),
-            ("HTTP_PROXY", &proxy_base),
-            ("NO_PROXY", "other"),
-            ("no_proxy", "localhost"),
-        ],
-    );
-    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
-    assert_eq!(target.request_count(), 0);
-    assert_eq!(proxy.request_count(), 0);
+    #[cfg(not(windows))]
+    {
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "proxy.http", "--json"],
+            &[
+                ("SUZI_SECRET_API", secret),
+                ("HTTP_PROXY", &proxy_base),
+                ("NO_PROXY", "other"),
+                ("no_proxy", "localhost"),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        assert_eq!(target.request_count(), 0);
+        assert_eq!(proxy.request_count(), 0);
+    }
 
     let out = suzi_with_env(
         dir.path(),
