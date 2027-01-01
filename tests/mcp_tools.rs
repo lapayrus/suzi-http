@@ -184,6 +184,21 @@ fn read_only_and_allow_hosts_policy_apply_to_mcp_and_override_allow_mutating() {
 }
 
 #[test]
+fn mcp_get_with_auth_and_oauth_skips_token_exchange_guard() {
+    let base = serve();
+    let http = format!(
+        "# @auth basic user=me password=pw\n# @oauth client_credentials {base}/token client_id=c client_secret=oauth-client-secret\n# @assert status == 200\nGET {base}/me\n"
+    );
+    let mut mcp = Mcp::new(&[("api.http", http.as_str())]);
+    let result = mcp.call("run_requests", json!({"pattern": "api.http"}));
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        result["structuredContent"]["summary"]["passed"], 1,
+        "{result}"
+    );
+}
+
+#[test]
 fn validate_reports_jetbrains_body_syntax() {
     let mut mcp = Mcp::new(&[(
         "bad.http",

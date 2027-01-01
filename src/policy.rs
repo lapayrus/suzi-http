@@ -82,13 +82,7 @@ impl Policy {
             && !patterns.iter().any(|pattern| host_matches(pattern, &host))
         {
             let origin = origin_label(&parsed);
-            let hint = if host.is_empty() {
-                "add a matching host pattern under [policy] allow_hosts in suzi.toml (and in ~/.config/suzi/config.toml when it sets allow_hosts)".to_string()
-            } else {
-                format!(
-                    "add `{host}` or a matching `*.domain` pattern under [policy] allow_hosts in suzi.toml (and in ~/.config/suzi/config.toml when it sets allow_hosts)"
-                )
-            };
+            let hint = "add a matching host pattern under [policy] allow_hosts in suzi.toml (and in ~/.config/suzi/config.toml when it sets allow_hosts)";
             return Err(format!(
                 "refused {method} to `{origin}`: host is not allowed by [policy] allow_hosts; {hint}"
             ));

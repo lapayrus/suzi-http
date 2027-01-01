@@ -910,6 +910,57 @@ fn browser_oauth_refuses_bound_secret_on_disallowed_authorize_host() {
 }
 
 #[test]
+fn allow_hosts_refusal_does_not_echo_literal_host_credentials() {
+    let dir = TestDir::new("allow-hosts-redaction");
+    dir.write(
+        "suzi.toml",
+        "[policy]\nallow_hosts = [\"allowed.example.test\"]\n",
+    );
+    dir.write(
+        "body.http",
+        "POST https://xliteral-body-prefix-555.evil.example/\nContent-Type: application/x-www-form-urlencoded\n\npassword=literal-body-prefix-555\n",
+    );
+    assert_refusal_redacts(&dir, "body.http", "literal-body-prefix-555");
+    dir.write(
+        "short.http",
+        "POST https://xAbC.evil.example/\nContent-Type: application/x-www-form-urlencoded\n\npassword=AbC\n",
+    );
+    assert_refusal_redacts(&dir, "short.http", "abc");
+}
+
+#[test]
+fn read_only_preflight_skips_oauth_when_auth_adds_authorization_header() {
+    let dir = TestDir::new("read-only-auth-oauth");
+    let server = LoopServer::start(None);
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[environments.prod]\nbase_url = \"{}\"\n\n[policy.environments.prod]\nread_only = true\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "api.http",
+        "# @auth basic user=me password=pw\n# @oauth client_credentials {{base_url}}/token client_id=c client_secret=oauth-client-secret\n# @assert status == 200\nGET {{base_url}}/me\n",
+    );
+    for args in [
+        vec!["run", "api.http", "--env", "prod", "--json"],
+        vec!["run", "api.http", "--env", "prod", "--dry-run", "--json"],
+    ] {
+        let out = dir.suzi(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc = json(&out);
+        assert!(doc["results"][0]["error"].is_null(), "{doc}");
+    }
+    assert_eq!(server.hits(), 1, "token endpoint must not be called");
+}
+
+#[test]
 fn invalid_secret_hosts_config_is_reported() {
     let dir = TestDir::new("invalid-config");
     dir.write(

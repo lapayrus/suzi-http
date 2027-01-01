@@ -977,6 +977,7 @@ pub fn run_file_groups_with_cancel(
                     .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
                 if let Some(environment) = read_only
                     && !has_auth
+                    && request.directives.auth.is_none()
                     && request.directives.token_directive.is_some()
                 {
                     return Err(RunFailure::Config(format!(
@@ -986,6 +987,7 @@ pub fn run_file_groups_with_cancel(
                 }
                 if !options.allow_interactive_oauth
                     && !has_auth
+                    && request.directives.auth.is_none()
                     && request
                         .directives
                         .token_directive
@@ -1001,6 +1003,7 @@ pub fn run_file_groups_with_cancel(
                 }
                 if options.mutation_guard
                     && !has_auth
+                    && request.directives.auth.is_none()
                     && request.directives.token_directive.is_some()
                 {
                     return Err(RunFailure::Config(format!(
