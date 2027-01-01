@@ -1672,9 +1672,10 @@ fn acquire_oauth_token(
             status.as_u16()
         ));
     }
-    let bytes = response
-        .bytes()
-        .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    let bytes = response.bytes().map_err(|err| {
+        let message = format!("OAuth token request failed: {err}");
+        redact_origin_with_literals(&message, known_values, &literals)
+    })?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "OAuth token response is not valid JSON".to_string())?;
     let token = value

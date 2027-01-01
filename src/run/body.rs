@@ -250,7 +250,19 @@ fn record_mixed_url_literal_pieces(
         last = *end;
     }
     probe.push_str(&raw[last..]);
-    let Ok(url) = url::Url::parse(probe.trim()) else {
+    let trimmed = probe.trim();
+    let prefixed = format!("https://placeholder.invalid/{trimmed}");
+    let port_fixed = trimmed.replace(&format!(":{PLAIN_TEMPLATE_SENTINEL}"), ":1");
+    let ipv6_fixed = trimmed.replace(&format!("[{PLAIN_TEMPLATE_SENTINEL}]"), "[::1]");
+    let parsed = [
+        url::Url::parse(trimmed),
+        url::Url::parse(&prefixed),
+        url::Url::parse(&port_fixed),
+        url::Url::parse(&ipv6_fixed),
+    ]
+    .into_iter()
+    .find_map(Result::ok);
+    let Some(url) = parsed else {
         record_raw_mixed_url_pieces(raw, &ranges, &secret_ranges, known, literals);
         return;
     };

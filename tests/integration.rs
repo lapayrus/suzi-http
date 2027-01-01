@@ -758,6 +758,14 @@ fn route(req: &Recorded) -> Response {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: b"not-json oauth-badjson-marker-555".to_vec(),
         },
+        "/oauth/token/bad-gzip" => Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Content-Encoding".into(), "gzip".into()),
+            ],
+            body: b"not-gzip".to_vec(),
+        },
         "/oauth/token/missing" => json_response(
             200,
             r#"{"token_type":"Bearer","marker":"oauth-missing-marker-666"}"#,
@@ -24438,6 +24446,35 @@ fn bound_secret_oauth_token_url_is_checked_before_token_and_target_requests() {
 }
 
 #[test]
+fn oauth_token_body_read_error_redacts_short_token_url_credential() {
+    let dir = TestDir::new("policy-oauth-bad-gzip-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\noauth_secret = [\"127.0.0.1\"]\n",
+    );
+    dir.write(
+        "bad.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/token/bad-gzip?token=AbC client_id=id client_secret={{{{secret:oauth_secret}}}}\nGET {base}/oauth/protected\n"
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "bad.http", "--json"],
+        &[("SUZI_SECRET_OAUTH_SECRET", "secret123456")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("OAuth token request failed"), "{error}");
+    assert!(!error.contains("AbC"), "{error}");
+    assert!(!error.to_ascii_lowercase().contains("abc"), "{error}");
+    assert!(!stdout(&out).contains("AbC"));
+}
+
+#[test]
 fn bound_secret_redirect_blocks_literal_credential_beside_it() {
     let dir = TestDir::new("policy-redirect-mixed");
     let source = TestServer::start();
@@ -25334,22 +25371,33 @@ fn main_url_query_key_suffix_with_base_variable_redacts_literal_value() {
         "suzi.toml",
         "[secrets.hosts]\napi = [\"api.example.test\"]\n",
     );
-    dir.write(
-        "base.http",
-        "@base = https://api.example.test\nGET {{base}}/?{{secret:api}}foo=literal-query-value-999\n",
-    );
     let secret = "secretvalue-71";
-    let out = suzi_with_env(
-        dir.path(),
-        &["run", "base.http", "--dry-run", "--json"],
-        &[("SUZI_SECRET_API", secret)],
-    );
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    let doc = json(&out);
-    let url = doc["results"][0]["url"].as_str().unwrap_or("");
-    assert!(url.contains("***"), "{url}");
-    assert!(!url.contains("literal-query-value-999"), "{url}");
-    assert!(!stdout(&out).contains("literal-query-value-999"));
+    for (file, path) in [
+        (
+            "base-suffix.http",
+            "{{base}}/?{{secret:api}}{{suffix}}=literal-query-value-999",
+        ),
+        (
+            "base-extra-eq.http",
+            "{{base}}/?k={{secret:api}}foo=literal-query-value-999",
+        ),
+    ] {
+        dir.write(
+            file,
+            &format!("@base = https://api.example.test\n@suffix = foo\nGET {path}\n"),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--dry-run", "--json"],
+            &[("SUZI_SECRET_API", secret)],
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let url = doc["results"][0]["url"].as_str().unwrap_or("");
+        assert!(url.contains("***"), "{url}");
+        assert!(!url.contains("literal-query-value-999"), "{url}");
+        assert!(!stdout(&out).contains("literal-query-value-999"));
+    }
 }
 
 #[test]
