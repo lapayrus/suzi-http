@@ -10,7 +10,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -26,8 +26,8 @@ pub const KEYRING_SERVICE: &str = "suzi-http";
 pub const COMMAND_TIMEOUT_SECS: u64 = 30;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Shared per-run cache for command-backend secret values.
-pub type CommandSecretCache = Mutex<BTreeMap<String, String>>;
+/// Shared per-run cache for command-backend secret results, one once-cell per secret.
+pub type CommandSecretCache = Mutex<BTreeMap<String, Arc<OnceLock<Result<String, String>>>>>;
 
 /// Command backend configuration plus the run-wide cache.
 #[derive(Clone, Copy)]
@@ -901,24 +901,28 @@ fn resolve_command_secret(
     backend: CommandBackend<'_>,
     known: &mut Findings,
 ) -> Result<String, SecretResolveError> {
-    let mut cache = backend
-        .cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(value) = cache.get(name).cloned() {
-        known.insert(value.clone());
-        return Ok(value);
-    }
-    let Some(argv) = backend.commands.get(name) else {
-        return Err(SecretResolveError::Request(missing_command_secret_message(
-            name,
-        )));
+    let cell = {
+        let mut cache = backend
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone()
     };
-    let value = run_command_secret(name, argv, Duration::from_secs(COMMAND_TIMEOUT_SECS))?;
-    cache.insert(name.to_string(), value.clone());
-    drop(cache);
-    known.insert(value.clone());
-    Ok(value)
+    let result = cell.get_or_init(|| match backend.commands.get(name) {
+        Some(argv) => run_command_secret(name, argv, Duration::from_secs(COMMAND_TIMEOUT_SECS))
+            .map_err(SecretResolveError::into_message),
+        None => Err(missing_command_secret_message(name)),
+    });
+    match result {
+        Ok(value) => {
+            known.insert(value.clone());
+            Ok(value.clone())
+        }
+        Err(message) => Err(SecretResolveError::Request(message.clone())),
+    }
 }
 
 fn invalid_name_error(name: &str) -> String {

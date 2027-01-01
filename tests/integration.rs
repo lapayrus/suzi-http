@@ -4166,10 +4166,30 @@ fn command_secret_backend_never_shells_and_hides_failure_output() {
         "resolved command value leaked: {rendered}"
     );
 
+    let fail_script = dir.path().join("fail-token.sh");
+    let fail_log = dir.path().join("failure-calls.log");
+    dir.write(
+        "fail-token.sh",
+        "#!/bin/sh\nprintf 'x' >> \"$1\"\nprintf out-leak-secret\nprintf err-leak-secret >&2\nexit 9\n",
+    );
+    fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
     dir.write(
         "suzi.toml",
-        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"/bin/sh\", \"-c\", \"printf out-leak-secret; printf err-leak-secret >&2; exit 9\"]\n",
+        &format!(
+            "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"{}\", \"{}\"]\n",
+            fail_script.display(),
+            fail_log.display()
+        ),
     );
+    dir.write(
+        "api.http",
+        &format!(
+            "GET {}/redact-echo?token={{{{secret:api_token}}}}\n\n###\nGET {}/redact-echo?token={{{{secret:api_token}}}}\n",
+            server.base(),
+            server.base()
+        ),
+    );
+    let before = server.request_count();
     let out = suzi_with_env(
         dir.path(),
         &["run", "api.http", "--json"],
@@ -4178,8 +4198,76 @@ fn command_secret_backend_never_shells_and_hides_failure_output() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let rendered = stdout(&out) + &stderr(&out);
     assert!(rendered.contains("exit code 9"), "{rendered}");
+    assert!(rendered.contains("fail-token.sh"), "{rendered}");
     assert!(!rendered.contains("out-leak-secret"), "{rendered}");
     assert!(!rendered.contains("err-leak-secret"), "{rendered}");
+    assert_eq!(
+        fs::read_to_string(&fail_log).unwrap(),
+        "x",
+        "failing command was fetched more than once"
+    );
+    assert_eq!(server.request_count(), before);
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(document["results"].as_array().unwrap().len(), 2);
+    for result in document["results"].as_array().unwrap() {
+        assert!(result["error"].as_str().unwrap().contains("exit code 9"));
+    }
+}
+
+#[test]
+fn concurrent_trust_approvals_keep_every_project() {
+    let base = TestDir::new("trust-concurrent");
+    let xdg = base.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap().to_string();
+    let count = 6;
+    let dirs: Vec<PathBuf> = (0..count)
+        .map(|index| base.path().join(format!("project-{index}")))
+        .collect();
+    for (index, dir) in dirs.iter().enumerate() {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("suzi.toml"),
+            format!("[[redact.allow]]\njsonpath = \"$.p{index}\"\n"),
+        )
+        .unwrap();
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(count));
+    let handles: Vec<_> = dirs
+        .iter()
+        .enumerate()
+        .map(|(index, dir)| {
+            let dir = dir.clone();
+            let xdg = xdg_str.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                let out = suzi_with_env(&dir, &["trust"], &[("XDG_CONFIG_HOME", &xdg)]);
+                (index, out)
+            })
+        })
+        .collect();
+    for handle in handles {
+        let (index, out) = handle.join().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "project {index}: {}",
+            stderr(&out)
+        );
+    }
+    for (index, dir) in dirs.iter().enumerate() {
+        let out = suzi_with_env(
+            dir,
+            &["config", "show", "--json"],
+            &[("XDG_CONFIG_HOME", &xdg_str), ("SUZI_TRUST", "0")],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "project {index} lost approval: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]

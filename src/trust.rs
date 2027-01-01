@@ -124,6 +124,50 @@ fn ci_trusted() -> bool {
     std::env::var(TRUST_ENV).is_ok_and(|value| value == "1")
 }
 
+fn lock_trust_file(path: &Path) -> Result<fs::File, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "invalid trust file path".to_string())?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create user config directory for trust: {err}"))?;
+    let lock_path = parent.join("trust.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to follow symlink for trust lock: `{}`",
+                lock_path.display()
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "trust lock `{}` is not a file",
+                lock_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect trust lock `{}`: {err}",
+                lock_path.display()
+            ));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|err| format!("failed to open trust lock `{}`: {err}", lock_path.display()))?;
+    file.lock()
+        .map_err(|err| format!("failed to lock trust file: {err}"))?;
+    Ok(file)
+}
+
 /// Check that the current project config's commands and allow paths were approved.
 pub fn check(
     config_path: &Path,
@@ -161,6 +205,7 @@ pub fn approve(
         ));
     }
     let path = trust_path()?;
+    let _lock = lock_trust_file(&path)?;
     let mut doc = load_doc(&path)?;
     doc.approved
         .insert(project_key(config_path), config_digest(commands, allow));

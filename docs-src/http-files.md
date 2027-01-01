@@ -71,7 +71,7 @@ GET {{base}}/account
 
 - `jsonpath` hides the JSON value at that path in the response; `header` hides a response or request header matching the name or glob (case-insensitive); `regex` hides every linear-time regex match (the `regex` crate, bounded compiled size, rejected if it matches empty text).
 - Directives are repeatable and apply only to that request; values found there are redacted in later output as well. Invalid patterns, paths, headers, or unknown forms are parse errors (`file:line`, exit `2`).
-- Team-wide rules (`[redact]` in `suzi.toml`), user-only exceptions (`[[redact.allow]]`), and MCP per-call rules are described in [Configuration](configuration.html#redaction-rules) and [Secrets and redaction](secrets.html#custom-redaction-rules).
+- Team-wide rules (`[redact]` in `suzi.toml`), exceptions (`[[redact.allow]]` in user config or project config after `suzi trust` approval), and MCP per-call rules are described in [Configuration](configuration.html#redaction-rules) and [Secrets and redaction](secrets.html#custom-redaction-rules).
 
 ### Retries
 
@@ -128,9 +128,9 @@ Missing plain variables fail the request before any HTTP call.
 
 1. Process environment `SUZI_SECRET_<NAME>` (uppercase name)
 2. Effective env file `SUZI_SECRET_<NAME>`
-3. Configured secret backend — file store or project-scoped OS keyring (`suzi.toml` is never a secret source)
+3. Configured secret backend — file store, project-scoped OS keyring, or commands under `[secrets] backend = "command"` (`suzi.toml` is never a secret source; project commands need `suzi trust` approval)
 
-Missing secrets fail the request before any HTTP call. Keyring availability is lazy: runs that never resolve a keyring-backed secret do not touch it. See [Secrets and redaction](secrets.html) for the backends and [env files](configuration.html#env-files).
+Missing secrets fail the request before any HTTP call. Backend availability is lazy: runs that never resolve a keyring-backed or command-backed secret do not touch the keyring or run commands. See [Secrets and redaction](secrets.html) for the backends and [env files](configuration.html#env-files).
 
 ### Built-ins and defaults
 
