@@ -1579,6 +1579,7 @@ fn acquire_oauth_token(
         known_values,
         &mut literals,
     );
+    literals.extend(known_values.url_literals().iter().cloned());
     let mut method = "POST".to_string();
     let mut url = token_url.to_string();
     let mut headers = vec![(

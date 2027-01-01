@@ -129,6 +129,95 @@ fn record_mixed_segments(value: &str, known: &mut Findings, literals: &mut BTree
     }
 }
 
+fn record_adjacent_left_piece(chunk: &str, known: &mut Findings, literals: &mut BTreeSet<String>) {
+    let piece = chunk
+        .rsplit(|ch: char| {
+            matches!(
+                ch,
+                '/' | '?'
+                    | '&'
+                    | '#'
+                    | ';'
+                    | ','
+                    | '='
+                    | ':'
+                    | '.'
+                    | '@'
+                    | ' '
+                    | '\t'
+                    | '\n'
+                    | '\r'
+            )
+        })
+        .next()
+        .unwrap_or("");
+    if !piece.is_empty() {
+        record_url_piece(piece.to_string(), known, literals);
+    }
+}
+
+fn record_adjacent_right_piece(chunk: &str, known: &mut Findings, literals: &mut BTreeSet<String>) {
+    let piece = chunk
+        .split(|ch: char| {
+            matches!(
+                ch,
+                '/' | '?'
+                    | '&'
+                    | '#'
+                    | ';'
+                    | ','
+                    | '='
+                    | ':'
+                    | '.'
+                    | '@'
+                    | ' '
+                    | '\t'
+                    | '\n'
+                    | '\r'
+            )
+        })
+        .next()
+        .unwrap_or("");
+    if !piece.is_empty() {
+        record_url_piece(piece.to_string(), known, literals);
+    }
+}
+
+fn record_raw_mixed_url_pieces(
+    raw: &str,
+    ranges: &[(usize, usize)],
+    secret_ranges: &[(usize, usize)],
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) {
+    for (index, (start, end)) in ranges.iter().enumerate() {
+        if !secret_ranges.contains(&(*start, *end)) {
+            continue;
+        }
+        let left_start = if index == 0 { 0 } else { ranges[index - 1].1 };
+        let right_end = if index + 1 < ranges.len() {
+            ranges[index + 1].0
+        } else {
+            raw.len()
+        };
+        let left = &raw[left_start..*start];
+        let right = &raw[*end..right_end];
+        record_adjacent_left_piece(left, known, literals);
+        record_adjacent_right_piece(right, known, literals);
+        let query_key_slot = left
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_some_and(|previous| matches!(previous, '?' | '&' | ';' | ','));
+        if query_key_slot && let Some(value) = right.strip_prefix('=') {
+            let value = value.split(['&', ';', ',', '#']).next().unwrap_or(value);
+            if !value.is_empty() {
+                record_url_piece(value.to_string(), known, literals);
+            }
+        }
+    }
+}
+
 fn record_mixed_url_literal_pieces(
     raw: &str,
     known: &mut Findings,
@@ -139,14 +228,28 @@ fn record_mixed_url_literal_pieces(
         return;
     }
     let mut probe = String::with_capacity(raw.len() + TEMPLATE_SENTINEL.len() * ranges.len());
+    let mut secret_ranges = Vec::new();
+    for (start, end) in &ranges {
+        if crate::vars::template_refs(&raw[*start..*end])
+            .into_iter()
+            .any(|(_, secret)| secret)
+        {
+            secret_ranges.push((*start, *end));
+        }
+    }
     let mut last = 0;
-    for (start, end) in ranges {
-        probe.push_str(&raw[last..start]);
-        probe.push_str(TEMPLATE_SENTINEL);
-        last = end;
+    for (start, end) in &ranges {
+        probe.push_str(&raw[last..*start]);
+        if secret_ranges.contains(&(*start, *end)) {
+            probe.push_str(TEMPLATE_SENTINEL);
+        } else {
+            probe.push('x');
+        }
+        last = *end;
     }
     probe.push_str(&raw[last..]);
     let Ok(url) = url::Url::parse(probe.trim()) else {
+        record_raw_mixed_url_pieces(raw, &ranges, &secret_ranges, known, literals);
         return;
     };
     record_mixed_segments(url.scheme(), known, literals);
@@ -362,22 +465,13 @@ fn header_secret_in_key_position(input: &str) -> bool {
     secret_in_key_position_scoped(input, false, false)
 }
 
-fn body_is_yaml(request: &Request) -> bool {
-    request.headers.iter().any(|(name, value)| {
-        if !name.eq_ignore_ascii_case("content-type") {
-            return false;
-        }
-        let mime = value
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        matches!(
-            mime.as_str(),
-            "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml"
-        )
-    })
+fn body_is_yaml(body: &str, headers: &[(String, String)]) -> bool {
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str());
+    crate::redact::detect_format(body, content_type) == crate::redact::Format::Yaml
+        || (content_type.is_none() && (body.contains("\":") || body.contains("':")))
 }
 
 fn secret_in_key_position_scoped(input: &str, allow_words: bool, allow_multiline: bool) -> bool {
@@ -851,10 +945,6 @@ fn resolve_message(
         || request
             .body
             .as_deref()
-            .is_some_and(|body| secret_in_key_position(body, body_is_yaml(request)))
-        || request
-            .body
-            .as_deref()
             .is_some_and(crate::vars::has_mixed_secret_transform)
         || request
             .directives
@@ -956,6 +1046,13 @@ fn resolve_message(
             }
             Err(err) => return Err((err, url)),
         }
+    }
+    if request
+        .body
+        .as_deref()
+        .is_some_and(|body| secret_in_key_position(body, body_is_yaml(body, &headers)))
+    {
+        other_sensitive = true;
     }
     let auth_values = if mode == BodyMode::Live
         && let Some(auth) = &request.directives.auth

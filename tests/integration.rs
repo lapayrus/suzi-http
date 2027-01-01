@@ -25203,6 +25203,116 @@ fn bound_secret_multiline_form_quote_blocks_redirect() {
 }
 
 #[test]
+fn bound_secret_yaml_multiline_key_with_variable_and_missing_content_type_blocks_redirect() {
+    let source = TestServer::start();
+    let target = TestServer::start();
+    for (label, header, literal) in [
+        (
+            "yaml-variable-content-type",
+            "Content-Type: {{ctype}}\n",
+            "literal-yaml-variable-ctype-password-999",
+        ),
+        (
+            "yaml-missing-content-type",
+            "",
+            "literal-yaml-missing-ctype-password-999",
+        ),
+    ] {
+        let dir = TestDir::new(label);
+        dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+        dir.write(
+            "key.http",
+            &format!(
+                "@ctype = application/yaml\nPOST {}/redirect-to-port-307?port={}\n{header}\n\"{{{{secret:api}}}}\n  x\": {literal}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "key.http", "--json"],
+            &[("SUZI_SECRET_API", "password")],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(!stdout(&out).contains(literal));
+        assert_eq!(target.request_count(), 0);
+    }
+}
+
+#[test]
+fn main_url_mixed_literal_redacted_when_probe_url_does_not_parse() {
+    let dir = TestDir::new("policy-main-url-probe-fallback");
+    dir.write(
+        "suzi.toml",
+        "[secrets.hosts]\napi = [\"api.example.test\"]\n",
+    );
+    dir.write(
+        "base.http",
+        "@base = https://api.example.test\nGET {{base}}/literal-path-password-555{{secret:api}}\n",
+    );
+    let secret = "secretvalue-71";
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "base.http", "--dry-run", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let url = doc["results"][0]["url"].as_str().unwrap_or("");
+    assert!(url.contains("***"), "{url}");
+    assert!(!url.contains("literal-path-password-555"), "{url}");
+    assert!(!stdout(&out).contains("literal-path-password-555"));
+}
+
+#[test]
+fn plain_variable_url_literals_are_not_global_redaction_terms() {
+    let dir = TestDir::new("policy-plain-url-variable");
+    let source = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "account.http",
+        &format!(
+            "@id = 42\nGET {}/redact-echo/account-{{{{id}}}}?k={{{{secret:api}}}}\n",
+            source.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "account.http", "--json"],
+        &[("SUZI_SECRET_API", "secretvalue-71")],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let body = doc["results"][0]["response"]["body"].as_str().unwrap_or("");
+    assert!(body.contains("/redact-echo/account-42?k=***"), "{body}");
+    assert!(!body.contains("/redact-echo/***42"), "{body}");
+}
+
+#[test]
+fn oauth_transport_error_redacts_mixed_url_literal_fragments() {
+    let dir = TestDir::new("policy-oauth-transport-url-literal");
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "oauth.http",
+        "# @oauth client_credentials http://127.0.0.1:1/abc{{secret:api}} client_id=id client_secret={{secret:api}}\nGET http://127.0.0.1:9/me\n",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "oauth.http", "--json"],
+        &[("SUZI_SECRET_API", "secret77")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("OAuth token request failed"), "{error}");
+    assert!(!error.contains("abc"), "{error}");
+    assert!(!error.contains("secret77"), "{error}");
+}
+
+#[test]
 fn main_url_mixed_query_and_fragment_literals_redacted() {
     let dir = TestDir::new("policy-main-url-query-fragment");
     dir.write(

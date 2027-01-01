@@ -14,6 +14,7 @@ pub(crate) use detect::{
     partial_json_contextual, replace_contextual_json_with,
     replace_contextual_json_with_preserving_lines,
 };
+pub(crate) use formats::{Format, detect_format};
 pub(crate) use keys::is_sensitive_key;
 pub use matcher::{
     Redactor, collect_error_credentials, collect_lowercased_values, collect_request_credentials,
