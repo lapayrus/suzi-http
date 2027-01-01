@@ -667,3 +667,44 @@ fn doctor_does_not_run_command_secret_programs() {
     );
     assert!(!document.to_string().contains("doctor-command-secret"));
 }
+
+#[test]
+fn doctor_points_untrusted_config_at_suzi_trust() {
+    let project = Project::new(&[
+        (".gitignore", ".suzi/\n"),
+        (
+            "a.http",
+            "# @assert status == 200\nGET http://127.0.0.1:9/{{secret:cmd_secret}}\n",
+        ),
+        (
+            "suzi.toml",
+            "[secrets]\nbackend = \"command\"\n\n[secrets.hosts]\ncmd_secret = [\"127.0.0.1\"]\n\n[secrets.commands]\ncmd_secret = [\"/bin/true\"]\n",
+        ),
+    ]);
+    let (code, document) = project.json("doctor");
+    assert_eq!(code, 2, "{document}");
+    let findings = document["findings"].as_array().unwrap();
+    let invalid = findings
+        .iter()
+        .find(|finding| finding["code"] == "invalid_config")
+        .unwrap();
+    assert!(
+        invalid["fix"].as_str().unwrap().contains("suzi trust"),
+        "{invalid}"
+    );
+    let not_checked = findings
+        .iter()
+        .find(|finding| finding["code"] == "secrets_not_checked")
+        .unwrap();
+    assert!(
+        not_checked["fix"].as_str().unwrap().contains("suzi trust"),
+        "{not_checked}"
+    );
+    assert!(
+        not_checked["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not load"),
+        "{not_checked}"
+    );
+}

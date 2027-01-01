@@ -271,7 +271,7 @@ fn add_check_findings(findings: &mut Findings, report: &CheckReport) {
         let (code, fix) = match error.code {
             ErrorCode::Config if error.file == CONFIG_FILE => (
                 FindingCode::InvalidConfig,
-                "correct suzi.toml; `suzi schema` lists the supported settings",
+                "correct suzi.toml, or run `suzi trust` if it is only unapproved; `suzi schema` lists the supported settings",
             ),
             ErrorCode::Config => (
                 FindingCode::InvalidRequest,
@@ -439,8 +439,8 @@ fn check_secrets(
     // Why a secret that was not found may still exist.
     let mut unknown = match backend {
         None => Some((
-            "suzi.toml is broken, so their source is unknown",
-            "correct suzi.toml, then run `suzi doctor` again",
+            "suzi.toml did not load, so their source is unknown",
+            "correct or approve suzi.toml with `suzi trust`, then run `suzi doctor` again",
         )),
         Some(SecretBackend::Keyring) => Some((
             "doctor does not open the OS keyring",
