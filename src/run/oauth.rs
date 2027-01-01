@@ -328,7 +328,9 @@ pub(super) fn apply_oauth(
             if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
                 other_sensitive = true;
             }
-            policy.check(&token_url, "POST", &secret_names)?;
+            // Host and secret checks apply even when a cached session token avoids the token POST;
+            // the live POST check inside token acquisition/refresh enforces read-only.
+            policy.check_dry_run(&token_url, "POST", &secret_names)?;
             acquire_cached_oauth_token(
                 &token_url,
                 &grant,

@@ -388,9 +388,16 @@ impl LoopServer {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let mut buf = [0u8; 4096];
                         let _ = stream.read(&mut buf);
+                        let request = String::from_utf8_lossy(&buf);
                         let response = if let Some(location) = &redirect {
                             format!(
                                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else if request.starts_with("POST /token ") {
+                            let body = r#"{"access_token":"policy-session-token-123456","token_type":"Bearer","expires_in":3600}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
                             )
                         } else {
                             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
@@ -961,6 +968,66 @@ fn read_only_preflight_skips_oauth_when_auth_adds_authorization_header() {
 }
 
 #[test]
+fn read_only_reuses_valid_cached_session_oauth_token_for_get() {
+    let dir = TestDir::new("read-only-cached-session");
+    let server = LoopServer::start(None);
+    let base = server.base();
+    dir.write(
+        "suzi.toml",
+        &format!("[environments.dev]\nbase_url = \"{base}\"\n"),
+    );
+    dir.write(
+        "api.http",
+        "# @name me\n# @oauth client_credentials {{base_url}}/token client_id=session-client client_secret=session-client-secret\n# @assert status == 200\nGET {{base_url}}/me\n",
+    );
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--env",
+        "dev",
+        "--session",
+        "s",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.hits(), 2, "first run acquires token then sends GET");
+
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[environments.prod]\nbase_url = \"{base}\"\n\n[policy.environments.prod]\nread_only = true\n"
+        ),
+    );
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--env",
+        "prod",
+        "--session",
+        "s",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    assert!(doc["results"][0]["error"].is_null(), "{doc}");
+    assert_eq!(
+        server.hits(),
+        3,
+        "cached session token must not call the token endpoint"
+    );
+}
+
+#[test]
 fn invalid_secret_hosts_config_is_reported() {
     let dir = TestDir::new("invalid-config");
     dir.write(
@@ -1288,24 +1355,37 @@ fn read_only_environment_blocks_live_mutations_but_allows_get_and_dry_run() {
     assert!(doc["results"][0]["error"].is_null(), "{doc}");
     assert_eq!(server.hits(), 1);
 
-    for request in ["download", "token"] {
-        let out = dir.suzi(&[
-            "run",
-            "api.http",
-            "--request",
-            request,
-            "--env",
-            "prod",
-            "--json",
-        ]);
-        assert_eq!(out.status.code(), Some(2), "{request}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains("read-only") && err.contains("prod"),
-            "{request}: {err}"
-        );
-        assert_eq!(server.hits(), 1, "{request} must not be sent");
-    }
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--request",
+        "download",
+        "--env",
+        "prod",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("read-only") && err.contains("prod"), "{err}");
+    assert_eq!(server.hits(), 1, "download must not be sent");
+
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--request",
+        "token",
+        "--env",
+        "prod",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("read-only") && error.contains("prod"),
+        "{doc}"
+    );
+    assert_eq!(server.hits(), 1, "token exchange must not be sent");
     assert!(!dir.0.join("out.bin").exists(), "download must not write");
 
     let out = dir.suzi(&["run", "api.http", "--env", "prod", "--update-snapshots"]);
