@@ -25671,6 +25671,43 @@ fn bound_secret_loopback_http_refused_when_proxy_applies() {
     assert_eq!(target.request_count(), 0);
     assert_eq!(proxy.request_count(), 0);
 
+    let mismatched_no_proxy = [
+        format!("localhost:{}", target.addr.port()),
+        "*.localhost".to_string(),
+        "[::1]".to_string(),
+    ];
+    for no_proxy in &mismatched_no_proxy {
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", "proxy.http", "--json"],
+            &[
+                ("SUZI_SECRET_API", secret),
+                ("HTTP_PROXY", &proxy_base),
+                ("NO_PROXY", no_proxy),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("refused GET"), "{error}");
+        assert!(error.contains("proxy"), "{error}");
+        assert_eq!(target.request_count(), 0);
+        assert_eq!(proxy.request_count(), 0);
+    }
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "proxy.http", "--json"],
+        &[
+            ("SUZI_SECRET_API", secret),
+            ("HTTP_PROXY", &proxy_base),
+            ("NO_PROXY", "other"),
+            ("no_proxy", "localhost"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(proxy.request_count(), 0);
+
     let out = suzi_with_env(
         dir.path(),
         &["run", "proxy.http", "--json"],
@@ -25731,6 +25768,22 @@ fn url_userinfo_in_header_and_body_blocks_redirect() {
             "body.http",
             format!(
                 "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\nurl=https://api-key-123@example.test/?k={{{{secret:api}}}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "json-header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:api}}}}\nX-Data: {{\"password\":\"literal-password-123\"}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "separate-url-header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:api}}}}\nX-URL: https://api-key-123@host\n",
                 source.base(),
                 target.addr.port()
             ),

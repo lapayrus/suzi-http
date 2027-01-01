@@ -60,69 +60,110 @@ pub fn check(
     Ok(())
 }
 
-fn http_proxy_applies(url: &Url) -> bool {
-    let proxy_set = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-        .iter()
-        .any(|key| env::var(key).is_ok_and(|value| !value.trim().is_empty()));
-    if !proxy_set {
-        return false;
-    }
-    let host = url
-        .host_str()
-        .unwrap_or("")
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
-    let port = url.port_or_known_default();
-    for key in ["NO_PROXY", "no_proxy"] {
-        let Ok(no_proxy) = env::var(key) else {
-            continue;
-        };
-        for pattern in no_proxy.split(',') {
-            let pattern = pattern.trim();
-            if pattern.is_empty() {
-                continue;
-            }
-            if pattern == "*" {
-                return false;
-            }
-            let (pattern_host, pattern_port) = split_no_proxy_pattern(pattern);
-            if let Some(pattern_port) = pattern_port
-                && Some(pattern_port) != port
-            {
-                continue;
-            }
-            let pattern_host = pattern_host
-                .trim_start_matches("*.")
-                .trim_start_matches('.')
-                .trim_matches(['[', ']'])
-                .to_ascii_lowercase();
-            if pattern_host.is_empty() {
-                continue;
-            }
-            if host == pattern_host || host.ends_with(&format!(".{pattern_host}")) {
-                return false;
-            }
+fn first_env(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(value) = env::var(name) {
+            return Some(value);
         }
     }
-    true
+    None
 }
 
-fn split_no_proxy_pattern(pattern: &str) -> (&str, Option<u16>) {
-    if let Some(rest) = pattern.strip_prefix('[')
-        && let Some((host, tail)) = rest.split_once(']')
-    {
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|value| value.parse::<u16>().ok());
-        return (host, port);
+fn valid_proxy(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-    if pattern.matches(':').count() == 1
-        && let Some((host, port)) = pattern.split_once(':')
-        && let Ok(port) = port.parse::<u16>()
-    {
-        return (host, Some(port));
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    Url::parse(&normalized).is_ok()
+}
+
+fn http_proxy_applies(url: &Url) -> bool {
+    if env::var_os("REQUEST_METHOD").is_some() {
+        return false;
     }
-    (pattern, None)
+    let http = first_env(&["HTTP_PROXY", "http_proxy"]).is_some_and(|value| valid_proxy(&value));
+    let all = first_env(&["ALL_PROXY", "all_proxy"]).is_some_and(|value| valid_proxy(&value));
+    if !http && !all {
+        return false;
+    }
+    let no_proxy = first_env(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    !no_proxy_excludes(&no_proxy, host)
+}
+
+fn no_proxy_excludes(no_proxy: &str, host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return no_proxy
+            .split(',')
+            .any(|entry| entry_matches_ip(entry.trim(), host));
+    }
+    no_proxy
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| entry_matches_domain(entry, host))
+}
+
+fn parse_network(entry: &str) -> Option<(std::net::IpAddr, u8)> {
+    if let Some((address, prefix)) = entry.split_once('/') {
+        let address = address.parse::<std::net::IpAddr>().ok()?;
+        let prefix = prefix.parse::<u8>().ok()?;
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return None;
+        }
+        return Some((address, prefix));
+    }
+    None
+}
+
+fn ip_in_network(address: std::net::IpAddr, network: std::net::IpAddr, prefix: u8) -> bool {
+    match (address, network) {
+        (std::net::IpAddr::V4(address), std::net::IpAddr::V4(network)) => {
+            prefix == 0 || {
+                let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+                u32::from(address) & mask == u32::from(network) & mask
+            }
+        }
+        (std::net::IpAddr::V6(address), std::net::IpAddr::V6(network)) => {
+            prefix == 0 || {
+                let mask = u128::MAX.checked_shl(u32::from(128 - prefix)).unwrap_or(0);
+                u128::from(address) & mask == u128::from(network) & mask
+            }
+        }
+        _ => false,
+    }
+}
+
+fn entry_matches_ip(entry: &str, host: &str) -> bool {
+    if let Some((network, prefix)) = parse_network(entry) {
+        return host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| ip_in_network(address, network, prefix));
+    }
+    entry.parse::<std::net::IpAddr>().is_ok_and(|address| {
+        host.parse::<std::net::IpAddr>()
+            .is_ok_and(|host| host == address)
+    })
+}
+
+fn entry_matches_domain(entry: &str, host: &str) -> bool {
+    let host_len = host.len();
+    let entry_len = entry.len();
+    entry.eq_ignore_ascii_case(host)
+        || entry
+            .strip_prefix('.')
+            .is_some_and(|stripped| stripped.eq_ignore_ascii_case(host))
+        || (entry_len <= host_len
+            && host[host_len - entry_len..].eq_ignore_ascii_case(entry)
+            && (entry.starts_with('.')
+                || host.as_bytes().get(host_len - entry_len - 1) == Some(&b'.')))
+        || entry == "*"
 }
 
 /// True when `name` matches a `[secrets.hosts]` key, ignoring case.
