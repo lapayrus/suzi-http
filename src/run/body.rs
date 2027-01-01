@@ -107,7 +107,21 @@ fn record_url_literal_pieces(value: &str, literals: &mut BTreeSet<String>) {
 /// for refusal-origin redaction.
 const TEMPLATE_SENTINEL: &str = "zzsuzitemplatezz";
 
-fn record_mixed_url_literal_pieces(raw: &str, literals: &mut BTreeSet<String>) {
+fn record_url_piece(piece: String, known: &mut Findings, literals: &mut BTreeSet<String>) {
+    if piece.len() < 2 || piece.chars().all(|ch| ch.is_ascii_digit()) {
+        return;
+    }
+    if piece.len() >= 6 {
+        known.insert(piece.clone());
+    }
+    literals.insert(piece);
+}
+
+fn record_mixed_url_literal_pieces(
+    raw: &str,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) {
     let ranges = crate::parser::template_ranges(raw);
     if ranges.is_empty() {
         return;
@@ -123,22 +137,31 @@ fn record_mixed_url_literal_pieces(raw: &str, literals: &mut BTreeSet<String>) {
     let Ok(url) = url::Url::parse(probe.trim()) else {
         return;
     };
+    if url.scheme().contains(TEMPLATE_SENTINEL) {
+        record_url_piece(url.scheme().replace(TEMPLATE_SENTINEL, ""), known, literals);
+    }
+    if url.username().contains(TEMPLATE_SENTINEL) {
+        record_url_piece(
+            url.username().replace(TEMPLATE_SENTINEL, ""),
+            known,
+            literals,
+        );
+    }
+    if let Some(password) = url.password()
+        && password.contains(TEMPLATE_SENTINEL)
+    {
+        record_url_piece(password.replace(TEMPLATE_SENTINEL, ""), known, literals);
+    }
     if let Some(host) = url.host_str() {
         for label in host.split('.') {
             if label.contains(TEMPLATE_SENTINEL) {
-                let piece = label.replace(TEMPLATE_SENTINEL, "");
-                if !piece.is_empty() && !piece.chars().all(|ch| ch.is_ascii_digit()) {
-                    literals.insert(piece);
-                }
+                record_url_piece(label.replace(TEMPLATE_SENTINEL, ""), known, literals);
             }
         }
     }
     for segment in url.path_segments().into_iter().flatten() {
         if segment.contains(TEMPLATE_SENTINEL) {
-            let piece = segment.replace(TEMPLATE_SENTINEL, "");
-            if !piece.is_empty() && !piece.chars().all(|ch| ch.is_ascii_digit()) {
-                literals.insert(piece);
-            }
+            record_url_piece(segment.replace(TEMPLATE_SENTINEL, ""), known, literals);
         }
     }
 }
@@ -147,7 +170,7 @@ pub(super) fn record_masked_literal(
     field: &str,
     raw: &str,
     vars: &Vars<'_>,
-    known: &Findings,
+    known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) -> Result<bool, String> {
     if !crate::vars::template_refs(raw)
@@ -177,7 +200,7 @@ pub(super) fn record_masked_literal(
             field,
             "token_url" | "authorize_url" | "redirect_uri" | "value"
         ) {
-            record_mixed_url_literal_pieces(raw, literals);
+            record_mixed_url_literal_pieces(raw, known, literals);
         } else {
             record_url_literal_pieces(&masked, literals);
         }
@@ -335,12 +358,7 @@ fn secret_in_key_position_scoped(input: &str, allow_words: bool) -> bool {
         while pos < segment_end {
             let ch = input[pos..].chars().next().expect("non-empty slice");
             let next_pos = pos + ch.len_utf8();
-            if ch == '\n' || ch == '\r' {
-                if quote.take().is_some() {
-                    quote_indices.clear();
-                    escaped = false;
-                }
-            } else if let Some(current) = quote {
+            if let Some(current) = quote {
                 if escaped {
                     escaped = false;
                 } else if ch == '\\' {
@@ -358,7 +376,13 @@ fn secret_in_key_position_scoped(input: &str, allow_words: bool) -> bool {
                     quote = None;
                     escaped = false;
                 }
-            } else if ch == '"' || ch == '\'' {
+            } else if ch == '"'
+                || (ch == '\''
+                    && !input[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|previous| previous.is_alphanumeric()))
+            {
                 quote = Some(ch);
                 escaped = false;
                 quote_indices.clear();
@@ -807,6 +831,9 @@ fn resolve_message(
             .is_some_and(crate::vars::has_mixed_secret_transform);
     let mut sensitive_literals = BTreeSet::new();
     let url_had_secrets = !secrets.is_empty();
+    if url_had_secrets {
+        record_mixed_url_literal_pieces(&request.url_template, known, &mut sensitive_literals);
+    }
     if !other_sensitive {
         let detection_url = if url_had_secrets {
             let masked = vars

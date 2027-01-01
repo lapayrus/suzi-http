@@ -222,13 +222,8 @@ fn send_target_request(
                     continue 'attempts;
                 }
                 if !matches!(next.scheme(), "http" | "https") {
-                    last_error = Some((
-                        None,
-                        format!(
-                            "redirected to an unsupported URL scheme `{}`",
-                            next.scheme()
-                        ),
-                    ));
+                    last_error =
+                        Some((None, "redirected to an unsupported URL scheme".to_string()));
                     continue 'attempts;
                 }
                 let current = response.url().clone();
