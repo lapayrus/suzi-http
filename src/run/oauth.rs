@@ -200,7 +200,7 @@ fn resolve_tracked(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_oauth(
-    oauth: &OAuthDirective,
+    directive: &OAuthDirective,
     resolved: &mut ResolvedRequest,
     vars: &Vars<'_>,
     client: &reqwest::blocking::Client,
@@ -221,31 +221,31 @@ pub(super) fn apply_oauth(
     {
         return Ok(None);
     }
-    collect_directive_credentials(oauth, vars, known_values, literals);
+    collect_directive_credentials(directive, vars, known_values, literals);
     let ResolvedValue {
         value: token_url,
         secrets: mut secret_names,
         mut other_sensitive,
-    } = vars.resolve_inner(&oauth.token_url, known_values)?;
+    } = vars.resolve_inner(&directive.token_url, known_values)?;
     record_url_credentials(known_values, &token_url);
     if has_client_identity {
         other_sensitive = true;
     }
-    if super::body::url_secret_in_key_position(&oauth.token_url) {
+    if super::body::url_secret_in_key_position(&directive.token_url) {
         other_sensitive = true;
     }
     if !other_sensitive {
         let detection_url = if secret_names.is_empty() {
             token_url.clone()
         } else {
-            let masked = vars.resolve_without_secrets(&oauth.token_url, known_values)?;
+            let masked = vars.resolve_without_secrets(&directive.token_url, known_values)?;
             super::body::strip_empty_sensitive_query(&masked, known_values)
         };
         if super::body::url_has_literal_credentials(known_values, &detection_url, literals) {
             other_sensitive = true;
         }
     }
-    let (token, cache_key) = match &oauth.grant {
+    let (token, cache_key) = match &directive.grant {
         OAuthGrant::Browser {
             authorize_url,
             client_id,
@@ -293,7 +293,7 @@ pub(super) fn apply_oauth(
             };
             // Generated callback code and PKCE verifier are sent by this flow.
             other_sensitive = true;
-            if !secret_names.is_empty() && oauth_has_literal_transform(oauth) {
+            if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
                 other_sensitive = true;
             }
             crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
@@ -325,7 +325,7 @@ pub(super) fn apply_oauth(
                 &mut secret_names,
                 &mut other_sensitive,
             )?;
-            if !secret_names.is_empty() && oauth_has_literal_transform(oauth) {
+            if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
                 other_sensitive = true;
             }
             crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
@@ -1606,8 +1606,7 @@ fn acquire_oauth_token(
         }
         let method_value = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|err| format!("OAuth token request failed: invalid method: {err}"))?;
-        // Bound OAuth secrets are refused over HTTP outside loopback before sending.
-        // codeql[rust/cleartext-transmission]
+        // Bound OAuth secrets are refused over HTTP outside loopback by policy::check above.
         let mut builder = client.request(method_value, &url);
         for (name, value) in &headers {
             builder = builder.header(name, value);
