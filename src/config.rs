@@ -42,7 +42,7 @@ pub struct ConfigSettings {
     pub client_key: Option<PathBuf>,
     pub env_vars: BTreeMap<String, String>,
     pub secret_backend: SecretBackend,
-    pub secret_hosts: BTreeMap<String, Vec<String>>,
+    pub policy: crate::policy::Policy,
     pub redaction: RedactionRules,
 }
 
@@ -56,6 +56,8 @@ struct RawConfig {
     #[serde(default)]
     secrets: RawSecrets,
     #[serde(default)]
+    policy: RawPolicy,
+    #[serde(default)]
     redact: RawRedaction,
 }
 
@@ -63,7 +65,23 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawUserConfig {
     #[serde(default)]
+    policy: RawPolicy,
+    #[serde(default)]
     redact: RawRedaction,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    allow_hosts: Option<toml::Value>,
+    #[serde(default)]
+    environments: BTreeMap<String, RawPolicyEnvironment>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicyEnvironment {
+    read_only: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -140,6 +158,106 @@ fn parse_secret_hosts(
             )),
         })
         .collect()
+}
+
+fn parse_policy_allow_hosts(
+    value: Option<&toml::Value>,
+    display: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let toml::Value::Array(items) = value else {
+        return Err(format!(
+            "config `{display}`: [policy] allow_hosts must be an array of host names"
+        ));
+    };
+    let mut hosts = Vec::with_capacity(items.len());
+    for item in items {
+        let toml::Value::String(host) = item else {
+            return Err(format!(
+                "config `{display}`: [policy] allow_hosts must be an array of strings"
+            ));
+        };
+        crate::policy::validate_host_pattern(host)
+            .map_err(|problem| format!("config `{display}`: [policy] allow_hosts: {problem}"))?;
+        hosts.push(host.clone());
+    }
+    Ok(Some(hosts))
+}
+
+fn parse_policy_read_only(
+    value: Option<&toml::Value>,
+    display: &str,
+    environment: &str,
+) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(toml::Value::Boolean(flag)) => Ok(*flag),
+        Some(_) => Err(format!(
+            "config `{display}`: [policy.environments.{environment}] read_only must be true or false"
+        )),
+    }
+}
+
+fn policy_problems(raw: &RawPolicy, display: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(problem) = parse_policy_allow_hosts(raw.allow_hosts.as_ref(), display) {
+        problems.push(problem);
+    }
+    for (name, environment) in &raw.environments {
+        if let Err(problem) = parse_policy_read_only(environment.read_only.as_ref(), display, name)
+        {
+            problems.push(problem);
+        }
+    }
+    problems
+}
+
+fn intersect_host_pattern(left: &str, right: &str) -> Option<String> {
+    let left_wild = left.strip_prefix("*.");
+    let right_wild = right.strip_prefix("*.");
+    match (left_wild, right_wild) {
+        (None, None) => crate::policy::host_matches(left, right).then(|| left.to_string()),
+        (None, Some(_)) => crate::policy::host_matches(right, left).then(|| left.to_string()),
+        (Some(_), None) => crate::policy::host_matches(left, right).then(|| right.to_string()),
+        (Some(left_suffix), Some(right_suffix)) => {
+            let left_lower = left_suffix.to_ascii_lowercase();
+            let right_lower = right_suffix.to_ascii_lowercase();
+            if left_lower == right_lower || left_lower.ends_with(&format!(".{right_lower}")) {
+                Some(left.to_string())
+            } else if right_lower.ends_with(&format!(".{left_lower}")) {
+                Some(right.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn intersect_allow_hosts(
+    project: Option<Vec<String>>,
+    user: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (project, user) {
+        (None, None) => None,
+        (Some(hosts), None) | (None, Some(hosts)) => Some(hosts),
+        (Some(project), Some(user)) => {
+            let mut merged = Vec::new();
+            for left in &project {
+                for right in &user {
+                    if let Some(pattern) = intersect_host_pattern(left, right)
+                        && !merged
+                            .iter()
+                            .any(|existing: &String| existing.eq_ignore_ascii_case(&pattern))
+                    {
+                        merged.push(pattern);
+                    }
+                }
+            }
+            Some(merged)
+        }
+    }
 }
 
 fn parse_raw_body_limit(
@@ -385,6 +503,7 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
             problems.push(problem);
         }
     }
+    problems.extend(policy_problems(&raw.policy, display));
     for problem in crate::redact::validate_raw(&raw.redact, false) {
         problems.push(format!("config `{display}`: {problem}"));
     }
@@ -400,6 +519,10 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
             if !is_valid_ident(key) {
                 problems.push(format!(
                     "config `{display}`: environment `{name}` key `{key}` is not a valid variable name (must match [A-Za-z_][A-Za-z0-9_]*)"
+                ));
+            } else if key == "read_only" && !matches!(value, toml::Value::String(_)) {
+                problems.push(format!(
+                    "config `{display}`: environment `{name}` key `read_only` is a plain variable; put read_only under [policy.environments.{name}]"
                 ));
             } else if !matches!(value, toml::Value::String(_)) {
                 problems.push(format!(
@@ -417,7 +540,7 @@ pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
         Ok((raw, location)) => invalid_values(&raw, &location.display),
         Err(problem) => vec![problem],
     };
-    if let Err(problem) = load_user_redaction() {
+    if let Err(problem) = load_user_config() {
         problems.push(problem);
     }
     problems
@@ -433,17 +556,17 @@ fn user_config_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".config/suzi/config.toml"))
 }
 
-/// Load the user-level redaction rules from `~/.config/suzi/config.toml` (or
+/// Load the user-level policy and redaction rules from `~/.config/suzi/config.toml` (or
 /// `$XDG_CONFIG_HOME/suzi/config.toml`). A missing file is empty.
-fn load_user_redaction() -> Result<RawRedaction, String> {
+fn load_user_config() -> Result<(RawUserConfig, String), String> {
     let Some(path) = user_config_path() else {
-        return Ok(RawRedaction::default());
+        return Ok((RawUserConfig::default(), String::new()));
     };
     let display = path.to_string_lossy().into_owned();
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RawRedaction::default());
+            return Ok((RawUserConfig::default(), display));
         }
         Err(err) => return Err(format!("failed to read config `{display}`: {err}")),
     };
@@ -455,7 +578,10 @@ fn load_user_redaction() -> Result<RawRedaction, String> {
     {
         return Err(format!("config `{display}`: {problem}"));
     }
-    Ok(raw.redact)
+    if let Some(problem) = policy_problems(&raw.policy, &display).into_iter().next() {
+        return Err(problem);
+    }
+    Ok((raw, display))
 }
 
 fn read_raw_with_options(
@@ -506,9 +632,31 @@ fn load_with_options(
     for (key, value) in &raw.secrets.hosts {
         secret_hosts.insert(key.clone(), parse_secret_hosts(key, value, display)?);
     }
-    let user_redaction = load_user_redaction()?;
+    let (user, user_display) = load_user_config()?;
+    let project_allow_hosts = parse_policy_allow_hosts(raw.policy.allow_hosts.as_ref(), display)?;
+    let user_allow_hosts =
+        parse_policy_allow_hosts(user.policy.allow_hosts.as_ref(), &user_display)?;
+    let allow_hosts = intersect_allow_hosts(project_allow_hosts, user_allow_hosts);
+    let mut read_only_environment = None;
+    if let Some(name) = env_name {
+        let project_read_only = match raw.policy.environments.get(name) {
+            Some(environment) => {
+                parse_policy_read_only(environment.read_only.as_ref(), display, name)?
+            }
+            None => false,
+        };
+        let user_read_only = match user.policy.environments.get(name) {
+            Some(environment) => {
+                parse_policy_read_only(environment.read_only.as_ref(), &user_display, name)?
+            }
+            None => false,
+        };
+        if project_read_only || user_read_only {
+            read_only_environment = Some(name.to_string());
+        }
+    }
     let mut redact_raw = raw.redact;
-    redact_raw.merge(user_redaction);
+    redact_raw.merge(user.redact);
     let redaction = RedactionRules::default()
         .with_raw(&redact_raw, true)
         .map_err(|problem| format!("config `{display}`: {problem}"))?;
@@ -538,7 +686,11 @@ fn load_with_options(
             .map(|value| resolve_relative(base_dir, value)),
         env_vars: BTreeMap::new(),
         secret_backend,
-        secret_hosts,
+        policy: crate::policy::Policy {
+            allow_hosts,
+            secret_hosts,
+            read_only_environment,
+        },
         redaction,
     };
     if let Some(name) = env_name {
@@ -637,7 +789,7 @@ pub(crate) fn variable_sources(
     confine_to_root: bool,
 ) -> Result<VariableSources, String> {
     let (raw, location) = read_raw_with_options(None, root, false, confine_to_root)?;
-    let _ = load_user_redaction()?;
+    let _ = load_user_config()?;
     let base_dir = location
         .path
         .as_deref()
@@ -720,7 +872,11 @@ pub fn show_value(
             "client_cert": display_option(settings.client_cert.as_deref(), root),
             "client_key": display_option(settings.client_key.as_deref(), root),
             "secret_backend": secret_backend,
-            "secret_hosts": settings.secret_hosts,
+            "secret_hosts": settings.policy.secret_hosts,
+            "policy": {
+                "allow_hosts": settings.policy.allow_hosts,
+                "read_only": settings.policy.read_only_environment.is_some(),
+            },
             "env_vars": env_vars,
             "redaction": settings.redaction.describe(),
         },
@@ -927,5 +1083,98 @@ base_url = "https://api.example.com"
             assert!(err.contains(expected), "{content:?} -> {err}");
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn policy_config_parses_allow_hosts_and_read_only_and_validates_values() {
+        let root = temp_root("policy");
+        let path = root.join("suzi.toml");
+        fs::write(
+            &path,
+            r#"
+[environments.dev]
+base_url = "https://dev.example.test"
+
+[environments.prod]
+base_url = "https://prod.example.test"
+
+[policy]
+allow_hosts = ["*.example.test", "localhost"]
+
+[policy.environments.prod]
+read_only = true
+"#,
+        )
+        .unwrap();
+        let prod = load(None, &root, Some("prod")).unwrap();
+        assert_eq!(
+            prod.policy.allow_hosts,
+            Some(vec!["*.example.test".to_string(), "localhost".to_string()])
+        );
+        assert_eq!(prod.policy.read_only_environment.as_deref(), Some("prod"));
+        let dev = load(None, &root, Some("dev")).unwrap();
+        assert_eq!(dev.policy.read_only_environment, None);
+
+        for (content, expected) in [
+            (
+                "[policy]\nallow_hosts = \"example.test\"\n",
+                "must be an array of host names",
+            ),
+            (
+                "[policy]\nallow_hosts = [1]\n",
+                "must be an array of strings",
+            ),
+            ("[policy]\nallow_hosts = [\"*\"]\n", "wildcard"),
+            (
+                "[policy]\nallow_hosts = [\"https://example.test\"]\n",
+                "host pattern",
+            ),
+            (
+                "[policy.environments.prod]\nread_only = \"yes\"\n",
+                "must be true or false",
+            ),
+            ("[policy]\nunknown = true\n", "unknown field"),
+            (
+                "[environments.prod]\nread_only = true\n",
+                "[policy.environments.prod]",
+            ),
+        ] {
+            fs::write(&path, content).unwrap();
+            let err = load(None, &root, None).unwrap_err();
+            assert!(err.contains("suzi.toml"), "{content:?} -> {err}");
+            assert!(err.contains(expected), "{content:?} -> {err}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stricter_allow_hosts_intersection_keeps_only_hosts_allowed_by_both() {
+        let project = Some(vec![
+            "*.example.test".to_string(),
+            "api.example.test".to_string(),
+            "only.project.test".to_string(),
+        ]);
+        let user = Some(vec![
+            "*.staging.example.test".to_string(),
+            "api.example.test".to_string(),
+            "*.project.test".to_string(),
+        ]);
+        assert_eq!(
+            intersect_allow_hosts(project, user),
+            Some(vec![
+                "*.staging.example.test".to_string(),
+                "api.example.test".to_string(),
+                "only.project.test".to_string(),
+            ])
+        );
+        assert_eq!(intersect_allow_hosts(None, None), None);
+        assert_eq!(
+            intersect_allow_hosts(Some(vec!["a.test".into()]), None),
+            Some(vec!["a.test".into()])
+        );
+        assert_eq!(
+            intersect_allow_hosts(Some(vec!["a.test".into()]), Some(vec!["b.test".into()])),
+            Some(Vec::new())
+        );
     }
 }

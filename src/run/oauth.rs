@@ -211,7 +211,7 @@ pub(super) fn apply_oauth(
     literals: &mut BTreeSet<String>,
     no_browser: bool,
     login_timeout_secs: u64,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     has_client_identity: bool,
 ) -> Result<Option<OAuthSession>, String> {
     if resolved
@@ -296,8 +296,8 @@ pub(super) fn apply_oauth(
             if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
                 other_sensitive = true;
             }
-            crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
-            crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
+            policy.check(&token_url, "POST", &secret_names)?;
+            policy.check(&authorize_url, "GET", &authorize_names)?;
             acquire_browser_oauth_token(
                 &token_url,
                 &authorize_url,
@@ -311,7 +311,7 @@ pub(super) fn apply_oauth(
                 known_values,
                 no_browser,
                 login_timeout_secs,
-                secret_hosts,
+                policy,
                 &secret_names,
                 other_sensitive,
             )?
@@ -328,7 +328,7 @@ pub(super) fn apply_oauth(
             if !secret_names.is_empty() && oauth_has_literal_transform(directive) {
                 other_sensitive = true;
             }
-            crate::policy::check(&token_url, "POST", &secret_names, secret_hosts)?;
+            policy.check(&token_url, "POST", &secret_names)?;
             acquire_cached_oauth_token(
                 &token_url,
                 &grant,
@@ -337,7 +337,7 @@ pub(super) fn apply_oauth(
                 timeout,
                 token_cache,
                 known_values,
-                secret_hosts,
+                policy,
                 &secret_names,
                 other_sensitive,
             )?
@@ -367,7 +367,7 @@ fn acquire_browser_oauth_token(
     known_values: &mut Findings,
     no_browser: bool,
     login_timeout_secs: u64,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<(String, String), String> {
@@ -428,7 +428,7 @@ fn acquire_browser_oauth_token(
         timeout,
         token_cache,
         known_values,
-        secret_hosts,
+        policy,
         secret_names,
         other_sensitive,
     )
@@ -760,7 +760,7 @@ fn request_refreshed_oauth_token(
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Duration,
     known_values: &mut Findings,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<OAuthTokenResponse, String> {
@@ -798,7 +798,7 @@ fn request_refreshed_oauth_token(
         cookie_jar,
         timeout,
         known_values,
-        secret_hosts,
+        policy,
         secret_names,
         other_sensitive,
     )?;
@@ -823,7 +823,7 @@ pub(super) fn refresh_cached_oauth_token(
     timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<String, String> {
@@ -846,7 +846,7 @@ pub(super) fn refresh_cached_oauth_token(
         cookie_jar,
         timeout,
         known_values,
-        secret_hosts,
+        policy,
         secret_names,
         other_sensitive || server_refresh_token,
     )?;
@@ -866,7 +866,7 @@ fn acquire_cached_oauth_token(
     timeout: Duration,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     known_values: &mut Findings,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<(String, String), String> {
@@ -886,7 +886,7 @@ fn acquire_cached_oauth_token(
             timeout,
             token_cache,
             known_values,
-            secret_hosts,
+            policy,
             secret_names,
             other_sensitive,
         )?;
@@ -904,7 +904,7 @@ fn acquire_cached_oauth_token(
         cookie_jar,
         timeout,
         known_values,
-        secret_hosts,
+        policy,
         secret_names,
         other_sensitive,
     )?;
@@ -1153,7 +1153,7 @@ pub(super) fn check_directive_hosts(
     vars: &Vars<'_>,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
 ) -> Result<(), String> {
     collect_directive_credentials(directive, vars, known, literals);
     let mut token_names = BTreeSet::new();
@@ -1234,7 +1234,7 @@ pub(super) fn check_directive_hosts(
     }) = vars.resolve_inner(&directive.token_url, known)
     {
         token_names.extend(secrets);
-        crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;
+        policy.check_dry_run(&token_url, "POST", &token_names)?;
     }
     if let Some(authorize_url) = browser_authorize
         && let Ok(ResolvedValue {
@@ -1244,7 +1244,7 @@ pub(super) fn check_directive_hosts(
         }) = vars.resolve_inner(authorize_url, known)
     {
         authorize_names.extend(secrets);
-        crate::policy::check(&authorize_url, "GET", &authorize_names, secret_hosts)?;
+        policy.check_dry_run(&authorize_url, "GET", &authorize_names)?;
     }
     Ok(())
 }
@@ -1577,7 +1577,7 @@ fn acquire_oauth_token(
     cookie_jar: &crate::session::SessionCookieJar,
     timeout: Duration,
     known_values: &mut Findings,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<OAuthTokenResponse, String> {
@@ -1606,14 +1606,14 @@ fn acquire_oauth_token(
         if remaining.is_zero() {
             return Err("OAuth token request failed: timed out".to_string());
         }
-        if let Err(message) = crate::policy::check(&url, &method, secret_names, secret_hosts) {
+        if let Err(message) = policy.check(&url, &method, secret_names) {
             let message = redact_refused_error_message(&message, known_values, &literals);
             collect_lowercased_values(&message, known_values);
             return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
         }
         let method_value = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|err| format!("OAuth token request failed: invalid method: {err}"))?;
-        // Bound OAuth secrets are refused over HTTP outside loopback by policy::check above.
+        // Bound OAuth secrets are refused over HTTP outside loopback by policy.check above.
         let mut builder = client.request(method_value, &url);
         for (name, value) in &headers {
             builder = builder.header(name, value);
@@ -1649,17 +1649,13 @@ fn acquire_oauth_token(
                 &mut headers,
                 &mut body,
             );
-            if let Err(message) =
-                crate::policy::check(next.as_str(), &method, secret_names, secret_hosts)
-            {
+            if let Err(message) = policy.check(next.as_str(), &method, secret_names) {
                 let message = redact_refused_error_message(&message, known_values, &literals);
                 collect_lowercased_values(&message, known_values);
                 return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
             }
             let policy_governed = !secret_names.is_empty()
-                && secret_names
-                    .iter()
-                    .all(|name| crate::policy::is_bound(name, secret_hosts))
+                && secret_names.iter().all(|name| policy.is_bound(name))
                 && !other_sensitive;
             if !same_origin(&current, &next)
                 && ((!policy_governed) || redirect_carries_cookies(cookie_jar, &current, &next))

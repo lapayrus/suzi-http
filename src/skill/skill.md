@@ -34,7 +34,7 @@ With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `va
 - **Prefer `--dry-run` before the first mutating (non-GET) request in a session.** It resolves variables and prints the request without sending; with `--json`, check `request.headers` and `request.body` in each result. Missing variables still fail. It does not add `@auth`/`@oauth` headers.
 - **Do not add features outside the `.http` grammar.** Requests, directives, variables, asserts, and captures are the whole model.
 - Wait for async work with `# @poll`, not sleeps or re-run loops. Never use `--watch`; it does not exit.
-- Bound secrets (`[secrets.hosts]` in `suzi.toml`) are sent only to listed hosts over HTTPS (except loopback), checked before sending for HTTP/WebSocket/gRPC/OAuth and at every redirect hop; `--dry-run` shows refusals. Unbound secrets still work in 2.x, and `suzi check`/`suzi doctor` warn.
+- `[secrets.hosts]` binds secrets to hosts (HTTPS except loopback; checked for HTTP/WebSocket/gRPC/OAuth and redirects; `--dry-run` shows refusals; unbound warn in `check`/`doctor`). `[policy] allow_hosts` and read_only environments apply from project and user config (stricter wins); read-only blocks live mutations, even with MCP `allow_mutating`, not `--dry-run`.
 - Cross-origin redirects are protected for unbound secrets/captures, literal credentials, file bodies, applicable stored cookies, and client-certificate identities.
 - Same-origin redirects are allowed; bound secrets may follow an allowed cross-origin hop, and fresh response cookies are checked before following a redirect.
 - If refused or blocked, review secrets, host bindings, captures, sessions, and certificate settings; do not bypass the protection.

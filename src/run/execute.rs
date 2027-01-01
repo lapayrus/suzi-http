@@ -92,7 +92,7 @@ struct ExecutionContext<'a> {
     options: &'a RunOptions,
     store: &'a BTreeMap<String, String>,
     config_vars: &'a BTreeMap<String, String>,
-    secret_hosts: &'a BTreeMap<String, Vec<String>>,
+    policy: &'a crate::policy::Policy,
     env_file: &'a BTreeMap<String, String>,
     keyring_root: Option<&'a Path>,
     timeout_secs: u64,
@@ -401,7 +401,7 @@ fn execute_request_inner(
                 &vars,
                 &mut state.known_values,
                 &mut state.sensitive_literals,
-                ctx.secret_hosts,
+                ctx.policy,
             );
             (result, vars.fatal_error())
         };
@@ -443,12 +443,10 @@ fn execute_request_inner(
                             &mut state.sensitive_literals,
                         );
                     }
-                    if let Err(err) = crate::policy::check(
-                        &resolved.url,
-                        &request.method,
-                        &resolved.secrets,
-                        ctx.secret_hosts,
-                    ) {
+                    if let Err(err) =
+                        ctx.policy
+                            .check(&resolved.url, &request.method, &resolved.secrets)
+                    {
                         Err((err, resolved.url))
                     } else {
                         ensure_client(
@@ -474,7 +472,7 @@ fn execute_request_inner(
                                 &mut state.sensitive_literals,
                                 options.no_browser,
                                 options.oauth_login_timeout_secs,
-                                ctx.secret_hosts,
+                                ctx.policy,
                                 ctx.client_identity.is_some(),
                             ),
                             None => Ok(None),
@@ -568,7 +566,7 @@ fn execute_request_inner(
                     &mut state.captures,
                     &mut state.known_values,
                     &state.sensitive_literals,
-                    ctx.secret_hosts,
+                    ctx.policy,
                     ctx.timeout_secs,
                     &options.root,
                     ctx.record_fixtures,
@@ -722,7 +720,7 @@ pub fn run_file_groups_with_cancel(
         )),
         None => None,
     };
-    let secret_hosts = config.secret_hosts;
+    let policy = config.policy;
     if record.is_some() && replay.is_some() {
         return Err(RunFailure::Config(
             "--record and --replay cannot be combined".to_string(),
@@ -738,6 +736,11 @@ pub fn run_file_groups_with_cancel(
             return Err(RunFailure::Config(
                 "--update-snapshots and --dry-run cannot be combined".to_string(),
             ));
+        }
+        if let Some(environment) = policy.read_only_environment.as_deref() {
+            return Err(RunFailure::Config(format!(
+                "update_snapshots writes files and is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment"
+            )));
         }
         if options.mutation_guard {
             return Err(RunFailure::Config(
@@ -935,12 +938,26 @@ pub fn run_file_groups_with_cancel(
     }
 
     if !options.dry_run && replay.is_none() {
+        let read_only = policy.read_only_environment.as_deref();
         for file in &parsed_files {
             for request in &file.requests {
-                if options.mutation_guard
-                    && (!request.method.eq_ignore_ascii_case("GET")
-                        || request.directives.download.is_some())
-                {
+                let mutating = !request.method.eq_ignore_ascii_case("GET")
+                    || request.directives.download.is_some();
+                if mutating && (read_only.is_some() || options.mutation_guard) {
+                    if let Some(environment) = read_only {
+                        let message = if request.method.eq_ignore_ascii_case("GET") {
+                            format!(
+                                "live request with @download `{}` is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment",
+                                request.name
+                            )
+                        } else {
+                            format!(
+                                "live non-GET request `{}` ({}) is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment",
+                                request.name, request.method
+                            )
+                        };
+                        return Err(RunFailure::Config(message));
+                    }
                     let message = if request.method.eq_ignore_ascii_case("GET") {
                         format!(
                             "live request with @download `{}` is blocked; pass allow_mutating=true or use dry_run=true",
@@ -958,6 +975,15 @@ pub fn run_file_groups_with_cancel(
                     .headers
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+                if let Some(environment) = read_only
+                    && !has_auth
+                    && request.directives.token_directive.is_some()
+                {
+                    return Err(RunFailure::Config(format!(
+                        "live request with OAuth token exchange `{}` is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment",
+                        request.name
+                    )));
+                }
                 if !options.allow_interactive_oauth
                     && !has_auth
                     && request
@@ -1163,7 +1189,7 @@ pub fn run_file_groups_with_cancel(
         options,
         store,
         config_vars: &config_vars,
-        secret_hosts: &secret_hosts,
+        policy: &policy,
         env_file: &env_file,
         keyring_root,
         timeout_secs,
@@ -1438,7 +1464,7 @@ fn run_dry(
     vars: &Vars<'_>,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
 ) -> RequestResult {
     match resolve_request(request, &file.base_dir, vars, known, BodyMode::DryRun) {
         Ok((resolved, request)) => {
@@ -1492,24 +1518,15 @@ fn run_dry(
             {
                 super::oauth::collect_directive_credentials(directive, vars, known, literals);
             }
-            if let Err(err) = crate::policy::check(
-                &resolved.url,
-                &request.method,
-                &policy_secrets,
-                secret_hosts,
-            ) {
+            if let Err(err) = policy.check_dry_run(&resolved.url, &request.method, &policy_secrets)
+            {
                 return failure_result(&file.path, &request, resolved.url, err);
             }
             if !explicit_auth
                 && request.directives.auth.is_none()
                 && let Some(directive) = &request.directives.token_directive
-                && let Err(err) = super::oauth::check_directive_hosts(
-                    directive,
-                    vars,
-                    known,
-                    literals,
-                    secret_hosts,
-                )
+                && let Err(err) =
+                    super::oauth::check_directive_hosts(directive, vars, known, literals, policy)
             {
                 return failure_result(&file.path, &request, resolved.url, err);
             }

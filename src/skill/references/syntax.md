@@ -41,7 +41,7 @@
 - `# @timeout <secs>`: positive integer. Overrides `--timeout`/config for this request and its `@oauth` call.
 - `# @redirects <N>`: `0` to `100`, default `10`.
   - `0` returns the redirect response itself without classifying or following its `Location`.
-  - For `N > 0`, suzi follows redirects itself and checks `[secrets.hosts]` at every hop: a bound secret may only go to an allowed host over HTTPS (except loopback; plain loopback HTTP is refused if a proxy applies without a `NO_PROXY` exclusion).
+  - For `N > 0`, suzi follows redirects itself and checks `[policy] allow_hosts` and `[secrets.hosts]` at every hop: a bound secret may only go to an allowed host over HTTPS (except loopback; plain loopback HTTP is refused if a proxy applies without a `NO_PROXY` exclusion).
   - Requests carrying unbound secrets/captures, recognizable literal credentials, file bodies (`@body-file`/`@form-file`), stored cookies matching the request or redirect target, or a configured client certificate identity may follow same-origin redirects but stop before a cross-origin request.
   - A cookie newly set by a response is checked before its redirect is followed. Ordinary requests and bound-secret requests whose hop is allowed follow up to `N` redirects.
   - Blocked and refused redirects are final failures, not retried by `@retry` or `@poll`.

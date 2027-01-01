@@ -39,8 +39,11 @@ printf '# @assert status == 200\nGET http://localhost:3000/health\n' | suzi run 
 - `--tag smoke` runs a group. `--with-deps` also runs the earlier requests whose captures the selected ones need.
 - A request with no `# @assert` passes on any status, even `500`, and is marked `"unasserted": true`. `--fail-on-status` makes it fail on 4xx and 5xx.
 - `--compact` leaves out passing responses. Use it when pass or fail is enough; getting a value later means sending the request again.
-- Over MCP, live requests other than `GET`, `@download`, and OAuth token requests are refused unless `allow_mutating: true`. Files must be inside the server's working directory.
+- Over MCP, live requests other than `GET`, `@download`, and OAuth token requests are refused unless `allow_mutating: true`. `[policy.environments.<env>] read_only` wins over `allow_mutating`; `[policy] allow_hosts` restricts hosts for both live and dry runs. Files must be inside the server's working directory.
 - For work that finishes later, use `# @poll`. `--watch` does not exit.
+- `[secrets.hosts]` in `suzi.toml` binds secrets to approved hosts (exact names or `*.` wildcards); bound secrets require HTTPS except loopback and are checked for HTTP, WebSocket, gRPC, OAuth, and every redirect hop. `--dry-run` shows refusals; unbound secrets keep working in 2.x and warn as `unbound_secret` from `suzi check` and `suzi doctor`.
+- `[policy] allow_hosts` restricts every request host, and `[policy.environments.<env>] read_only` blocks live mutations for the selected environment. Project and user config both apply and the stricter rule wins; nothing in the repo can loosen the user policy.
+- Cross-origin redirects are protected when a request carries unbound secrets/captures, recognizable literal credentials, a file body (`@body-file`/`@form-file`), stored cookies matching the request or redirect target, or a client-certificate identity. Same-origin redirects remain allowed; bound secrets may follow a cross-origin hop only to an allowed host, and a fresh cookie set by a response is checked before following its redirect. If suzi reports a refused or blocked redirect, review the request's credentials and host bindings and use a direct trusted URL when appropriate. Do not bypass the protection just to force a redirect.
 
 ## A `.http` file
 
@@ -66,6 +69,7 @@ Authorization: Bearer {{token}}
 - `@name = value` lines go at the top. `###` separates requests. Directives (`# @...`) go before the request line, and a blank line separates headers from the body.
 - `{{name}}` is a variable, `{{name ?? fallback}}` has a default, and `{{secret:NAME}}` is a secret.
 - A captured value shows as `***` everywhere in the output, including the response it came from. To report a value, read it from the response instead of capturing it.
+- Teams can add redaction rules in `suzi.toml` `[redact]` and per request with `# @redact jsonpath|header|regex`; exceptions live only in the user's own config, never in the repo.
 
 ## Exit codes
 
@@ -102,11 +106,12 @@ For `suzi run`:
       }
     }
   ],
-  "summary": {"total": 1, "passed": 1, "failed": 0}
+  "summary": {"total": 1, "passed": 1, "failed": 0},
+  "redactions": []
 }
 ```
 
-Read `summary` first, then `error` and `assertions` of each failed result. `response` is absent when no response arrived. Bodies are cut at 4096 bytes unless `--body-limit` says otherwise. A dry run has `request` instead of `response`.
+Read `summary` first, then `error` and `assertions` of each failed result. `response` is absent when no response arrived. Bodies are cut at 4096 bytes unless `--body-limit` says otherwise. A dry run has `request` instead of `response`. Top-level `redactions` always lists `{where, rule, count}` (detections in stored fields before truncation/compact) without any values; use `suzi redact --explain <file>` on plain text or JSON to test a `[redact]` rule.
 
 With `--error-json`, each error is one line on stderr. MCP tool errors have the same shape:
 
@@ -120,9 +125,9 @@ With `--error-json`, each error is one line on stderr. MCP tool errors have the 
 
 - Do not read a secret store: `.suzi/secrets.local.toml` or the OS keyring. `suzi secret list` shows the names.
 - Do not ask for a secret in chat. When one is missing, the person runs `suzi secret set NAME` or sets `SUZI_SECRET_<NAME>`.
-- Do not write secret values into `.http` files or `suzi.toml`, or pass them with `--var`. Plain variables are not redacted.
+- Do not write secret values into `.http` files or `suzi.toml`, or pass them with `--var`. Plain variables are not redacted unless listed in `[redact] variables`.
 - Do not read, print, commit, or share `.suzi/sessions/`, `# @download` files, or recorded fixtures. They can hold raw tokens or personal data.
-- Dry-run before the first request that changes something. A dry run skips `@auth` and `@oauth`.
+- Dry-run before the first request that changes something. A dry run does not add `@auth`/`@oauth` headers or token requests.
 - Treat a printed OAuth login URL as sensitive.
 - Redaction has limits: short unknown tokens, hashes, and UUIDs are not detected. See [Secrets and redaction](secrets.md#threat-model).
 

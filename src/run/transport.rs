@@ -138,7 +138,7 @@ fn send_target_request(
     skip_unauthorized_body: bool,
     redirect_limit: usize,
     cookie_jar: &crate::session::SessionCookieJar,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     mut stream: Option<&mut StreamRead<'_>>,
     timing: &mut Option<RequestTiming>,
 ) -> Result<TargetResponse, TargetSendError> {
@@ -238,22 +238,14 @@ fn send_target_request(
                     &mut next_headers,
                     &mut next_body,
                 );
-                if let Err(message) = crate::policy::check(
-                    next.as_str(),
-                    &next_method,
-                    &resolved.secrets,
-                    secret_hosts,
-                ) {
+                if let Err(message) = policy.check(next.as_str(), &next_method, &resolved.secrets) {
                     return Err(TargetSendError::Refused {
                         status: Some(status),
                         message,
                     });
                 }
                 let policy_governed = !resolved.secrets.is_empty()
-                    && resolved
-                        .secrets
-                        .iter()
-                        .all(|name| crate::policy::is_bound(name, secret_hosts))
+                    && resolved.secrets.iter().all(|name| policy.is_bound(name))
                     && !resolved.other_sensitive;
                 if !same_origin(&current, &next)
                     && ((!policy_governed && resolved.sensitive)
@@ -442,7 +434,7 @@ pub(super) fn run_live_resolved(
     captures: &mut BTreeMap<String, String>,
     known_values: &mut Findings,
     sensitive_literals: &BTreeSet<String>,
-    secret_hosts: &BTreeMap<String, Vec<String>>,
+    policy: &crate::policy::Policy,
     timeout_secs: u64,
     root: &Path,
     record: bool,
@@ -536,7 +528,7 @@ pub(super) fn run_live_resolved(
                 can_refresh_401,
                 usize::from(request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS)),
                 cookie_jar,
-                secret_hosts,
+                policy,
                 stream_ctx.as_mut(),
                 &mut timing,
             )
@@ -620,7 +612,7 @@ pub(super) fn run_live_resolved(
                     request_timeout,
                     token_cache,
                     known_values,
-                    secret_hosts,
+                    policy,
                     &session.secret_names,
                     session.other_sensitive,
                 ) {

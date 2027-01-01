@@ -87,7 +87,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <p><code>suzi</code> discovers project settings in <code>suzi.toml</code> in the working directory by default, or upward when you opt in with <code>--discover-config</code>. Environment variables, dotenv files, secret backends, sessions, and TLS material are deliberately kept out of <code>.http</code> files so they can differ per machine and never enter git.</p>
 <h2 id="suzitoml">suzi.toml</h2>
 <p><code>suzi schema --json</code> prints the deterministic schema for <code>suzi.toml</code> tables/settings and <code>.http</code> directives; this page and the <a href="reference.html#project-config">reference</a> describe the same rules in prose. <code>suzi run</code> loads <code>suzi.toml</code> from the working directory by default. <code>--config &lt;path&gt;</code> always overrides it, <code>--discover-config</code> opts into searching parent directories for the closest <code>suzi.toml</code> (useful for monorepo service runs; discovery checks the current directory first, then each parent, and stops after the nearest ancestor containing <code>.git</code> or the filesystem root), and <code>--env &lt;name&gt;</code> selects a <code>[environments.&lt;name&gt;]</code> table. <code>suzi env list [--json]</code> and <code>suzi config show [--json]</code> use the same config selection rules; <code>config show</code> always redacts every <code>env_vars</code> value as <code>***</code>. In MCP <code>run_requests</code>, <code>discover_config</code>/<code>--discover-config</code> is confined to the server root, so it never reads a parent outside the workspace. The config also applies to <code>--dry-run</code>, <code>--replay</code>, <code>--record</code>, JSON/human/JUnit output, MCP <code>run_requests</code>, and UI runs.</p>
-<p>A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown <code>--env</code> is a config error (exit <code>2</code>) before any request or network call.</p>
+<p>A missing implicit config is fine. An explicit missing/unreadable file, malformed TOML, unknown key, invalid value, or unknown <code>--env</code> is a config error (exit <code>2</code>) before any request or network call. Suzi also reads the user config at <code>$XDG_CONFIG_HOME/suzi/config.toml</code> or <code>~/.config/suzi/config.toml</code> for <code>[policy]</code> and redaction exceptions; malformed user config is also an error, and user policy can only make rules stricter.</p>
 <pre><code class="language-toml"><span class="t-key">[defaults]</span>
 <span class="t-name">timeout_secs</span> = <span class="t-num">30</span>
 <span class="t-name">body_limit</span> = <span class="t-num">4096</span>
@@ -99,6 +99,29 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 
 <span class="t-key">[secrets]</span>
 <span class="t-name">backend</span> = <span class="t-str">&quot;keyring&quot;</span>
+
+<span class="t-key">[secrets.hosts]</span>
+<span class="t-name">api_token</span> = [<span class="t-str">&quot;api.example.com&quot;</span>, <span class="t-str">&quot;*.staging.example.com&quot;</span>]
+
+<span class="t-key">[policy]</span>
+<span class="t-name">allow_hosts</span> = [<span class="t-str">&quot;*.example.com&quot;</span>, <span class="t-str">&quot;localhost&quot;</span>]
+
+<span class="t-key">[policy.environments.prod]</span>
+<span class="t-name">read_only</span> = <span class="t-num">true</span>
+
+<span class="t-key">[redact]</span>
+<span class="t-name">keys</span> = [<span class="t-str">&quot;pin&quot;</span>, <span class="t-str">&quot;iban&quot;</span>, <span class="t-str">&quot;*_passcode&quot;</span>]
+<span class="t-name">headers</span> = [<span class="t-str">&quot;X-Acme-*&quot;</span>]
+<span class="t-name">variables</span> = [<span class="t-str">&quot;customer_email&quot;</span>]
+<span class="t-name">packs</span> = [<span class="t-str">&quot;pii&quot;</span>]
+
+<span class="t-key">[[redact.rules]]</span>
+<span class="t-name">name</span> = <span class="t-str">&quot;acme-key&quot;</span>
+<span class="t-name">pattern</span> = <span class="t-str">&quot;acme_[a-z0-9]{32}&quot;</span>
+
+<span class="t-key">[[redact.rules]]</span>
+<span class="t-name">name</span> = <span class="t-str">&quot;national-id&quot;</span>
+<span class="t-name">jsonpath</span> = <span class="t-str">&quot;$.customer.national_id&quot;</span>
 
 <span class="t-key">[environments.dev]</span>
 <span class="t-name">env_file</span> = <span class="t-str">&quot;.env.dev&quot;</span>
@@ -114,9 +137,14 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <tbody>
 <tr><td><code>[defaults]</code></td><td><code>timeout_secs</code>, <code>body_limit</code>, <code>session</code>, <code>env_file</code>, <code>cacert</code>, <code>client_cert</code>, <code>client_key</code></td><td><code>body_limit</code> is a non-negative integer or <code>&quot;full&quot;</code>. <code>session</code> must match <code>[A-Za-z0-9_.-]+</code>. <code>client_cert</code> and <code>client_key</code> must be set together; setting only one is a config error.</td></tr>
 <tr><td><code>[secrets]</code></td><td><code>backend</code></td><td><code>&quot;file&quot;</code> (default) or <code>&quot;keyring&quot;</code>. Non-strings, other values, and unknown keys are config errors naming the config path.</td></tr>
-<tr><td><code>[environments.&lt;name&gt;]</code></td><td><code>env_file</code> plus arbitrary plain string variables</td><td>Variables must be valid identifiers such as <code>base_url</code>. They are plain <code>{{name}}</code> values, never secrets and never redacted. Never put secret values in <code>suzi.toml</code>.</td></tr>
+<tr><td><code>[secrets.hosts]</code></td><td><code>&lt;secret&gt;</code></td><td>Array of exact ASCII host names or leading <code>*.</code> wildcard patterns; use punycode (<code>xn--</code>) for internationalized domains. Keys must be valid secret names. Bound secrets require HTTPS except on loopback (and plain loopback HTTP is refused when a proxy applies without a <code>NO_PROXY</code> exclusion); invalid values are config errors naming the config path.</td></tr>
+<tr><td><code>[policy]</code></td><td><code>allow_hosts</code></td><td>Array of exact ASCII host names or leading <code>*.</code> wildcard patterns (no scheme, path, or port). Every request URL, OAuth endpoint, and redirect hop must match. Project and user config both apply when either sets it, so a host must match both lists; invalid values are config errors naming the config path.</td></tr>
+<tr><td><code>[policy.environments.&lt;name&gt;]</code></td><td><code>read_only</code></td><td>Boolean (default <code>false</code>). Blocks live mutating actions when that environment is selected: non-GET requests, GET with <code>@download</code>, OAuth token exchange, and <code>--update-snapshots</code>; <code>true</code> in either project or user config wins. <code>--dry-run</code> still works. <code>read_only</code> belongs here, not under <code>[environments.&lt;name&gt;]</code>.</td></tr>
+<tr><td><code>[redact]</code></td><td><code>keys</code>, <code>headers</code>, <code>variables</code>, <code>packs</code>, <code>rules</code></td><td>Strings and glob patterns (max 128 patterns of at most 128 bytes each); <code>packs</code> supports <code>&quot;pii&quot;</code>; <code>[[redact.rules]]</code> needs <code>name</code> and exactly one of <code>pattern</code> (linear-time regex, 1..=512 bytes, must not match empty text) or <code>jsonpath</code> (1..=256 bytes), max 64 rules total with directives. <code>[[redact.allow]] jsonpath = &quot;...&quot;</code> is accepted only in the user config outside the repo.</td></tr>
+<tr><td><code>[environments.&lt;name&gt;]</code></td><td><code>env_file</code> plus arbitrary plain string variables</td><td>Variables must be valid identifiers such as <code>base_url</code>. They are plain <code>{{name}}</code> values, never secrets and never redacted unless listed in <code>[redact] variables</code>. Never put secret values in <code>suzi.toml</code>.</td></tr>
 </tbody>
 </table></div>
+<p>Policy checks run in the shared run path for the CLI, MCP, and UI. <code>allow_hosts</code> applies to HTTP, WebSocket, gRPC, OAuth authorize/token URLs, and every redirect hop, even for requests with no secrets; <code>--dry-run</code> shows refusals. An empty <code>allow_hosts</code> list allows no hosts. <code>read_only</code> blocks live mutations before sending and cannot be overridden by MCP <code>allow_mutating: true</code>; GET requests and <code>--dry-run</code> still work. Project <code>suzi.toml</code> can never loosen a user policy: a host must satisfy both allow lists, and <code>read_only = true</code> in the user config wins over project <code>false</code>.</p>
 <h3 id="precedence-and-paths">Precedence and paths</h3>
 <p>Effective settings precedence:</p>
 <ol>
@@ -132,6 +160,17 @@ suzi run service.http <span class="t-name">--discover-config</span>  <span class
 suzi env list <span class="t-name">--json</span>
 suzi config show <span class="t-name">--json</span> <span class="t-name">--env</span> dev        <span class="t-com"># env_vars values are always ***</span>
 </code></pre>
+<h2 id="redaction-rules">Redaction rules</h2>
+<p><code>[redact]</code> in <code>suzi.toml</code> lets a team describe its own secrets and sensitive fields without changing suzi&#39;s built-in rules:</p>
+<ul>
+<li><code>keys</code> adds JSON/form key names or <code>*</code> globs treated as sensitive (for example <code>pin</code>, <code>iban</code>, <code>*_passcode</code>); <code>headers</code> adds request/response header names or globs (case-insensitive).</li>
+<li><code>variables</code> names plain variables whose resolved values are treated as secrets everywhere.</li>
+<li><code>packs = [&quot;pii&quot;]</code> enables email, Luhn-valid card number, and mod-97-valid IBAN detection; order numbers and invalid check digits stay readable.</li>
+<li><code>[[redact.rules]]</code> adds named custom rules: <code>pattern</code> is a linear-time regular expression, and <code>jsonpath</code> hides the value at a JSONPath (for example <code>$.customer.national_id</code>).</li>
+<li><code>.http</code> files can add rules for one request with <code># @redact jsonpath &lt;expr&gt;</code>, <code># @redact header &lt;name&gt;</code>, and <code># @redact regex &lt;pattern&gt;</code>.</li>
+</ul>
+<p>Adding protection works from project config, <code>.http</code> directives, and MCP <code>run_requests</code> (<code>redact</code> object). Removing protection works only in the user&#39;s own config outside the repo: <code>$XDG_CONFIG_HOME/suzi/config.toml</code> or <code>~/.config/suzi/config.toml</code> with <code>[[redact.allow]] jsonpath = &quot;$.page.cursor&quot;</code> (a <code>[[redact.allow]]</code> table in project <code>suzi.toml</code> is a config error). An allow exception skips automatic findings at that path, never resolved secrets, captures, or cookies, which stay hidden everywhere. MCP can add rules for a call but has no allow argument.</p>
+<p>Limits: at most 64 regex/JSONPath rules combined (including per-request directives), regex patterns are 1..=512 bytes with a bounded compiled size and rejected if they match empty text, JSONPaths are 1..=256 bytes, and <code>suzi config show --json</code> includes a <code>redaction</code> summary. Test a rule on sample text with <code>suzi redact --explain &lt;file&gt;</code>; it lists where/rule/count and never the hidden value.</p>
 <h2 id="env-files">Env files</h2>
 <p><code>--env-file &lt;path&gt;</code> or <code>env_file</code> in <code>suzi.toml</code> loads a dotenv-style file into a per-run map without modifying the process environment. The CLI <code>--env-file</code> overrides the selected environment&#39;s <code>env_file</code> and <code>[defaults] env_file</code>.</p>
 <p>Syntax rules:</p>
@@ -152,12 +191,14 @@ suzi config show <span class="t-name">--json</span> <span class="t-name">--env</
 <span class="t-name">PLAIN_NOTE</span>=<span class="t-str">&quot;hello\nworld&quot;</span>
 <span class="t-name">EMPTY</span>=
 </code></pre>
-<p><code>SUZI_SECRET_*</code> entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted.</p>
+<p><code>SUZI_SECRET_*</code> entries are treated as secrets and redacted. Plain values are ordinary variables and are not redacted unless listed in <code>[redact] variables</code>.</p>
 <h2 id="variable-precedence">Variable precedence</h2>
 <p>The same name can be defined in several places. The order is listed once, for <a id="plain-name-variables" data-moved href="http-files.html#plain-variable-precedence">plain <code>{{name}}</code> variables</a> and for <a id="secrets-secretname" data-moved href="http-files.html#secret-precedence">secrets <code>{{secret:NAME}}</code></a>.</p>
 <h2 id="secrets-and-redaction">Secrets and redaction</h2>
-<p>Choose where secrets are stored with <code>[secrets] backend</code>. See <a href="secrets.html">Secrets and redaction</a>:</p>
+<p>Choose where secrets are stored with <code>[secrets] backend</code> and bind them to hosts with <code>[secrets.hosts]</code>. See <a href="secrets.html">Secrets and redaction</a>:</p>
 <ul>
+<li><a href="secrets.html#host-bound-secrets">Host-bound secrets</a></li>
+<li><a href="secrets.html#policy">Policy</a></li>
 <li><a id="file-backend" data-moved href="secrets.html#file-backend">File backend</a> and <a id="keyring-backend" data-moved href="secrets.html#keyring-backend">keyring backend</a></li>
 <li><a id="what-gets-redacted" data-moved href="secrets.html#what-gets-redacted">What gets redacted</a></li>
 <li><a id="response-credential-scanning" data-moved href="secrets.html#response-credential-scanning">Response credential scanning</a></li>
@@ -175,7 +216,7 @@ suzi config show <span class="t-name">--json</span> <span class="t-name">--env</
 <li><strong>Compression:</strong> <code>Content-Encoding: gzip</code>, <code>deflate</code>, and <code>brotli</code> responses are decoded automatically.</li>
 <li><strong>Proxies:</strong> standard <code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code> (via HTTP <code>CONNECT</code>), and <code>NO_PROXY</code> environment variables are honored; <code>ALL_PROXY</code> is also supported by reqwest&#39;s system proxy support.</li>
 <li><strong>Bodies:</strong> decoded to text with the <code>Content-Type</code> charset (for example ISO-8859-1, Shift_JIS, or UTF-16), and a byte-order mark overrides it and is removed. A missing, unknown, or clearly wrong charset means lossy UTF-8. SSE and NDJSON are always UTF-8. Assertions, captures, redaction, and output all use the decoded text; the 4 MiB cap counts received bytes.</li>
-<li><strong>Redirects:</strong> default limit <code>10</code>; override per request with <code># @redirects &lt;N&gt;</code> (<code>0..=100</code>). OAuth token acquisition/refresh always uses the default limit of <code>10</code>.</li>
+<li><strong>Redirects:</strong> default limit <code>10</code>; override per request with <code># @redirects &lt;N&gt;</code> (<code>0..=100</code>). Requests carrying unbound secrets, captures, literal credentials, file bodies (<code>@body-file</code>/<code>@form-file</code>), cookies matching the request or redirect target, or a client-certificate identity stop at cross-origin redirects and follow only same-origin redirects. <code>[policy] allow_hosts</code> and bound-secret hosts are checked at every hop; bound secrets follow a cross-origin hop only to an allowed host. See the <code># @redirects</code> row in <a href="http-files.html"><code>.http</code> files</a>. OAuth token acquisition/refresh always uses the default limit of <code>10</code> and applies the same host and protected redirect policy.</li>
 <li><strong>Timeouts:</strong> default <code>30</code> seconds, configurable via <code>--timeout &lt;secs&gt;</code> or <code>[defaults] timeout_secs</code>; a per-request <code># @timeout &lt;secs&gt;</code> overrides both for that request (and its OAuth acquisition/refresh).</li>
 <li><strong>Retries:</strong> per-request <code># @retry</code>; semantics and retryable statuses are in <a href="http-files.html#retries"><code>.http</code> files</a>.</li>
 </ul>
@@ -204,6 +245,7 @@ suzi run api.http <span class="t-name">--cacert</span> ca.pem <span class="t-nam
 <li class="depth-2"><a href="#suzitoml">suzi.toml</a></li>
 <li class="depth-3"><a href="#allowed-keys">Allowed keys</a></li>
 <li class="depth-3"><a href="#precedence-and-paths">Precedence and paths</a></li>
+<li class="depth-2"><a href="#redaction-rules">Redaction rules</a></li>
 <li class="depth-2"><a href="#env-files">Env files</a></li>
 <li class="depth-2"><a href="#variable-precedence">Variable precedence</a></li>
 <li class="depth-2"><a href="#secrets-and-redaction">Secrets and redaction</a></li>

@@ -1,63 +1,142 @@
-//! Request policy: which hosts may receive bound secrets.
+//! Request policy: host allowlist, read-only environments, and which hosts may receive bound secrets.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 
 use url::{Host, Url};
 
-/// Refuse to send `secret_names` to `url` unless every bound secret allows that host and the
-/// transport is HTTPS (except on loopback). Unbound secrets are allowed for 2.x.
+/// Effective policy from project and user config; the stricter of both applies.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    /// Exact hosts or `*.domain` patterns allowed for requests; `None` means unrestricted.
+    pub allow_hosts: Option<Vec<String>>,
+    /// Host bindings from `[secrets.hosts]`.
+    pub secret_hosts: BTreeMap<String, Vec<String>>,
+    /// Selected environment when `[policy.environments.<env>] read_only = true`.
+    pub read_only_environment: Option<String>,
+}
+
+impl Policy {
+    /// Check a live request URL, method, and secret names against the policy.
+    pub fn check(
+        &self,
+        url: &str,
+        method: &str,
+        secret_names: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.check_inner(url, method, secret_names, true)
+    }
+
+    /// Like [`Policy::check`] for `--dry-run`: read-only is skipped because nothing is sent.
+    pub fn check_dry_run(
+        &self,
+        url: &str,
+        method: &str,
+        secret_names: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.check_inner(url, method, secret_names, false)
+    }
+
+    fn check_inner(
+        &self,
+        url: &str,
+        method: &str,
+        secret_names: &BTreeSet<String>,
+        live: bool,
+    ) -> Result<(), String> {
+        let bound: Vec<(&String, Vec<&Vec<String>>)> = secret_names
+            .iter()
+            .filter_map(|name| {
+                let patterns: Vec<&Vec<String>> = self
+                    .secret_hosts
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, patterns)| patterns)
+                    .collect();
+                (!patterns.is_empty()).then_some((name, patterns))
+            })
+            .collect();
+        let read_only =
+            live && self.read_only_environment.is_some() && !method.eq_ignore_ascii_case("GET");
+        if self.allow_hosts.is_none() && bound.is_empty() && !read_only {
+            return Ok(());
+        }
+        let parsed = Url::parse(url).map_err(|_| {
+            if let Some((name, _)) = bound.first() {
+                format!("refused {method}: secret `{name}` was resolved into an invalid URL")
+            } else if self.allow_hosts.is_some() {
+                format!("refused {method}: URL is invalid under [policy] allow_hosts")
+            } else {
+                format!("refused {method}: URL is invalid")
+            }
+        })?;
+        if read_only {
+            let environment = self.read_only_environment.as_deref().unwrap_or_default();
+            let origin = origin_label(&parsed);
+            return Err(format!(
+                "refused {method} to `{origin}`: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment"
+            ));
+        }
+        let host = host_name(&parsed).unwrap_or_default();
+        if let Some(patterns) = &self.allow_hosts
+            && !patterns.iter().any(|pattern| host_matches(pattern, &host))
+        {
+            let origin = origin_label(&parsed);
+            let hint = if host.is_empty() {
+                "add a matching host pattern under [policy] allow_hosts in suzi.toml (and in ~/.config/suzi/config.toml when it sets allow_hosts)".to_string()
+            } else {
+                format!(
+                    "add `{host}` or a matching `*.domain` pattern under [policy] allow_hosts in suzi.toml (and in ~/.config/suzi/config.toml when it sets allow_hosts)"
+                )
+            };
+            return Err(format!(
+                "refused {method} to `{origin}`: host is not allowed by [policy] allow_hosts; {hint}"
+            ));
+        }
+        let loopback = is_loopback(&parsed);
+        let secure = matches!(parsed.scheme(), "https" | "wss");
+        let origin = origin_label(&parsed);
+        for (name, patterns) in bound {
+            if !patterns
+                .iter()
+                .any(|patterns| patterns.iter().any(|pattern| host_matches(pattern, &host)))
+            {
+                return Err(format!(
+                    "refused {method} to `{origin}`: secret `{name}` is not bound to this host; add it under [secrets.hosts] {name} in suzi.toml"
+                ));
+            }
+            if !secure && loopback && http_proxy_applies(&parsed) {
+                return Err(format!(
+                    "refused {method} to `{origin}`: secret `{name}` over HTTP on loopback cannot be sent through a proxy; add this host to NO_PROXY or use HTTPS"
+                ));
+            }
+            if !secure && !loopback {
+                return Err(format!(
+                    "refused {method} to `{origin}`: secret `{name}` requires HTTPS outside loopback; use https or wss"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// True when `name` matches a `[secrets.hosts]` key, ignoring case.
+    pub(crate) fn is_bound(&self, name: &str) -> bool {
+        is_bound(name, &self.secret_hosts)
+    }
+}
+
+/// Backwards-compatible check for bound secrets only; prefer [`Policy::check`].
 pub fn check(
     url: &str,
     method: &str,
     secret_names: &BTreeSet<String>,
     secret_hosts: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
-    let bound: Vec<(&String, Vec<&Vec<String>>)> = secret_names
-        .iter()
-        .filter_map(|name| {
-            let patterns: Vec<&Vec<String>> = secret_hosts
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, patterns)| patterns)
-                .collect();
-            (!patterns.is_empty()).then_some((name, patterns))
-        })
-        .collect();
-    if bound.is_empty() {
-        return Ok(());
+    Policy {
+        secret_hosts: secret_hosts.clone(),
+        ..Policy::default()
     }
-    let parsed = Url::parse(url).map_err(|_| {
-        format!(
-            "refused {method}: secret `{}` was resolved into an invalid URL",
-            bound[0].0
-        )
-    })?;
-    let host = host_name(&parsed).unwrap_or_default();
-    let loopback = is_loopback(&parsed);
-    let secure = matches!(parsed.scheme(), "https" | "wss");
-    let origin = origin_label(&parsed);
-    for (name, patterns) in bound {
-        if !patterns
-            .iter()
-            .any(|patterns| patterns.iter().any(|pattern| host_matches(pattern, &host)))
-        {
-            return Err(format!(
-                "refused {method} to `{origin}`: secret `{name}` is not bound to this host; add it under [secrets.hosts] {name} in suzi.toml"
-            ));
-        }
-        if !secure && loopback && http_proxy_applies(&parsed) {
-            return Err(format!(
-                "refused {method} to `{origin}`: secret `{name}` over HTTP on loopback cannot be sent through a proxy; add this host to NO_PROXY or use HTTPS"
-            ));
-        }
-        if !secure && !loopback {
-            return Err(format!(
-                "refused {method} to `{origin}`: secret `{name}` requires HTTPS outside loopback; use https or wss"
-            ));
-        }
-    }
-    Ok(())
+    .check(url, method, secret_names)
 }
 
 fn first_env(names: &[&str]) -> Option<String> {

@@ -119,6 +119,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <li>Warning <code>code</code> is one of:<ul>
 <li><code>unasserted_request</code>: the request has no <code># @assert</code> or <code># @snapshot</code>.</li>
 <li><code>undefined_variable</code>: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every <code>suzi.toml</code> environment, configured env files, the process environment, built-ins, and <code>??</code> defaults all count. Values you only pass with <code>--var</code>, <code>--env-file</code>, or <code>--config</code> are not known to <code>check</code>; columns of a <code>--data</code> file are when you pass it to <code>check</code> too. Each variable is reported once per file.</li>
+<li><code>unbound_secret</code>: a <code>{{secret:NAME}}</code> reference has no <code>[secrets.hosts]</code> entry in <code>suzi.toml</code>. Unbound secrets still work in 2.x; 3.0 will require binding. Reported once per file and secret.</li>
 <li><code>duplicate_name</code>: an earlier request in the same file has the same name.</li>
 <li><code>unreadable_env_file</code>: a configured env file could not be used, so undefined variables were not checked.</li>
 </ul>

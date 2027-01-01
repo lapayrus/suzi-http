@@ -2,8 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -329,18 +335,100 @@ impl TestDir {
     }
 
     fn write(&self, name: &str, content: &str) {
-        fs::write(self.0.join(name), content).unwrap();
+        let path = self.0.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
     }
 
     fn suzi(&self, args: &[&str]) -> Output {
+        let xdg = self.0.join(".home");
+        fs::create_dir_all(&xdg).unwrap();
+        self.suzi_with_xdg(args, &xdg)
+    }
+
+    fn suzi_with_xdg(&self, args: &[&str], xdg: &Path) -> Output {
         Command::new(env!("CARGO_BIN_EXE_suzi"))
             .args(args)
             .current_dir(&self.0)
+            .env("HOME", xdg)
+            .env("XDG_CONFIG_HOME", xdg)
+            .env("NO_PROXY", "127.0.0.1,localhost")
             .env("SUZI_SECRET_POLICY_API", "policy-secret-value-71")
             .env("SUZI_SECRET_POLICY_UNBOUND", "policy-secret-unbound-72")
             .env("SUZI_SECRET_TOKEN_HOST", "api.example.test")
             .output()
             .unwrap()
+    }
+}
+
+struct LoopServer {
+    addr: SocketAddr,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LoopServer {
+    fn start(redirect: Option<&str>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let redirect = redirect.map(str::to_string);
+        let hits_thread = Arc::clone(&hits);
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_thread.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let response = if let Some(location) = &redirect {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                .to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for LoopServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -837,4 +925,409 @@ fn invalid_secret_hosts_config_is_reported() {
     assert!(text.contains("must be an array"), "{text}");
     assert!(text.contains("bad-name"), "{text}");
     assert!(text.contains("wildcard"), "{text}");
+}
+
+#[test]
+fn policy_struct_enforces_allow_hosts_and_read_only() {
+    let allowed = suzi_http::policy::Policy {
+        allow_hosts: Some(vec![
+            "api.example.test".to_string(),
+            "*.staging.example.test".to_string(),
+        ]),
+        ..Default::default()
+    };
+    assert!(
+        allowed
+            .check("https://api.example.test/v1", "GET", &names(&[]))
+            .is_ok()
+    );
+    assert!(
+        allowed
+            .check("https://canary.staging.example.test/v1", "GET", &names(&[]))
+            .is_ok()
+    );
+    let err = allowed
+        .check(
+            "https://evil.example.test/secret-path?q=1",
+            "GET",
+            &names(&[]),
+        )
+        .unwrap_err();
+    assert!(err.contains("refused GET"), "{err}");
+    assert!(err.contains("[policy] allow_hosts"), "{err}");
+    assert!(err.contains("evil.example.test"), "{err}");
+    assert!(
+        !err.contains("secret-path") && !err.contains("q=1"),
+        "{err}"
+    );
+
+    let empty = suzi_http::policy::Policy {
+        allow_hosts: Some(Vec::new()),
+        ..Default::default()
+    };
+    assert!(
+        empty
+            .check("https://api.example.test/", "GET", &names(&[]))
+            .is_err()
+    );
+
+    let read_only = suzi_http::policy::Policy {
+        read_only_environment: Some("prod".to_string()),
+        ..Default::default()
+    };
+    assert!(
+        read_only
+            .check("https://api.example.test/read", "GET", &names(&[]))
+            .is_ok()
+    );
+    let err = read_only
+        .check("https://api.example.test/write", "POST", &names(&[]))
+        .unwrap_err();
+    assert!(err.contains("refused POST"), "{err}");
+    assert!(err.contains("prod"), "{err}");
+    assert!(err.contains("read-only"), "{err}");
+    assert!(err.contains("read_only = true"), "{err}");
+    assert!(
+        read_only
+            .check("wss://api.example.test/ws", "WEBSOCKET", &names(&[]))
+            .is_err()
+    );
+    assert!(
+        read_only
+            .check("https://api.example.test/pkg.Svc/M", "GRPC", &names(&[]))
+            .is_err()
+    );
+    assert!(
+        read_only
+            .check_dry_run("https://api.example.test/write", "POST", &names(&[]))
+            .is_ok()
+    );
+}
+
+#[test]
+fn allow_hosts_blocks_disallowed_hosts_before_any_send_across_transports() {
+    let dir = TestDir::new("allow-hosts");
+    let server = LoopServer::start(None);
+    dir.write("suzi.toml", "[policy]\nallow_hosts = [\"127.0.0.1\"]\n");
+    dir.write("ok.http", &format!("GET {}/ok\n", server.base()));
+    let out = dir.suzi(&["run", "ok.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.hits(), 1);
+
+    dir.write(
+        "blocked.http",
+        "GET https://evil.example.test/private?token=query-marker\n",
+    );
+    for args in [
+        vec!["run", "blocked.http", "--json"],
+        vec!["run", "blocked.http", "--dry-run", "--json"],
+    ] {
+        let out = dir.suzi(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("refused GET"), "{error}");
+        assert!(error.contains("[policy] allow_hosts"), "{error}");
+        assert!(error.contains("evil.example.test"), "{error}");
+        assert!(!error.contains("query-marker"), "{error}");
+    }
+
+    dir.write(
+        "oauth.http",
+        &format!(
+            "# @oauth client_credentials http://evil.example.test/token client_id=c client_secret=oauth-client-secret\nGET {}/ok\n",
+            server.base()
+        ),
+    );
+    for args in [
+        vec!["run", "oauth.http", "--json"],
+        vec!["run", "oauth.http", "--dry-run", "--json"],
+    ] {
+        let out = dir.suzi(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("[policy] allow_hosts"), "{error}");
+        assert!(error.contains("evil.example.test"), "{error}");
+    }
+    assert_eq!(server.hits(), 1, "oauth refusal must not send");
+
+    dir.write(
+        "websocket.http",
+        "WEBSOCKET ws://evil.example.test/ws\n\nhello\n",
+    );
+    let out = dir.suzi(&["run", "websocket.http", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("WEBSOCKET"), "{error}");
+    assert!(error.contains("[policy] allow_hosts"), "{error}");
+
+    dir.write(
+        "svc.proto",
+        "syntax = \"proto3\";\npackage pkg;\nservice Svc { rpc Method (Req) returns (Req); }\nmessage Req { string value = 1; }\n",
+    );
+    dir.write(
+        "grpc.http",
+        "# @proto svc.proto\nGRPC http://evil.example.test/pkg.Svc/Method\n\n{\"value\":\"x\"}\n",
+    );
+    let out = dir.suzi(&["run", "grpc.http", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("GRPC"), "{error}");
+    assert!(error.contains("[policy] allow_hosts"), "{error}");
+
+    let redirect = LoopServer::start(Some("http://evil.example.test/next"));
+    dir.write("redirect.http", &format!("GET {}/start\n", redirect.base()));
+    let out = dir.suzi(&["run", "redirect.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("refused GET"), "{error}");
+    assert!(error.contains("[policy] allow_hosts"), "{error}");
+    assert!(error.contains("evil.example.test"), "{error}");
+    assert_eq!(redirect.hits(), 1, "only the allowed hop may be sent");
+}
+
+#[test]
+fn user_allow_hosts_is_stricter_and_show_reports_effective_policy() {
+    let dir = TestDir::new("user-allow-hosts");
+    let xdg = TestDir::new("user-allow-hosts-xdg");
+    xdg.write(
+        "suzi/config.toml",
+        "[policy]\nallow_hosts = [\"*.example.test\", \"127.0.0.1\"]\n",
+    );
+    dir.write(
+        "suzi.toml",
+        "[policy]\nallow_hosts = [\"127.0.0.1\", \"localhost\"]\n",
+    );
+    let out = dir.suzi_with_xdg(&["config", "show", "--json"], &xdg.0);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    assert_eq!(
+        doc["settings"]["policy"]["allow_hosts"],
+        serde_json::json!(["127.0.0.1"])
+    );
+    assert_eq!(doc["settings"]["policy"]["read_only"], false);
+
+    let server = LoopServer::start(None);
+    dir.write("ok.http", &format!("GET {}/ok\n", server.base()));
+    let out = dir.suzi_with_xdg(&["run", "ok.http", "--json"], &xdg.0);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.hits(), 1);
+
+    let localhost = server.base().replace("127.0.0.1", "localhost");
+    dir.write("local.http", &format!("GET {localhost}/local\n"));
+    let out = dir.suzi_with_xdg(&["run", "local.http", "--json"], &xdg.0);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("[policy] allow_hosts"), "{error}");
+    assert!(error.contains("localhost"), "{error}");
+    assert_eq!(
+        server.hits(),
+        1,
+        "project config cannot loosen the user policy"
+    );
+}
+
+#[test]
+fn read_only_environment_blocks_live_mutations_but_allows_get_and_dry_run() {
+    let dir = TestDir::new("read-only-env");
+    let server = LoopServer::start(None);
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[environments.prod]\nbase_url = \"{}\"\n\n[policy.environments.prod]\nread_only = true\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "api.http",
+        "# @name read\nGET {{base_url}}/read\n\n###\n\
+         # @name write\nPOST {{base_url}}/write\n\n###\n\
+         # @name download\n# @download out.bin\nGET {{base_url}}/download\n\n###\n\
+         # @name token\n# @oauth client_credentials {{base_url}}/token client_id=client-id client_secret=oauth-client-secret\nGET {{base_url}}/oauth\n",
+    );
+
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--request",
+        "read",
+        "--env",
+        "prod",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.hits(), 1);
+
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--request",
+        "write",
+        "--env",
+        "prod",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("read-only") && err.contains("prod"), "{err}");
+    assert_eq!(server.hits(), 1, "blocked POST must not be sent");
+
+    let out = dir.suzi(&[
+        "run",
+        "api.http",
+        "--request",
+        "write",
+        "--env",
+        "prod",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = json(&out);
+    assert!(doc["results"][0]["error"].is_null(), "{doc}");
+    assert_eq!(server.hits(), 1);
+
+    for request in ["download", "token"] {
+        let out = dir.suzi(&[
+            "run",
+            "api.http",
+            "--request",
+            request,
+            "--env",
+            "prod",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(2), "{request}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("read-only") && err.contains("prod"),
+            "{request}: {err}"
+        );
+        assert_eq!(server.hits(), 1, "{request} must not be sent");
+    }
+    assert!(!dir.0.join("out.bin").exists(), "download must not write");
+
+    let out = dir.suzi(&["run", "api.http", "--env", "prod", "--update-snapshots"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("read-only") && err.contains("prod"), "{err}");
+}
+
+#[test]
+fn user_read_only_cannot_be_loosened_by_project_config() {
+    let dir = TestDir::new("user-read-only");
+    let xdg = TestDir::new("user-read-only-xdg");
+    xdg.write(
+        "suzi/config.toml",
+        "[policy.environments.prod]\nread_only = true\n",
+    );
+    let server = LoopServer::start(None);
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[environments.prod]\nbase_url = \"{}\"\n\n[policy.environments.prod]\nread_only = false\n",
+            server.base()
+        ),
+    );
+    dir.write(
+        "api.http",
+        "# @name read\nGET {{base_url}}/read\n\n###\n# @name write\nPOST {{base_url}}/write\n",
+    );
+    let out = dir.suzi_with_xdg(
+        &[
+            "run",
+            "api.http",
+            "--request",
+            "read",
+            "--env",
+            "prod",
+            "--json",
+        ],
+        &xdg.0,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = dir.suzi_with_xdg(
+        &[
+            "run",
+            "api.http",
+            "--request",
+            "write",
+            "--env",
+            "prod",
+            "--json",
+        ],
+        &xdg.0,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("read-only") && err.contains("prod"), "{err}");
+    assert_eq!(
+        server.hits(),
+        1,
+        "project config cannot loosen user read_only"
+    );
+
+    let out = dir.suzi_with_xdg(&["config", "show", "--env", "prod", "--json"], &xdg.0);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(json(&out)["settings"]["policy"]["read_only"], true);
 }

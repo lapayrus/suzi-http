@@ -72,7 +72,7 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 ## env and config
 
 - `suzi env list [--json] [--config <path>] [--discover-config]` prints sorted environment names, never values. JSON is `{"environments":[...]}`.
-- `suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]` prints effective settings: config path and whether it was discovered, environment, paths, and backend. `env_vars` values always show as `***`. Do not ask for the raw values.
+- `suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]` prints effective settings: config path and whether it was discovered, environment, paths, backend, `policy` (`allow_hosts` merged with user config, `read_only` for the selected environment), and merged redaction. `env_vars` values always show as `***`. Do not ask for the raw values.
 
 ## skill
 

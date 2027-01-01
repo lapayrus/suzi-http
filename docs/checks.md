@@ -40,6 +40,7 @@ These commands find problems before anything is sent: `suzi check` reads your `.
 - Warning `code` is one of:
   - `unasserted_request`: the request has no `# @assert` or `# @snapshot`.
   - `undefined_variable`: nothing defines a plain variable by the time a request uses it. File variables, captures from earlier requests, every `suzi.toml` environment, configured env files, the process environment, built-ins, and `??` defaults all count. Values you only pass with `--var`, `--env-file`, or `--config` are not known to `check`; columns of a `--data` file are when you pass it to `check` too. Each variable is reported once per file.
+  - `unbound_secret`: a `{{secret:NAME}}` reference has no `[secrets.hosts]` entry in `suzi.toml`. Unbound secrets still work in 2.x; 3.0 will require binding. Reported once per file and secret.
   - `duplicate_name`: an earlier request in the same file has the same name.
   - `unreadable_env_file`: a configured env file could not be used, so undefined variables were not checked.
 - `line` is `null` when a problem is not tied to a line; `request` is `null` for `unreadable_env_file`.

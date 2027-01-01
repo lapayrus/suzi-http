@@ -1552,6 +1552,7 @@ fn render_config_show_human(value: &serde_json::Value) -> String {
         "client_key",
         "secret_backend",
         "secret_hosts",
+        "policy",
     ] {
         lines.push(format!("{key}: {}", show_scalar(&settings[key])));
     }

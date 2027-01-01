@@ -24,7 +24,7 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 - Environment selector populated from the working directory's `suzi.toml` via `/api/environments`.
 - A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as `suzi run --json`, including top-level `redactions` entries (`{where, rule, count}`, never values).
 - Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.
-- Runs use the normal parser, runner, config, secrets, assertions, captures, and redaction pipeline. `--dry-run` behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server.
+- Runs use the normal parser, runner, config, secrets, policy, assertions, captures, and redaction pipeline. `--dry-run` behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server, subject to `[policy]` host allowlists and read-only environments from project and user config.
 
 ## Local JSON API
 
@@ -86,7 +86,7 @@ When multiple selection fields (`tags`, `request`, `targets`) are present, a req
 
 Malformed JSON, non-object bodies, wrong field types, an invalid target (`file` missing/empty or `index` missing/non-positive), an unknown environment, a selection matching no requests, or unresolved dependencies with `with_deps: true` return `400` JSON without starting a run. A completed run returns `200` even when requests or assertions fail; the `summary` reports `passed` and `failed`, and optional top-level `warnings` lists redacted dependency-expansion warnings when expansion added a potentially mutating request.
 
-The UI's individual row buttons send `targets` for that row; filtered selections send `targets` for the visible rows when a text filter is active. Every UI run includes `with_deps` from the checkbox state (default `false`); the UI has no mutation guard and surfaces warnings from the result document.
+The UI's individual row buttons send `targets` for that row; filtered selections send `targets` for the visible rows when a text filter is active. Every UI run includes `with_deps` from the checkbox state (default `false`); the UI has no mutation guard other than `[policy.environments.<env>] read_only`, and surfaces warnings from the result document.
 
 ```bash
 TOKEN=<token-from-startup-url>
