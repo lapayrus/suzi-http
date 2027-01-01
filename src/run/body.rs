@@ -1056,16 +1056,23 @@ fn resolve_message(
                             || trimmed.eq_ignore_ascii_case("Basic");
                         if only_scheme {
                             false
-                        } else if sensitive_header {
-                            true
                         } else {
-                            detects_credentials(
-                                known,
+                            let structured = crate::redact::request_has_credentials(
                                 "",
-                                std::slice::from_ref(&(name.clone(), masked)),
-                                None,
+                                &[],
+                                Some(&masked),
+                                known,
                                 &mut sensitive_literals,
-                            )
+                            );
+                            let header = sensitive_header
+                                || detects_credentials(
+                                    known,
+                                    "",
+                                    std::slice::from_ref(&(name.clone(), masked)),
+                                    None,
+                                    &mut sensitive_literals,
+                                );
+                            header || structured
                         }
                     } else {
                         sensitive_header

@@ -52,7 +52,7 @@ pub(crate) fn redact_url_literals(
     known: &std::collections::BTreeSet<String>,
     literals: &std::collections::BTreeSet<String>,
 ) -> String {
-    redirect::redact_origin_with_literals(text, known, literals)
+    redirect::redact_blocked_origin(text, known, literals)
 }
 pub(crate) use client::resolve_client_identity_paths;
 pub(crate) use describe::for_each_request_template;
