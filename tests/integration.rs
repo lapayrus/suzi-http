@@ -4270,6 +4270,52 @@ fn concurrent_trust_approvals_keep_every_project() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_project_config_cannot_reuse_another_projects_approval() {
+    let base = TestDir::new("trust-symlink-config");
+    let xdg = base.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    let approved = base.path().join("approved");
+    let clone = base.path().join("clone");
+    fs::create_dir_all(&approved).unwrap();
+    fs::create_dir_all(&clone).unwrap();
+    let config = "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"/bin/echo\", \"symlink-secret\"]\n";
+    fs::write(approved.join("suzi.toml"), config).unwrap();
+    symlink(approved.join("suzi.toml"), clone.join("suzi.toml")).unwrap();
+    fs::write(
+        clone.join("api.http"),
+        "GET https://example.invalid/?t={{secret:api_token}}\n",
+    )
+    .unwrap();
+
+    let out = suzi_with_env(&approved, &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let out = suzi_with_env(
+        &clone,
+        &["run", "api.http", "--dry-run", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("not trusted"),
+        "cloned symlink reused another project's approval: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+
+    let out = suzi_with_env(&clone, &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = suzi_with_env(
+        &clone,
+        &["run", "api.http", "--dry-run", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("symlink-secret"), "{}", stdout(&out));
+}
+
 #[test]
 fn project_redact_allow_requires_trust_and_works_once_approved() {
     let dir = TestDir::new("project-redact-allow-trust");

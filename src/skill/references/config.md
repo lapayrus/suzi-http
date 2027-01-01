@@ -82,7 +82,7 @@ base_url = "http://localhost:3000"
 
 ## Secrets
 
-- `backend = "file"` (default) uses plaintext `.suzi/secrets.local.toml`. `backend = "keyring"` uses the OS credential store, isolated per project directory, and never touches `.suzi/`. `backend = "command"` runs each `[secrets.commands]` program directly (no shell, stdin closed, 30-second timeout) and keeps stdout/stderr out of errors; values are cached once per run. **Never read either store.**
+- `backend = "file"` (default) uses plaintext `.suzi/secrets.local.toml`. `backend = "keyring"` uses the OS credential store, isolated per project directory, and never touches `.suzi/`. `backend = "command"` runs each `[secrets.commands]` program directly (no shell, stdin closed, 30-second timeout; output over 1 MiB rejected) and keeps stdout/stderr out of errors; values are cached once per run. **Never read either store.**
 - Bind secrets to hosts with `[secrets.hosts]`. Unbound secrets still work in 2.x and get an `unbound_secret` warning from `suzi check` and `suzi doctor`; 3.0 requires binding.
 - `suzi secret set NAME` stores a value from a hidden prompt, or one line of piped stdin. `suzi secret list [--json]` prints sorted names; JSON is `{"secrets":[...]}`. `suzi secret rm NAME` removes one; a missing name succeeds.
 - These commands use `./suzi.toml` and have no `--config` flag. They print only names, never values. Failures and invalid names exit `2`. With `backend = "command"`, `set`/`rm` are rejected and `list` returns configured names without running commands; `doctor` and `check` never run commands either.

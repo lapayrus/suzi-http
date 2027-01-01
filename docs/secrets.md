@@ -76,7 +76,7 @@ api_token = ["op", "read", "op://team/api/token"]
 ```
 
 - Suzi runs the program directly, never through a shell: the first item is the program and the rest are arguments. Standard input is closed. A single trailing newline is trimmed; non-UTF-8 or empty output fails the request.
-- Each command has a 30-second timeout. Failures report only the secret name, program, and exit code or timeout; stdout and stderr never appear in errors or output. Resolved values are redacted like other secrets and cached once per run, even with `--jobs` or multiple requests.
+- Each command has a 30-second timeout and output over 1 MiB is rejected. Failures report only the secret name, program, and exit code or timeout; stdout and stderr never appear in errors or output. Resolved values are redacted like other secrets and cached once per run, even with `--jobs` or multiple requests.
 - Process `SUZI_SECRET_<NAME>` and env-file values still win and do not run the command. A missing command secret fails the request; there is no fallback to the file store or keyring.
 - `secret set` and `secret rm` reject the command backend as read-only. `secret list` and MCP `list_secrets` return the configured secret names sorted, without running commands. `check` and `doctor` never run command programs.
 - Invalid entries (a non-array value, invalid secret name, empty program, non-string argument, or NUL byte) are config errors (exit `2`).

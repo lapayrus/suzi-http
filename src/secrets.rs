@@ -2188,4 +2188,124 @@ mod tests {
         assert!(err.message().contains("[secrets.commands]"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn command_output_limit_boundaries() {
+        use std::io::Cursor;
+
+        let exact = vec![b'a'; MAX_COMMAND_OUTPUT_BYTES];
+        let read = read_bounded(Cursor::new(&exact)).unwrap();
+        assert_eq!(read.len(), MAX_COMMAND_OUTPUT_BYTES);
+        assert_eq!(read, exact);
+        let over = vec![b'b'; MAX_COMMAND_OUTPUT_BYTES + 1];
+        let read = read_bounded(Cursor::new(&over)).unwrap();
+        assert_eq!(read.len(), MAX_COMMAND_OUTPUT_BYTES + 1);
+        assert_eq!(read, over);
+
+        #[cfg(unix)]
+        {
+            let err = run_command_secret(
+                "api_token",
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "head -c 1048577 /dev/zero | tr '\\0' a".to_string(),
+                ],
+                Duration::from_secs(10),
+            )
+            .unwrap_err();
+            assert!(err.message().contains("too much output"), "{err}");
+            assert!(err.message().contains("/bin/sh"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_cache_does_not_block_other_secrets_or_cache_hits() {
+        let root = temp_root("command-cache-isolation");
+        let fast_script = root.join("fast.sh");
+        let slow_script = root.join("slow.sh");
+        let started = root.join("slow-started");
+        let release = root.join("release-slow");
+        fs::write(&fast_script, "#!/bin/sh\nprintf 'fast-command-secret\\n'\n").unwrap();
+        fs::write(
+            &slow_script,
+            "#!/bin/sh\n: > \"$1\"\nwhile [ ! -e \"$2\" ]; do sleep 0.02; done\nprintf 'slow-command-secret\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fast_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let commands = BTreeMap::from([
+            ("fast".to_string(), vec![fast_script.display().to_string()]),
+            (
+                "slow".to_string(),
+                vec![
+                    slow_script.display().to_string(),
+                    started.display().to_string(),
+                    release.display().to_string(),
+                ],
+            ),
+        ]);
+        let cache = CommandSecretCache::new(BTreeMap::new());
+        let backend = CommandBackend {
+            commands: &commands,
+            cache: &cache,
+        };
+        let store = BTreeMap::new();
+        let store_ref = &store;
+        let mut known = Findings::new();
+        assert_eq!(
+            resolve_secret_with_backends("fast", store_ref, None, None, Some(backend), &mut known,)
+                .unwrap(),
+            "fast-command-secret"
+        );
+
+        let (fast_tx, fast_rx) = std::sync::mpsc::channel();
+        let (slow_tx, slow_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut known = Findings::new();
+                let result = resolve_secret_with_backends(
+                    "slow",
+                    store_ref,
+                    None,
+                    None,
+                    Some(backend),
+                    &mut known,
+                )
+                .map_err(SecretResolveError::into_message);
+                let _ = slow_tx.send(result);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(started.exists(), "slow command did not start");
+            scope.spawn(move || {
+                let mut known = Findings::new();
+                let result = resolve_secret_with_backends(
+                    "fast",
+                    store_ref,
+                    None,
+                    None,
+                    Some(backend),
+                    &mut known,
+                )
+                .map_err(SecretResolveError::into_message);
+                let _ = fast_tx.send(result);
+            });
+            let fast_result = fast_rx.recv_timeout(Duration::from_secs(1));
+            let _ = fs::write(&release, "go");
+            match fast_result {
+                Ok(Ok(value)) => assert_eq!(value, "fast-command-secret"),
+                Ok(Err(err)) => panic!("cached secret failed: {err}"),
+                Err(_) => panic!("cached secret waited on a different command"),
+            }
+            let slow_result = slow_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("slow command result");
+            assert_eq!(slow_result.unwrap(), "slow-command-secret");
+        });
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

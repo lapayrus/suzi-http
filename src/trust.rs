@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,15 +27,34 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn canonical_config(config_path: &Path) -> PathBuf {
-    fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf())
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !absolute.is_absolute() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn project_key(config_path: &Path) -> String {
-    let canonical = canonical_config(config_path);
+    let configured = absolute_lexical(config_path);
     let mut hasher = Sha256::new();
     hasher.update(b"suzi-trust-path-v1\0");
-    hasher.update(canonical.as_os_str().as_encoded_bytes());
+    hasher.update(configured.as_os_str().as_encoded_bytes());
     hex(&hasher.finalize())
 }
 
@@ -257,6 +276,16 @@ mod tests {
         let file = nested.join("suzi.toml");
         fs::write(&file, "").unwrap();
         assert_eq!(project_key(&file), project_key(&nested.join("./suzi.toml")));
+        assert_eq!(
+            project_key(&file),
+            project_key(&nested.join("sub/../suzi.toml"))
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_ne!(project_key(&link), project_key(&file));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
