@@ -1623,9 +1623,14 @@ fn acquire_oauth_token(
                 return Err("OAuth token request failed: too many redirects".to_string());
             }
             if !matches!(next.scheme(), "http" | "https") {
-                return Err(format!(
+                let message = format!(
                     "OAuth token request failed: redirected to an unsupported URL scheme `{}`",
                     next.scheme()
+                );
+                return Err(redact_origin_with_literals(
+                    &message,
+                    known_values,
+                    &literals,
                 ));
             }
             let current = response.url().clone();

@@ -561,6 +561,11 @@ pub(super) fn run_live_resolved(
                 continue;
             }
             Err(TargetSendError::Final { status, message }) => {
+                let message = super::redirect::redact_origin_with_literals(
+                    &message,
+                    known_values,
+                    sensitive_literals,
+                );
                 let mut result = base(resolved.url);
                 result.status = status;
                 result.duration_ms = elapsed.as_millis() as u64;

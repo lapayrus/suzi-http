@@ -249,6 +249,11 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-custom-scheme" => Response {
+            status: 307,
+            headers: vec![("Location".into(), "AbC://evil.test/x".into())],
+            body: Vec::new(),
+        },
         "/oauth/token/redirect-mtls" => Response {
             status: 307,
             headers: vec![(
@@ -713,6 +718,11 @@ fn route(req: &Recorded) -> Response {
                 "Location".into(),
                 format!("http://127.0.0.1:{}/collect", target_port(req)),
             )],
+            body: Vec::new(),
+        },
+        "/redirect-custom-scheme" => Response {
+            status: 307,
+            headers: vec![("Location".into(), "AbC://evil.test/x".into())],
             body: Vec::new(),
         },
         "/redirect-via-same-origin" => Response {
@@ -25204,6 +25214,7 @@ fn bound_secret_header_text_with_colon_follows_allowed_redirect() {
             "X-Note: {{secret:api}} see https://example.test/path",
         ),
         ("quote-time.http", "X-Note: say \"{{secret:api}} at 12:30"),
+        ("prose-key.http", "X-Note: {{secret:api}} see note: hello"),
     ] {
         dir.write(
             file,
@@ -25226,7 +25237,7 @@ fn bound_secret_header_text_with_colon_follows_allowed_redirect() {
             stderr(&out)
         );
     }
-    assert_eq!(target.request_count(), 3);
+    assert_eq!(target.request_count(), 4);
 }
 
 #[test]
@@ -25269,6 +25280,77 @@ fn bound_secret_unmatched_quote_key_blocks_redirect() {
         assert!(!stdout(&out).contains(literal));
         assert_eq!(target.request_count(), 0);
     }
+}
+
+#[test]
+fn bound_secret_form_key_without_space_blocks_redirect() {
+    let dir = TestDir::new("policy-form-key-no-space");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "form.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/x-www-form-urlencoded\n\n{{{{secret:api}}}}=literal-form-password-999\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "form.http", "--json"],
+        &[("SUZI_SECRET_API", "password")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(!stdout(&out).contains("literal-form-password-999"));
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn redirect_scheme_redacts_short_mixed_case_secret() {
+    let dir = TestDir::new("policy-redirect-scheme-redaction");
+    let source = TestServer::start();
+    let secret = "AbC";
+    dir.write("suzi.toml", "[secrets.hosts]\napi = [\"127.0.0.1\"]\n");
+    dir.write(
+        "scheme.http",
+        &format!(
+            "GET {}/redirect-custom-scheme\nX-Secret: {{{{secret:api}}}}\n",
+            source.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "scheme.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("unsupported URL scheme"), "{error}");
+    assert!(!error.to_ascii_lowercase().contains("abc"), "{error}");
+
+    dir.write(
+        "oauth-scheme.http",
+        &format!(
+            "# @oauth client_credentials {}/oauth/token/redirect-custom-scheme client_id=id client_secret={{{{secret:api}}}}\nGET {}/me\n",
+            source.base(),
+            source.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "oauth-scheme.http", "--json"],
+        &[("SUZI_SECRET_API", secret)],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("unsupported URL scheme"), "{error}");
+    assert!(!error.to_ascii_lowercase().contains("abc"), "{error}");
 }
 
 #[test]

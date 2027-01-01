@@ -315,6 +315,14 @@ fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
 }
 
 fn secret_in_key_position(input: &str) -> bool {
+    secret_in_key_position_scoped(input, true)
+}
+
+fn header_secret_in_key_position(input: &str) -> bool {
+    secret_in_key_position_scoped(input, false)
+}
+
+fn secret_in_key_position_scoped(input: &str, allow_words: bool) -> bool {
     let ranges = crate::parser::template_ranges(input);
     let mut quoted_result: Vec<Option<bool>> = vec![None; ranges.len()];
     let mut quote = None;
@@ -373,6 +381,24 @@ fn secret_in_key_position(input: &str) -> bool {
         let mut pos = ranges[index].1;
         let next_range = index + 1;
         let mut result = false;
+        if !allow_words {
+            let mut next_pos = pos;
+            let mut next = None;
+            for (offset, candidate) in input[pos..].char_indices() {
+                if !candidate.is_whitespace() {
+                    next_pos = pos + offset;
+                    next = Some(candidate);
+                    break;
+                }
+            }
+            if next_range < ranges.len() && ranges[next_range].0 == next_pos {
+                result = key_after_range[next_range];
+            } else {
+                result = matches!(next, Some(':') | Some('=') | Some('>'));
+            }
+            key_after_range[index] = result;
+            continue;
+        }
         while pos < input.len() {
             let ch = input[pos..].chars().next().expect("non-empty slice");
             if next_range < ranges.len() && ranges[next_range].0 == pos {
@@ -380,7 +406,11 @@ fn secret_in_key_position(input: &str) -> bool {
                 break;
             }
             match ch {
-                ':' | '=' => {
+                '=' => {
+                    result = true;
+                    break;
+                }
+                ':' => {
                     let followed = input[pos + ch.len_utf8()..].chars().next();
                     if followed.is_none_or(|next| next.is_whitespace()) {
                         result = true;
@@ -807,7 +837,9 @@ fn resolve_message(
                 if name.eq_ignore_ascii_case("cookie") {
                     add_cookie_request_values(&resolved, known);
                 }
-                if secret_in_key_position(value) || crate::vars::has_mixed_secret_transform(value) {
+                if header_secret_in_key_position(value)
+                    || crate::vars::has_mixed_secret_transform(value)
+                {
                     other_sensitive = true;
                 }
                 if has_secret {
