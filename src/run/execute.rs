@@ -975,6 +975,22 @@ pub fn run_file_groups_with_cancel(
                     .headers
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+                if let Some(environment) = read_only
+                    && !has_auth
+                    && request.directives.auth.is_none()
+                    && request
+                        .directives
+                        .token_directive
+                        .as_ref()
+                        .is_some_and(|directive| {
+                            matches!(&directive.grant, OAuthGrant::Browser { .. })
+                        })
+                {
+                    return Err(RunFailure::Config(format!(
+                        "live request with OAuth token exchange `{}` is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment",
+                        request.name
+                    )));
+                }
                 if !options.allow_interactive_oauth
                     && !has_auth
                     && request.directives.auth.is_none()

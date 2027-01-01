@@ -146,10 +146,14 @@ fn read_only_and_allow_hosts_policy_apply_to_mcp_and_override_allow_mutating() {
         "[environments.prod]\nbase_url = \"{base}\"\n\n[policy]\nallow_hosts = [\"127.0.0.1\"]\n\n[policy.environments.prod]\nread_only = true\n"
     );
     let http = "# @name read\n# @assert status == 200\nGET {{base_url}}/ok\n\n###\n# @name write\nPOST {{base_url}}/write\n";
+    let browser = format!(
+        "# @oauth browser {base}/token authorize_url={base}/authorize client_id=c\nGET {base}/browser\n"
+    );
     let mut mcp = Mcp::new(&[
         ("suzi.toml", config.as_str()),
         ("api.http", http),
         ("blocked.http", "GET https://evil.example.test/private\n"),
+        ("browser.http", browser.as_str()),
     ]);
     let read = mcp.call(
         "run_requests",
@@ -201,6 +205,26 @@ fn read_only_and_allow_hosts_policy_apply_to_mcp_and_override_allow_mutating() {
     let rendered = blocked.to_string();
     assert!(rendered.contains("[policy] allow_hosts"), "{rendered}");
     assert!(rendered.contains("evil.example.test"), "{rendered}");
+
+    let browser_error = mcp.error(
+        "run_requests",
+        json!({"pattern": "browser.http", "env": "prod", "allow_mutating": true}),
+    );
+    let message = browser_error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("read-only") && message.contains("prod"),
+        "{browser_error}"
+    );
+    assert_eq!(browser_error["code"], "config", "{browser_error}");
+    let hint = browser_error["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("another environment") && hint.contains("read-only policy"),
+        "{browser_error}"
+    );
+    assert!(
+        !browser_error.to_string().contains("no_browser=false"),
+        "{browser_error}"
+    );
 }
 
 #[test]
