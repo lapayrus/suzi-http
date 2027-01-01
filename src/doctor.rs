@@ -269,10 +269,14 @@ fn secret_values(vars: &BTreeMap<String, String>) -> impl Iterator<Item = String
 fn add_check_findings(findings: &mut Findings, report: &CheckReport) {
     for error in &report.errors {
         let (code, fix) = match error.code {
-            ErrorCode::Config if error.file == CONFIG_FILE => (
-                FindingCode::InvalidConfig,
-                "correct suzi.toml, or run `suzi trust` if it is only unapproved; `suzi schema` lists the supported settings",
-            ),
+            ErrorCode::Config if error.file == CONFIG_FILE => {
+                let fix = if error.message.contains("trust file") {
+                    "fix or remove the trust file named in the message, then run `suzi trust` again"
+                } else {
+                    "correct suzi.toml, or run `suzi trust` if it is only unapproved; `suzi schema` lists the supported settings"
+                };
+                (FindingCode::InvalidConfig, fix)
+            }
             ErrorCode::Config => (
                 FindingCode::InvalidRequest,
                 "remove one of the two directives",
@@ -440,7 +444,14 @@ fn check_secrets(
     let mut unknown = match backend {
         None => Some((
             "suzi.toml did not load, so their source is unknown",
-            "correct or approve suzi.toml with `suzi trust`, then run `suzi doctor` again",
+            if crate::config::problems(root, false)
+                .iter()
+                .any(|problem| problem.contains("trust file"))
+            {
+                "fix or remove the trust file named in the message, then run `suzi trust` again"
+            } else {
+                "correct or approve suzi.toml with `suzi trust`, then run `suzi doctor` again"
+            },
         )),
         Some(SecretBackend::Keyring) => Some((
             "doctor does not open the OS keyring",

@@ -248,7 +248,7 @@ pub fn schema_value() -> Value {
                             "name": "<secret>",
                             "type": "array of strings (program and arguments)",
                             "default": "{}",
-                            "description": "Program run directly without a shell to fetch this secret when backend = \"command\"; stdin is closed, the timeout is 30 seconds, and output over 1 MiB is rejected. Project commands require `suzi trust` approval (or SUZI_TRUST=1 in CI).",
+                            "description": "Program run directly without a shell to fetch this secret when backend = \"command\"; stdin is closed, the timeout is 30 seconds, and output over 1 MiB is rejected. A relative program path containing / or \\ resolves from the config file directory; bare names use PATH. Project commands require `suzi trust` approval (or SUZI_TRUST=1 in CI).",
                         },
                     ],
                 },

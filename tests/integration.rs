@@ -3998,7 +3998,7 @@ fn command_secret_backend_requires_trust_runs_once_and_honors_env_precedence() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(
-        err.contains("not trusted") && err.contains("suzi trust"),
+        err.contains("not trusted") && err.contains("suzi trust --config suzi.toml"),
         "{err}"
     );
     assert!(!log.exists(), "untrusted command ran");
@@ -4100,7 +4100,8 @@ fn command_secret_backend_requires_trust_runs_once_and_honors_env_precedence() {
     );
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("changed since it was trusted"),
+        stderr(&out).contains("changed since it was trusted")
+            && stderr(&out).contains("suzi trust --config suzi.toml"),
         "{}",
         stderr(&out)
     );
@@ -4372,7 +4373,7 @@ fn mcp_confined_config_cannot_reuse_another_projects_approval_through_symlink() 
     assert_eq!(envelope["code"], "config", "{call}");
     let message = envelope["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("not trusted") && message.contains("suzi trust"),
+        message.contains("not trusted") && message.contains("suzi trust --config clone/suzi.toml"),
         "{call}"
     );
     assert!(
@@ -4401,6 +4402,76 @@ fn mcp_confined_config_cannot_reuse_another_projects_approval_through_symlink() 
         !stdout_text.contains("mcp-symlink-secret-773"),
         "resolved command value leaked: {stdout_text}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn command_secret_relative_program_resolves_from_config_directory_with_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("command-relative-program");
+    let xdg = dir.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let root_log = dir.path().join("root.log");
+    let sub_log = sub.join("sub.log");
+    dir.write(
+        "fetch.sh",
+        &format!(
+            "#!/bin/sh\nprintf 'x' >> \"{}\"\nprintf 'root-relative-secret-5a\\n'\n",
+            root_log.display()
+        ),
+    );
+    fs::set_permissions(
+        dir.path().join("fetch.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(
+        sub.join("fetch.sh"),
+        format!(
+            "#!/bin/sh\nprintf 'x' >> \"{}\"\nprintf 'sub-relative-secret-9z\\n'\n",
+            sub_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(sub.join("fetch.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    dir.write(
+        "suzi.toml",
+        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"./fetch.sh\"]\n",
+    );
+    fs::write(
+        sub.join("api.http"),
+        "GET https://example.invalid/?t={{secret:api_token}}\n",
+    )
+    .unwrap();
+
+    let out = suzi_with_env(dir.path(), &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = suzi_with_env(
+        &sub,
+        &[
+            "run",
+            "api.http",
+            "--discover-config",
+            "--dry-run",
+            "--json",
+        ],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(&root_log).unwrap(),
+        "x",
+        "root script did not run"
+    );
+    assert!(
+        !sub_log.exists(),
+        "relative program resolved from the working directory instead of the config directory"
+    );
+    assert!(!stdout(&out).contains("root-relative-secret-5a"));
+    assert!(!stdout(&out).contains("sub-relative-secret-9z"));
 }
 
 #[test]
@@ -27398,6 +27469,8 @@ fn bound_secret_url_query_follows_allowed_hop_and_blocks_literal_query() {
 fn suzi_bin() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_suzi"));
     let home = std::env::temp_dir().join(format!("suzi-test-empty-home-{}", std::process::id()));
-    cmd.env("HOME", &home).env("XDG_CONFIG_HOME", &home);
+    cmd.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env_remove("SUZI_TRUST");
     cmd
 }

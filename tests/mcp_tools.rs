@@ -45,6 +45,7 @@ impl Mcp {
             .env("XDG_CONFIG_HOME", &home)
             .env("SUZI_SECRET_IT_TOOLS", SECRET)
             .env("NO_PROXY", "127.0.0.1")
+            .env_remove("SUZI_TRUST")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -57,6 +57,7 @@ impl Project {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &home)
+            .env_remove("SUZI_TRUST")
             .envs(envs.iter().copied())
             .output()
             .unwrap();
@@ -705,6 +706,49 @@ fn doctor_points_untrusted_config_at_suzi_trust() {
             .as_str()
             .unwrap()
             .contains("did not load"),
+        "{not_checked}"
+    );
+}
+
+#[test]
+fn doctor_points_malformed_trust_file_at_the_trust_file() {
+    let project = Project::new(&[
+        (".gitignore", ".suzi/\n"),
+        (
+            "a.http",
+            "# @assert status == 200\nGET http://127.0.0.1:9/{{secret:cmd_secret}}\n",
+        ),
+        (
+            "suzi.toml",
+            "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\ncmd_secret = [\"/bin/true\"]\n",
+        ),
+    ]);
+    fs::create_dir_all(project.base.join("home/suzi")).unwrap();
+    fs::write(project.base.join("home/suzi/trust.toml"), "broken [").unwrap();
+    let (code, document) = project.json("doctor");
+    assert_eq!(code, 2, "{document}");
+    let findings = document["findings"].as_array().unwrap();
+    let invalid = findings
+        .iter()
+        .find(|finding| finding["code"] == "invalid_config")
+        .unwrap();
+    assert!(
+        invalid["fix"].as_str().unwrap().contains("trust file"),
+        "{invalid}"
+    );
+    assert!(
+        invalid["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse trust file"),
+        "{invalid}"
+    );
+    let not_checked = findings
+        .iter()
+        .find(|finding| finding["code"] == "secrets_not_checked")
+        .unwrap();
+    assert!(
+        not_checked["fix"].as_str().unwrap().contains("trust file"),
         "{not_checked}"
     );
 }

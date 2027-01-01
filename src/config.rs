@@ -730,7 +730,20 @@ fn load_with_options(
         Some(value) => SecretBackend::parse(value, display)?,
         None => SecretBackend::default(),
     };
-    let secret_commands = parse_secret_commands(&raw.secrets.commands, display)?;
+    let mut secret_commands = parse_secret_commands(&raw.secrets.commands, display)?;
+    for argv in secret_commands.values_mut() {
+        let Some(program) = argv.first_mut() else {
+            continue;
+        };
+        if (program.contains('/') || program.contains('\\'))
+            && !Path::new(program.as_str()).is_absolute()
+        {
+            *program = base_dir
+                .join(program.as_str())
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
     let mut secret_hosts = BTreeMap::new();
     for (key, value) in &raw.secrets.hosts {
         secret_hosts.insert(key.clone(), parse_secret_hosts(key, value, display)?);

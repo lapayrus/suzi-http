@@ -203,10 +203,10 @@ pub fn check(
     match doc.approved.get(&key) {
         Some(approved) if *approved == config_digest(commands, allow) => Ok(()),
         Some(_) => Err(format!(
-            "config `{display}` changed since it was trusted; run `suzi trust` again or set {TRUST_ENV}=1 for CI"
+            "config `{display}` changed since it was trusted; run `suzi trust --config {display}` again or set {TRUST_ENV}=1 for CI"
         )),
         None => Err(format!(
-            "config `{display}` is not trusted: it defines [secrets.commands] or [[redact.allow]] entries; run `suzi trust` in the project or set {TRUST_ENV}=1 for CI"
+            "config `{display}` is not trusted: it defines [secrets.commands] or [[redact.allow]] entries; run `suzi trust --config {display}` or set {TRUST_ENV}=1 for CI"
         )),
     }
 }
