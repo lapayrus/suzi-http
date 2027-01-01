@@ -371,8 +371,8 @@ fn acquire_browser_oauth_token(
     secret_names: &BTreeSet<String>,
     other_sensitive: bool,
 ) -> Result<(String, String), String> {
-    let token_url = validate_oauth_url(token_url, "token")?;
-    let mut authorize_url = validate_oauth_url(authorize_url, "authorization")?;
+    let token_url = validate_endpoint(token_url, "token")?;
+    let mut authorize_url = validate_endpoint(authorize_url, "authorization")?;
 
     let code_verifier = generate_oauth_random(32)?;
     let state = generate_oauth_random(24)?;
@@ -434,7 +434,7 @@ fn acquire_browser_oauth_token(
     )
 }
 
-fn validate_oauth_url(raw: &str, label: &str) -> Result<url::Url, String> {
+fn validate_endpoint(raw: &str, label: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(raw).map_err(|_| format!("invalid OAuth {label} URL"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
         return Err(format!("OAuth {label} URL must be an absolute http(s) URL"));
@@ -934,12 +934,12 @@ fn collect_template_secrets(input: &str, names: &mut BTreeSet<String>) {
     }
 }
 
-fn oauth_has_literal_transform(oauth: &OAuthDirective) -> bool {
+fn oauth_has_literal_transform(directive: &OAuthDirective) -> bool {
     let check = crate::vars::has_literal_transform;
-    if check(&oauth.token_url) {
+    if check(&directive.token_url) {
         return true;
     }
-    match &oauth.grant {
+    match &directive.grant {
         OAuthGrant::ClientCredentials {
             client_id,
             client_secret,
@@ -1011,13 +1011,20 @@ fn collect_oauth_field_credentials(
 }
 
 pub(super) fn collect_directive_credentials(
-    oauth: &OAuthDirective,
+    directive: &OAuthDirective,
     vars: &Vars<'_>,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
 ) {
-    collect_oauth_field_credentials("token_url", &oauth.token_url, false, vars, known, literals);
-    match &oauth.grant {
+    collect_oauth_field_credentials(
+        "token_url",
+        &directive.token_url,
+        false,
+        vars,
+        known,
+        literals,
+    );
+    match &directive.grant {
         OAuthGrant::ClientCredentials {
             client_id,
             client_secret,
@@ -1142,18 +1149,18 @@ pub(super) fn collect_directive_credentials(
 /// Check the `@oauth` token and authorize URLs for host-bound secrets during `--dry-run`,
 /// without sending anything.
 pub(super) fn check_directive_hosts(
-    oauth: &OAuthDirective,
+    directive: &OAuthDirective,
     vars: &Vars<'_>,
     known: &mut Findings,
     literals: &mut BTreeSet<String>,
     secret_hosts: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
-    collect_directive_credentials(oauth, vars, known, literals);
+    collect_directive_credentials(directive, vars, known, literals);
     let mut token_names = BTreeSet::new();
-    collect_template_secrets(&oauth.token_url, &mut token_names);
+    collect_template_secrets(&directive.token_url, &mut token_names);
     let mut authorize_names = BTreeSet::new();
     let mut browser_authorize = None;
-    match &oauth.grant {
+    match &directive.grant {
         OAuthGrant::ClientCredentials {
             client_id,
             client_secret,
@@ -1224,7 +1231,7 @@ pub(super) fn check_directive_hosts(
         value: token_url,
         secrets,
         other_sensitive: _,
-    }) = vars.resolve_inner(&oauth.token_url, known)
+    }) = vars.resolve_inner(&directive.token_url, known)
     {
         token_names.extend(secrets);
         crate::policy::check(&token_url, "POST", &token_names, secret_hosts)?;

@@ -79,13 +79,13 @@ fn auth_detail(auth: &AuthDirective) -> Value {
     })
 }
 
-fn oauth_detail(oauth: &OAuthDirective) -> Value {
-    match &oauth.grant {
+fn oauth_detail(directive: &OAuthDirective) -> Value {
+    match &directive.grant {
         OAuthGrant::ClientCredentials {
             client_id, scope, ..
         } => json!({
             "flow": "client_credentials",
-            "token_url": masked(&oauth.token_url),
+            "token_url": masked(&directive.token_url),
             "client_id": masked(client_id),
             "client_secret": "***",
             "scope": scope.as_deref().map(masked),
@@ -97,7 +97,7 @@ fn oauth_detail(oauth: &OAuthDirective) -> Value {
             ..
         } => json!({
             "flow": "refresh_token",
-            "token_url": masked(&oauth.token_url),
+            "token_url": masked(&directive.token_url),
             "client_id": masked(client_id),
             "client_secret": sensitive_optional(client_secret),
             "refresh_token": "***",
@@ -112,7 +112,7 @@ fn oauth_detail(oauth: &OAuthDirective) -> Value {
             ..
         } => json!({
             "flow": "authorization_code",
-            "token_url": masked(&oauth.token_url),
+            "token_url": masked(&directive.token_url),
             "client_id": masked(client_id),
             "client_secret": sensitive_optional(client_secret),
             "code": "***",
@@ -127,7 +127,7 @@ fn oauth_detail(oauth: &OAuthDirective) -> Value {
             scope,
         } => json!({
             "flow": "browser",
-            "token_url": masked(&oauth.token_url),
+            "token_url": masked(&directive.token_url),
             "authorize_url": masked(authorize_url),
             "client_id": masked(client_id),
             "client_secret": sensitive_optional(client_secret),
@@ -174,9 +174,9 @@ pub(crate) fn for_each_request_template<'a>(request: &'a Request, mut visit: imp
         visit(&auth.user);
         visit(&auth.password);
     }
-    if let Some(oauth) = &request.directives.oauth {
-        visit(&oauth.token_url);
-        match &oauth.grant {
+    if let Some(directive) = &request.directives.token_directive {
+        visit(&directive.token_url);
+        match &directive.grant {
             OAuthGrant::ClientCredentials {
                 client_id,
                 client_secret,
@@ -301,7 +301,7 @@ pub(super) fn mutation_reason(request: &Request) -> Option<String> {
     if request.directives.download.is_some() {
         return Some("@download".to_string());
     }
-    if request.directives.oauth.is_some() && !has_authorization_header(request) {
+    if request.directives.token_directive.is_some() && !has_authorization_header(request) {
         return Some("OAuth token exchange".to_string());
     }
     None
@@ -404,7 +404,7 @@ pub fn request_detail(
         "assertions": assertions,
         "captures": captures,
         "auth": directives.auth.as_ref().map(auth_detail),
-        "oauth": directives.oauth.as_ref().map(oauth_detail),
+        "oauth": directives.token_directive.as_ref().map(oauth_detail),
         "graphql": if directives.graphql {
             json!({
                 "variables": directives.graphql_variables.as_deref().map(masked),

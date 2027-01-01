@@ -430,14 +430,14 @@ fn execute_request_inner(
                     state
                         .sensitive_literals
                         .extend(resolved.sensitive_literals.iter().cloned());
-                    if let Some(oauth) = request.directives.oauth.as_ref()
+                    if let Some(directive) = request.directives.token_directive.as_ref()
                         && !resolved
                             .headers
                             .iter()
                             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                     {
                         super::oauth::collect_directive_credentials(
-                            oauth,
+                            directive,
                             &vars,
                             &mut state.known_values,
                             &mut state.sensitive_literals,
@@ -459,9 +459,9 @@ fn execute_request_inner(
                             &state.cookie_jar,
                         )?;
                         let oauth_client = state.client.as_ref().expect("client built");
-                        let oauth_result = match request.directives.oauth.as_ref() {
-                            Some(oauth) => apply_oauth(
-                                oauth,
+                        let session_result = match request.directives.token_directive.as_ref() {
+                            Some(directive) => apply_oauth(
+                                directive,
                                 &mut resolved,
                                 &vars,
                                 oauth_client,
@@ -479,11 +479,11 @@ fn execute_request_inner(
                             ),
                             None => Ok(None),
                         };
-                        match oauth_result {
-                            Ok(oauth) => {
-                                resolved.sensitive |= oauth.is_some();
-                                resolved.other_sensitive |= oauth.is_some();
-                                Ok((resolved, oauth, request))
+                        match session_result {
+                            Ok(session) => {
+                                resolved.sensitive |= session.is_some();
+                                resolved.other_sensitive |= session.is_some();
+                                Ok((resolved, session, request))
                             }
                             Err(err) => Err((err, resolved.url)),
                         }
@@ -519,7 +519,7 @@ fn execute_request_inner(
                     (complete && ctx.record_fixtures).then_some(recorded),
                 )
             }
-            Ok((mut resolved, oauth, request)) => {
+            Ok((mut resolved, session, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 // Transport-level credentials are sensitive even when the request template has
                 // no explicit secret: reqwest may attach a client identity.
@@ -527,7 +527,7 @@ fn execute_request_inner(
                     resolved.sensitive = true;
                     resolved.other_sensitive = true;
                 }
-                let oauth_sensitive = oauth.is_some();
+                let session_sensitive = session.is_some();
                 ensure_client(
                     &mut state.client,
                     ctx.timeout_secs,
@@ -536,7 +536,7 @@ fn execute_request_inner(
                     &state.cookie_jar,
                 )?;
                 let target_client = state.client.as_ref().expect("client built");
-                let oauth_client = oauth_sensitive.then_some(&**target_client);
+                let session_client = session_sensitive.then_some(&**target_client);
                 let stream_mode = if request.directives.download.is_some() {
                     StreamMode::Off
                 } else if request.directives.stream {
@@ -561,8 +561,8 @@ fn execute_request_inner(
                     &request,
                     resolved,
                     target_client,
-                    oauth_client,
-                    oauth,
+                    session_client,
+                    session,
                     &state.cookie_jar,
                     &mut state.token_cache,
                     &mut state.captures,
@@ -858,7 +858,7 @@ pub fn run_file_groups_with_cancel(
         let mut file_reads: Vec<(PathBuf, &str, &str, &str)> = Vec::new();
         for file in &parsed_files {
             for request in &file.requests {
-                if request.directives.oauth.is_some() {
+                if request.directives.token_directive.is_some() {
                     return Err(RunFailure::Config(
                         "--jobs greater than 1 cannot run requests with `@oauth`; run sequentially"
                             .to_string(),
@@ -962,16 +962,21 @@ pub fn run_file_groups_with_cancel(
                     && !has_auth
                     && request
                         .directives
-                        .oauth
+                        .token_directive
                         .as_ref()
-                        .is_some_and(|oauth| matches!(&oauth.grant, OAuthGrant::Browser { .. }))
+                        .is_some_and(|directive| {
+                            matches!(&directive.grant, OAuthGrant::Browser { .. })
+                        })
                 {
                     return Err(RunFailure::Config(
                         "interactive browser OAuth is disabled; pass no_browser=false to allow it"
                             .to_string(),
                     ));
                 }
-                if options.mutation_guard && !has_auth && request.directives.oauth.is_some() {
+                if options.mutation_guard
+                    && !has_auth
+                    && request.directives.token_directive.is_some()
+                {
                     return Err(RunFailure::Config(format!(
                         "live request with OAuth token exchange `{}` is blocked; pass allow_mutating=true or use dry_run=true",
                         request.name
@@ -1315,7 +1320,7 @@ pub fn run_file_groups_with_cancel(
     }
 
     if let (Some(name), true) = (&session_name, live_session) {
-        let oauth = state
+        let token_sessions = state
             .token_cache
             .iter()
             .map(|(key, entry)| {
@@ -1332,7 +1337,7 @@ pub fn run_file_groups_with_cancel(
             })
             .collect();
         let session_state = crate::session::SessionState {
-            oauth,
+            oauth: token_sessions,
             cookies: state.cookie_jar.snapshot(),
         };
         crate::session::save(&options.root, name, &session_state).map_err(RunFailure::Config)?;
@@ -1483,9 +1488,9 @@ fn run_dry(
             }
             if !explicit_auth
                 && request.directives.auth.is_none()
-                && let Some(oauth) = &request.directives.oauth
+                && let Some(directive) = &request.directives.token_directive
             {
-                super::oauth::collect_directive_credentials(oauth, vars, known, literals);
+                super::oauth::collect_directive_credentials(directive, vars, known, literals);
             }
             if let Err(err) = crate::policy::check(
                 &resolved.url,
@@ -1497,9 +1502,14 @@ fn run_dry(
             }
             if !explicit_auth
                 && request.directives.auth.is_none()
-                && let Some(oauth) = &request.directives.oauth
-                && let Err(err) =
-                    super::oauth::check_directive_hosts(oauth, vars, known, literals, secret_hosts)
+                && let Some(directive) = &request.directives.token_directive
+                && let Err(err) = super::oauth::check_directive_hosts(
+                    directive,
+                    vars,
+                    known,
+                    literals,
+                    secret_hosts,
+                )
             {
                 return failure_result(&file.path, &request, resolved.url, err);
             }
