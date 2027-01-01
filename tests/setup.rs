@@ -619,3 +619,51 @@ fn doctor_error_json_writes_one_envelope_per_error() {
         json!({"command": "doctor", "file": "a.http", "line": 2})
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_run_command_secret_programs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new(&[
+        (".gitignore", ".suzi/\n"),
+        (
+            "a.http",
+            "# @assert status == 200\nGET http://127.0.0.1:9/{{secret:cmd_secret}}\n",
+        ),
+    ]);
+    let script = project.root.join("fetch.sh");
+    let log = project.root.join("calls.log");
+    project.write(
+        "fetch.sh",
+        "#!/bin/sh\nprintf 'x' >> \"$1\"\nprintf 'doctor-command-secret\\n'\n",
+    );
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    project.write(
+        "suzi.toml",
+        &format!(
+            "[secrets]\nbackend = \"command\"\n\n[secrets.hosts]\ncmd_secret = [\"127.0.0.1\"]\n\n[secrets.commands]\ncmd_secret = [\"{}\", \"{}\"]\n",
+            script.display(),
+            log.display()
+        ),
+    );
+    let (code, out, err) = project.suzi(&["trust"], &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, findings) = project.doctor();
+    assert_eq!(code, 0, "{findings:?}");
+    assert!(!log.exists(), "doctor ran a command secret program");
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding == "info secrets_not_checked"),
+        "{findings:?}"
+    );
+    let (_, document) = project.json("doctor");
+    assert!(
+        document
+            .to_string()
+            .contains("doctor does not run command secret programs"),
+        "{document}"
+    );
+    assert!(!document.to_string().contains("doctor-command-secret"));
+}

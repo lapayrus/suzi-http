@@ -13,7 +13,10 @@ client_cert = "client.pem" # must be set together with client_key
 client_key = "client.key"
 
 [secrets]
-backend = "file"           # or "keyring"
+backend = "file"           # or "keyring" | "command"
+
+[secrets.commands]
+api_token = ["op", "read", "op://team/api/token"]
 
 [secrets.hosts]
 api_token = ["api.example.com", "*.staging.example.com"]
@@ -59,7 +62,8 @@ base_url = "http://localhost:3000"
 - `[policy]` `allow_hosts` limits request hosts (exact ASCII hosts or leading `*.`; no scheme or port). Both project `suzi.toml` and the user config at `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml` apply; stricter wins and project config cannot loosen user policy.
 - `[policy.environments.<name>] read_only = true` blocks live mutations (non-GET, `@download`, OAuth token exchange, `--update-snapshots`) for the selected environment; `--dry-run` still works. `read_only` belongs here, not `[environments.<name>]`.
 - `[redact]` adds key/header globs, secret variables, `pii` pack, and named `pattern`/`jsonpath` rules. Limits: 128 glob/variable entries, globs <=128 bytes, 64 rules total, regex <=512 bytes (linear, bounded size, no empty match), JSONPath <=256 bytes.
-- Exceptions removing protection work only in the user config `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`: `[[redact.allow]] jsonpath = "$.page.cursor"`. Project config `[[redact.allow]]` is an error; an allow path never reveals a resolved secret, capture, or cookie.
+- Exceptions removing protection work in the user config `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`, or in project `suzi.toml` after approval: `[[redact.allow]] jsonpath = "$.page.cursor"`. An allow path never reveals a resolved secret, capture, or cookie.
+- Approval: project `[secrets.commands]` and project `[[redact.allow]]` require `suzi trust` (or `SUZI_TRUST=1` in CI). Any change needs approval again; MCP and the UI cannot approve. The hash is stored in `$XDG_CONFIG_HOME/suzi/trust.toml` (or `~/.config/suzi/trust.toml`), outside the repo.
 - `suzi env list` prints environment names. `suzi config show` prints effective settings with values masked.
 
 ## Env files
@@ -78,10 +82,10 @@ base_url = "http://localhost:3000"
 
 ## Secrets
 
-- `backend = "file"` (default) uses plaintext `.suzi/secrets.local.toml`. `backend = "keyring"` uses the OS credential store, isolated per project directory, and never touches `.suzi/`. **Never read either.**
+- `backend = "file"` (default) uses plaintext `.suzi/secrets.local.toml`. `backend = "keyring"` uses the OS credential store, isolated per project directory, and never touches `.suzi/`. `backend = "command"` runs each `[secrets.commands]` program directly (no shell, stdin closed, 30-second timeout) and keeps stdout/stderr out of errors; values are cached once per run. **Never read either store.**
 - Bind secrets to hosts with `[secrets.hosts]`. Unbound secrets still work in 2.x and get an `unbound_secret` warning from `suzi check` and `suzi doctor`; 3.0 requires binding.
 - `suzi secret set NAME` stores a value from a hidden prompt, or one line of piped stdin. `suzi secret list [--json]` prints sorted names; JSON is `{"secrets":[...]}`. `suzi secret rm NAME` removes one; a missing name succeeds.
-- These commands use `./suzi.toml` and have no `--config` flag. They print only names, never values. Failures and invalid names exit `2`.
+- These commands use `./suzi.toml` and have no `--config` flag. They print only names, never values. Failures and invalid names exit `2`. With `backend = "command"`, `set`/`rm` are rejected and `list` returns configured names without running commands; `doctor` and `check` never run commands either.
 - In keyring mode `list` reads only this project's index and never scans other credentials.
 - The keyring is used only when the environment and env file lack the value. If it is unavailable then, the run exits `2` with a redacted message.
 - Headless Linux and containers may have no keyring. Use `SUZI_SECRET_<NAME>`, `--env-file`, or the file backend there.

@@ -46,7 +46,7 @@ With the MCP server, use `list_requests`, `describe_requests`, `get_schema`, `va
 - **Never write secret values** into `.http` files or `suzi.toml`, or pass them with `--var`. Reference them as `{{secret:NAME}}`. Plain variables are not redacted unless listed in `[redact] variables`.
 - **Never read, print, commit, or share** `.suzi/sessions/**` (raw tokens and cookies), `# @download` output, recorded fixtures (they can hold personal data; with `--record-raw`, secrets), or client key files.
 - Treat a printed OAuth authorization URL as sensitive; do not copy or share it.
-- Redaction has limits: unknown low-entropy values outside sensitive fields, hashes, and UUIDs are not scanned. Team rules live in `suzi.toml` `[redact]`; exceptions only in user config (`[[redact.allow]]`), never repo config or MCP. See [redaction](references/redaction.md) before showing raw or unusual responses.
+- Redaction limits: low-entropy values, hashes, UUIDs are not scanned. Exceptions need approval (`suzi trust` for project config, never MCP); `[secrets.commands]` and project `[[redact.allow]]` need `suzi trust` or `SUZI_TRUST=1` (CI), again after changes. Ask the human if untrusted. See [redaction](references/redaction.md).
 
 ## `.http` essentials
 

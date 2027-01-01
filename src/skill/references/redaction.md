@@ -14,7 +14,7 @@ Known values are replaced with `***` in everything suzi renders: URLs, headers, 
 
 Each is matched raw (ASCII upper/lower case for 4+ chars), percent-encoded or JSON-escaped (once or twice), as HTML character references, as hex or SHA-256/MD5 hex in any case, and as case-sensitive Base64 (also inside larger Base64 text or Base64-encoded twice).
 - Custom rules: `[redact]` keys/headers globs, variables, `packs=["pii"]` (emails, Luhn cards, mod-97 IBANs), named regex/JSONPath rules, and per-request `@redact jsonpath|header|regex`.
-  Limits: 64 rules, regex <=512 bytes linear and never matching empty text, JSONPath <=256 bytes, globs <=128 bytes. Allow exceptions (`[[redact.allow]]`) work only in the user config, never project config, directives, or MCP; they never reveal resolved secrets, captures, or cookies.
+  Limits: 64 rules, regex <=512 bytes linear and never matching empty text, JSONPath <=256 bytes, globs <=128 bytes. Allow exceptions (`[[redact.allow]]`) work in the user config or approved project config (requires `suzi trust` or `SUZI_TRUST=1` in CI), never `.http` directives or MCP; they never reveal resolved secrets, captures, or cookies.
 - 12+ random non-word-like token bytes up to 512 are hidden (not after ASCII alphanumeric). Stream events hold a tail starting a whole-value spelling (with `\uXXXX`/percent escapes in either case; 4096-byte prefix plus 4096 continuation) with its owning event: both are redacted if continued, else the tail is released. A trailing tail becomes `***`; no synthetic event; `response.body` matches redacted events.
 
 **Not redacted:** plain variables (unless listed in `[redact] variables`), `--var` values, `suzi.toml` environment variables (unless listed), other env-file entries, defaults, and built-ins.

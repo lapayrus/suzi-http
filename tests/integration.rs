@@ -3961,6 +3961,317 @@ fn env_precedence_store_gitignore_and_secret_commands() {
     assert!(last.target.contains("token=store-secret-111"));
 }
 
+#[cfg(unix)]
+#[test]
+fn command_secret_backend_requires_trust_runs_once_and_honors_env_precedence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("command-secret");
+    let server = TestServer::start();
+    let xdg = dir.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    let script = dir.path().join("fetch-token.sh");
+    let log = dir.path().join("calls.log");
+    dir.write(
+        "fetch-token.sh",
+        "#!/bin/sh\nprintf 'x' >> \"$1\"\nprintf 'command-secret-991\\n'\n",
+    );
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = format!(
+        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"{}\", \"{}\"]\n",
+        script.display(),
+        log.display()
+    );
+    dir.write("suzi.toml", &config);
+    let request = format!(
+        "# @name first\n# @assert status == 200\nGET {}/redact-echo?token={{{{secret:api_token}}}}\n\n###\n# @name second\n# @assert status == 200\nGET {}/redact-echo?token={{{{secret:api_token}}}}\n",
+        server.base(),
+        server.base()
+    );
+    dir.write("api.http", &request);
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("not trusted") && err.contains("suzi trust"),
+        "{err}"
+    );
+    assert!(!log.exists(), "untrusted command ran");
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi_with_env(dir.path(), &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "trusted suzi.toml\n");
+    let trust_file = xdg.join("suzi/trust.toml");
+    assert!(trust_file.is_file(), "trust hash missing");
+    assert!(!dir.path().join("trust.toml").exists());
+    assert!(!dir.path().join("suzi/trust.toml").exists());
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--jobs", "2"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+    assert_eq!(server.request_count(), 2);
+    let rendered = stdout(&out) + &stderr(&out);
+    assert!(!rendered.contains("command-secret-991"), "{rendered}");
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(
+        document["results"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("token=***")
+    );
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["secret", "list", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "{\"secrets\":[\"api_token\"]}\n");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["config", "show", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let shown: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(shown["settings"]["secret_backend"], "command");
+    assert_eq!(
+        shown["settings"]["secret_commands"]["api_token"][0],
+        script.display().to_string()
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["secret", "set", "api_token"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("read-only"), "{}", stderr(&out));
+
+    // Environment values win and never run the command.
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--request", "first", "--json"],
+        &[
+            ("XDG_CONFIG_HOME", xdg_str),
+            ("SUZI_TRUST", "0"),
+            ("SUZI_SECRET_API_TOKEN", "env-override-secret-778"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+    assert!(!stdout(&out).contains("env-override-secret-778"));
+    let last = server.requests().last().cloned().unwrap();
+    assert!(last.target.contains("token=env-override-secret-778"));
+
+    // Changing the command requires approval again.
+    dir.write(
+        "suzi.toml",
+        &format!(
+            "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"{}\", \"{}\", \"changed\"]\n",
+            script.display(),
+            log.display()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "run",
+            "api.http",
+            "--request",
+            "first",
+            "--dry-run",
+            "--json",
+        ],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("changed since it was trusted"),
+        "{}",
+        stderr(&out)
+    );
+
+    // CI opts in without storing approval.
+    let out = suzi_with_env(
+        dir.path(),
+        &[
+            "run",
+            "api.http",
+            "--request",
+            "first",
+            "--dry-run",
+            "--json",
+        ],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "1")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn command_secret_backend_never_shells_and_hides_failure_output() {
+    let dir = TestDir::new("command-secret-safety");
+    let server = TestServer::start();
+    let xdg = dir.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    dir.write(
+        "suzi.toml",
+        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"/bin/echo\", \"$CMD_EXPAND_PROBE\"]\n",
+    );
+    dir.write(
+        "api.http",
+        &format!(
+            "GET {}/redact-echo?token={{{{secret:api_token}}}}\n",
+            server.base()
+        ),
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json"],
+        &[
+            ("XDG_CONFIG_HOME", xdg_str),
+            ("SUZI_TRUST", "1"),
+            ("CMD_EXPAND_PROBE", "expanded-shell-probe"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let last = server.requests().last().cloned().unwrap();
+    assert!(
+        last.target.contains("CMD_EXPAND_PROBE"),
+        "literal argument was not passed directly: {}",
+        last.target
+    );
+    assert!(
+        !last.target.contains("expanded-shell-probe"),
+        "shell expanded the argument: {}",
+        last.target
+    );
+    let rendered = stdout(&out) + &stderr(&out);
+    assert!(
+        !rendered.contains("CMD_EXPAND_PROBE"),
+        "resolved command value leaked: {rendered}"
+    );
+
+    dir.write(
+        "suzi.toml",
+        "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"/bin/sh\", \"-c\", \"printf out-leak-secret; printf err-leak-secret >&2; exit 9\"]\n",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "1")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let rendered = stdout(&out) + &stderr(&out);
+    assert!(rendered.contains("exit code 9"), "{rendered}");
+    assert!(!rendered.contains("out-leak-secret"), "{rendered}");
+    assert!(!rendered.contains("err-leak-secret"), "{rendered}");
+}
+
+#[test]
+fn project_redact_allow_requires_trust_and_works_once_approved() {
+    let dir = TestDir::new("project-redact-allow-trust");
+    let server = TestServer::start();
+    let xdg = dir.path().join("xdg");
+    let xdg_str = xdg.to_str().unwrap();
+    dir.write(
+        "suzi.toml",
+        "[redact]\nkeys = [\"*\"]\n[[redact.allow]]\njsonpath = \"$.page.cursor\"\n",
+    );
+    dir.write("api.http", &format!("GET {}/redact-allow\n", server.base()));
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("not trusted") && stderr(&out).contains("suzi trust"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 0);
+
+    let out = suzi_with_env(dir.path(), &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "trusted suzi.toml\n");
+    let trust_file = xdg.join("suzi/trust.toml");
+    assert!(trust_file.is_file());
+
+    // A malformed trust file fails closed.
+    let saved = fs::read(&trust_file).unwrap();
+    fs::write(&trust_file, "broken [").unwrap();
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("failed to parse trust file"),
+        "{}",
+        stderr(&out)
+    );
+    fs::write(&trust_file, saved).unwrap();
+
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let body: Value =
+        serde_json::from_str(document["results"][0]["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["page"]["cursor"], "resolved-secret-55");
+    assert_eq!(body["page"]["next"], "***");
+    assert_eq!(body["page"]["pin"], "***");
+
+    // Editing the exception needs approval again.
+    dir.write(
+        "suzi.toml",
+        "[redact]\nkeys = [\"*\"]\n[[redact.allow]]\njsonpath = \"$.page.next\"\n",
+    );
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("changed since it was trusted"),
+        "{}",
+        stderr(&out)
+    );
+    let out = suzi_with_env(dir.path(), &["trust"], &[("XDG_CONFIG_HOME", xdg_str)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = suzi_with_env(
+        dir.path(),
+        &["run", "api.http", "--json", "--body-limit", "full"],
+        &[("XDG_CONFIG_HOME", xdg_str), ("SUZI_TRUST", "0")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let document: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let body: Value =
+        serde_json::from_str(document["results"][0]["response"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["page"]["cursor"], "***");
+    assert_eq!(body["page"]["next"], "cursor-shown-123");
+}
+
 #[test]
 fn secret_list_missing_store_and_invalid_name() {
     let dir = TestDir::new("secretmisc");
@@ -10287,12 +10598,12 @@ fn secret_backend_keyring_is_lazy_and_secret_commands_reject_bad_config() {
         (
             "unknown-backend",
             "[secrets]\nbackend = \"vault\"\n",
-            "[secrets] backend must be \"file\" or \"keyring\"",
+            "[secrets] backend must be \"file\", \"keyring\", or \"command\"",
         ),
         (
             "invalid-type",
             "[secrets]\nbackend = 1\n",
-            "[secrets] backend must be \"file\" or \"keyring\"",
+            "[secrets] backend must be \"file\", \"keyring\", or \"command\"",
         ),
         ("unknown-key", "[secrets]\nother = \"x\"\n", "unknown field"),
         ("malformed", "[secrets\n", "failed to parse config"),
@@ -11483,7 +11794,7 @@ customer_email = "customer.secret-991"
     let out = suzi(dir.path(), &["run", "api.http", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        stderr(&out).contains("user config outside the project"),
+        stderr(&out).contains("not trusted") && stderr(&out).contains("suzi trust"),
         "{}",
         stderr(&out)
     );
@@ -21883,6 +22194,7 @@ plain_note = "plain-env-marker-91"
                 "client_cert": "client.pem",
                 "client_key": "client.key",
                 "secret_backend": "file",
+                "secret_commands": {},
                 "secret_hosts": {},
                 "policy": {
                     "allow_hosts": null,
@@ -22299,7 +22611,7 @@ fn discovery_malformed_config_errors_do_not_leak_values() {
             "bad-backend.toml",
             backend_secret,
             format!("[secrets]\nbackend = \"{backend_secret}\"\n"),
-            "must be \"file\" or \"keyring\"",
+            "must be \"file\", \"keyring\", or \"command\"",
         ),
         (
             "bad-session.toml",
@@ -22331,7 +22643,7 @@ fn discovery_malformed_config_errors_do_not_leak_values() {
         (
             backend_secret,
             format!("[secrets]\nbackend = \"{backend_secret}\"\n"),
-            "must be \"file\" or \"keyring\"",
+            "must be \"file\", \"keyring\", or \"command\"",
         ),
         (
             session_secret,

@@ -9,7 +9,7 @@
 | `run_requests(...)` | the same document as `suzi run --json` |
 | `validate(pattern?, source?, data?)` | the same document as `suzi check --json`; call it before `run_requests` |
 | `get_schema(directives?)` | the same document as `suzi schema --json`; `directives: ["assert"]` returns only those, without config settings |
-| `list_environments`, `list_secrets`, `list_sessions` | names only, never values or session contents |
+| `list_environments`, `list_secrets`, `list_sessions` | names only, never values or session contents; command backend names come from `[secrets.commands]` without running programs |
 
 - Everything except `run_requests` is read-only and sends nothing. `run_requests` is marked destructive and open-world.
 - `tags` matches any listed tag; `request` matches exact names; with both, a request must match both. Empty or omitted means no filter.
@@ -22,7 +22,8 @@
 - `pattern` picks files, or `source` passes inline `.http` text instead. `vars` overrides plain variables; do not put secrets there. `data` is a CSV, JSON, or NDJSON file to run [once per row](run.md#data-driven-runs).
 - Always set `fail_on_status: true`. Set `compact: true` only when pass or fail is enough: it omits passing responses, and reading one later means sending the request again.
 - `dry_run`, `tags`, `request`, `with_deps`, `env`, `config`, `discover_config`, `fail_fast`, `env_file`, `session`, `timeout`, `body_limit`, `compact`, `cacert`, `client_cert`, `client_key`, `record`, `replay`, `update_snapshots`, `spec`, `no_browser`, and `oauth_login_timeout` mirror the `suzi run` flags. See [run](run.md).
-- `redact` adds rules for that call only: an object of `keys`, `headers`, `variables`, `packs`, and `rules` (`[{name, pattern | jsonpath}]`). It never accepts `allow` exceptions (user config only) and obeys the config limits; invalid rules are a tool error.
+- `redact` adds rules for that call only: an object of `keys`, `headers`, `variables`, `packs`, and `rules` (`[{name, pattern | jsonpath}]`). It never accepts `allow` exceptions (user config only, or project config after `suzi trust`) and obeys the config limits; invalid rules are a tool error.
+- Project `[secrets.commands]` programs and project `[[redact.allow]]` entries only load after `suzi trust` approval (or `SUZI_TRUST=1` in CI). MCP has no approval tool; an unapproved config returns a tool error telling the human to run `suzi trust`.
 - These cannot be combined: `source` with `pattern`; `record` with `replay`; `dry_run` with `replay` or `update_snapshots`; `data` with `session`, `record`, `replay`, or `@download`. `client_cert` and `client_key` need each other.
 - `jobs` (default 1) above 1 rejects sessions, `@oauth`, and `@download` paths that overlap each other or a `@body-file`/`@form-file` input. `fail_fast` runs sequentially, so it skips these checks.
 - `stream: true` returns recognized SSE and NDJSON responses as redacted events in `response.stream`.

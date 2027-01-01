@@ -446,25 +446,33 @@ fn check_secrets(
             "doctor does not open the OS keyring",
             "run `suzi secret list` to see the names in the keyring, and `suzi secret set NAME` to add one",
         )),
+        Some(SecretBackend::Command) => Some((
+            "doctor does not run command secret programs",
+            "run `suzi secret list` to see configured command names, or set SUZI_SECRET_<NAME>",
+        )),
         Some(SecretBackend::File) => None,
     };
-    let stored = match secrets::load_store_readonly(root) {
-        Ok(stored) => stored,
-        Err(message) => {
-            if backend != Some(SecretBackend::Keyring) {
-                let shown = format!("{STORE_DIR}/{STORE_FILE}");
-                findings.add(
+    let stored = if backend == Some(SecretBackend::Command) {
+        BTreeMap::new()
+    } else {
+        match secrets::load_store_readonly(root) {
+            Ok(stored) => stored,
+            Err(message) => {
+                if backend != Some(SecretBackend::Keyring) {
+                    let shown = format!("{STORE_DIR}/{STORE_FILE}");
+                    findings.add(
                     FindingCode::UnreadableSecretStore,
                     Some((&shown, None)),
                     message,
                     "correct or remove the store, then set its secrets again with `suzi secret set NAME`",
                 );
-                unknown = unknown.or(Some((
-                    "the secret store cannot be read",
-                    "correct the store, then run `suzi doctor` again",
-                )));
+                    unknown = unknown.or(Some((
+                        "the secret store cannot be read",
+                        "correct the store, then run `suzi doctor` again",
+                    )));
+                }
+                BTreeMap::new()
             }
-            BTreeMap::new()
         }
     };
     let mut unchecked = Vec::new();
@@ -485,7 +493,7 @@ fn check_secrets(
                 .values()
                 .flatten()
                 .any(|vars| vars.contains_key(&variable))
-            || (backend != Some(SecretBackend::Keyring) && stored.contains_key(name));
+            || (backend == Some(SecretBackend::File) && stored.contains_key(name));
         if available {
             continue;
         }

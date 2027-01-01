@@ -16,6 +16,7 @@ pub enum SecretBackend {
     #[default]
     File,
     Keyring,
+    Command,
 }
 
 impl SecretBackend {
@@ -23,8 +24,9 @@ impl SecretBackend {
         match value {
             toml::Value::String(s) if s == "file" => Ok(Self::File),
             toml::Value::String(s) if s == "keyring" => Ok(Self::Keyring),
+            toml::Value::String(s) if s == "command" => Ok(Self::Command),
             _ => Err(format!(
-                "config `{display}`: [secrets] backend must be \"file\" or \"keyring\""
+                "config `{display}`: [secrets] backend must be \"file\", \"keyring\", or \"command\""
             )),
         }
     }
@@ -42,6 +44,7 @@ pub struct ConfigSettings {
     pub client_key: Option<PathBuf>,
     pub env_vars: BTreeMap<String, String>,
     pub secret_backend: SecretBackend,
+    pub secret_commands: BTreeMap<String, Vec<String>>,
     pub policy: crate::policy::Policy,
     pub redaction: RedactionRules,
 }
@@ -90,6 +93,8 @@ struct RawSecrets {
     backend: Option<toml::Value>,
     #[serde(default)]
     hosts: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    commands: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -158,6 +163,54 @@ fn parse_secret_hosts(
             )),
         })
         .collect()
+}
+
+fn parse_secret_command(
+    key: &str,
+    value: &toml::Value,
+    display: &str,
+) -> Result<Vec<String>, String> {
+    if !crate::secrets::is_valid_name(key) {
+        return Err(format!(
+            "config `{display}`: [secrets.commands] key `{key}` is not a valid secret name (must match [A-Za-z_][A-Za-z0-9_]*)"
+        ));
+    }
+    let toml::Value::Array(items) = value else {
+        return Err(format!(
+            "config `{display}`: [secrets.commands] `{key}` must be an array of strings (program followed by arguments)"
+        ));
+    };
+    let mut argv = Vec::with_capacity(items.len());
+    for item in items {
+        let toml::Value::String(text) = item else {
+            return Err(format!(
+                "config `{display}`: [secrets.commands] `{key}` must be an array of strings (program followed by arguments)"
+            ));
+        };
+        if text.contains('\0') {
+            return Err(format!(
+                "config `{display}`: [secrets.commands] `{key}` must not contain NUL bytes"
+            ));
+        }
+        argv.push(text.clone());
+    }
+    match argv.first() {
+        Some(program) if !program.is_empty() => Ok(argv),
+        _ => Err(format!(
+            "config `{display}`: [secrets.commands] `{key}` must start with a non-empty program name"
+        )),
+    }
+}
+
+fn parse_secret_commands(
+    commands: &BTreeMap<String, toml::Value>,
+    display: &str,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut parsed = BTreeMap::new();
+    for (key, value) in commands {
+        parsed.insert(key.clone(), parse_secret_command(key, value, display)?);
+    }
+    Ok(parsed)
 }
 
 fn parse_policy_allow_hosts(
@@ -503,8 +556,13 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
             problems.push(problem);
         }
     }
+    for (key, value) in &raw.secrets.commands {
+        if let Err(problem) = parse_secret_command(key, value, display) {
+            problems.push(problem);
+        }
+    }
     problems.extend(policy_problems(&raw.policy, display));
-    for problem in crate::redact::validate_raw(&raw.redact, false) {
+    for problem in crate::redact::validate_raw(&raw.redact, true) {
         problems.push(format!("config `{display}`: {problem}"));
     }
     if let Some(session) = raw.defaults.session.as_deref()
@@ -534,10 +592,30 @@ fn invalid_values(raw: &RawConfig, display: &str) -> Vec<String> {
     problems
 }
 
+fn trust_problem(location: &ConfigLocation, raw: &RawConfig) -> Option<String> {
+    let path = location.path.as_deref()?;
+    let commands = parse_secret_commands(&raw.secrets.commands, &location.display).ok()?;
+    let allow: Vec<String> = raw
+        .redact
+        .allow
+        .iter()
+        .map(|entry| entry.jsonpath.clone())
+        .collect();
+    crate::trust::check(path, &location.display, &commands, &allow).err()
+}
+
 /// Every problem in the implicit project config and the user config; `load` stops at the first one.
 pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
     let mut problems = match parse_with_options(None, root, false, confine_to_root) {
-        Ok((raw, location)) => invalid_values(&raw, &location.display),
+        Ok((raw, location)) => {
+            let mut problems = invalid_values(&raw, &location.display);
+            if problems.is_empty()
+                && let Some(problem) = trust_problem(&location, &raw)
+            {
+                problems.push(problem);
+            }
+            problems
+        }
         Err(problem) => vec![problem],
     };
     if let Err(problem) = load_user_config() {
@@ -546,14 +624,18 @@ pub(crate) fn problems(root: &Path, confine_to_root: bool) -> Vec<String> {
     problems
 }
 
-fn user_config_path() -> Option<PathBuf> {
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(xdg).join("suzi").join("config.toml"));
+        return Some(PathBuf::from(xdg).join("suzi"));
     }
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".config/suzi/config.toml"))
+        .map(|home| PathBuf::from(home).join(".config/suzi"))
+}
+
+fn user_config_path() -> Option<PathBuf> {
+    user_config_dir().map(|dir| dir.join("config.toml"))
 }
 
 /// Load the user-level policy and redaction rules from `~/.config/suzi/config.toml` (or
@@ -591,10 +673,13 @@ fn read_raw_with_options(
     confine_to_root: bool,
 ) -> Result<(RawConfig, ConfigLocation), String> {
     let (raw, location) = parse_with_options(explicit, root, discover, confine_to_root)?;
-    match invalid_values(&raw, &location.display).into_iter().next() {
-        Some(problem) => Err(problem),
-        None => Ok((raw, location)),
+    if let Some(problem) = invalid_values(&raw, &location.display).into_iter().next() {
+        return Err(problem);
     }
+    if let Some(problem) = trust_problem(&location, &raw) {
+        return Err(problem);
+    }
+    Ok((raw, location))
 }
 
 fn load_with_options(
@@ -628,6 +713,7 @@ fn load_with_options(
         Some(value) => SecretBackend::parse(value, display)?,
         None => SecretBackend::default(),
     };
+    let secret_commands = parse_secret_commands(&raw.secrets.commands, display)?;
     let mut secret_hosts = BTreeMap::new();
     for (key, value) in &raw.secrets.hosts {
         secret_hosts.insert(key.clone(), parse_secret_hosts(key, value, display)?);
@@ -686,6 +772,7 @@ fn load_with_options(
             .map(|value| resolve_relative(base_dir, value)),
         env_vars: BTreeMap::new(),
         secret_backend,
+        secret_commands,
         policy: crate::policy::Policy {
             allow_hosts,
             secret_hosts,
@@ -829,6 +916,35 @@ fn display_option(path: Option<&Path>, root: &Path) -> serde_json::Value {
     }
 }
 
+/// Record approval of the project config's command secrets and `[[redact.allow]]` entries.
+/// Returns the display path of the approved config.
+pub fn trust_project(
+    explicit: Option<&Path>,
+    root: &Path,
+    discover: bool,
+    confine_to_root: bool,
+) -> Result<String, String> {
+    let (raw, location) = parse_with_options(explicit, root, discover, confine_to_root)?;
+    if let Some(problem) = invalid_values(&raw, &location.display).into_iter().next() {
+        return Err(problem);
+    }
+    let Some(path) = location.path.as_deref() else {
+        return Err(format!(
+            "nothing to trust: no config file at `{}`",
+            location.display
+        ));
+    };
+    let commands = parse_secret_commands(&raw.secrets.commands, &location.display)?;
+    let allow: Vec<String> = raw
+        .redact
+        .allow
+        .iter()
+        .map(|entry| entry.jsonpath.clone())
+        .collect();
+    crate::trust::approve(path, &location.display, &commands, &allow)?;
+    Ok(location.display)
+}
+
 /// Redacted effective settings document for `suzi config show --json` and MCP discovery.
 pub fn show_value(
     explicit: Option<&Path>,
@@ -849,6 +965,7 @@ pub fn show_value(
     let secret_backend = match settings.secret_backend {
         SecretBackend::File => "file",
         SecretBackend::Keyring => "keyring",
+        SecretBackend::Command => "command",
     };
     let env_vars: BTreeMap<&str, &str> = settings
         .env_vars
@@ -872,6 +989,7 @@ pub fn show_value(
             "client_cert": display_option(settings.client_cert.as_deref(), root),
             "client_key": display_option(settings.client_key.as_deref(), root),
             "secret_backend": secret_backend,
+            "secret_commands": settings.secret_commands,
             "secret_hosts": settings.policy.secret_hosts,
             "policy": {
                 "allow_hosts": settings.policy.allow_hosts,
@@ -1061,18 +1179,24 @@ base_url = "https://api.example.com"
             SecretBackend::File
         );
 
+        fs::write(&path, "[secrets]\nbackend = \"command\"\n").unwrap();
+        assert_eq!(
+            load(None, &root, None).unwrap().secret_backend,
+            SecretBackend::Command
+        );
+
         for (content, expected) in [
             (
                 "[secrets]\nbackend = \"vault\"\n",
-                "must be \"file\" or \"keyring\"",
+                "must be \"file\", \"keyring\", or \"command\"",
             ),
             (
                 "[secrets]\nbackend = 1\n",
-                "must be \"file\" or \"keyring\"",
+                "must be \"file\", \"keyring\", or \"command\"",
             ),
             (
                 "[secrets]\nbackend = true\n",
-                "must be \"file\" or \"keyring\"",
+                "must be \"file\", \"keyring\", or \"command\"",
             ),
             ("[secrets]\nunknown = \"x\"\n", "unknown field"),
             ("[secrets\n", "failed to parse config"),
@@ -1083,6 +1207,69 @@ base_url = "https://api.example.com"
             assert!(err.contains(expected), "{content:?} -> {err}");
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn secret_commands_parse_and_validate_arrays() {
+        let display = "suzi.toml";
+        let valid = BTreeMap::from([(
+            "api_token".to_string(),
+            toml::Value::Array(vec![
+                toml::Value::String("op".to_string()),
+                toml::Value::String("read".to_string()),
+                toml::Value::String("op://team/api/token".to_string()),
+            ]),
+        )]);
+        assert_eq!(
+            parse_secret_commands(&valid, display).unwrap(),
+            BTreeMap::from([(
+                "api_token".to_string(),
+                vec![
+                    "op".to_string(),
+                    "read".to_string(),
+                    "op://team/api/token".to_string()
+                ]
+            )])
+        );
+        for (key, value, expected) in [
+            (
+                "bad-name",
+                toml::Value::Array(vec![toml::Value::String("op".into())]),
+                "not a valid secret name",
+            ),
+            (
+                "api_token",
+                toml::Value::String("op read".into()),
+                "must be an array of strings",
+            ),
+            (
+                "api_token",
+                toml::Value::Array(vec![toml::Value::Integer(1)]),
+                "must be an array of strings",
+            ),
+            (
+                "api_token",
+                toml::Value::Array(vec![]),
+                "must start with a non-empty program name",
+            ),
+            (
+                "api_token",
+                toml::Value::Array(vec![toml::Value::String(String::new())]),
+                "must start with a non-empty program name",
+            ),
+            (
+                "api_token",
+                toml::Value::Array(vec![
+                    toml::Value::String("op".into()),
+                    toml::Value::String("bad\0arg".into()),
+                ]),
+                "must not contain NUL bytes",
+            ),
+        ] {
+            let map = BTreeMap::from([(key.to_string(), value)]);
+            let err = parse_secret_commands(&map, display).unwrap_err();
+            assert!(err.contains(expected), "{key}: {err}");
+        }
     }
 
     #[test]

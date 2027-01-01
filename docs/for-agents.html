@@ -123,6 +123,7 @@ suzi update <span class="t-name">--check</span> <span class="t-name">--json</spa
 <li>For work that finishes later, use <code># @poll</code>. <code>--watch</code> does not exit.</li>
 <li><code>[secrets.hosts]</code> in <code>suzi.toml</code> binds secrets to approved hosts (exact names or <code>*.</code> wildcards); bound secrets require HTTPS except loopback and are checked for HTTP, WebSocket, gRPC, OAuth, and every redirect hop. <code>--dry-run</code> shows refusals; unbound secrets keep working in 2.x and warn as <code>unbound_secret</code> from <code>suzi check</code> and <code>suzi doctor</code>.</li>
 <li><code>[policy] allow_hosts</code> restricts every request host, and <code>[policy.environments.&lt;env&gt;] read_only</code> blocks live mutations for the selected environment. Project and user config both apply and the stricter rule wins; nothing in the repo can loosen the user policy.</li>
+<li>Project <code>[secrets.commands]</code> programs and project <code>[[redact.allow]]</code> exceptions need approval with <code>suzi trust</code> (or <code>SUZI_TRUST=1</code> in CI); any change needs approval again. MCP cannot approve. If the error says the config is not trusted, ask the human to run <code>suzi trust</code>; do not bypass it.</li>
 <li>Cross-origin redirects are protected when a request carries unbound secrets/captures, recognizable literal credentials, a file body (<code>@body-file</code>/<code>@form-file</code>), stored cookies matching the request or redirect target, or a client-certificate identity. Same-origin redirects remain allowed; bound secrets may follow a cross-origin hop only to an allowed host, and a fresh cookie set by a response is checked before following its redirect. If suzi reports a refused or blocked redirect, review the request&#39;s credentials and host bindings and use a direct trusted URL when appropriate. Do not bypass the protection just to force a redirect.</li>
 </ul>
 <h2 id="a-http-file">A <code>.http</code> file</h2>
@@ -147,7 +148,7 @@ suzi update <span class="t-name">--check</span> <span class="t-name">--json</spa
 <li><code>@name = value</code> lines go at the top. <code>###</code> separates requests. Directives (<code># @...</code>) go before the request line, and a blank line separates headers from the body.</li>
 <li><code>{{name}}</code> is a variable, <code>{{name ?? fallback}}</code> has a default, and <code>{{secret:NAME}}</code> is a secret.</li>
 <li>A captured value shows as <code>***</code> everywhere in the output, including the response it came from. To report a value, read it from the response instead of capturing it.</li>
-<li>Teams can add redaction rules in <code>suzi.toml</code> <code>[redact]</code> and per request with <code># @redact jsonpath|header|regex</code>; exceptions live only in the user&#39;s own config, never in the repo.</li>
+<li>Teams can add redaction rules in <code>suzi.toml</code> <code>[redact]</code> and per request with <code># @redact jsonpath|header|regex</code>; exceptions need approval: user config or project config after <code>suzi trust</code>, never <code>.http</code> or MCP.</li>
 </ul>
 <h2 id="exit-codes">Exit codes</h2>
 <p>For <code>suzi run</code>:</p>

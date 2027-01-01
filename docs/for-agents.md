@@ -43,6 +43,7 @@ printf '# @assert status == 200\nGET http://localhost:3000/health\n' | suzi run 
 - For work that finishes later, use `# @poll`. `--watch` does not exit.
 - `[secrets.hosts]` in `suzi.toml` binds secrets to approved hosts (exact names or `*.` wildcards); bound secrets require HTTPS except loopback and are checked for HTTP, WebSocket, gRPC, OAuth, and every redirect hop. `--dry-run` shows refusals; unbound secrets keep working in 2.x and warn as `unbound_secret` from `suzi check` and `suzi doctor`.
 - `[policy] allow_hosts` restricts every request host, and `[policy.environments.<env>] read_only` blocks live mutations for the selected environment. Project and user config both apply and the stricter rule wins; nothing in the repo can loosen the user policy.
+- Project `[secrets.commands]` programs and project `[[redact.allow]]` exceptions need approval with `suzi trust` (or `SUZI_TRUST=1` in CI); any change needs approval again. MCP cannot approve. If the error says the config is not trusted, ask the human to run `suzi trust`; do not bypass it.
 - Cross-origin redirects are protected when a request carries unbound secrets/captures, recognizable literal credentials, a file body (`@body-file`/`@form-file`), stored cookies matching the request or redirect target, or a client-certificate identity. Same-origin redirects remain allowed; bound secrets may follow a cross-origin hop only to an allowed host, and a fresh cookie set by a response is checked before following its redirect. If suzi reports a refused or blocked redirect, review the request's credentials and host bindings and use a direct trusted URL when appropriate. Do not bypass the protection just to force a redirect.
 
 ## A `.http` file
@@ -69,7 +70,7 @@ Authorization: Bearer {{token}}
 - `@name = value` lines go at the top. `###` separates requests. Directives (`# @...`) go before the request line, and a blank line separates headers from the body.
 - `{{name}}` is a variable, `{{name ?? fallback}}` has a default, and `{{secret:NAME}}` is a secret.
 - A captured value shows as `***` everywhere in the output, including the response it came from. To report a value, read it from the response instead of capturing it.
-- Teams can add redaction rules in `suzi.toml` `[redact]` and per request with `# @redact jsonpath|header|regex`; exceptions live only in the user's own config, never in the repo.
+- Teams can add redaction rules in `suzi.toml` `[redact]` and per request with `# @redact jsonpath|header|regex`; exceptions need approval: user config or project config after `suzi trust`, never `.http` or MCP.
 
 ## Exit codes
 

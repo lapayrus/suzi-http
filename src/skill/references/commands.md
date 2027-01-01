@@ -45,8 +45,8 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 ## init and doctor
 
 - `suzi init [--json]` adds `suzi.toml`, `example.http`, a saved response, and a `.suzi/` gitignore entry. It never overwrites files or follows symlinks. Then `suzi run example.http --replay example-fixtures` passes offline.
-- `suzi doctor [--json]` lists every setup problem at once: config, env files, missing secret names (never values), unbound secrets (warning, `unbound_secret`), gitignore, stale skill. It is read-only and sends nothing. Exit `2` with errors, else `0`.
-- `doctor --json` prints `{ok, version, files, requests, environments, findings: [{code, severity, file, line, message, fix}]}`. `secrets_not_checked` means it could not tell, for example with the keyring backend. Leave setting secrets to the human.
+- `suzi doctor [--json]` lists every setup problem at once: config, env files, missing secret names (never values), unbound secrets (warning, `unbound_secret`), gitignore, stale skill. It is read-only, sends nothing, and never opens the keyring or runs command secret programs. Exit `2` with errors, else `0`.
+- `doctor --json` prints `{ok, version, files, requests, environments, findings: [{code, severity, file, line, message, fix}]}`. `secrets_not_checked` means it could not tell, for example with the keyring or command backend. Leave setting secrets to the human.
 
 ## check
 
@@ -72,7 +72,11 @@ For `run` see [run](run.md), for `mock` see [fixtures](fixtures.md), for `mcp` s
 ## env and config
 
 - `suzi env list [--json] [--config <path>] [--discover-config]` prints sorted environment names, never values. JSON is `{"environments":[...]}`.
-- `suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]` prints effective settings: config path and whether it was discovered, environment, paths, backend, `policy` (`allow_hosts` merged with user config, `read_only` for the selected environment), and merged redaction. `env_vars` values always show as `***`. Do not ask for the raw values.
+- `suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]` prints effective settings: config path and whether it was discovered, environment, paths, backend, `secret_commands`, `policy` (`allow_hosts` merged with user config, `read_only` for the selected environment), and merged redaction. `env_vars` values always show as `***`. Do not ask for the raw values.
+
+## trust
+
+- `suzi trust [--config <path>] [--discover-config]` approves the project config's `[secrets.commands]` programs and project `[[redact.allow]]` exceptions, storing a hash in the user config directory outside the repo. Any change requires running it again; `SUZI_TRUST=1` opts in for CI. MCP cannot approve. If a config is not trusted, ask the human to run it before running requests.
 
 ## skill
 
