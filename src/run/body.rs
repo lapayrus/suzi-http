@@ -114,7 +114,19 @@ fn record_url_piece(piece: String, known: &mut Findings, literals: &mut BTreeSet
     if piece.len() >= 6 {
         known.insert(piece.clone());
     }
+    known.add_url_literal(piece.clone());
     literals.insert(piece);
+}
+
+fn record_mixed_segments(value: &str, known: &mut Findings, literals: &mut BTreeSet<String>) {
+    if !value.contains(TEMPLATE_SENTINEL) {
+        return;
+    }
+    for piece in value.split(TEMPLATE_SENTINEL) {
+        if !piece.is_empty() {
+            record_url_piece(piece.to_string(), known, literals);
+        }
+    }
 }
 
 fn record_mixed_url_literal_pieces(
@@ -137,32 +149,37 @@ fn record_mixed_url_literal_pieces(
     let Ok(url) = url::Url::parse(probe.trim()) else {
         return;
     };
-    if url.scheme().contains(TEMPLATE_SENTINEL) {
-        record_url_piece(url.scheme().replace(TEMPLATE_SENTINEL, ""), known, literals);
-    }
-    if url.username().contains(TEMPLATE_SENTINEL) {
-        record_url_piece(
-            url.username().replace(TEMPLATE_SENTINEL, ""),
-            known,
-            literals,
-        );
-    }
-    if let Some(password) = url.password()
-        && password.contains(TEMPLATE_SENTINEL)
-    {
-        record_url_piece(password.replace(TEMPLATE_SENTINEL, ""), known, literals);
+    record_mixed_segments(url.scheme(), known, literals);
+    record_mixed_segments(url.username(), known, literals);
+    if let Some(password) = url.password() {
+        record_mixed_segments(password, known, literals);
     }
     if let Some(host) = url.host_str() {
         for label in host.split('.') {
-            if label.contains(TEMPLATE_SENTINEL) {
-                record_url_piece(label.replace(TEMPLATE_SENTINEL, ""), known, literals);
-            }
+            record_mixed_segments(label, known, literals);
         }
     }
     for segment in url.path_segments().into_iter().flatten() {
-        if segment.contains(TEMPLATE_SENTINEL) {
-            record_url_piece(segment.replace(TEMPLATE_SENTINEL, ""), known, literals);
+        record_mixed_segments(segment, known, literals);
+    }
+    if let Some(query) = url.query() {
+        for pair in crate::redact::query_pairs(query) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key_has_secret = key.contains(TEMPLATE_SENTINEL);
+            let value_has_secret = value.contains(TEMPLATE_SENTINEL);
+            if key_has_secret {
+                record_mixed_segments(key, known, literals);
+                if !value_has_secret && !value.is_empty() {
+                    record_url_piece(value.to_string(), known, literals);
+                }
+            }
+            if value_has_secret {
+                record_mixed_segments(value, known, literals);
+            }
         }
+    }
+    if let Some(fragment) = url.fragment() {
+        record_mixed_segments(fragment, known, literals);
     }
 }
 
@@ -337,15 +354,33 @@ fn multipart_name_ranges(input: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn secret_in_key_position(input: &str) -> bool {
-    secret_in_key_position_scoped(input, true)
+fn secret_in_key_position(input: &str, allow_multiline: bool) -> bool {
+    secret_in_key_position_scoped(input, true, allow_multiline)
 }
 
 fn header_secret_in_key_position(input: &str) -> bool {
-    secret_in_key_position_scoped(input, false)
+    secret_in_key_position_scoped(input, false, false)
 }
 
-fn secret_in_key_position_scoped(input: &str, allow_words: bool) -> bool {
+fn body_is_yaml(request: &Request) -> bool {
+    request.headers.iter().any(|(name, value)| {
+        if !name.eq_ignore_ascii_case("content-type") {
+            return false;
+        }
+        let mime = value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        matches!(
+            mime.as_str(),
+            "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml"
+        )
+    })
+}
+
+fn secret_in_key_position_scoped(input: &str, allow_words: bool, allow_multiline: bool) -> bool {
     let ranges = crate::parser::template_ranges(input);
     let mut quoted_result: Vec<Option<bool>> = vec![None; ranges.len()];
     let mut quote = None;
@@ -359,7 +394,11 @@ fn secret_in_key_position_scoped(input: &str, allow_words: bool) -> bool {
             let ch = input[pos..].chars().next().expect("non-empty slice");
             let next_pos = pos + ch.len_utf8();
             if let Some(current) = quote {
-                if escaped {
+                if (ch == '\n' || ch == '\r') && !allow_multiline {
+                    quote = None;
+                    quote_indices.clear();
+                    escaped = false;
+                } else if escaped {
                     escaped = false;
                 } else if ch == '\\' {
                     escaped = true;
@@ -809,7 +848,10 @@ fn resolve_message(
     let mut other_sensitive = url_other
         || url_secret_in_key_position(&request.url_template)
         || crate::vars::has_mixed_secret_transform(&request.url_template)
-        || request.body.as_deref().is_some_and(secret_in_key_position)
+        || request
+            .body
+            .as_deref()
+            .is_some_and(|body| secret_in_key_position(body, body_is_yaml(request)))
         || request
             .body
             .as_deref()
@@ -818,7 +860,7 @@ fn resolve_message(
             .directives
             .graphql_variables
             .as_deref()
-            .is_some_and(secret_in_key_position)
+            .is_some_and(|value| secret_in_key_position(value, false))
         || request
             .directives
             .graphql_variables
@@ -1003,7 +1045,7 @@ fn resolve_message(
                     let has_secret = !value_secrets.is_empty();
                     secrets.extend(value_secrets);
                     other_sensitive |= value_other;
-                    if secret_in_key_position(value)
+                    if secret_in_key_position(value, false)
                         || crate::vars::has_mixed_secret_transform(value)
                     {
                         other_sensitive = true;
