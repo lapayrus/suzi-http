@@ -739,7 +739,7 @@ pub fn run_file_groups_with_cancel(
         }
         if let Some(environment) = policy.read_only_environment.as_deref() {
             return Err(RunFailure::Config(format!(
-                "update_snapshots writes files and is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); use --dry-run or select another environment"
+                "update_snapshots writes files and is blocked: environment `{environment}` is read-only ([policy.environments.{environment}] read_only = true); select another environment or omit --update-snapshots"
             )));
         }
         if options.mutation_guard {

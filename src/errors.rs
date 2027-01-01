@@ -333,6 +333,9 @@ fn classify_message(message: &str) -> ErrorCode {
     if message.starts_with("missing variable ") || message.starts_with("missing secret ") {
         return ErrorCode::MissingVar;
     }
+    if message.contains("is read-only ([policy.environments.") {
+        return ErrorCode::Config;
+    }
     if message.starts_with("live non-GET request")
         || message.starts_with("live request with @download")
         || message.starts_with("live request with OAuth token exchange")

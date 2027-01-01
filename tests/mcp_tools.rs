@@ -166,6 +166,26 @@ fn read_only_and_allow_hosts_policy_apply_to_mcp_and_override_allow_mutating() {
         message.contains("read-only") && message.contains("prod"),
         "{error}"
     );
+    assert_eq!(error["code"], "config", "{error}");
+    let hint = error["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("another environment") && hint.contains("read-only policy"),
+        "{error}"
+    );
+    assert!(!hint.contains("allow_mutating"), "{error}");
+
+    let snap = mcp.error(
+        "run_requests",
+        json!({"pattern": "api.http", "request": ["read"], "env": "prod", "update_snapshots": true, "allow_mutating": true}),
+    );
+    assert_eq!(snap["code"], "config", "{snap}");
+    let hint = snap["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("another environment") && hint.contains("read-only policy"),
+        "{snap}"
+    );
+    assert!(!snap.to_string().contains("--dry-run"), "{snap}");
+    assert!(!hint.contains("allow_mutating"), "{snap}");
 
     let dry = mcp.call(
         "run_requests",

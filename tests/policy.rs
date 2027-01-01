@@ -1392,6 +1392,7 @@ fn read_only_environment_blocks_live_mutations_but_allows_get_and_dry_run() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("read-only") && err.contains("prod"), "{err}");
+    assert!(!err.contains("--dry-run"), "{err}");
 }
 
 #[test]
