@@ -63,12 +63,40 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
         .any(|(header, _)| header.eq_ignore_ascii_case(name))
 }
 
+fn normalize_url_escapes(value: &str) -> String {
+    value
+        .replace("\\/", "/")
+        .replace("\\u002f", "/")
+        .replace("\\u002F", "/")
+        .replace("\\u003a", ":")
+        .replace("\\u003A", ":")
+        .replace("\\u0040", "@")
+}
+
+fn url_candidate(token: &str) -> Option<&str> {
+    let token = token.trim_end_matches(['.', ':']);
+    let token = token
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(token);
+    let scheme_end = token.find("://")?;
+    let mut start = scheme_end;
+    for (index, ch) in token[..scheme_end].char_indices().rev() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
+            start = index;
+        } else {
+            break;
+        }
+    }
+    (start < scheme_end).then_some(&token[start..])
+}
+
 fn detects_url_userinfo(
     known: &mut Findings,
     value: &str,
     literals: &mut BTreeSet<String>,
 ) -> bool {
-    let normalized = value.replace("\\/", "/");
+    let normalized = normalize_url_escapes(value);
     let mut matched = false;
     for token in normalized.split(|ch: char| {
         ch.is_whitespace()
@@ -77,25 +105,52 @@ fn detects_url_userinfo(
                 '"' | '\'' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';'
             )
     }) {
-        let token = token.trim_end_matches(['.', ':']);
-        let token = token
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(token);
-        let Some(scheme_end) = token.find("://") else {
+        if let Some(candidate) = url_candidate(token) {
+            matched |=
+                crate::redact::request_has_credentials(candidate, &[], None, known, literals);
+        }
+    }
+    matched
+}
+
+const URL_PLACEHOLDER_HOST: &str = "placeholder.invalid";
+
+fn mark_template_url_userinfo(
+    raw: &str,
+    known: &mut Findings,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let ranges = crate::parser::template_ranges(raw);
+    let mut probe = String::with_capacity(raw.len() + URL_PLACEHOLDER_HOST.len() * ranges.len());
+    let mut last = 0;
+    for (start, end) in ranges {
+        probe.push_str(&raw[last..start]);
+        probe.push_str(URL_PLACEHOLDER_HOST);
+        last = end;
+    }
+    probe.push_str(&raw[last..]);
+    let probe = normalize_url_escapes(&probe);
+    let mut matched = false;
+    for token in probe.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';'
+            )
+    }) {
+        let Some(candidate) = url_candidate(token) else {
             continue;
         };
-        let mut start = scheme_end;
-        for (index, ch) in token[..scheme_end].char_indices().rev() {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
-                start = index;
-            } else {
-                break;
+        let Ok(url) = url::Url::parse(candidate) else {
+            continue;
+        };
+        for part in [url.username(), url.password().unwrap_or("")] {
+            for piece in part.split(URL_PLACEHOLDER_HOST) {
+                if !piece.is_empty() && piece.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+                    record_url_piece(piece.to_string(), known, literals);
+                    matched = true;
+                }
             }
-        }
-        if start < scheme_end {
-            matched |=
-                crate::redact::request_has_credentials(&token[start..], &[], None, known, literals);
         }
     }
     matched
@@ -1080,6 +1135,18 @@ fn resolve_message(
             .as_deref()
             .is_some_and(crate::vars::has_mixed_secret_transform);
     let mut sensitive_literals = BTreeSet::new();
+    for raw in [
+        request.body.as_deref(),
+        request.directives.graphql_variables.as_deref(),
+        request.directives.graphql_operation.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if mark_template_url_userinfo(raw, known, &mut sensitive_literals) {
+            other_sensitive = true;
+        }
+    }
     let url_had_secrets = !secrets.is_empty();
     if url_had_secrets {
         record_mixed_url_literal_pieces(&request.url_template, known, &mut sensitive_literals);
@@ -1156,6 +1223,8 @@ fn resolve_message(
                         );
                     header_detected = header || structured || url_userinfo;
                 }
+                header_detected |=
+                    mark_template_url_userinfo(value, known, &mut sensitive_literals);
                 if header_detected {
                     other_sensitive = true;
                 }
@@ -1261,6 +1330,11 @@ fn resolve_message(
                     other_sensitive |= value_other;
                     if secret_in_key_position(value, false)
                         || crate::vars::has_mixed_secret_transform(value)
+                    {
+                        other_sensitive = true;
+                    }
+                    if detects_url_userinfo(known, &resolved, &mut sensitive_literals)
+                        || mark_template_url_userinfo(value, known, &mut sensitive_literals)
                     {
                         other_sensitive = true;
                     }

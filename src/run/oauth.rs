@@ -1607,7 +1607,8 @@ fn acquire_oauth_token(
         let method_value = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|err| format!("OAuth token request failed: invalid method: {err}"))?;
         // Bound OAuth secrets are refused over HTTP outside loopback before sending.
-        let mut builder = client.request(method_value, &url); // codeql[rust/cleartext-transmission]
+        // codeql[rust/cleartext-transmission]
+        let mut builder = client.request(method_value, &url);
         for (name, value) in &headers {
             builder = builder.header(name, value);
         }

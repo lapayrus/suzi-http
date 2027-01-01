@@ -25822,6 +25822,24 @@ fn url_userinfo_in_header_and_body_blocks_redirect() {
                 r#"{"callback":"https:\/\/api-key-123@host"}"#
             ),
         ),
+        (
+            "unicode-slash-header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:api}}}}\nX-Data: {}\n",
+                source.base(),
+                target.addr.port(),
+                r#"{"callback":"https:\u002f\u002fapi-key-123@host"}"#
+            ),
+        ),
+        (
+            "unicode-at-body.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:api}}}}\nContent-Type: application/json\n\n{}\n",
+                source.base(),
+                target.addr.port(),
+                r#"{"callback":"https://api-key-123\u0040host"}"#
+            ),
+        ),
     ] {
         dir.write(file, &content);
         let out = suzi_with_env(
@@ -25906,6 +25924,62 @@ fn browser_oauth_authorize_url_redacts_short_url_literal() {
     assert!(!authorize_url.contains("secretvalue-71"), "{authorize_url}");
     let (_exit, _out, err) = proc.finish();
     assert!(!err.contains("secretvalue-71"), "{err}");
+}
+
+#[test]
+fn secret_host_url_userinfo_in_headers_bodies_and_form_fields_blocks_redirect() {
+    let dir = TestDir::new("policy-secret-host-url-userinfo-inputs");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write("suzi.toml", "[secrets.hosts]\nhost = [\"127.0.0.1\"]\n");
+    let cases = [
+        (
+            "header.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nX-URL: https://api-key-123@{{{{secret:host}}}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "body.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\nhttps://api-key-123@{{{{secret:host}}}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "json-body.http",
+            format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: application/json\n\n{{\"callback\":\"https://api-key-123@{{{{secret:host}}}}\"}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+        (
+            "form.http",
+            format!(
+                "# @form-field callback=https://api-key-123@host\nPOST {}/redirect-to-port-307?port={}\nX-Secret: {{{{secret:host}}}}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        ),
+    ];
+    for (file, content) in cases {
+        dir.write(file, &content);
+        let out = suzi_with_env(
+            dir.path(),
+            &["run", file, "--json"],
+            &[("SUZI_SECRET_HOST", "127.0.0.1")],
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(!stdout(&out).contains("api-key-123"));
+        assert_eq!(target.request_count(), 0);
+    }
 }
 
 #[test]
