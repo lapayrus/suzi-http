@@ -26,6 +26,7 @@ suzi mock <DIR> [--port <PORT>]
 suzi secret set NAME
 suzi secret list [--json]
 suzi secret rm NAME
+suzi trust [--config <path>] [--discover-config]
 
 suzi env list [--json] [--config <path>] [--discover-config]
 suzi config show [--json] [--env <name>] [--config <path>] [--discover-config]
@@ -106,7 +107,7 @@ suzi redact --explain response.json        # JSON list of where/rule/count; neve
 
 - Normal output preserves the input (including newlines) with detected credentials, rule matches, and contextual JSON fields replaced by `***`.
 - `--explain` prints one JSON array `[{where, rule, count}]`, grouped by location and rule, never values. JSON input uses paths such as `$.data.pin`; non-JSON text uses `$`; sensitive header-like `Name: value` lines use `header:<lowercase-name>` and are scrubbed per line (configured `headers` globs and built-in sensitive header names apply). Use it to test a new key/header/PII/regex/JSONPath rule before running requests.
-- Config is loaded from `./suzi.toml` by default; `--config`, `--discover-config`, `--env`, and user-config `[[redact.allow]]` follow the `run` rules. Malformed config or unreadable input exits `2` with `context.command = "redact"`.
+- Config is loaded from `./suzi.toml` by default; `--config`, `--discover-config`, `--env`, user-config `[[redact.allow]]`, and approved project `[[redact.allow]]` follow the `run` rules. Malformed config or unreadable input exits `2` with `context.command = "redact"`.
 
 ## suzi list
 
@@ -149,7 +150,7 @@ suzi run example.http --replay example-fixtures
 
 ## suzi doctor
 
-`suzi doctor [--json]` reports every setup problem of the project in the current directory at once. It is read-only: it writes nothing, sends no HTTP, prints secret names but never values, and does not open the OS keyring. Exit `2` when a finding is an error, `0` otherwise.
+`suzi doctor [--json]` reports every setup problem of the project in the current directory at once. It is read-only: it writes nothing, sends no HTTP, prints secret names but never values, and does not open the OS keyring or run command secret programs. Exit `2` when a finding is an error, `0` otherwise.
 
 `--json` prints one document:
 
@@ -181,7 +182,7 @@ Every finding has a `fix`; `file` and `line` are `null` when they do not apply. 
 | `warning` | `unasserted_request`, `undefined_variable`, `unbound_secret`, `duplicate_name` (as in `suzi check`), `unreadable_env_file` (of one environment), `environment_missing_variable` (requests use it and another environment defines it), `env_file_not_ignored` (an env file with `SUZI_SECRET_*` values), `gitignore_entry_missing`, `stale_skill`, `unreadable_skill`, `no_requests` |
 | `info` | `secrets_not_checked`, `not_a_git_repository`, `skill_not_installed` |
 
-- A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring backend or a broken `suzi.toml`, the remaining names are listed under `secrets_not_checked` instead of being called missing.
+- A secret counts as set when the process environment, any configured env file, or the file store has it. With the keyring or command backend (doctor does not run commands) or a broken `suzi.toml`, the remaining names are listed under `secrets_not_checked` instead of being called missing.
 - `.gitignore` files, `.git/info/exclude`, and global excludes count for what git ignores. `doctor` does not notice files that are already committed.
 - The skill is checked for every harness that has it installed in the project, not in the home directory.
 - With `--error-json`, each error is also written to stderr as an error envelope.
@@ -221,8 +222,16 @@ suzi config show --discover-config     # opt in to closest parent suzi.toml
 ```
 
 - `env list` prints `[environments.<name>]` names from the effective config only (never values), one per line, or `{"environments":[...]}` with `--json`.
-- `config show` prints the effective settings, config path (`null` when no config), whether it was discovered, selected environment, resolved config paths, secret backend and host bindings, `policy` (`allow_hosts` after merging project and user lists, and `read_only` for the selected environment), `env_vars`, and the merged `redaction` rules. Every `env_vars` value is always redacted as `***`; secret values are never read or printed. `--json` emits `{"config":...,"discovered":...,"env":...,"settings":{"timeout_secs":...,"body_limit":...,"session":...,"env_file":...,"cacert":...,"client_cert":...,"client_key":...,"secret_backend":...,"secret_hosts":{...},"policy":{"allow_hosts":null|[...],"read_only":false},"env_vars":{...},"redaction":{"keys":[...],"headers":[...],"variables":[...],"packs":[...],"rules":[...],"allow":[...]}}}`; `allow` comes only from the user config.
+- `config show` prints the effective settings, config path (`null` when no config), whether it was discovered, selected environment, resolved config paths, secret backend, `secret_commands`, host bindings, `policy` (`allow_hosts` after merging project and user lists, and `read_only` for the selected environment), `env_vars`, and the merged `redaction` rules. Every `env_vars` value is always redacted as `***`; secret values are never read or printed. `--json` emits `{"config":...,"discovered":...,"env":...,"settings":{"timeout_secs":...,"body_limit":...,"session":...,"env_file":...,"cacert":...,"client_cert":...,"client_key":...,"secret_backend":...,"secret_commands":{...},"secret_hosts":{...},"policy":{"allow_hosts":null|[...],"read_only":false},"env_vars":{...},"redaction":{"keys":[...],"headers":[...],"variables":[...],"packs":[...],"rules":[...],"allow":[...]}}}`; `allow` comes from approved project config and the user config.
 - `--config`/`--discover-config` follow the same rules as `run`: explicit `--config` wins; discovery is opt-in, picks the closest `suzi.toml`, and stops at the nearest `.git` directory boundary. Malformed configs exit `2` with an actionable error naming the config path.
+
+## suzi trust
+
+`suzi trust [--config <path>] [--discover-config]` approves the current project config's `[secrets] backend`, `[secrets.commands]` programs, and project `[[redact.allow]]` entries. It prints `trusted <config>` and stores a SHA-256 hash outside the repository in `$XDG_CONFIG_HOME/suzi/trust.toml` or `~/.config/suzi/trust.toml`, keyed by the configured absolute config path (without resolving symlinks).
+
+- Any change to the selected backend, command definitions, or exception paths changes the hash and requires `suzi trust` again. `SUZI_TRUST=1` opts in for CI without stored approval.
+- MCP and the UI cannot approve. Without approval, a project config that uses those entries is a config error before any command runs; the error says to run `suzi trust` or set `SUZI_TRUST=1`.
+- It exits `2` when no config exists, the config is invalid, there is nothing to trust, or the trust file is malformed.
 
 ## suzi secret and session
 
@@ -234,12 +243,13 @@ suzi session list               # persisted session names, never contents
 suzi session rm dev             # removes session dir; missing name succeeds
 ```
 
-- `secret` commands load `./suzi.toml` from the working directory to choose the backend (`file` or `keyring`); there is no `--config` flag on `secret`.
+- `secret` commands load `./suzi.toml` from the working directory to choose the backend (`file`, `keyring`, or `command`); there is no `--config` flag on `secret`.
+- `secret set` and `secret rm` reject the read-only command backend; `secret list` returns configured `[secrets.commands]` names without running commands.
 - Only names are printed; secret values and keyring failures never print values; failures exit `2`.
 - `secret rm` on a missing name is idempotent (exit `0`); invalid names are config errors.
 - `session rm` removes the named session directory and prints only the name; removing a missing session is idempotent. Invalid names exit `2`. Never print, copy, or commit session contents.
 
-See [Configuration](secrets.md) for backends and redaction details.
+See [Configuration](secrets.md) for backends, approval, and redaction details.
 
 ## suzi skill
 
@@ -279,7 +289,7 @@ The download must match the release's `SHA256SUMS` and run before it replaces th
 
 ## suzi mcp
 
-`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, `validate` (the `suzi check --json` document), `get_schema` (the `suzi schema --json` document), and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed config is a tool error). Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root) and `redact` (extra keys/headers/variables/packs/rules for that call; never allow exceptions). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.md#mcp-server) for tool schemas, annotations, and examples.
+`suzi mcp` runs a stdio MCP server exposing `list_requests`, `describe_requests`, `run_requests`, `validate` (the `suzi check --json` document), `get_schema` (the `suzi schema --json` document), and read-only names-only `list_environments`, `list_secrets`, and `list_sessions` (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`; never values or session contents; malformed or unapproved config is a tool error). There is no trust approval tool: project `[secrets.commands]` programs and project `[[redact.allow]]` entries must be approved with the CLI `suzi trust` or `SUZI_TRUST=1` before MCP can load them. Each returns the same JSON payload as text content and, where the protocol allows, `structuredContent`; `describe_requests` returns the same masked metadata objects as `suzi list --detailed --json` and is read-only, non-destructive, idempotent, and closed-world. Matched files, run path options (`config`, `env_file`, `cacert`, `client_cert`/`client_key`, `record`, `replay`), config-derived paths, and `@download` destinations are confined to the server working directory. Live non-GET requests, GET requests with `@download`, and requests that acquire an OAuth token require `allow_mutating: true`; browser OAuth is refused unless `no_browser: false` and `allow_mutating: true` are passed. Run options mirror `suzi run` flags (`env_file`, `session`, `timeout`, `body_limit`, `cacert`, `client_cert`/`client_key`, `record`, `replay`, `no_browser`, `oauth_login_timeout`), plus `discover_config` (default `false`, confined to the server root) and `redact` (extra keys/headers/variables/packs/rules for that call; never allow exceptions). `list_environments`, `list_secrets`, and `list_sessions` are read-only, non-destructive, idempotent, closed-world tools that return sorted names only (`{"environments":[...]}`, `{"secrets":[...]}`, `{"sessions":[...]}`), never values or session contents. Cancellation is observed between requests, and concurrent tool calls are supported. See [Coding agents](agents.md#mcp-server) for tool schemas, annotations, and examples.
 
 ### MCP structured errors
 

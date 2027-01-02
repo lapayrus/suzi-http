@@ -76,14 +76,19 @@ fn vars_for<'a>(
     config_vars: &'a BTreeMap<String, String>,
     env_file: &'a BTreeMap<String, String>,
     keyring_root: Option<&'a Path>,
+    command_backend: Option<secrets::CommandBackend<'a>>,
     captures: &'a BTreeMap<String, String>,
     file_vars: &'a BTreeMap<String, String>,
 ) -> Vars<'a> {
     let vars = Vars::new(captures, file_vars, store)
         .with_config_vars(config_vars)
         .with_env_file(env_file);
-    match keyring_root {
+    let vars = match keyring_root {
         Some(root) => vars.with_keyring_root(root),
+        None => vars,
+    };
+    match command_backend {
+        Some(backend) => vars.with_command_backend(backend),
         None => vars,
     }
 }
@@ -95,6 +100,8 @@ struct ExecutionContext<'a> {
     policy: &'a crate::policy::Policy,
     env_file: &'a BTreeMap<String, String>,
     keyring_root: Option<&'a Path>,
+    secret_commands: Option<&'a BTreeMap<String, Vec<String>>>,
+    command_cache: &'a secrets::CommandSecretCache,
     timeout_secs: u64,
     cacerts: &'a [reqwest::Certificate],
     client_identity: Option<&'a ClientIdentity>,
@@ -105,6 +112,16 @@ struct ExecutionContext<'a> {
     stream_sink: Option<&'a StreamSink>,
     body_limit: BodyLimit,
     is_cancelled: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl ExecutionContext<'_> {
+    fn command_backend(&self) -> Option<secrets::CommandBackend<'_>> {
+        self.secret_commands
+            .map(|commands| secrets::CommandBackend {
+                commands,
+                cache: self.command_cache,
+            })
+    }
 }
 
 struct RequestState {
@@ -172,6 +189,7 @@ fn template_replay_warnings<'a>(
                 ctx.config_vars,
                 ctx.env_file,
                 ctx.keyring_root,
+                ctx.command_backend(),
                 &captures,
                 &file.file_vars,
             );
@@ -356,6 +374,7 @@ fn execute_request_inner(
                 ctx.config_vars,
                 ctx.env_file,
                 ctx.keyring_root,
+                ctx.command_backend(),
                 &state.captures,
                 &file.file_vars,
             );
@@ -392,6 +411,7 @@ fn execute_request_inner(
                 ctx.config_vars,
                 ctx.env_file,
                 ctx.keyring_root,
+                ctx.command_backend(),
                 &state.captures,
                 &file.file_vars,
             );
@@ -416,6 +436,7 @@ fn execute_request_inner(
                 ctx.config_vars,
                 ctx.env_file,
                 ctx.keyring_root,
+                ctx.command_backend(),
                 &state.captures,
                 &file.file_vars,
             );
@@ -616,12 +637,8 @@ pub fn run_file_groups_with_cancel(
             Ok(path.to_path_buf())
         }
     };
-    let config_path = match options.config.as_deref() {
-        Some(path) => Some(confine_option(path, "--config")?),
-        None => None,
-    };
     let config = crate::config::load_with_discovery(
-        config_path.as_deref(),
+        options.config.as_deref(),
         &options.root,
         options.env.as_deref(),
         options.discover_config,
@@ -630,7 +647,7 @@ pub fn run_file_groups_with_cancel(
     .map_err(|message| {
         let hint = crate::config::environment_hint(
             &message,
-            config_path.as_deref(),
+            options.config.as_deref(),
             &options.root,
             options.env.as_deref(),
             options.discover_config,
@@ -660,6 +677,7 @@ pub fn run_file_groups_with_cancel(
         None => None,
     };
     let secret_backend = config.secret_backend;
+    let command_cache = secrets::CommandSecretCache::new(BTreeMap::new());
     let mut redaction_rules = config.redaction.clone();
     if let Some(extra) = options.extra_redaction.as_ref() {
         redaction_rules = redaction_rules
@@ -794,6 +812,10 @@ pub fn run_file_groups_with_cancel(
         }
     };
     let config_vars = config.env_vars;
+    let secret_commands = match secret_backend {
+        crate::config::SecretBackend::Command => Some(config.secret_commands),
+        _ => None,
+    };
 
     // Read and parse all files up front so parse errors abort before any request is sent.
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -1042,12 +1064,18 @@ pub fn run_file_groups_with_cancel(
                 Some(secrets::load_store(&options.root).map_err(RunFailure::Config)?)
             }
         }
-        crate::config::SecretBackend::Keyring => None,
+        crate::config::SecretBackend::Keyring | crate::config::SecretBackend::Command => None,
     };
     let empty_store = BTreeMap::new();
     let store = file_store.as_ref().unwrap_or(&empty_store);
     let keyring_root =
         (secret_backend == crate::config::SecretBackend::Keyring).then_some(options.root.as_path());
+    let command_backend = secret_commands
+        .as_ref()
+        .map(|commands| secrets::CommandBackend {
+            commands,
+            cache: &command_cache,
+        });
     let replay_dir = replay.as_deref();
     let session_lock = match (&session_name, live_session) {
         (Some(name), true) => {
@@ -1155,6 +1183,7 @@ pub fn run_file_groups_with_cancel(
                 &config_vars,
                 &env_file,
                 keyring_root,
+                command_backend,
                 &empty_captures,
                 file_vars,
             );
@@ -1171,11 +1200,12 @@ pub fn run_file_groups_with_cancel(
                         let _ = vars.resolve(expr, &mut secret_values);
                         for (name, secret) in refs {
                             if secret {
-                                let _ = secrets::resolve_secret_with_backend(
+                                let _ = secrets::resolve_secret_with_backends(
                                     &name,
                                     store,
                                     Some(&env_file),
                                     keyring_root,
+                                    command_backend,
                                     &mut secret_values,
                                 );
                             }
@@ -1201,6 +1231,8 @@ pub fn run_file_groups_with_cancel(
         policy: &policy,
         env_file: &env_file,
         keyring_root,
+        secret_commands: secret_commands.as_ref(),
+        command_cache: &command_cache,
         timeout_secs,
         cacerts: &cacerts,
         client_identity: client_identity.as_ref(),

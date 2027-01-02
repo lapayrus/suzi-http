@@ -57,6 +57,7 @@ impl Project {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &home)
+            .env_remove("SUZI_TRUST")
             .envs(envs.iter().copied())
             .output()
             .unwrap();
@@ -617,5 +618,137 @@ fn doctor_error_json_writes_one_envelope_per_error() {
     assert_eq!(
         envelope["error"]["context"],
         json!({"command": "doctor", "file": "a.http", "line": 2})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_run_command_secret_programs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new(&[
+        (".gitignore", ".suzi/\n"),
+        (
+            "a.http",
+            "# @assert status == 200\nGET http://127.0.0.1:9/{{secret:cmd_secret}}\n",
+        ),
+    ]);
+    let script = project.root.join("fetch.sh");
+    let log = project.root.join("calls.log");
+    project.write(
+        "fetch.sh",
+        "#!/bin/sh\nprintf 'x' >> \"$1\"\nprintf 'doctor-command-secret\\n'\n",
+    );
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    project.write(
+        "suzi.toml",
+        &format!(
+            "[secrets]\nbackend = \"command\"\n\n[secrets.hosts]\ncmd_secret = [\"127.0.0.1\"]\n\n[secrets.commands]\ncmd_secret = [\"{}\", \"{}\"]\n",
+            script.display(),
+            log.display()
+        ),
+    );
+    let (code, out, err) = project.suzi(&["trust"], &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, findings) = project.doctor();
+    assert_eq!(code, 0, "{findings:?}");
+    assert!(!log.exists(), "doctor ran a command secret program");
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding == "info secrets_not_checked"),
+        "{findings:?}"
+    );
+    let (_, document) = project.json("doctor");
+    assert!(
+        document
+            .to_string()
+            .contains("doctor does not run command secret programs"),
+        "{document}"
+    );
+    assert!(!document.to_string().contains("doctor-command-secret"));
+}
+
+#[test]
+fn doctor_points_untrusted_config_at_suzi_trust() {
+    let project = Project::new(&[
+        (".gitignore", ".suzi/\n"),
+        (
+            "a.http",
+            "# @assert status == 200\nGET http://127.0.0.1:9/{{secret:cmd_secret}}\n",
+        ),
+        (
+            "suzi.toml",
+            "[secrets]\nbackend = \"command\"\n\n[secrets.hosts]\ncmd_secret = [\"127.0.0.1\"]\n\n[secrets.commands]\ncmd_secret = [\"/bin/true\"]\n",
+        ),
+    ]);
+    let (code, document) = project.json("doctor");
+    assert_eq!(code, 2, "{document}");
+    let findings = document["findings"].as_array().unwrap();
+    let invalid = findings
+        .iter()
+        .find(|finding| finding["code"] == "invalid_config")
+        .unwrap();
+    assert!(
+        invalid["fix"].as_str().unwrap().contains("suzi trust"),
+        "{invalid}"
+    );
+    let not_checked = findings
+        .iter()
+        .find(|finding| finding["code"] == "secrets_not_checked")
+        .unwrap();
+    assert!(
+        not_checked["fix"].as_str().unwrap().contains("suzi trust"),
+        "{not_checked}"
+    );
+    assert!(
+        not_checked["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not load"),
+        "{not_checked}"
+    );
+}
+
+#[test]
+fn doctor_points_malformed_trust_file_at_the_trust_file() {
+    let project = Project::new(&[
+        (".gitignore", ".suzi/\n"),
+        (
+            "a.http",
+            "# @assert status == 200\nGET http://127.0.0.1:9/{{secret:cmd_secret}}\n",
+        ),
+        (
+            "suzi.toml",
+            "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\ncmd_secret = [\"/bin/true\"]\n",
+        ),
+    ]);
+    fs::create_dir_all(project.base.join("home/suzi")).unwrap();
+    fs::write(project.base.join("home/suzi/trust.toml"), "broken [").unwrap();
+    let (code, document) = project.json("doctor");
+    assert_eq!(code, 2, "{document}");
+    let findings = document["findings"].as_array().unwrap();
+    let invalid = findings
+        .iter()
+        .find(|finding| finding["code"] == "invalid_config")
+        .unwrap();
+    assert!(
+        invalid["fix"].as_str().unwrap().contains("trust file"),
+        "{invalid}"
+    );
+    assert!(
+        invalid["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse trust file"),
+        "{invalid}"
+    );
+    let not_checked = findings
+        .iter()
+        .find(|finding| finding["code"] == "secrets_not_checked")
+        .unwrap();
+    assert!(
+        not_checked["fix"].as_str().unwrap().contains("trust file"),
+        "{not_checked}"
     );
 }

@@ -148,7 +148,7 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <ul>
 <li><code>jsonpath</code> hides the JSON value at that path in the response; <code>header</code> hides a response or request header matching the name or glob (case-insensitive); <code>regex</code> hides every linear-time regex match (the <code>regex</code> crate, bounded compiled size, rejected if it matches empty text).</li>
 <li>Directives are repeatable and apply only to that request; values found there are redacted in later output as well. Invalid patterns, paths, headers, or unknown forms are parse errors (<code>file:line</code>, exit <code>2</code>).</li>
-<li>Team-wide rules (<code>[redact]</code> in <code>suzi.toml</code>), user-only exceptions (<code>[[redact.allow]]</code>), and MCP per-call rules are described in <a href="configuration.html#redaction-rules">Configuration</a> and <a href="secrets.html#custom-redaction-rules">Secrets and redaction</a>.</li>
+<li>Team-wide rules (<code>[redact]</code> in <code>suzi.toml</code>), exceptions (<code>[[redact.allow]]</code> in user config or project config after <code>suzi trust</code> approval), and MCP per-call rules are described in <a href="configuration.html#redaction-rules">Configuration</a> and <a href="secrets.html#custom-redaction-rules">Secrets and redaction</a>.</li>
 </ul>
 <h3 id="retries">Retries</h3>
 <p>For a retryable response with a valid <code>Retry-After</code> header (delta-seconds or HTTP-date), the delay before the next attempt is the header value capped at 60 seconds (no jitter). Otherwise the delay before attempt N is <code>delay * backoff^(N-2)</code> plus bounded jitter up to 20%, capped at 60 seconds. Invalid <code>Retry-After</code> values fall back to the backoff delay:</p>
@@ -188,9 +188,9 @@ if(hunt&&!get('suzi-docs-hunt-dismissed'))d.documentElement.classList.add('from-
 <ol>
 <li>Process environment <code>SUZI_SECRET_&lt;NAME&gt;</code> (uppercase name)</li>
 <li>Effective env file <code>SUZI_SECRET_&lt;NAME&gt;</code></li>
-<li>Configured secret backend — file store or project-scoped OS keyring (<code>suzi.toml</code> is never a secret source)</li>
+<li>Configured secret backend — file store, project-scoped OS keyring, or commands under <code>[secrets] backend = &quot;command&quot;</code> (<code>suzi.toml</code> is never a secret source; project commands need <code>suzi trust</code> approval)</li>
 </ol>
-<p>Missing secrets fail the request before any HTTP call. Keyring availability is lazy: runs that never resolve a keyring-backed secret do not touch it. See <a href="secrets.html">Secrets and redaction</a> for the backends and <a href="configuration.html#env-files">env files</a>.</p>
+<p>Missing secrets fail the request before any HTTP call. Backend availability is lazy: runs that never resolve a keyring-backed or command-backed secret do not touch the keyring or run commands. See <a href="secrets.html">Secrets and redaction</a> for the backends and <a href="configuration.html#env-files">env files</a>.</p>
 <h3 id="built-ins-and-defaults">Built-ins and defaults</h3>
 <p>Wherever <code>{{name}}</code> resolves, you can also use:</p>
 <div class="table-wrap pairs"><table>

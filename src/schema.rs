@@ -235,9 +235,20 @@ pub fn schema_value() -> Value {
                     "settings": [
                         {
                             "name": "backend",
-                            "type": "\"file\" | \"keyring\"",
+                            "type": "\"file\" | \"keyring\" | \"command\"",
                             "default": "file",
-                            "description": "Secret storage backend: local .suzi/secrets.local.toml or the project-scoped OS keyring.",
+                            "description": "Secret storage backend: local .suzi/secrets.local.toml, the project-scoped OS keyring, or commands configured under [secrets.commands].",
+                        },
+                    ],
+                },
+                {
+                    "name": "secrets.commands",
+                    "settings": [
+                        {
+                            "name": "<secret>",
+                            "type": "array of strings (program and arguments)",
+                            "default": "{}",
+                            "description": "Program run directly without a shell to fetch this secret when backend = \"command\"; stdin is closed, the timeout is 30 seconds, and output over 1 MiB is rejected. A relative program path containing / or \\ resolves from the config file directory; bare names use PATH. Project commands require `suzi trust` approval (or SUZI_TRUST=1 in CI).",
                         },
                     ],
                 },
@@ -309,9 +320,9 @@ pub fn schema_value() -> Value {
                         },
                         {
                             "name": "allow",
-                            "type": "array of tables { jsonpath } (user config only)",
+                            "type": "array of tables { jsonpath } (user config or approved project config)",
                             "default": "[]",
-                            "description": "User-config-only exceptions: JSON values at these paths are not hidden by automatic rules; resolved secrets, captures, and cookies stay hidden.",
+                            "description": "Exceptions: JSON values at these paths are not hidden by automatic rules. Project config entries require `suzi trust` approval (or SUZI_TRUST=1 in CI); resolved secrets, captures, and cookies stay hidden.",
                         },
                     ],
                 },

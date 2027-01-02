@@ -287,6 +287,7 @@ pub struct Vars<'a> {
     pub config_vars: Option<&'a BTreeMap<String, String>>,
     pub env_file: Option<&'a BTreeMap<String, String>>,
     pub keyring_root: Option<&'a Path>,
+    pub secret_commands: Option<secrets::CommandBackend<'a>>,
     builtins: RefCell<BTreeMap<String, String>>,
     fatal_error: RefCell<Option<String>>,
 }
@@ -304,6 +305,7 @@ impl<'a> Vars<'a> {
             config_vars: None,
             env_file: None,
             keyring_root: None,
+            secret_commands: None,
             builtins: RefCell::new(BTreeMap::new()),
             fatal_error: RefCell::new(None),
         }
@@ -322,6 +324,12 @@ impl<'a> Vars<'a> {
     /// Select the keyring backend scoped to `root` instead of the file store map.
     pub fn with_keyring_root(mut self, root: &'a Path) -> Self {
         self.keyring_root = Some(root);
+        self
+    }
+
+    /// Select the command backend with its run-scoped cache.
+    pub fn with_command_backend(mut self, backend: secrets::CommandBackend<'a>) -> Self {
+        self.secret_commands = Some(backend);
         self
     }
 
@@ -415,11 +423,12 @@ impl<'a> Vars<'a> {
                 ));
             }
             let name = secret_rest.trim();
-            let value = match secrets::resolve_secret_with_backend(
+            let value = match secrets::resolve_secret_with_backends(
                 name,
                 self.store,
                 self.env_file,
                 self.keyring_root,
+                self.secret_commands,
                 known,
             ) {
                 Ok(value) => value,

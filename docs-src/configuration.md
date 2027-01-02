@@ -58,14 +58,17 @@ base_url = "https://api.example.com"
 | Table | Keys | Rules |
 | --- | --- | --- |
 | `[defaults]` | `timeout_secs`, `body_limit`, `session`, `env_file`, `cacert`, `client_cert`, `client_key` | `body_limit` is a non-negative integer or `"full"`. `session` must match `[A-Za-z0-9_.-]+`. `client_cert` and `client_key` must be set together; setting only one is a config error. |
-| `[secrets]` | `backend` | `"file"` (default) or `"keyring"`. Non-strings, other values, and unknown keys are config errors naming the config path. |
+| `[secrets]` | `backend` | `"file"` (default), `"keyring"`, or `"command"`. Non-strings, other values, and unknown keys are config errors naming the config path. |
+| `[secrets.commands]` | `<secret>` | Array of strings: the program followed by its arguments, run directly without a shell with a 30-second timeout; a relative program path containing `/` or `\` resolves from the config file's directory while bare names use `PATH`; output over 1 MiB is rejected. Keys must be valid secret names. Invalid arrays, non-strings, empty programs, or NUL bytes are config errors. Project commands require `suzi trust` approval (or `SUZI_TRUST=1` in CI); see [Command backend](secrets.html#command-backend). |
 | `[secrets.hosts]` | `<secret>` | Array of exact ASCII host names or leading `*.` wildcard patterns; use punycode (`xn--`) for internationalized domains. Keys must be valid secret names. Bound secrets require HTTPS except on loopback (and plain loopback HTTP is refused when a proxy applies without a `NO_PROXY` exclusion); invalid values are config errors naming the config path. |
 | `[policy]` | `allow_hosts` | Array of exact ASCII host names or leading `*.` wildcard patterns (no scheme, path, or port). Every request URL, OAuth endpoint, and redirect hop must match. Project and user config both apply when either sets it, so a host must match both lists; invalid values are config errors naming the config path. |
 | `[policy.environments.<name>]` | `read_only` | Boolean (default `false`). Blocks live mutating actions when that environment is selected: non-GET requests, GET with `@download`, OAuth token exchange, and `--update-snapshots`; `true` in either project or user config wins. `--dry-run` still works. `read_only` belongs here, not under `[environments.<name>]`. |
-| `[redact]` | `keys`, `headers`, `variables`, `packs`, `rules` | Strings and glob patterns (max 128 patterns of at most 128 bytes each); `packs` supports `"pii"`; `[[redact.rules]]` needs `name` and exactly one of `pattern` (linear-time regex, 1..=512 bytes, must not match empty text) or `jsonpath` (1..=256 bytes), max 64 rules total with directives. `[[redact.allow]] jsonpath = "..."` is accepted only in the user config outside the repo. |
+| `[redact]` | `keys`, `headers`, `variables`, `packs`, `rules` | Strings and glob patterns (max 128 patterns of at most 128 bytes each); `packs` supports `"pii"`; `[[redact.rules]]` needs `name` and exactly one of `pattern` (linear-time regex, 1..=512 bytes, must not match empty text) or `jsonpath` (1..=256 bytes), max 64 rules total with directives. `[[redact.allow]] jsonpath = "..."` is accepted in the user config outside the repo, or in project `suzi.toml` after `suzi trust` approval (or `SUZI_TRUST=1` in CI). |
 | `[environments.<name>]` | `env_file` plus arbitrary plain string variables | Variables must be valid identifiers such as `base_url`. They are plain `{{name}}` values, never secrets and never redacted unless listed in `[redact] variables`. Never put secret values in `suzi.toml`. |
 
 Policy checks run in the shared run path for the CLI, MCP, and UI. `allow_hosts` applies to HTTP, WebSocket, gRPC, OAuth authorize/token URLs, and every redirect hop, even for requests with no secrets; `--dry-run` shows refusals. An empty `allow_hosts` list allows no hosts. `read_only` blocks live mutations before sending and cannot be overridden by MCP `allow_mutating: true`; GET requests and `--dry-run` still work. Project `suzi.toml` can never loosen a user policy: a host must satisfy both allow lists, and `read_only = true` in the user config wins over project `false`.
+
+Project configs that define `[secrets.commands]` or `[[redact.allow]]` entries are not trusted by default: run `suzi trust` to approve the exact backend and entries, or set `SUZI_TRUST=1` in CI. The approval hash is stored outside the repo in the user config directory and changes to those entries require new approval. MCP and the UI cannot approve. See [Project approval](secrets.html#project-approval).
 
 ### Precedence and paths
 
@@ -97,7 +100,7 @@ suzi config show --json --env dev        # env_vars values are always ***
 - `[[redact.rules]]` adds named custom rules: `pattern` is a linear-time regular expression, and `jsonpath` hides the value at a JSONPath (for example `$.customer.national_id`).
 - `.http` files can add rules for one request with `# @redact jsonpath <expr>`, `# @redact header <name>`, and `# @redact regex <pattern>`.
 
-Adding protection works from project config, `.http` directives, and MCP `run_requests` (`redact` object). Removing protection works only in the user's own config outside the repo: `$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml` with `[[redact.allow]] jsonpath = "$.page.cursor"` (a `[[redact.allow]]` table in project `suzi.toml` is a config error). An allow exception skips automatic findings at that path, never resolved secrets, captures, or cookies, which stay hidden everywhere. MCP can add rules for a call but has no allow argument.
+Adding protection works from project config, `.http` directives, and MCP `run_requests` (`redact` object). Removing protection works in the user's own config outside the repo (`$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`), or in project `suzi.toml` after `suzi trust` approval (or `SUZI_TRUST=1` in CI), with `[[redact.allow]] jsonpath = "$.page.cursor"`. An unapproved project `[[redact.allow]]` is a config error. An allow exception skips automatic findings at that path, never resolved secrets, captures, or cookies, which stay hidden everywhere. MCP can add rules for a call but has no allow or trust argument.
 
 Limits: at most 64 regex/JSONPath rules combined (including per-request directives), regex patterns are 1..=512 bytes with a bounded compiled size and rejected if they match empty text, JSONPaths are 1..=256 bytes, and `suzi config show --json` includes a `redaction` summary. Test a rule on sample text with `suzi redact --explain <file>`; it lists where/rule/count and never the hidden value.
 
@@ -138,7 +141,8 @@ Choose where secrets are stored with `[secrets] backend` and bind them to hosts 
 
 - [Host-bound secrets](secrets.html#host-bound-secrets)
 - [Policy](secrets.html#policy)
-- [File backend](secrets.html#file-backend) and [keyring backend](secrets.html#keyring-backend)
+- [File backend](secrets.html#file-backend), [keyring backend](secrets.html#keyring-backend), and [command backend](secrets.html#command-backend)
+- [Project approval](secrets.html#project-approval)
 - [What gets redacted](secrets.html#what-gets-redacted)
 - [Response credential scanning](secrets.html#response-credential-scanning)
 - [Limits and raw artifacts](secrets.html#limits-and-raw-artifacts)

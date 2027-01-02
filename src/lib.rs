@@ -25,6 +25,7 @@ pub mod schema;
 pub mod secrets;
 pub mod session;
 pub mod skill;
+mod trust;
 pub mod ui;
 pub mod update;
 pub mod vars;

@@ -24,7 +24,7 @@ The page at `/` is embedded and self-contained: inline HTML, CSS, and JavaScript
 - Environment selector populated from the working directory's `suzi.toml` via `/api/environments`.
 - A result card per request: outcome, status, timing, failed assertions, whether nothing was asserted, and for a dry run the resolved request. Errors come with their fix hint. The redacted JSON below is the same document as `suzi run --json`, including top-level `redactions` entries (`{where, rule, count}`, never values).
 - Light and dark color schemes, method and tag badges, responsive controls, mobile cards, accessible labels, and table headers.
-- Runs use the normal parser, runner, config, secrets, policy, assertions, captures, and redaction pipeline. `--dry-run` behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server, subject to `[policy]` host allowlists and read-only environments from project and user config.
+- Runs use the normal parser, runner, config, secrets, policy, assertions, captures, and redaction pipeline. `--dry-run` behavior in the UI resolves variables and prints requests without sending HTTP; Run sends live HTTP requests and can mutate the target server, subject to `[policy]` host allowlists and read-only environments from project and user config. Project `[secrets.commands]` and project `[[redact.allow]]` entries require `suzi trust` approval (or `SUZI_TRUST=1` in CI); the UI cannot approve them.
 
 ## Local JSON API
 

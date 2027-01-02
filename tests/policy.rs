@@ -420,6 +420,7 @@ impl LoopServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         hits_thread.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let request = read_server_request(&mut stream);
                         let response = if let Some(location) = &redirect {

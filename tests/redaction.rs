@@ -177,7 +177,8 @@ fn command(dir: &Path, args: &[&str], secrets: &[(&str, &str)]) -> Command {
     cmd.current_dir(dir)
         .args(args)
         .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &home);
+        .env("XDG_CONFIG_HOME", &home)
+        .env_remove("SUZI_TRUST");
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"] {
         cmd.env_remove(key).env_remove(key.to_ascii_lowercase());
     }

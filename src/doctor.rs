@@ -269,10 +269,14 @@ fn secret_values(vars: &BTreeMap<String, String>) -> impl Iterator<Item = String
 fn add_check_findings(findings: &mut Findings, report: &CheckReport) {
     for error in &report.errors {
         let (code, fix) = match error.code {
-            ErrorCode::Config if error.file == CONFIG_FILE => (
-                FindingCode::InvalidConfig,
-                "correct suzi.toml; `suzi schema` lists the supported settings",
-            ),
+            ErrorCode::Config if error.file == CONFIG_FILE => {
+                let fix = if error.message.contains("trust file") {
+                    "fix or remove the trust file named in the message, then run `suzi trust` again"
+                } else {
+                    "correct suzi.toml, or run `suzi trust` if it is only unapproved; `suzi schema` lists the supported settings"
+                };
+                (FindingCode::InvalidConfig, fix)
+            }
             ErrorCode::Config => (
                 FindingCode::InvalidRequest,
                 "remove one of the two directives",
@@ -439,32 +443,47 @@ fn check_secrets(
     // Why a secret that was not found may still exist.
     let mut unknown = match backend {
         None => Some((
-            "suzi.toml is broken, so their source is unknown",
-            "correct suzi.toml, then run `suzi doctor` again",
+            "suzi.toml did not load, so their source is unknown",
+            if crate::config::problems(root, false)
+                .iter()
+                .any(|problem| problem.contains("trust file"))
+            {
+                "fix or remove the trust file named in the message, then run `suzi trust` again"
+            } else {
+                "correct or approve suzi.toml with `suzi trust`, then run `suzi doctor` again"
+            },
         )),
         Some(SecretBackend::Keyring) => Some((
             "doctor does not open the OS keyring",
             "run `suzi secret list` to see the names in the keyring, and `suzi secret set NAME` to add one",
         )),
+        Some(SecretBackend::Command) => Some((
+            "doctor does not run command secret programs",
+            "run `suzi secret list` to see configured command names, or set SUZI_SECRET_<NAME>",
+        )),
         Some(SecretBackend::File) => None,
     };
-    let stored = match secrets::load_store_readonly(root) {
-        Ok(stored) => stored,
-        Err(message) => {
-            if backend != Some(SecretBackend::Keyring) {
-                let shown = format!("{STORE_DIR}/{STORE_FILE}");
-                findings.add(
+    let stored = if backend == Some(SecretBackend::Command) {
+        BTreeMap::new()
+    } else {
+        match secrets::load_store_readonly(root) {
+            Ok(stored) => stored,
+            Err(message) => {
+                if backend != Some(SecretBackend::Keyring) {
+                    let shown = format!("{STORE_DIR}/{STORE_FILE}");
+                    findings.add(
                     FindingCode::UnreadableSecretStore,
                     Some((&shown, None)),
                     message,
                     "correct or remove the store, then set its secrets again with `suzi secret set NAME`",
                 );
-                unknown = unknown.or(Some((
-                    "the secret store cannot be read",
-                    "correct the store, then run `suzi doctor` again",
-                )));
+                    unknown = unknown.or(Some((
+                        "the secret store cannot be read",
+                        "correct the store, then run `suzi doctor` again",
+                    )));
+                }
+                BTreeMap::new()
             }
-            BTreeMap::new()
         }
     };
     let mut unchecked = Vec::new();
@@ -485,7 +504,7 @@ fn check_secrets(
                 .values()
                 .flatten()
                 .any(|vars| vars.contains_key(&variable))
-            || (backend != Some(SecretBackend::Keyring) && stored.contains_key(name));
+            || (backend == Some(SecretBackend::File) && stored.contains_key(name));
         if available {
             continue;
         }

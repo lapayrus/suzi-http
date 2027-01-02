@@ -53,7 +53,7 @@ Turn every failure into a regression test in the normal test suite. Seeds hold f
 |---|---|
 | `src/parser.rs` | `.http` parsing, directives, request model |
 | `src/vars.rs` | Template scanning and variable resolution |
-| `src/secrets.rs` | File/keyring secret backends and precedence |
+| `src/secrets.rs`, `src/trust.rs` | File/keyring/command secret backends, precedence, and project approval hashes |
 | `src/redact/` | Redaction API, known-value redaction, key-name scoring, format parsers, and response credential scanning |
 | `src/run/mod.rs` | Module list and public `run::` re-exports |
 | `src/run/execute.rs`, `src/run/queue.rs` | Run entry points, per-request execution, dry runs, parallel queue |

@@ -4,12 +4,14 @@ use std::env;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
-#[cfg(unix)]
 use std::io::Read;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,18 @@ pub const STORE_DIR: &str = ".suzi";
 pub const STORE_FILE: &str = "secrets.local.toml";
 pub const GITIGNORE_FILE: &str = ".gitignore";
 pub const KEYRING_SERVICE: &str = "suzi-http";
+pub const COMMAND_TIMEOUT_SECS: u64 = 30;
+const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Shared per-run cache for command-backend secret results, one once-cell per secret.
+pub type CommandSecretCache = Mutex<BTreeMap<String, Arc<OnceLock<Result<String, String>>>>>;
+
+/// Command backend configuration plus the run-wide cache.
+#[derive(Clone, Copy)]
+pub struct CommandBackend<'a> {
+    pub commands: &'a BTreeMap<String, Vec<String>>,
+    pub cache: &'a CommandSecretCache,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StoreDoc {
@@ -752,6 +766,165 @@ fn missing_secret_message(name: &str) -> String {
     )
 }
 
+fn missing_command_secret_message(name: &str) -> String {
+    let env_key = env_var_name(name);
+    format!(
+        "missing secret `{name}` (set environment variable `{env_key}`, add it to an env file, or configure [secrets.commands] {name} in suzi.toml)"
+    )
+}
+
+fn read_bounded(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        if output.len() <= MAX_COMMAND_OUTPUT_BYTES {
+            let remaining = MAX_COMMAND_OUTPUT_BYTES + 1 - output.len();
+            output.extend_from_slice(&buffer[..remaining.min(read)]);
+        }
+    }
+    Ok(output)
+}
+
+fn drain(mut reader: impl Read) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn run_command_secret(
+    name: &str,
+    argv: &[String],
+    timeout: Duration,
+) -> Result<String, SecretResolveError> {
+    let program = argv.first().map(String::as_str).unwrap_or_default();
+    let mut child = Command::new(program)
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            SecretResolveError::Request(format!(
+                "failed to run command `{program}` for secret `{name}`: {err}"
+            ))
+        })?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded(stdout));
+    });
+    // Drain stderr so a chatty child cannot block on a full pipe; its content is discarded.
+    std::thread::spawn(move || drain(stderr));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // shortcut: timeout kills only the direct child, not descendants; use process groups if untrusted commands spawn children.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SecretResolveError::Request(format!(
+                        "command `{program}` for secret `{name}` timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SecretResolveError::Request(format!(
+                    "failed to wait for command `{program}` for secret `{name}`: {err}"
+                )));
+            }
+        }
+    };
+    if !status.success() {
+        let detail = status
+            .code()
+            .map(|code| format!("exit code {code}"))
+            .unwrap_or_else(|| "no exit code".to_string());
+        return Err(SecretResolveError::Request(format!(
+            "command `{program}` for secret `{name}` failed with {detail}"
+        )));
+    }
+    let output = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => {
+            return Err(SecretResolveError::Request(format!(
+                "failed to read output of command `{program}` for secret `{name}`"
+            )));
+        }
+        Err(_) => {
+            return Err(SecretResolveError::Request(format!(
+                "command `{program}` for secret `{name}` timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+    };
+    if output.len() > MAX_COMMAND_OUTPUT_BYTES {
+        return Err(SecretResolveError::Request(format!(
+            "command `{program}` for secret `{name}` returned too much output"
+        )));
+    }
+    let mut value = String::from_utf8(output).map_err(|_| {
+        SecretResolveError::Request(format!(
+            "command `{program}` for secret `{name}` returned non-UTF-8 output"
+        ))
+    })?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    if value.is_empty() {
+        return Err(SecretResolveError::Request(format!(
+            "command `{program}` for secret `{name}` returned empty output"
+        )));
+    }
+    Ok(value)
+}
+
+fn resolve_command_secret(
+    name: &str,
+    backend: CommandBackend<'_>,
+    known: &mut Findings,
+) -> Result<String, SecretResolveError> {
+    let cell = {
+        let mut cache = backend
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone()
+    };
+    let result = cell.get_or_init(|| match backend.commands.get(name) {
+        Some(argv) => run_command_secret(name, argv, Duration::from_secs(COMMAND_TIMEOUT_SECS))
+            .map_err(SecretResolveError::into_message),
+        None => Err(missing_command_secret_message(name)),
+    });
+    match result {
+        Ok(value) => {
+            known.insert(value.clone());
+            Ok(value.clone())
+        }
+        Err(message) => Err(SecretResolveError::Request(message.clone())),
+    }
+}
+
 fn invalid_name_error(name: &str) -> String {
     format!("invalid secret name: {name:?} (must match [A-Za-z_][A-Za-z0-9_]*)")
 }
@@ -788,6 +961,18 @@ pub fn resolve_secret_with_backend(
     keyring_root: Option<&Path>,
     known: &mut Findings,
 ) -> Result<String, SecretResolveError> {
+    resolve_secret_with_backends(name, store, env_file, keyring_root, None, known)
+}
+
+/// Resolve with process env > env-file > the selected backend: command, keyring, or file store.
+pub fn resolve_secret_with_backends(
+    name: &str,
+    store: &BTreeMap<String, String>,
+    env_file: Option<&BTreeMap<String, String>>,
+    keyring_root: Option<&Path>,
+    command: Option<CommandBackend<'_>>,
+    known: &mut Findings,
+) -> Result<String, SecretResolveError> {
     if !is_valid_name(name) {
         return Err(SecretResolveError::Request(invalid_name_error(name)));
     }
@@ -799,6 +984,9 @@ pub fn resolve_secret_with_backend(
     if let Some(value) = env_file.and_then(|env| env.get(&env_key)) {
         known.insert(value.clone());
         return Ok(value.clone());
+    }
+    if let Some(command) = command {
+        return resolve_command_secret(name, command, known);
     }
     if let Some(root) = keyring_root {
         return match keyring_get_secret(root, name) {
@@ -952,6 +1140,10 @@ pub fn set_secret_for_backend(
     match backend {
         SecretBackend::File => set_secret(root, name, value),
         SecretBackend::Keyring => keyring_set_secret(root, name, value),
+        SecretBackend::Command => Err(
+            "secret backend `command` is read-only; configure [secrets.commands] in suzi.toml"
+                .to_string(),
+        ),
     }
 }
 
@@ -962,6 +1154,9 @@ pub fn list_secret_names_for_backend(
     match backend {
         SecretBackend::File => list_secret_names(root),
         SecretBackend::Keyring => keyring_list_secret_names(root),
+        SecretBackend::Command => {
+            Err("secret backend `command` lists names from [secrets.commands] only".to_string())
+        }
     }
 }
 
@@ -973,6 +1168,9 @@ pub fn list_secret_names_readonly_for_backend(
     match backend {
         SecretBackend::File => list_secret_names_readonly(root),
         SecretBackend::Keyring => keyring_list_secret_names(root),
+        SecretBackend::Command => {
+            Err("secret backend `command` lists names from [secrets.commands] only".to_string())
+        }
     }
 }
 
@@ -984,6 +1182,10 @@ pub fn remove_secret_for_backend(
     match backend {
         SecretBackend::File => remove_secret(root, name),
         SecretBackend::Keyring => keyring_remove_secret(root, name),
+        SecretBackend::Command => Err(
+            "secret backend `command` is read-only; configure [secrets.commands] in suzi.toml"
+                .to_string(),
+        ),
     }
 }
 
@@ -1856,6 +2058,254 @@ mod tests {
         assert!(err.is_config(), "{err}");
 
         set_failure(TestFailure::None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_reports_exit_code_without_output_and_trims_newline() {
+        let err = run_command_secret(
+            "api_token",
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf leaked-stdout; printf leaked-stderr >&2; exit 7".to_string(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("/bin/sh"), "{err}");
+        assert!(err.message().contains("exit code 7"), "{err}");
+        assert!(!err.message().contains("leaked-stdout"), "{err}");
+        assert!(!err.message().contains("leaked-stderr"), "{err}");
+
+        let value = run_command_secret(
+            "api_token",
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf 'command-value\\n'".to_string(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(value, "command-value");
+
+        let err = run_command_secret(
+            "api_token",
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf '\\n'".to_string(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("empty output"), "{err}");
+
+        let err = run_command_secret(
+            "api_token",
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf '\\377'".to_string(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("non-UTF-8"), "{err}");
+        assert!(!err.message().contains("377"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_times_out_and_kills_process() {
+        let started = std::time::Instant::now();
+        let err = run_command_secret(
+            "api_token",
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf leaked-stdout; while :; do :; done".to_string(),
+            ],
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.message().contains("timed out"), "{err}");
+        assert!(err.message().contains("/bin/sh"), "{err}");
+        assert!(!err.message().contains("leaked-stdout"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_backend_caches_value_once_and_uses_command_missing_message() {
+        let root = temp_root("command-cache");
+        let script = root.join("fetch.sh");
+        let log = root.join("calls.log");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'x' >> \"$1\"\nprintf 'cached-command-secret\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let commands = BTreeMap::from([(
+            "command_unit_secret".to_string(),
+            vec![script.display().to_string(), log.display().to_string()],
+        )]);
+        let cache = CommandSecretCache::new(BTreeMap::new());
+        let backend = CommandBackend {
+            commands: &commands,
+            cache: &cache,
+        };
+        let store = BTreeMap::new();
+        for _ in 0..2 {
+            let mut known = Findings::new();
+            let value = resolve_secret_with_backends(
+                "command_unit_secret",
+                &store,
+                None,
+                None,
+                Some(backend),
+                &mut known,
+            )
+            .unwrap();
+            assert_eq!(value, "cached-command-secret");
+            assert!(known.contains("cached-command-secret"));
+        }
+        assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+
+        let mut known = Findings::new();
+        let err = resolve_secret_with_backends(
+            "missing_command_secret",
+            &store,
+            None,
+            None,
+            Some(backend),
+            &mut known,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("[secrets.commands]"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn command_output_limit_boundaries() {
+        use std::io::Cursor;
+
+        let exact = vec![b'a'; MAX_COMMAND_OUTPUT_BYTES];
+        let read = read_bounded(Cursor::new(&exact)).unwrap();
+        assert_eq!(read.len(), MAX_COMMAND_OUTPUT_BYTES);
+        assert_eq!(read, exact);
+        let over = vec![b'b'; MAX_COMMAND_OUTPUT_BYTES + 1];
+        let read = read_bounded(Cursor::new(&over)).unwrap();
+        assert_eq!(read.len(), MAX_COMMAND_OUTPUT_BYTES + 1);
+        assert_eq!(read, over);
+
+        #[cfg(unix)]
+        {
+            let err = run_command_secret(
+                "api_token",
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "head -c 1048577 /dev/zero | tr '\\0' a".to_string(),
+                ],
+                Duration::from_secs(10),
+            )
+            .unwrap_err();
+            assert!(err.message().contains("too much output"), "{err}");
+            assert!(err.message().contains("/bin/sh"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_cache_does_not_block_other_secrets_or_cache_hits() {
+        let root = temp_root("command-cache-isolation");
+        let fast_script = root.join("fast.sh");
+        let slow_script = root.join("slow.sh");
+        let started = root.join("slow-started");
+        let release = root.join("release-slow");
+        fs::write(&fast_script, "#!/bin/sh\nprintf 'fast-command-secret\\n'\n").unwrap();
+        fs::write(
+            &slow_script,
+            "#!/bin/sh\n: > \"$1\"\nwhile [ ! -e \"$2\" ]; do sleep 0.02; done\nprintf 'slow-command-secret\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fast_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let commands = BTreeMap::from([
+            ("fast".to_string(), vec![fast_script.display().to_string()]),
+            (
+                "slow".to_string(),
+                vec![
+                    slow_script.display().to_string(),
+                    started.display().to_string(),
+                    release.display().to_string(),
+                ],
+            ),
+        ]);
+        let cache = CommandSecretCache::new(BTreeMap::new());
+        let backend = CommandBackend {
+            commands: &commands,
+            cache: &cache,
+        };
+        let store = BTreeMap::new();
+        let store_ref = &store;
+        let mut known = Findings::new();
+        assert_eq!(
+            resolve_secret_with_backends("fast", store_ref, None, None, Some(backend), &mut known,)
+                .unwrap(),
+            "fast-command-secret"
+        );
+
+        let (fast_tx, fast_rx) = std::sync::mpsc::channel();
+        let (slow_tx, slow_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut known = Findings::new();
+                let result = resolve_secret_with_backends(
+                    "slow",
+                    store_ref,
+                    None,
+                    None,
+                    Some(backend),
+                    &mut known,
+                )
+                .map_err(SecretResolveError::into_message);
+                let _ = slow_tx.send(result);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(started.exists(), "slow command did not start");
+            scope.spawn(move || {
+                let mut known = Findings::new();
+                let result = resolve_secret_with_backends(
+                    "fast",
+                    store_ref,
+                    None,
+                    None,
+                    Some(backend),
+                    &mut known,
+                )
+                .map_err(SecretResolveError::into_message);
+                let _ = fast_tx.send(result);
+            });
+            let fast_result = fast_rx.recv_timeout(Duration::from_secs(1));
+            let _ = fs::write(&release, "go");
+            match fast_result {
+                Ok(Ok(value)) => assert_eq!(value, "fast-command-secret"),
+                Ok(Err(err)) => panic!("cached secret failed: {err}"),
+                Err(_) => panic!("cached secret waited on a different command"),
+            }
+            let slow_result = slow_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("slow command result");
+            assert_eq!(slow_result.unwrap(), "slow-command-secret");
+        });
         fs::remove_dir_all(&root).unwrap();
     }
 }

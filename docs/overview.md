@@ -40,7 +40,7 @@ Secret values never belong in `.http` files, `suzi.toml`, git, or agent chat. Us
 | Protocols | HTTP/1.1, HTTP/2, [WebSocket](http-files.md#websocket) exchanges, and unary [gRPC](http-files.md#grpc) calls |
 | Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, DNS/connect/headers/download timing, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, structured `--error-json` envelopes, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), opt-in SSE/NDJSON streaming (`--stream`, `@stream`), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls |
-| Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
+| Secrets | File store (`0600`, gitignored), OS keyring, or trusted command backend (`[secrets.commands]` with `suzi trust`); process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning |
 | Agent and UI surfaces | Interactive installer for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, `validate`, `get_schema`, read-only `list_environments`, `list_secrets`, `list_sessions`), loopback-only `suzi ui` |
 
 ## How suzi compares

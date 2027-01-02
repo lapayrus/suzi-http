@@ -157,7 +157,7 @@ The login response's `access_token` is captured locally, sent to the next reques
 | Output and CI | Human output, `--json` (`--compact` for short passing results), `--verbose`, DNS/connect/headers/download timing, `--junit`, body limits, `--fail-fast`, `--fail-on-status`, opt-in parallel requests (`--jobs N`, ordered output, captures and cookies follow dependencies), stable exit codes (`0` pass, `1` request failure, `2` usage/config) |
 | Fixtures and replay | `--record` writes private-temp response fixtures; `--replay` evaluates assertions and captures offline with no network calls; `suzi mock` serves the same fixtures over loopback HTTP |
 | OpenAPI checks | `suzi coverage --spec <FILE>` lists tested and untested operations without sending anything; `suzi run --spec <FILE>` checks response status, content type, and JSON body, and reports what it could not check |
-| Secrets | File store (`0600`, gitignored) or OS keyring; process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning; custom `[redact]`/`# @redact` rules and PII pack; `suzi redact` for arbitrary text; JSON `redactions` explanations |
+| Secrets | File store (`0600`, gitignored), OS keyring, or trusted command backend (`[secrets.commands]` with `suzi trust`); process env and env-file overrides; redaction of raw, URL-percent-encoded, JSON-escaped, and Base64 forms; response credential scanning; custom `[redact]`/`# @redact` rules and PII pack; `suzi redact` for arbitrary text; JSON `redactions` explanations |
 | Agent and UI surfaces | Interactive installer (`suzi install`) for 10 harnesses (skill and/or MCP), embedded skill (`suzi skill`, `suzi skill --check [--harness NAME]`), stdio MCP server (`list_requests`, `describe_requests`, `run_requests`, names-only `list_environments`, `list_secrets`, `list_sessions`, `get_schema`, `validate`), opt-in upward `suzi.toml` discovery (`--discover-config`), redacted `env list`/`config show`, modern loopback-only `suzi ui` (variables, record/replay, opt-in With deps) |
 
 The full contract, flags, directives, config reference, and redaction limits are in [docs/REFERENCE.md](docs/REFERENCE.md) and the [documentation site](https://lapayrus.github.io/suzi-http/).
@@ -199,7 +199,7 @@ flowchart LR
 |---|---|
 | `src/parser.rs` | `.http` grammar, directives, request model |
 | `src/vars.rs` | Template resolution, built-ins, defaults |
-| `src/secrets.rs` | File and keyring stores, env precedence |
+| `src/secrets.rs`, `src/trust.rs` | File, keyring, and command secret resolution; precedence; approval hashes |
 | `src/redact/` | Known-value collection, redaction variants, response scanning |
 | `src/run/` | Request execution, split by area (see [CONTRIBUTING.md](CONTRIBUTING.md#project-layout)) |
 | `src/output.rs`, `src/redact/` | Human, JSON, and JUnit renderers |

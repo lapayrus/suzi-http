@@ -800,9 +800,11 @@ fn list_environments_impl(root: &Path) -> Result<serde_json::Value, SuziError> {
 fn list_secrets_impl(root: &Path) -> Result<serde_json::Value, SuziError> {
     let settings = crate::config::load_with_discovery(None, root, None, false, true)
         .map_err(SuziError::classify)?;
-    let secrets =
-        crate::secrets::list_secret_names_readonly_for_backend(root, settings.secret_backend)
-            .map_err(SuziError::classify)?;
+    let secrets = match settings.secret_backend {
+        crate::config::SecretBackend::Command => settings.secret_commands.into_keys().collect(),
+        backend => crate::secrets::list_secret_names_readonly_for_backend(root, backend)
+            .map_err(SuziError::classify)?,
+    };
     Ok(json!({ "secrets": secrets }))
 }
 

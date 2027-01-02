@@ -4,7 +4,7 @@ A request names a secret as `{{secret:NAME}}`. Suzi looks up the value when it r
 
 1. Process environment `SUZI_SECRET_<NAME>` (uppercase)
 2. The same name in the [env file](configuration.html#env-files)
-3. The configured backend: the [file store](#file-backend) (default) or the [OS keyring](#keyring-backend)
+3. The configured backend: the [file store](#file-backend) (default), the [OS keyring](#keyring-backend), or [commands](#command-backend)
 
 A missing secret fails the request before any HTTP call. `suzi.toml` is never a secret source. Everything suzi prints then has the value replaced with `***`; the [threat model](#threat-model) says what that does not cover.
 
@@ -62,6 +62,35 @@ Set `[secrets] backend = "keyring"` in `suzi.toml`. `secret set`, `secret list`,
 - Platforms: macOS Keychain, Windows Credential Manager, and Linux kernel keyutils session/persistent keyring via the `keyring` crate (no DBus/libsecret service required).
 - Headless Linux hosts, containers, or environments without a kernel keyring may report the backend unavailable (Docker and Podman block it by default). Use `SUZI_SECRET_<NAME>`, `--env-file`, or switch to `backend = "file"` there; suzi never falls back to the plaintext file store by itself.
 - Keyring failures are config errors (exit `2`) with redacted messages; secret values never print, including on `secret set` failure.
+
+## Command backend
+
+Set `[secrets] backend = "command"` and map each secret to a program and its arguments:
+
+```toml
+[secrets]
+backend = "command"
+
+[secrets.commands]
+api_token = ["op", "read", "op://team/api/token"]
+```
+
+- Suzi runs the program directly, never through a shell: the first item is the program and the rest are arguments. Standard input is closed. A program path containing `/` or `\` resolves from the config file's directory; bare names use `PATH`. A single trailing newline is trimmed; non-UTF-8 or empty output fails the request.
+- Each command has a 30-second timeout and output over 1 MiB is rejected. Failures report only the secret name, program, and exit code or timeout; stdout and stderr never appear in errors or output. Resolved values are redacted like other secrets and cached once per run, even with `--jobs` or multiple requests.
+- Process `SUZI_SECRET_<NAME>` and env-file values still win and do not run the command. A missing command secret fails the request; there is no fallback to the file store or keyring.
+- `secret set` and `secret rm` reject the command backend as read-only. `secret list` and MCP `list_secrets` return the configured secret names sorted, without running commands. `check` and `doctor` never run command programs.
+- Invalid entries (a non-array value, invalid secret name, empty program, non-string argument, or NUL byte) are config errors (exit `2`).
+
+## Project approval
+
+A cloned repository must not be able to run programs or remove redaction protection just by being opened. A project `suzi.toml` that defines `[secrets.commands]` or `[[redact.allow]]` entries is refused until the user approves it:
+
+```bash
+suzi trust                 # approve ./suzi.toml for this user
+suzi trust --discover-config
+```
+
+`suzi trust` stores a SHA-256 hash of the selected `[secrets] backend`, command definitions, and project `[[redact.allow]]` JSONPaths in the user config directory outside the repository (`$XDG_CONFIG_HOME/suzi/trust.toml` or `~/.config/suzi/trust.toml`), keyed by the configured absolute config path (without resolving symlinks). Any change to the backend or those entries changes the hash and requires `suzi trust` again. Set `SUZI_TRUST=1` to opt in for CI without stored approvals. The CLI, MCP, UI, `check`, `doctor`, `redact`, and `config show` all enforce the same check; MCP has no approval tool and cannot approve. A malformed or unreadable trust file is a config error.
 
 ## What gets redacted
 
@@ -137,14 +166,14 @@ GET {{base}}/account
 - `# @redact` accepts `jsonpath <expr>`, `header <name|glob>`, or `regex <pattern>` and applies only to that request (values it finds are redacted in the rest of the run's output). These directives are validated at parse time.
 - Limits: at most 64 regex/JSONPath rules combined, pattern length 1..=512 bytes with a bounded compiled size, JSONPath 1..=256 bytes, glob length 1..=128 bytes, at most 128 key/header/variable entries; a regex that matches empty text is rejected. Invalid patterns, unknown packs, and invalid JSONPaths are config/parse errors (exit `2`).
 
-**Exceptions are user-only.** To stop hiding a value that was hidden by mistake, add to the user config outside the repository (`$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`):
+**Exceptions need approval.** To stop hiding a value that was hidden by mistake, add it to the user config outside the repository (`$XDG_CONFIG_HOME/suzi/config.toml` or `~/.config/suzi/config.toml`), or to the project `suzi.toml` after `suzi trust` approval (or `SUZI_TRUST=1` in CI):
 
 ```toml
 [[redact.allow]]
 jsonpath = "$.page.cursor"
 ```
 
-A project `suzi.toml` or `.http` file cannot add `[[redact.allow]]`; that is a config error. An exception only skips automatic findings at that JSON path: a resolved secret, capture, or cookie is still hidden everywhere, including at an allowed path. MCP `run_requests` can add rules with its `redact` object for that call but never accepts exceptions.
+An unapproved project `[[redact.allow]]` is a config error, and a `.http` file or MCP `run_requests` cannot add exceptions. An exception only skips automatic findings at that JSON path: a resolved secret, capture, or cookie is still hidden everywhere, including at an allowed path. MCP `run_requests` can add rules with its `redact` object for that call but never accepts exceptions.
 
 ## Redact text and explain rules
 
@@ -209,6 +238,8 @@ The [threat model](#threat-model) lists what redaction does not cover.
 **Goal:** someone who reads suzi's output (a coding agent, a CI log, a pasted report) should not learn a credential from it. The server may echo, re-encode, or transform what it receives.
 
 **Trusted:** the machine, the user running suzi, the `.http` files, and the configuration. A process that runs as you can read the secret store or send a secret to a server of its choice. Redaction does not prevent that.
+
+**Approved commands:** `suzi trust` makes the user approve the exact `[secrets.commands]` programs and project `[[redact.allow]]` entries, and any change needs approval again. This stops a cloned repository from running programs by itself. It does not sandbox an approved program: commands run with your user's privileges, and a full shell can run them or edit the user trust file directly.
 
 **Tested:** `tests/redaction.rs` runs the real binary against loopback servers and checks each form above in human, verbose, JSON, `--error-json`, JUnit, stream, MCP, and UI output. Dry runs, transport errors, redirects, OAuth responses, cookies, curl import, and parse errors have their own cases, and ordinary JSON with ids, hashes, UUIDs, and dates must come through unchanged.
 

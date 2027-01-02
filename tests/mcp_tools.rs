@@ -45,6 +45,7 @@ impl Mcp {
             .env("XDG_CONFIG_HOME", &home)
             .env("SUZI_SECRET_IT_TOOLS", SECRET)
             .env("NO_PROXY", "127.0.0.1")
+            .env_remove("SUZI_TRUST")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -268,6 +269,36 @@ fn validate_reports_jetbrains_body_syntax() {
             .contains("# @body-file path"),
         "{document}"
     );
+}
+
+#[test]
+fn mcp_cannot_approve_project_command_secrets_and_requires_trust() {
+    let mut mcp = Mcp::new(&[
+        (
+            "suzi.toml",
+            "[secrets]\nbackend = \"command\"\n\n[secrets.commands]\napi_token = [\"/bin/true\"]\n",
+        ),
+        (
+            "api.http",
+            "GET https://example.invalid/?t={{secret:api_token}}\n",
+        ),
+    ]);
+    let tools = mcp.tools();
+    assert!(
+        tools.iter().all(|tool| tool["name"] != "trust"),
+        "MCP must not expose a trust approval tool: {tools:?}"
+    );
+    let error = mcp.error(
+        "run_requests",
+        json!({"pattern": "api.http", "dry_run": true}),
+    );
+    assert_eq!(error["code"], "config", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("not trusted") && message.contains("suzi trust"),
+        "{error}"
+    );
+    assert!(!mcp.dir.join("trust.toml").exists());
 }
 
 #[test]

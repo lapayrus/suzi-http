@@ -155,8 +155,8 @@ fn validate_variable(name: &str, problems: &mut Vec<String>) {
     }
 }
 
-/// Every invalid value in one redaction table. `allow_allowed` is false for project configs,
-/// `.http` directives, and MCP arguments.
+/// Every invalid value in one redaction table. `allow_allowed` is false for `.http` directives
+/// and MCP arguments; project configs are validated here and gated by the trust check.
 pub fn validate_raw(raw: &RawRedaction, allow_allowed: bool) -> Vec<String> {
     let mut problems = Vec::new();
     if raw.keys.len() > MAX_REDACTION_GLOBS {
@@ -225,7 +225,7 @@ pub fn validate_raw(raw: &RawRedaction, allow_allowed: bool) -> Vec<String> {
     }
     if !allow_allowed && !raw.allow.is_empty() {
         problems.push(
-            "[[redact.allow]] entries are only read from the user config outside the project"
+            "[[redact.allow]] entries are not allowed here; use the user config or an approved project config"
                 .to_string(),
         );
     } else {

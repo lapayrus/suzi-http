@@ -261,6 +261,11 @@ pub enum Command {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// Approve this project's command secret programs and redaction exceptions
+    Trust {
+        #[command(flatten)]
+        location: ConfigLocationArgs,
+    },
     /// Manage opt-in persisted sessions
     Session {
         #[command(subcommand)]
@@ -645,6 +650,11 @@ fn execute_command(cli: Cli) -> i32 {
             SecretCommand::List { json } => secret_list_command(json, error_json),
             SecretCommand::Rm { name } => secret_rm_command(&name, error_json),
         },
+        Command::Trust { location } => trust_command(
+            location.config.as_deref(),
+            location.discover_config,
+            error_json,
+        ),
         Command::Session { command } => match command {
             SessionCommand::List => session_list_command(error_json),
             SessionCommand::Rm { name } => session_rm_command(&name, error_json),
@@ -1551,6 +1561,7 @@ fn render_config_show_human(value: &serde_json::Value) -> String {
         "client_cert",
         "client_key",
         "secret_backend",
+        "secret_commands",
         "secret_hosts",
         "policy",
     ] {
@@ -1601,6 +1612,13 @@ fn secret_set_command(name: &str, error_json: bool) -> i32 {
         Ok(backend) => backend,
         Err(code) => return code,
     };
+    if backend == crate::config::SecretBackend::Command {
+        let error = SuziError::config(
+            "secret backend `command` is read-only; configure [secrets.commands] in suzi.toml",
+        )
+        .with_command("secret set");
+        return report_error(error_json, error, 2);
+    }
     let value = if std::io::stdin().is_terminal() {
         match rpassword::prompt_password(format!("Value for {name}: ")) {
             Ok(value) => value,
@@ -1666,6 +1684,13 @@ fn secret_rm_command(name: &str, error_json: bool) -> i32 {
         Ok(backend) => backend,
         Err(code) => return code,
     };
+    if backend == crate::config::SecretBackend::Command {
+        let error = SuziError::config(
+            "secret backend `command` is read-only; configure [secrets.commands] in suzi.toml",
+        )
+        .with_command("secret rm");
+        return report_error(error_json, error, 2);
+    }
     match secrets::remove_secret_for_backend(&root, backend, name) {
         Ok(()) => {
             let line = format!("{name}\n");
@@ -1681,16 +1706,44 @@ fn secret_rm_command(name: &str, error_json: bool) -> i32 {
     }
 }
 
+fn trust_command(config: Option<&std::path::Path>, discover_config: bool, error_json: bool) -> i32 {
+    let root = match current_root(error_json, "trust") {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match crate::config::trust_project(config, &root, discover_config, false) {
+        Ok(display) => {
+            let line = format!("trusted {display}\n");
+            if let Some(code) = write_stdout_or_exit(&line, error_json, "trust") {
+                return code;
+            }
+            0
+        }
+        Err(err) => {
+            let error = SuziError::classify(err).with_command("trust");
+            report_error(error_json, error, 2)
+        }
+    }
+}
+
 fn secret_list_command(json: bool, error_json: bool) -> i32 {
     let root = match current_root(error_json, "secret list") {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let backend = match secret_backend(&root, error_json, "secret list") {
-        Ok(backend) => backend,
-        Err(code) => return code,
+    let settings = match crate::config::load(None, &root, None) {
+        Ok(settings) => settings,
+        Err(err) => {
+            let error = SuziError::classify(err).with_command("secret list");
+            return report_error(error_json, error, 2);
+        }
     };
-    match secrets::list_secret_names_for_backend(&root, backend) {
+    let backend = settings.secret_backend;
+    let names = match backend {
+        crate::config::SecretBackend::Command => Ok(settings.secret_commands.into_keys().collect()),
+        _ => secrets::list_secret_names_for_backend(&root, backend),
+    };
+    match names {
         Ok(names) => {
             let text = if json {
                 format!("{}\n", serde_json::json!({ "secrets": names }))
